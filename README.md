@@ -1,12 +1,12 @@
 # Danger
 
-A formal model-checking language that's backwards-compatible with both Rust and Rattle, and faster than either.
+A formal model-checking language that's backwards-compatible with both Rust and Rattle, with a compiler that can use the model to remove synchronization.
 
 * Uses Rattle's instant dev build on x86
 * Uses LLVM to compile to any architecture
 * implements TLA+ and P in the language grammer, which is a superset of both Rattle and Rust grammars
 * All Rust files or Rattle source is valid Danger source, as are native .dg files
-* Compiled programs outperform Rust
+* The compiler can remove repeated locking when it proves a single worker owns the lock
 
 #### Why we need it
 
@@ -85,7 +85,33 @@ leaves the question open. Ask for the actual verdict and the exact command.
 
 ## Native performance
 
-### What the compiler can remove
+### Danger, Rattle and rustc on x86-64 Linux
+
+Median elapsed milliseconds for a complete process, including startup. Lower is
+better. Danger compiled the checked `.dg` model through its rustc backend.
+Rattle O3 and rustc -O compiled the same handwritten `.rs` for each row.
+
+| Workload | Danger | Rattle | rustc |
+|---|---:|---:|---:|
+| Shared counter | 46.07 | 56.87 | 44.33 |
+| Peterson’s lock | 55.04 | 32.81 | 51.37 |
+| Single-slot handoff | 28.22 | 29.11 | 40.34 |
+| Parallel checksum | 35.38 | 34.86 | 35.31 |
+| Self-delivery | 4.71 | 9.98 | 12.39 |
+| Two-thread stream | 4.95 | 4.97 | 5.18 |
+| Single-owner mutex | 0.82 | 24.94 | 25.22 |
+
+The largest gain came from moving a single owner's lock outside a loop,
+which let LLVM simplify the loop itself. For the stream, Danger could tell
+that every receive takes the oldest message. Switching to a standard channel
+cut the median from 11.34 ms to 4.95 ms, close to both Rust implementations.
+Peterson’s lock was slower in Danger than in either comparison.
+
+These are 31 shuffled rounds on four efficiency cores of a shared i9-14900K.
+Small differences can change between runs. See [samples and reproduction
+steps](bench/README.md#linux-measurements).
+
+### What the compiler can remove on Apple Silicon
 
 Danger can see which processes use a lock and which messages a receiver
 can skip. The compiler uses those facts to reduce synchronization while

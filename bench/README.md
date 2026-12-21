@@ -47,3 +47,24 @@ scripts/bench-quiet.sh --compare-dir /absolute/path/on/host --rounds 11
 This reserves the performance cores, waits for quiet before each round and
 writes `target/bench-quiet/compare.csv` locally. Pass task names as positional
 arguments after the options to select a subset.
+
+## Linux measurements
+
+[Before](linux-before.csv) at `3e9c5f6` and [after](linux.csv) at `9d14760`
+are separate sessions. Each CSV row is a shuffled round with one observation
+per binary in milliseconds. Each session used three warmups followed by 31
+timed rounds (seed 42). On the shared Intel Core i9-14900K Linux host we ran
+`taskset -c 25-28 python3 compare.py measure . --rounds 31 --csv results.csv`
+on efficiency cores because the performance cores were busy. These are
+exploratory results. The middle half of Rattle's Peterson samples ranged from
+29.15 to 46.43 ms in the second run, and its median moved from 48.07 to
+32.81 ms between runs with unchanged source.
+
+Danger emitted Rust from each checked model. Both that output and the
+handwritten Rust used rustc 1.100.1 with `--edition=2021 -O -C strip=debuginfo`.
+Rattle O3 used the same handwritten sources, with the fork checkout at
+`907d34a8727cd73196bc1e7ab1da11c6ba651e2d` and compiler SHA-256
+`94ed064fafad8029612c8c90b687648165ed3eb46f1b0d9bcb7c058a886d588d`.
+The stream change preserves the sender ID. The model's lack of selective
+receives and timeouts permits a blocking FIFO. Rust programmers can choose
+that same data structure directly.
