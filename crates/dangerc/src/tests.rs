@@ -906,8 +906,9 @@ fn explore_script_wires_flags_for_dg_and_rattle() {
     }
     .build_script()
     .unwrap();
-    assert!(!rt_script.contains("--danger-model"), "{rt_script}");
+    assert!(!rt_script.contains("'--danger-model'"), "{rt_script}");
     assert!(!rt_script.contains("danger: explore"), "{rt_script}");
+    assert!(rt_script.contains("$rattle_help == *--model-heap*"), "{rt_script}");
     assert!(rt_script.contains("'--model-heap'"), "{rt_script}");
     assert!(rt_script.contains("'--max-states' '200000'"), "{rt_script}");
 

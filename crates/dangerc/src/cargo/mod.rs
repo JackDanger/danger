@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Instant;
 
-use crate::backend::{self, Backend};
+use crate::backend::{self, Backend, LIBRARY_SCRIPT};
 use cfg::Cfg;
 use metadata::{Graph, Package, Target};
 pub use metadata::Selection;
@@ -613,6 +613,7 @@ fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Reques
          trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
          base64 -d > \"$dir/crates.tar.gz\" <<'{END_OF_TEXT}'\n{}{END_OF_TEXT}\n\
          tar -C \"$dir\" -xzf \"$dir/crates.tar.gz\"\n\
+         cat > \"$dir/rattle-library.sh\" <<'{END_OF_TEXT}'\n{LIBRARY_SCRIPT}{END_OF_TEXT}\n\
          cat > \"$dir/{runner_name}\" <<'{END_OF_TEXT}'\n{runner_body}{END_OF_TEXT}\n\
          bash \"$dir/{runner_name}\"{flags} \"$dir\" \"$dir/{program}.out\" >&2\n\
          cat \"$dir/{program}.out\"\n",
@@ -885,6 +886,7 @@ pub fn check(request: &CheckRequest) -> Result<backend::ExploreOutput, String> {
          trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
          base64 -d > \"$dir/crates.tar.gz\" <<'{END_OF_TEXT}'\n{}{END_OF_TEXT}\n\
          tar -C \"$dir\" -xzf \"$dir/crates.tar.gz\"\n\
+         cat > \"$dir/rattle-library.sh\" <<'{END_OF_TEXT}'\n{LIBRARY_SCRIPT}{END_OF_TEXT}\n\
          cat > \"$dir/cargo-check.sh\" <<'{END_OF_TEXT}'\n{CHECK_SCRIPT}{END_OF_TEXT}\n\
          bash \"$dir/cargo-check.sh\"{rust_flag}{fine_flag} \"$dir\" --{extra_args}\n",
         base64(&bytes)

@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
 
+pub(super) const LIBRARY_SCRIPT: &str = include_str!("../../../scripts/rattle-library.sh");
 const BUILD_SCRIPT: &str = include_str!("../../../scripts/rattle-build.sh");
 const VERDICT_SCRIPT: &str = include_str!("../../../scripts/rattle-verdict.sh");
 const END_OF_TEXT: &str = "__DANGER_END_OF_TEXT__";
@@ -147,7 +148,7 @@ impl Build<'_> {
             Target::X86_64 => "",
             Target::Aarch64 => " aarch64",
         };
-        let proof = if self.verdict { " with a verdict" } else { "" };
+        let proof = if self.verdict { " with a verdict" } else if self.backend != Backend::Rustc { " (unproved)" } else { "" };
         format!("{}{target}{proof}", self.backend.name())
     }
 
@@ -195,6 +196,7 @@ impl Build<'_> {
         let mut script = format!(
             "set -euo pipefail\nbuilds=${{DANGER_BUILD_DIR:-$HOME/.cache/danger/build}}\nmkdir -p \"$builds\"\ndir=$(mktemp -d \"{build_dir}\")\n\
              trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
+             cat > \"$dir/rattle-library.sh\" <<'{END_OF_TEXT}'\n{LIBRARY_SCRIPT}{END_OF_TEXT}\n\
              cat > \"$dir/rattle-build.sh\" <<'{END_OF_TEXT}'\n{BUILD_SCRIPT}{END_OF_TEXT}\n\
              cat > \"$dir/rattle-verdict.sh\" <<'{END_OF_TEXT}'\n{VERDICT_SCRIPT}{END_OF_TEXT}\n"
         );
@@ -449,7 +451,7 @@ impl Explore<'_> {
             if arg == "--max-states" || arg.starts_with("--max-states=") {
                 has_max_states = true;
             }
-            if arg == "--no-model-heap" {
+            if arg == "--no-model-heap" || arg == "--model-heap" {
                 has_no_model_heap = true;
             }
             if arg == "--fine" {
@@ -459,9 +461,6 @@ impl Explore<'_> {
         }
 
         let mut defaults = Vec::new();
-        if !has_no_model_heap {
-            defaults.push("--model-heap".to_string());
-        }
         if !has_max_states {
             defaults.push("--max-states".to_string());
             defaults.push("200000".to_string());
@@ -482,30 +481,14 @@ impl Explore<'_> {
              bazel_library=${{RATTLE_LIBRARY:-$sources/bazel-bin/library}}\n\
              mir_llvm=${{MIR_LLVM:-$fork_root/mir-llvm}}\n\
              [ -x \"$rattle\" ] || {{ echo \"no Rattle compiler at $rattle. Set RATTLE on the build host.\" >&2; exit 1; }}\n\
-             crates=(core os access heap global alloc std)\n\
-             crate_list=$(IFS=,; echo \"${{crates[*]}}\")\n\
-             toolchain_inputs=(\"$rattle\")\n\
-             [ ! -e \"$bazel_library/std/std.rti\" ] || toolchain_inputs+=(\"$bazel_library/std/std.rti\")\n\
-             toolchain=$(cat \"${{toolchain_inputs[@]}}\" | sha256sum | cut -c1-16)\n\
-             library=${{MIR_CACHE:-$fork_root/mir}}/$toolchain/debug\n\
-             if [ -x \"$mir_llvm/library.sh\" ] && [ -e \"$bazel_library/std/std.rti\" ]; then\n\
-               \"$mir_llvm/library.sh\" --rattle \"$rattle\" --sources \"$sources\" --library \"$bazel_library\" --mode debug --output \"$library\" 2>/dev/null || rm -rf \"$library\"\n\
-             fi\n\
-             if [ ! -s \"$library/std/std.rtm\" ]; then\n\
-               mkdir -p \"$library\"\n\
-               declare -A below_lib=([core]=\"\" [os]=\"core\" [access]=\"core os\" [heap]=\"core access os\" [global]=\"core\" [alloc]=\"core global\" [std]=\"core access alloc global heap os\")\n\
-               for c in \"${{crates[@]}}\"; do\n\
-                 mkdir -p \"$library/$c\"\n\
-                 lib_ifaces=()\n\
-                 for b in ${{below_lib[$c]}}; do\n\
-                   lib_ifaces+=(--interface \"$library/$b/$b.rti\" --codegen-interface \"$library/$b/$b.rtc\")\n\
-                 done\n\
-                 lib_root=\"$sources/library/$c/src/lib.rt\"\n\
-                 \"$rattle\" interface --library-crates \"$crate_list\" --crate-name \"$c\" \"${{lib_ifaces[@]}}\" --output \"$library/$c/$c.rti\" --codegen-output \"$library/$c/$c.rtc\" \"$lib_root\"\n\
-                 \"$rattle\" mir --library-crates \"$crate_list\" --crate-name \"$c\" \"${{lib_ifaces[@]}}\" --output \"$library/$c/$c.rtm\" \"$lib_root\"\n\
-               done\n\
-             fi\n"
+             build_mode=debug\nbackend=\ndanger_model={model}\npanic_options=()\n\
+             cat > \"$dir/rattle-library.sh\" <<'{END_OF_TEXT}'\n{LIBRARY_SCRIPT}{END_OF_TEXT}\n\
+             source \"$dir/rattle-library.sh\"\nheap=()\n",
+            model = if self.danger_model { "1" } else { "" },
         );
+        if !has_no_model_heap {
+            script.push_str("if [[ $rattle_help == *--model-heap* ]]; then heap=('--model-heap'); fi\n");
+        }
 
         let remote_source = stage_source(&mut script, self.source, self.project_root, name)?;
         let mir_flags_str = mir_flags.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
@@ -526,7 +509,7 @@ impl Explore<'_> {
             script += &format!(
                 "\"$rattle\" interpret --explore --depth-first --max-states 64 --model-heap --crate-name {name} --output \"$out/{name}.start\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" > \"$out/{name}.run\" 2> \"$out/{name}.err\" < /dev/null || true\n\
                  explore_opts=$(sed -n 's/^danger: explore //p' \"$out/{name}.run\" \"$out/{name}.err\" | head -1)\n\
-                 if ! \"$rattle\" --help 2>&1 | grep -q -- --daemon; then\n\
+                 if [[ $rattle_help != *--daemon* ]]; then\n\
                    explore_opts=$(printf '%s\\n' \"$explore_opts\" | sed -E 's/--daemon [^ ]+//g')\n\
                  fi\n"
             );
@@ -539,7 +522,7 @@ impl Explore<'_> {
         }
 
         script += &format!(
-            "\"$rattle\" interpret --explore {defaults_str} ${{parsed_opts[@]+\"${{parsed_opts[@]}}\"}} {extra_str} --crate-name {name} --output \"$out/{name}.end\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" < /dev/null\n"
+            "\"$rattle\" interpret --explore \"${{heap[@]}}\" {defaults_str} ${{parsed_opts[@]+\"${{parsed_opts[@]}}\"}} {extra_str} --crate-name {name} --output \"$out/{name}.end\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" < /dev/null\n"
         );
         Ok(script)
     }

@@ -55,24 +55,32 @@ if [ "$backend" = llvm ]; then
   command -v "${CLANG:-clang-19}" > /dev/null || { echo "the llvm back end needs ${CLANG:-clang-19} and ld.lld on PATH; install clang-19 and lld-19, or set CLANG" >&2; exit 1; }
   [ -x "$mir_llvm/target/release/mir-llvm" ] || { echo "no mir-llvm at $mir_llvm/target/release/mir-llvm. Set MIR_LLVM to the built tools/mir-llvm directory on the build host." >&2; exit 1; }
 fi
-crates=(core os access heap global alloc std)
-crate_list=$(IFS=,; echo "${crates[*]}")
-
-toolchain_inputs=("$rattle")
-[ ! -e "$bazel_library/std/std.rti" ] || toolchain_inputs+=("$bazel_library/std/std.rti")
-toolchain=$(cat "${toolchain_inputs[@]}" | sha256sum | cut -c1-16)
-library=${MIR_CACHE:-$fork_root/mir}/$toolchain/$build_mode
 panic_options=()
 if [ -n "$unwinds" ]; then
-  library=$library-unwind
   panic_options=(--panic unwind)
   emit_options+=(--unwind)
   unwind_source=$output.unwind.${source_file##*.}
   { echo '#![panic(unwind)]'; cat "$source_file"; } > "$unwind_source"
   source_file=$unwind_source
 fi
-"$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" --mode "$build_mode" \
-  "${panic_options[@]}" --output "$library"
+helper=$(dirname -- "${BASH_SOURCE[0]}")/rattle-library.sh
+if [[ -f $helper ]]; then
+  source "$helper"
+else
+  # The standalone benchmark harnesses send only this file to a host
+  # with a built mir-llvm. Their existing invocation remains self-contained.
+  crates=(core os access heap global alloc std)
+  crate_list=$(IFS=,; echo "${crates[*]}")
+  toolchain_inputs=("$rattle")
+  [ ! -e "$bazel_library/std/std.rti" ] || toolchain_inputs+=("$bazel_library/std/std.rti")
+  toolchain=$(cat "${toolchain_inputs[@]}" | sha256sum | cut -c1-16)
+  library=${MIR_CACHE:-$fork_root/mir}/$toolchain/$build_mode
+    [ -z "$unwinds" ] || library=$library-unwind
+  "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" --mode "$build_mode" \
+    "${panic_options[@]}" --output "$library"
+  lib_flags=() named=()
+  for crate in "${crates[@]}"; do named+=("$crate=$library/$crate/$crate.rti"); done
+fi
 
 options=()
 case "$source_file" in
@@ -84,11 +92,9 @@ if [ -n "$release" ]; then options+=(--no-debug-assertions "$name"); fi
 case $backend in
   rattle|rattle-o3)
     [ "$target" = x86_64 ] || { echo "Rattle's own back end targets x86-64 only" >&2; exit 2; }
-    named=()
-    for crate in "${crates[@]}"; do named+=("$crate=$library/$crate/$crate.rti"); done
     optimize=()
     [ "$backend" = rattle-o3 ] && optimize=(-O3)
-    "$rattle" build --unproved "${optimize[@]}" "${options[@]}" --crate-name "$name" --output "$output" \
+    "$rattle" build --unproved "${optimize[@]}" "${lib_flags[@]}" "${options[@]}" --crate-name "$name" --output "$output" \
       --library-crates "$crate_list" "${named[@]}" "$name=$source_file,core,std" 2> >(grep -v '^note: this build checks no proof' >&2)
     ;;
   llvm)

@@ -1,0 +1,63 @@
+#!/usr/bin/env bash
+# Sourced by CLI-generated build scripts. Keep a public Rattle checkout
+# usable without Bazel outputs, a proof kit, or the fork's LLVM tools.
+crates=(core os access heap global alloc std)
+crate_list=$(IFS=,; echo "${crates[*]}")
+declare -A below_lib=([core]="" [os]="core" [access]="core os" [heap]="core access os" [global]="core" [alloc]="core global" [std]="core access alloc global heap os")
+rattle_help=$("$rattle" --help 2>&1 || true)
+if [[ $rattle_help != *--library-crates* ]]; then
+  echo "Cannot run the Rattle compiler. Check RATTLE and the architecture of the Linux build host." >&2
+  exit 1
+fi
+if [[ -n ${danger_model:-} && $rattle_help != *--danger-model* ]]; then
+  echo "This Rattle compiler cannot lower .dg models. For a standalone .dg file omit --explorer mir. For a Cargo model configure the Danger fork." >&2
+  exit 2
+fi
+if [[ ! -f $sources/library/core/src/lib.rt ]]; then
+  echo "No Rattle standard library at $sources/library. Set RATTLE_SOURCES to the rattle/ directory of the matching checkout." >&2
+  exit 1
+fi
+
+# Source inputs can go straight to rattle build. No prebuilt .rti files
+# needed, and no standard-library MIR for a build that won't interpret it.
+named=()
+lib_flags=()
+if [[ ${backend:-} == rattle* && ! -x $mir_llvm/library.sh && -z ${check:-} ]]; then
+  for crate in "${crates[@]}"; do
+    deps=${below_lib[$crate]// /,}
+    named+=("$crate=$sources/library/$crate/src/lib.rt${deps:+,$deps}")
+    [[ $build_mode != release ]] || lib_flags+=(--no-debug-assertions "$crate")
+  done
+  return 0
+fi
+
+# Build into a new directory, then publish it atomically. Concurrent
+# invocations can never use a partially prepared standard library.
+toolchain_inputs=("$rattle")
+[[ ! -e $bazel_library/std/std.rti ]] || toolchain_inputs+=("$bazel_library/std/std.rti")
+toolchain=$(cat "${toolchain_inputs[@]}" | sha256sum | cut -c1-16)
+library=${MIR_CACHE:-$fork_root/mir}/$toolchain/$build_mode
+if [[ -n ${unwinds:-} ]]; then library=$library-unwind; fi
+if [[ -x $mir_llvm/library.sh ]]; then
+  "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" \
+    --mode "$build_mode" "${panic_options[@]}" --output "$library"
+elif [[ ! -s $library/std/std.rtm ]]; then
+  mkdir -p "$(dirname -- "$library")"
+  (
+    tmp=$(mktemp -d "$library.XXXXXX")
+    trap 'if [[ -d $tmp ]]; then find "$tmp" -depth -delete; fi' EXIT
+    for c in "${crates[@]}"; do
+      mkdir -p "$tmp/$c"
+      flags=(--library-crates "$crate_list" --crate-name "$c")
+      [[ $build_mode != release ]] || flags+=(--no-debug-assertions "$c")
+      for b in ${below_lib[$c]}; do
+        flags+=(--interface "$tmp/$b/$b.rti" --codegen-interface "$tmp/$b/$b.rtc")
+      done
+      lib_root="$sources/library/$c/src/lib.rt"
+      "$rattle" interface "${flags[@]}" --output "$tmp/$c/$c.rti" --codegen-output "$tmp/$c/$c.rtc" "$lib_root"
+      "$rattle" mir "${flags[@]}" --output "$tmp/$c/$c.rtm" "$lib_root"
+    done
+    mv -T "$tmp" "$library" 2>/dev/null || [[ -s $library/std/std.rtm ]]
+  )
+fi
+for crate in "${crates[@]}"; do named+=("$crate=$library/$crate/$crate.rti"); done

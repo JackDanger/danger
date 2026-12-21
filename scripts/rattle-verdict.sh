@@ -77,7 +77,7 @@ default_kit=current
 [[ " ${options_in[*]} " == *" release "* ]] && default_kit=current-release
 fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
 kit=${RATTLE_PROOFS:-${RATTLE_PROOFS_ROOT:-$fork_root/proofs}/$default_kit}
-[ -s "$kit/linux_logic.list" ] || { echo "no proof kit at $kit: a verdict needs one. Install the toolchain with install.sh, or on the fork's build host run scripts/rattle-proof-kit.sh, with --release-library for a release kit. To build without a verdict, pass --unproved to danger build." >&2; exit 1; }
+[ -s "$kit/linux_logic.list" ] || { echo "No matching proof kit at $kit. Set RATTLE_PROOFS to a prepared kit on the build host. Use --unproved only if you want to skip the safety proof." >&2; exit 1; }
 kit=$(realpath "$kit")
 rattle=$kit/rattle
 crates=(core os access global alloc heap std)

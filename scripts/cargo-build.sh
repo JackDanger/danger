@@ -40,37 +40,8 @@ if [ "$backend" = llvm ]; then
   command -v "${CLANG:-clang-19}" > /dev/null || { echo "the llvm back end needs ${CLANG:-clang-19} and ld.lld on PATH; install clang-19 and lld-19, or set CLANG" >&2; exit 1; }
   [ -x "$mir_llvm/target/release/mir-llvm" ] || { echo "no mir-llvm at $mir_llvm/target/release/mir-llvm. Set MIR_LLVM to the built tools/mir-llvm directory on the build host." >&2; exit 1; }
 fi
-crates=(core os access heap global alloc std)
-crate_list=$(IFS=,; echo "${crates[*]}")
-
-toolchain_inputs=("$rattle")
-[ ! -e "$bazel_library/std/std.rti" ] || toolchain_inputs+=("$bazel_library/std/std.rti")
-toolchain=$(cat "${toolchain_inputs[@]}" | sha256sum | cut -c1-16)
-library=${MIR_CACHE:-$fork_root/mir}/$toolchain/$build_mode
-if [ -x "$mir_llvm/library.sh" ] && [ -e "$bazel_library/std/std.rti" ]; then
-  "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" --mode "$build_mode" \
-    --output "$library" 2>/dev/null || rm -rf "$library"
-fi
-if [ ! -s "$library/std/std.rtm" ]; then
-  mkdir -p "$library"
-  declare -A below_lib=([core]="" [os]="core" [access]="core os" [heap]="core access os" [global]="core" [alloc]="core global" [std]="core access alloc global heap os")
-  lib_release=()
-  [ -z "$release" ] || lib_release=(--no-debug-assertions)
-  for c in "${crates[@]}"; do
-    mkdir -p "$library/$c"
-    lib_ifaces=()
-    for b in ${below_lib[$c]}; do
-      lib_ifaces+=(--interface "$library/$b/$b.rti" --codegen-interface "$library/$b/$b.rtc")
-    done
-    lib_flags=()
-    [ -z "$release" ] || lib_flags=(--no-debug-assertions "$c")
-    lib_root="$sources/library/$c/src/lib.rt"
-    "$rattle" interface --library-crates "$crate_list" --crate-name "$c" "${lib_flags[@]}" "${lib_ifaces[@]}" \
-      --output "$library/$c/$c.rti" --codegen-output "$library/$c/$c.rtc" "$lib_root"
-    "$rattle" mir --library-crates "$crate_list" --crate-name "$c" "${lib_flags[@]}" "${lib_ifaces[@]}" \
-      --output "$library/$c/$c.rtm" "$lib_root"
-  done
-fi
+panic_options=()
+source "$(dirname -- "${BASH_SOURCE[0]}")/rattle-library.sh"
 
 options=()
 while IFS= read -r word; do [ -z "$word" ] || options+=("${word//@DIR@/$dir}"); done < "$dir/options.txt"
@@ -85,15 +56,14 @@ quiet() { grep -v '^note: this build checks no proof' >&2 || true; }
 case $backend in
   rattle|rattle-o3) [ -n "$check" ] || {
     [ -z "$target_cpu" ] || { echo "--target-cpu is for the llvm back end" >&2; exit 2; }
-    named=() inputs=() optimize=()
-    for crate in "${crates[@]}"; do named+=("$crate=$library/$crate/$crate.rti"); done
+    inputs=() optimize=()
     for i in "${!names[@]}"; do
       deps=core,std
       [ "${below[$i]}" = - ] || deps+=",${below[$i]}"
       inputs+=("${names[$i]}=${roots[$i]},$deps")
     done
     [ "$backend" = rattle-o3 ] && optimize=(-O3)
-    "$rattle" build --unproved "${optimize[@]}" "${options[@]}" --crate-name "$program" --output "$output" \
+    "$rattle" build --unproved "${optimize[@]}" "${lib_flags[@]}" "${options[@]}" --crate-name "$program" --output "$output" \
       --library-crates "$crate_list" "${named[@]}" "${inputs[@]}" 2> >(quiet)
     exit 0
   } ;;
