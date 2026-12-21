@@ -48,8 +48,10 @@ maintainer gave you one. Given an archive and its `SHA256SUMS` directly, install
 
 The x86-64 archive includes the fork's prebuilt toolchain: the trusted compiler, its proof kits,
 the standard library in debug and release modes, and `tools/mir-llvm` with its runtime. With it
-you skip the fork's bootstrap and Bazel. The fork's compiler runs on x86-64 Linux only, so the
-AArch64 archive has `danger` and the runtime, which check programs and build them with rustc.
+you skip the fork's bootstrap and Bazel. The AArch64 archive has `danger` and the runtime, which
+check programs and build them with rustc. An AArch64 build of the fork's compiler, which would
+give that archive the toolchain too, is designed in [docs/aarch64-host.md](docs/aarch64-host.md)
+and not built yet.
 
 **From a checkout.** `./danger` in the checkout's top directory builds the prototype with Cargo
 on first use and runs it:

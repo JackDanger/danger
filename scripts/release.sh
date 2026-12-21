@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: scripts/release.sh --go-ahead --version VERSION [--output DIR] [--no-smoke]
+usage="usage: scripts/release.sh --go-ahead --version VERSION [--output DIR] [--no-smoke] [--no-aarch64-rattle]
 
 Do not run this without the project owner's go-ahead. It makes release archives; it uploads,
 tags and publishes nothing, and --go-ahead says that you have that go-ahead.
@@ -15,39 +15,43 @@ and aarch64-unknown-linux-gnu. Each archive unpacks to danger-VERSION/:
   lib/danger/toolchain/mir-llvm     the fork's tools/mir-llvm: its binary for the target, compile.sh,
                                     library.sh, and the runtime it links into every LLVM build
   share/doc/danger                  the README, the tutorial, and the fork's LICENSE and notices
-The x86-64 archive also holds the fork's toolchain, so that a user skips the bootstrap and Bazel:
+Both archives also hold the fork's toolchain, so that a user skips the bootstrap and Bazel:
   bin/danger-fork                   scripts/fork.sh, the fork path
-  lib/danger/toolchain/bin/rattle   the trusted compiler of the proof kits below
-  lib/danger/toolchain/proofs       the kits current and current-release, as
+  lib/danger/toolchain/bin/rattle   the compiler: on x86-64 the trusted one of the proof kits; on
+                                    AArch64 the same sources built by scripts/aarch64-rattle.sh
+  lib/danger/toolchain/proofs       x86-64 only: the kits current and current-release, as
                                     scripts/rattle-proof-kit.sh made them
   lib/danger/toolchain/mir          the standard library in debug and release modes, as
                                     tools/mir-llvm/library.sh writes it, under the compiler's hash
   lib/danger/toolchain/scripts      rattle-build.sh and rattle-verdict.sh
-The fork's compiler is built by Rattle's own back end, which emits x86-64 Linux only, so the
-AArch64 archive has no rattle, no kits and no library: there \`danger\` checks programs and builds
-them with rustc. An x86-64 host still builds AArch64 programs with \`danger build --backend llvm
---target aarch64\`.
+Rattle's own back end emits x86-64 only, so the AArch64 compiler is built through mir-llvm, as
+docs/aarch64-host.md describes, and the AArch64 archive has no proof kits: there the fork checks
+programs and builds them with llvm, unproved. With --no-aarch64-rattle, the AArch64 archive has
+no toolchain at all, and there \`danger\` checks programs and builds them with rustc.
 
 Run it where the fork's trusted build and its proof kits are. Before it packs anything it checks
 that both kits hold the same compiler, that the compiler has the model lowering and the explorer,
 and that Bazel's library is the one the debug kit proved. Unless --no-smoke, it then unpacks the
 x86-64 archive and checks that \`danger check\` fails examples/peterson.dg with the variant bug
-and passes it without, and that \`danger build --backend rattle-o3 --release\` proves and builds it.
+and passes it without, and that \`danger build --backend rattle-o3 --release\` proves and builds it,
+and runs scripts/aarch64-smoke.sh on the AArch64 archive under qemu-aarch64.
   DANGER_FORK_ROOT    where the defaults below are (default ~/danger-fork)
   RATTLE_PROOFS_ROOT  where the kits are (default DANGER_FORK_ROOT/proofs)
   RATTLE_SOURCES      the fork's rattle/ directory, for tools/mir-llvm, the library's sources and
                       the notices (default DANGER_FORK_ROOT/rattle/rattle)
   RATTLE_LIBRARY      the standard library that Bazel proved (default RATTLE_SOURCES/bazel-bin/library)
   AARCH64_LINKER      the linker cargo uses for AArch64 (default aarch64-linux-gnu-gcc)
+  CLANG, LLD          what scripts/aarch64-rattle.sh compiles and links with
   SOURCE_DATE_EPOCH   the time stamped on every file in the archives (default: the last commit's)"
 
-go_ahead= version= output= smoke=1
+go_ahead= version= output= smoke=1 aarch64_rattle=1
 while [ $# -gt 0 ]; do
   case $1 in
     --go-ahead) go_ahead=1; shift ;;
     --version) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; version=$2; shift 2 ;;
     --output) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; output=$2; shift 2 ;;
     --no-smoke) smoke=; shift ;;
+    --no-aarch64-rattle) aarch64_rattle=; shift ;;
     -h|--help) echo "$usage"; exit 0 ;;
     *) echo "error: unknown option \`$1\`" >&2; echo "$usage" >&2; exit 2 ;;
   esac
@@ -122,6 +126,16 @@ for target in "${targets[@]}"; do
     --target-dir "$work/cargo/mir-llvm"
 done
 
+aarch64_hash=
+if [ -n "$aarch64_rattle" ]; then
+  echo "release.sh: the fork's compiler for AArch64" >&2
+  MIR_LLVM_TOOL=$work/cargo/mir-llvm/x86_64-unknown-linux-gnu/release/mir-llvm \
+    "$root/scripts/aarch64-rattle.sh" --rattle "$rattle" --sources "$sources" --mir-llvm "$sources/tools/mir-llvm" \
+    --output "$work/aarch64-rattle" > /dev/null \
+    || fail "could not build the fork's compiler for AArch64; pass --no-aarch64-rattle to leave it out of the AArch64 archive"
+  aarch64_hash=$(sha256sum < "$work/aarch64-rattle/rattle" | cut -c1-16)
+fi
+
 notices() {
   local into=$1 fork
   fork=$(dirname "$sources")
@@ -169,6 +183,14 @@ package() {
     cp -- "$root/scripts/rattle-build.sh" "$root/scripts/rattle-verdict.sh" "$toolchain/scripts/"
     cp -- "$root/scripts/fork.sh" "$stage/bin/danger-fork"
     chmod 755 "$stage/bin/danger-fork"
+  elif [ -n "$aarch64_hash" ]; then
+    mkdir -p "$toolchain/bin" "$toolchain/mir/$aarch64_hash" "$toolchain/scripts"
+    install -m 755 "$work/aarch64-rattle/rattle" "$toolchain/bin/rattle"
+    cp -R -- "$library/debug" "$toolchain/mir/$aarch64_hash/debug"
+    cp -R -- "$library/release" "$toolchain/mir/$aarch64_hash/release"
+    cp -- "$root/scripts/rattle-build.sh" "$root/scripts/rattle-verdict.sh" "$toolchain/scripts/"
+    cp -- "$root/scripts/fork.sh" "$stage/bin/danger-fork"
+    chmod 755 "$stage/bin/danger-fork"
   fi
 
   cp -- "$root/README.md" "$stage/share/doc/danger/"
@@ -177,8 +199,11 @@ package() {
   printf 'danger %s %s\ncommit %s\nrattle %s\nkit current %s\nkit current-release %s\n' "$version" "$target" \
     "$(git -C "$root" rev-parse HEAD)" "$(sha256sum < "$rattle" | cut -d' ' -f1)" \
     "$(basename "$debug_kit")" "$(basename "$release_kit")" > "$stage/share/doc/danger/BUILD-INFO"
-  if [ "$target" = aarch64-unknown-linux-gnu ]; then
-    printf 'kit none: the fork compiler runs on x86-64 only\n' >> "$stage/share/doc/danger/BUILD-INFO"
+  if [ "$target" = aarch64-unknown-linux-gnu ] && [ -n "$aarch64_hash" ]; then
+    printf 'aarch64 rattle %s, built through mir-llvm; kit none: verdicts are x86-64 only\n' \
+      "$(sha256sum < "$work/aarch64-rattle/rattle" | cut -d' ' -f1)" >> "$stage/share/doc/danger/BUILD-INFO"
+  elif [ "$target" = aarch64-unknown-linux-gnu ]; then
+    printf 'rattle none, kit none: built with --no-aarch64-rattle\n' >> "$stage/share/doc/danger/BUILD-INFO"
   fi
 
   local archive=$output/$name-$target.tar.gz
@@ -209,5 +234,10 @@ if [ -n "$smoke" ]; then
   built=$("$danger" build "$example" --backend rattle-o3 --release 2> "$trial/build.log") || { cat "$trial/build.log" >&2; fail "the unpacked toolchain could not prove and build peterson.dg"; }
   [ -x "$built" ] || fail "danger build printed $built, which is not an executable"
   echo "release.sh: the x86-64 archive checks, fails and passes peterson.dg, and proves and builds it" >&2
+  if [ -n "$aarch64_hash" ]; then
+    echo "release.sh: smoke test of the AArch64 archive" >&2
+    "$root/scripts/aarch64-smoke.sh" "$output/danger-$version-aarch64-unknown-linux-gnu.tar.gz" --x86-rattle "$rattle" \
+      || fail "the AArch64 archive failed its smoke test"
+  fi
 fi
 cat "$output/SHA256SUMS"

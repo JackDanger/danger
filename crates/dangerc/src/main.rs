@@ -39,8 +39,10 @@ const USAGE: &str = "usage:
                [--verdict | --unproved] [--target-cpu NAME] [--output PATH]
       Build the native program and print the executable's path. An integer overflow panics, unless
       --release makes it wrap, as Rust's release builds do. `danger check` reports an overflow
-      either way. --target-cpu picks the instructions rustc and llvm may use, such as x86-64-v3 or
-      native; by default rustc targets baseline x86-64 and llvm x86-64-v3. The program is one Rust
+      either way. --target is x86_64 or aarch64, by default this machine's; rustc builds only for
+      this machine, rattle and rattle-o3 only for x86_64, and llvm for either. --target-cpu picks
+      the instructions rustc and llvm may use, such as x86-64-v3 or native; by default rustc
+      targets the baseline of this machine, and llvm x86-64-v3 or armv8-a. The program is one Rust
       file, which every back end compiles unchanged:
         rustc      rustc -O, here (the default)
         rattle     the Rattle fork's own back end, unoptimized
@@ -117,7 +119,7 @@ fn parse_args() -> Result<Invocation, String> {
         fine: false,
         quick: false,
         backend: Backend::Rustc,
-        target: Target::X86_64,
+        target: Target::host(),
         release: false,
         target_cpu: None,
         verdict: None,
@@ -331,8 +333,8 @@ fn drive() -> Result<ExitCode, String> {
         Command::new(source.build_checker(&invocation.variants)?)
     } else {
         let binary = source.build_native(&invocation)?;
-        if invocation.target == Target::Aarch64 && std::env::consts::ARCH != "aarch64" {
-            let mut qemu = Command::new("qemu-aarch64");
+        if invocation.target != Target::host() {
+            let mut qemu = Command::new(format!("qemu-{}", invocation.target.name()));
             qemu.arg(binary);
             qemu
         } else {
@@ -347,8 +349,13 @@ fn drive() -> Result<ExitCode, String> {
         run.env("DANGER_SPEC", spec);
     }
     let status = run.status().map_err(|e| {
-        if invocation.target == Target::Aarch64 && e.kind() == std::io::ErrorKind::NotFound {
-            format!("cannot run the AArch64 build of {}: install qemu-user so that qemu-aarch64 is on PATH", source.display)
+        if invocation.target != Target::host() && e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "cannot run the {} build of {}: install qemu-user so that qemu-{} is on PATH",
+                invocation.target.name(),
+                source.display,
+                invocation.target.name()
+            )
         } else {
             format!("cannot run {}: {e}", source.display)
         }
@@ -451,7 +458,7 @@ fn test(source: &Source, invocation: &Invocation) -> Result<ExitCode, String> {
         }
     }
     if weak {
-        println!("{}: uses orderings weaker than seqcst; a native run on x86-64 does not exercise their weak behaviors, only the checker does", source.display);
+        println!("{}: uses orderings weaker than seqcst; a native run exercises none of their weak behaviors on x86-64 and only some on AArch64; the checker does", source.display);
     }
     if failures > 0 {
         println!("{}: {failures} mismatches", source.display);

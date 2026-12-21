@@ -57,6 +57,14 @@ impl Target {
             Target::Aarch64 => "aarch64",
         }
     }
+
+    pub fn host() -> Target {
+        if std::env::consts::ARCH == "aarch64" {
+            Target::Aarch64
+        } else {
+            Target::X86_64
+        }
+    }
 }
 
 /// One native build of a single-file program.
@@ -83,8 +91,15 @@ pub fn verdict_by_default(backend: Backend, target: Target, release: bool) -> bo
 
 impl Build<'_> {
     pub fn run(&self) -> Result<(), String> {
-        if self.target == Target::Aarch64 && self.backend != Backend::Llvm {
+        if self.target == Target::Aarch64 && matches!(self.backend, Backend::Rattle | Backend::RattleO3) {
             return Err(format!("the {} back end builds for x86-64 only; AArch64 needs --backend llvm", self.backend.name()));
+        }
+        if self.backend == Backend::Rustc && self.target != Target::host() {
+            return Err(format!(
+                "the rustc back end builds for this machine only; for {} use --backend llvm --target {}",
+                self.target.name(),
+                self.target.name()
+            ));
         }
         if self.verdict && self.backend == Backend::Rustc {
             return Err("rustc gives no verdict: a verdict's executable is compiled from the MIR it proved, so --verdict needs rattle, rattle-o3 or llvm".to_string());

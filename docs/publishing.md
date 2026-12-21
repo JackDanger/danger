@@ -75,22 +75,29 @@ the fork, in source or as the prebuilt toolchain, must do:
   are private. `install.sh` downloads from
   `https://github.com/JackDanger/danger/releases/download/v{version}/{file}`, which serves nothing
   while the repository is private or has no release; `DANGER_RELEASE_URL` overrides it.
-- [ ] **Remove the infrastructure details.** The README, `docs/rattle-fork.md`,
-  `docs/explorer.md`, `docs/gzippy-port.md`, several scripts (`backends.sh`, `bench-quiet.sh`,
-  `corpus.sh`, `fork-model.sh`, `fork-native.sh`, `programs.sh`, `rattle-proof-kit.sh`,
-  `release-wrap.sh`) and `crates/dangerc/src/backend.rs` name the private build host, its
-  container and its paths, and `backend.rs` compiles them into the `danger` binary as the default
-  `DANGER_BUILD_HOST` of a checkout. An installed `danger` never uses that default; it runs the
-  toolchain beside it, or refuses with a message. Decide what replaces them in public copies.
+- [ ] **Remove the infrastructure details that remain.** `danger`, the scripts, the README and
+  the tutorial name no host and no host path: they read `DANGER_BUILD_HOST`, `DANGER_FORK_ROOT`
+  and the like from the environment. `AGENTS.md` (and `CLAUDE.md`, its link) still gives the
+  private build host's values, and so do the internal documents `docs/rattle-fork.md`,
+  `docs/explorer.md`, `docs/gzippy-port.md` and `docs/llvm-backend.md`. Decide whether they stay
+  in a public copy.
 - [ ] **Review the history.** Commit messages and older versions of every file are public with the
   repository. Decide whether to publish the history or a fresh one.
 - [ ] **Set the version** in `install.sh` (`version=`) and pass the same one to `release.sh`.
 - [ ] **Drop `install.sh`'s `--go-ahead` gate** at the first public release, so that users run it
   plainly. `release.sh` keeps its own.
-- [ ] **Decide the AArch64 story.** The fork's compiler is built by Rattle's own back end, which
-  emits x86-64 Linux only, so the AArch64 archive has no `rattle`, no proof kits and no
-  `danger-fork`: on AArch64, `danger` checks programs and builds them with rustc. An x86-64 host
-  still builds AArch64 executables with `--backend llvm --target aarch64`, without a verdict.
+- [ ] **Decide the AArch64 story.** [aarch64-host.md](aarch64-host.md) builds the fork's compiler
+  for AArch64 through mir-llvm, and `release.sh` puts it in the AArch64 archive with the library
+  and `danger-fork`. It is unbuilt, and it waits on mir-llvm work that the page lists: foreign
+  calls through the shims, a hosted runtime, and the legacy system calls. `release.sh
+  --no-aarch64-rattle` makes the reduced AArch64 archive, which checks programs and builds them
+  with rustc. Decide:
+  - whether the first release waits for the AArch64 compiler or ships without it;
+  - whether a compiler that mir-llvm and LLVM compiled, not Rattle's own back end, may check
+    verdicts, so that the AArch64 archive could hold proof kits;
+  - whether a verdict, proved against Rattle's x86-64 machine, covers an AArch64 build of the
+    same MIR, given AArch64's weaker memory model. Until both are decided, verdicts stay
+    x86-64-only.
 - [ ] **Decide what a release promises.** The README's status table marks the prototype, the
   fork, verdicts and the grammar. Decide whether a first release says "research preview", and
   whether it ships the prototype, the fork, or both.
