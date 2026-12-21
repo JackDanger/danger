@@ -3,6 +3,7 @@ set -euo pipefail
 
 usage="usage: scripts/corpus.sh lock [--count N]
        scripts/corpus.sh run [--fast N] [--compiler PATH] [--sources DIR] [--jobs N] [--baseline RESULTS]
+       scripts/corpus.sh run --cargo [--fast N] [--jobs N] [--baseline RESULTS]
 
 Measures how much of crates.io Danger's Rust dialect compiles.
 
@@ -17,6 +18,11 @@ run   compiles every crate in the lock on the build host, as the builder user, w
   --sources DIR   the fork's rattle/ folder on the host (default \$RATTLE_SOURCES or ~/dg/rattle/rattle)
   --compiler PATH the compiler on the host (default DIR/build/fast/rattle, the fast loop's)
   --baseline RESULTS  an earlier run's results.jsonl, for the report to show the change
+  --cargo  builds each ranked crate here with \`danger build --lib --backend rattle\`, as the only
+           dependency of an empty package under target/corpus/cargo/packages, so Cargo, build
+           scripts and procedural macros run, and writes corpus/cargo/results.jsonl and report.md.
+           Builds danger first. --compiler and --sources don't apply: the build host's prepared
+           fork compiles, as for any \`danger build\`.
 DANGER_BUILD_HOST is the build host's shell, as in \`danger build\`."
 
 root="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
@@ -47,9 +53,10 @@ case $command in
     echo "corpus/crates.lock: $(grep -vc '^#' "$root/corpus/crates.lock") crate versions"
     ;;
   run)
-    baseline=() fast=0 jobs=4 sources='${RATTLE_SOURCES:-$HOME/dg/rattle/rattle}' compiler=
+    baseline=() fast=0 jobs=4 sources='${RATTLE_SOURCES:-$HOME/dg/rattle/rattle}' compiler= cargo=
     while [ $# -gt 0 ]; do
       case $1 in
+        --cargo) cargo=1; shift ;;
         --fast) fast=$2; shift 2 ;;
         --jobs) jobs=$2; shift 2 ;;
         --sources) sources=$(host_path "$2"); shift 2 ;;
@@ -59,6 +66,21 @@ case $command in
       esac
     done
     [[ $fast =~ ^[0-9]+$ && $jobs =~ ^[0-9]+$ ]] || { echo "$usage" >&2; exit 2; }
+    if [ -n "$cargo" ]; then
+      [ -z "$compiler" ] || { echo "--cargo builds with the build host's prepared fork, so it takes no --compiler" >&2; exit 2; }
+      if [ "$fast" -gt 0 ]; then out="$root/target/corpus/cargo"; else out="$root/corpus/cargo"; fi
+      mkdir -p "$out" "$root/target/corpus/cargo"
+      CARGO_TARGET_DIR="$root/target" timeout 1800 cargo build -q --release --manifest-path "$root/Cargo.toml" -p dangerc || exit 1
+      timeout 36000 python3 -I "$root/scripts/corpus/cargo_run.py" --lock "$root/corpus/crates.lock" \
+        --danger "$root/target/release/danger" --work "$root/target/corpus/cargo/packages" --fast "$fast" --jobs "$jobs" \
+        > "$out/results.jsonl.new" 2> "$root/target/corpus/cargo/run.log" ||
+        { echo "the Cargo corpus run failed:" >&2; tail -n 40 "$root/target/corpus/cargo/run.log" >&2; exit 1; }
+      mv "$out/results.jsonl.new" "$out/results.jsonl"
+      python3 -I "$root/scripts/corpus/report.py" "$out/results.jsonl" "${baseline[@]}" --cargo \
+        --compiler "danger $(git -C "$root" rev-parse --short HEAD) through Cargo, with the build host's prepared fork" > "$out/report.md"
+      sed -n '/^\*\*/p' "$out/report.md"
+      exit 0
+    fi
     [ -n "$compiler" ] || compiler="$sources/build/fast/rattle"
     if [ "$fast" -gt 0 ]; then out="$root/target/corpus"; else out="$root/corpus"; fi
     mkdir -p "$out" "$root/target/corpus"
