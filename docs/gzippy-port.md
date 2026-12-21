@@ -67,18 +67,36 @@ In a second batch rustc finished 9 ms ahead of Danger LLVM. At level 6
 the change had little effect on the instruction count.
 
 With x86-64 paths enabled, [narrowing the stored value](llvm-backend.md#narrow-integer-offsets)
-cut the time spent initializing marker entries. The [reference stream](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#the-current-x86-64-comparison)
+cut the time spent initializing marker entries. The [reference stream](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#isolating-the-compiler-change)
 decoded in 189.23 ms, down from 399.28 ms. In the same batch rustc took
 269.98 ms, rustc targeting x86-64-v3 took 218.62 ms, and Rattle took
 216.70 ms. An alternative encoding of the same input hardly touched
 the affected loop, and the improvement disappeared. The five additional
 streams include a Parquet file where rustc finished 73 ms ahead of LLVM.
 
-The [Linux build instructions](https://github.com/JackDanger/gzippy/blob/danger/danger/README.md#building-with-rattle-on-linux)
-now work with the x86-64 code enabled. Use `--archless` when reproducing
-the portable tests. The Linux builds use the in-tree fork of Rattle,
-replacement dependencies and `--unproved`. The program's models and
-iterator proofs do not give a verdict on the whole executable.
+### Direct CLI builds on Linux
+
+Use [Danger with Cargo port support](https://github.com/JackDanger/danger/commit/e88bc9d9)
+and [gzippy with its port configuration](https://github.com/JackDanger/gzippy/commit/761d2b26)
+or later. With the [Linux toolchain](backends.md) on an x86-64-v3 machine,
+run the following in the gzippy checkout.
+
+```sh
+danger build --release --locked --bin gzippy
+danger build --release --locked --backend rattle-o3 -o target/gzippy-rattle
+danger build --release --locked --backend llvm -o target/gzippy-llvm
+python3 danger/scripts/roundtrip.py target/gzippy-rattle
+python3 danger/scripts/roundtrip.py target/gzippy-llvm
+```
+
+The first command uses rustc. The two other builds use the in-tree
+Rattle compiler, local replacement dependencies and `--unproved`.
+Cargo runs the project's build scripts, enabling the x86 assembly kernel.
+The [direct measurements](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#direct-cli-builds)
+include 20 rounds on the reference file and 10 on each of five more streams.
+Use the [standalone scripts](https://github.com/JackDanger/gzippy/blob/danger/danger/README.md#building-with-rattle-on-linux)
+with `--archless` to reproduce the portable tests. The program's models
+and iterator proofs do not give a verdict on the whole executable.
 
 ## Original port assessment
 
