@@ -1,0 +1,640 @@
+// Copyright 2026 Jack Danger
+// SPDX-License-Identifier: Apache-2.0
+
+//! Sub-32-bit ML floating-point formats (`F16`, `Bf16`, `F8E4M3`, `F8E5M2`) and pure-SIMD
+//! batch quantization/dequantization helpers.
+
+use crate::intrinsics::{self, truncating_cast};
+use crate::simd::casts::{bits_to_floats, floats_to_bits};
+use crate::simd::{LaneCount, Simd, SupportedLaneCount};
+
+/// IEEE-754 binary16 (1 sign, 5 exponent bias 15, 10 mantissa).
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct F16(pub u16);
+
+impl F16 {
+    pub const ZERO: Self = F16(0x0000);
+    pub const NEG_ZERO: Self = F16(0x8000);
+    pub const ONE: Self = F16(0x3c00);
+    pub const MAX: Self = F16(0x7bff);
+    pub const MIN: Self = F16(0xfbff);
+    pub const MIN_POSITIVE: Self = F16(0x0400);
+    pub const INFINITY: Self = F16(0x7c00);
+    pub const NEG_INFINITY: Self = F16(0xfc00);
+    pub const NAN: Self = F16(0x7e00);
+
+    #[inline]
+    pub const fn from_bits(bits: u16) -> Self {
+        F16(bits)
+    }
+
+    #[inline]
+    pub const fn to_bits(self) -> u16 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_nan(self) -> bool {
+        (self.0 & 0x7fff) > 0x7c00
+    }
+
+    #[inline]
+    pub const fn is_infinite(self) -> bool {
+        (self.0 & 0x7fff) == 0x7c00
+    }
+
+    #[inline]
+    pub const fn is_finite(self) -> bool {
+        (self.0 & 0x7c00) != 0x7c00
+    }
+
+    /// Exact IEEE-754 widening conversion from binary16 to binary32.
+    #[inline]
+    pub fn to_f32(self) -> f32 {
+        let bits = self.0 as u32;
+        let sign = (bits & 0x8000) << 16;
+        let exp = (bits >> 10) & 0x1f;
+        let mant = bits & 0x03ff;
+
+        if exp == 0 {
+            if mant == 0 {
+                return f32::from_bits(sign);
+            }
+            let shift = mant.leading_zeros() - 21;
+            let f32_exp = (113 - shift) << 23;
+            let f32_mant = ((mant << shift) & 0x03ff) << 13;
+            return f32::from_bits(sign | f32_exp | f32_mant);
+        }
+        if exp == 31 {
+            if mant == 0 {
+                return f32::from_bits(sign | 0x7f80_0000);
+            }
+            return f32::from_bits(sign | 0x7fc0_0000 | (mant << 13));
+        }
+        f32::from_bits(sign | ((exp + 112) << 23) | (mant << 13))
+    }
+
+    /// IEEE-754 round-to-nearest-even narrowing conversion from binary32 to binary16.
+    #[inline]
+    pub fn from_f32(value: f32) -> Self {
+        let bits = value.to_bits();
+        let sign: u16 = truncating_cast((bits >> 16) & 0x8000);
+        let exp = (bits >> 23) & 0xff;
+        let mant = bits & 0x007f_ffff;
+
+        if exp == 0xff {
+            if mant == 0 {
+                return F16(sign | 0x7c00);
+            }
+            let payload: u16 = truncating_cast(mant >> 13);
+            return F16(sign | 0x7e00 | payload);
+        }
+        if exp > 142 {
+            return F16(sign | 0x7c00);
+        }
+        if exp < 102 {
+            return F16(sign);
+        }
+        if exp <= 112 {
+            let sig = mant | 0x0080_0000;
+            let shift = 126 - exp;
+            let half = 1_u32 << (shift - 1);
+            let mask = (1_u32 << shift) - 1;
+            let rem = sig & mask;
+            let q = sig >> shift;
+            let round_up: u32 = if rem > half || (rem == half && (q & 1) != 0) { 1 } else { 0 };
+            let low: u16 = truncating_cast(q + round_up);
+            return F16(sign | low);
+        }
+        let f16_exp = (exp - 112) << 10;
+        let f16_mant = mant >> 13;
+        let rem = mant & 0x1fff;
+        let round_up: u32 = if rem > 0x1000 || (rem == 0x1000 && (f16_mant & 1) != 0) { 1 } else { 0 };
+        let combined: u16 = truncating_cast(f16_exp + f16_mant + round_up);
+        F16(sign | combined)
+    }
+}
+
+impl Default for F16 {
+    #[inline]
+    fn default() -> Self {
+        F16::ZERO
+    }
+}
+
+impl From<F16> for f32 {
+    #[inline]
+    fn from(value: F16) -> f32 {
+        value.to_f32()
+    }
+}
+
+/// BFloat16 (1 sign, 8 exponent bias 127, 7 mantissa — top 16 bits of IEEE-754 `f32`).
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Bf16(pub u16);
+
+impl Bf16 {
+    pub const ZERO: Self = Bf16(0x0000);
+    pub const NEG_ZERO: Self = Bf16(0x8000);
+    pub const ONE: Self = Bf16(0x3f80);
+    pub const MAX: Self = Bf16(0x7f7f);
+    pub const MIN: Self = Bf16(0xff7f);
+    pub const MIN_POSITIVE: Self = Bf16(0x0080);
+    pub const INFINITY: Self = Bf16(0x7f80);
+    pub const NEG_INFINITY: Self = Bf16(0xff80);
+    pub const NAN: Self = Bf16(0x7fc0);
+
+    #[inline]
+    pub const fn from_bits(bits: u16) -> Self {
+        Bf16(bits)
+    }
+
+    #[inline]
+    pub const fn to_bits(self) -> u16 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_nan(self) -> bool {
+        (self.0 & 0x7fff) > 0x7f80
+    }
+
+    #[inline]
+    pub const fn is_infinite(self) -> bool {
+        (self.0 & 0x7fff) == 0x7f80
+    }
+
+    #[inline]
+    pub const fn is_finite(self) -> bool {
+        (self.0 & 0x7f80) != 0x7f80
+    }
+
+    /// Exact widening conversion from BFloat16 to binary32.
+    #[inline]
+    pub const fn to_f32(self) -> f32 {
+        f32::from_bits((self.0 as u32) << 16)
+    }
+
+    /// Round-to-nearest-even narrowing conversion from binary32 to BFloat16.
+    #[inline]
+    pub fn from_f32(value: f32) -> Self {
+        let bits = value.to_bits();
+        if (bits & 0x7fff_ffff) > 0x7f80_0000 {
+            let qnan: u16 = truncating_cast(bits >> 16);
+            return Bf16(qnan | 0x0040);
+        }
+        let bias = 0x0000_7fff_u32.wrapping_add((bits >> 16) & 1);
+        let rounded: u16 = truncating_cast(bits.wrapping_add(bias) >> 16);
+        Bf16(rounded)
+    }
+}
+
+impl Default for Bf16 {
+    #[inline]
+    fn default() -> Self {
+        Bf16::ZERO
+    }
+}
+
+impl From<Bf16> for f32 {
+    #[inline]
+    fn from(value: Bf16) -> f32 {
+        value.to_f32()
+    }
+}
+
+/// OCP FP8 E4M3FN (1 sign, 4 exponent bias 7, 3 mantissa; no infinities, `0x7f`/`0xff` = NaN, max = 448.0).
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct F8E4M3(pub u8);
+
+impl F8E4M3 {
+    pub const ZERO: Self = F8E4M3(0x00);
+    pub const NEG_ZERO: Self = F8E4M3(0x80);
+    pub const ONE: Self = F8E4M3(0x38);
+    pub const MAX: Self = F8E4M3(0x7e);
+    pub const MIN: Self = F8E4M3(0xfe);
+    pub const MIN_POSITIVE: Self = F8E4M3(0x08);
+    pub const NAN: Self = F8E4M3(0x7f);
+
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Self {
+        F8E4M3(bits)
+    }
+
+    #[inline]
+    pub const fn to_bits(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_nan(self) -> bool {
+        (self.0 & 0x7f) == 0x7f
+    }
+
+    #[inline]
+    pub const fn is_finite(self) -> bool {
+        (self.0 & 0x7f) != 0x7f
+    }
+
+    /// Exact widening conversion from OCP FP8 E4M3FN to binary32.
+    #[inline]
+    pub fn to_f32(self) -> f32 {
+        let b = self.0 as u32;
+        let sign = (b & 0x80) << 24;
+        if (b & 0x7f) == 0x7f {
+            return f32::from_bits(sign | 0x7fc0_0000);
+        }
+        let exp = (b >> 3) & 0x0f;
+        let mant = b & 0x07;
+        if exp == 0 {
+            if mant == 0 {
+                return f32::from_bits(sign);
+            }
+            let shift = mant.leading_zeros() - 28;
+            let f32_exp = (121 - shift) << 23;
+            let f32_mant = ((mant << shift) & 0x07) << 20;
+            return f32::from_bits(sign | f32_exp | f32_mant);
+        }
+        f32::from_bits(sign | ((exp + 120) << 23) | (mant << 20))
+    }
+
+    /// Round-to-nearest-even conversion from binary32 to OCP FP8 E4M3FN.
+    /// Finite values exceeding ±448.0 saturate to ±448.0; NaN and ±∞ map to NaN.
+    #[inline]
+    pub fn from_f32(value: f32) -> Self {
+        Self::from_f32_inner(value, false)
+    }
+
+    /// Round-to-nearest-even saturating conversion from binary32 to OCP FP8 E4M3FN
+    /// (±∞ also saturates to ±448.0).
+    #[inline]
+    pub fn from_f32_saturating(value: f32) -> Self {
+        Self::from_f32_inner(value, true)
+    }
+
+    #[inline]
+    fn from_f32_inner(value: f32, saturate_inf: bool) -> Self {
+        let bits = value.to_bits();
+        let sign: u8 = truncating_cast((bits >> 24) & 0x80);
+        let exp = (bits >> 23) & 0xff;
+        let mant = bits & 0x007f_ffff;
+
+        if exp == 0xff {
+            if mant == 0 && saturate_inf {
+                return F8E4M3(sign | 0x7e);
+            }
+            return F8E4M3(sign | 0x7f);
+        }
+        if exp > 135 || (exp == 135 && mant >= 0x0060_0000) {
+            return F8E4M3(sign | 0x7e);
+        }
+        if exp < 117 {
+            return F8E4M3(sign);
+        }
+        if exp <= 120 {
+            let sig = mant | 0x0080_0000;
+            let shift = 141 - exp;
+            let half = 1_u32 << (shift - 1);
+            let mask = (1_u32 << shift) - 1;
+            let rem = sig & mask;
+            let q = sig >> shift;
+            let round_up: u32 = if rem > half || (rem == half && (q & 1) != 0) { 1 } else { 0 };
+            let low: u8 = truncating_cast(q + round_up);
+            return F8E4M3(sign | low);
+        }
+        let e4_exp = (exp - 120) << 3;
+        let e4_mant = mant >> 20;
+        let rem = mant & 0x000f_ffff;
+        let round_up: u32 = if rem > 0x0008_0000 || (rem == 0x0008_0000 && (e4_mant & 1) != 0) { 1 } else { 0 };
+        let combined = e4_exp + e4_mant + round_up;
+        if combined >= 0x7f {
+            return F8E4M3(sign | 0x7e);
+        }
+        let low: u8 = truncating_cast(combined);
+        F8E4M3(sign | low)
+    }
+}
+
+impl Default for F8E4M3 {
+    #[inline]
+    fn default() -> Self {
+        F8E4M3::ZERO
+    }
+}
+
+impl From<F8E4M3> for f32 {
+    #[inline]
+    fn from(value: F8E4M3) -> f32 {
+        value.to_f32()
+    }
+}
+
+/// OCP FP8 E5M2 (1 sign, 5 exponent bias 15, 2 mantissa — top 8 bits of IEEE-754 `F16`).
+#[repr(transparent)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct F8E5M2(pub u8);
+
+impl F8E5M2 {
+    pub const ZERO: Self = F8E5M2(0x00);
+    pub const NEG_ZERO: Self = F8E5M2(0x80);
+    pub const ONE: Self = F8E5M2(0x3c);
+    pub const MAX: Self = F8E5M2(0x7b);
+    pub const MIN: Self = F8E5M2(0xfb);
+    pub const MIN_POSITIVE: Self = F8E5M2(0x04);
+    pub const INFINITY: Self = F8E5M2(0x7c);
+    pub const NEG_INFINITY: Self = F8E5M2(0xfc);
+    pub const NAN: Self = F8E5M2(0x7e);
+
+    #[inline]
+    pub const fn from_bits(bits: u8) -> Self {
+        F8E5M2(bits)
+    }
+
+    #[inline]
+    pub const fn to_bits(self) -> u8 {
+        self.0
+    }
+
+    #[inline]
+    pub const fn is_nan(self) -> bool {
+        (self.0 & 0x7f) > 0x7c
+    }
+
+    #[inline]
+    pub const fn is_infinite(self) -> bool {
+        (self.0 & 0x7f) == 0x7c
+    }
+
+    #[inline]
+    pub const fn is_finite(self) -> bool {
+        (self.0 & 0x7c) != 0x7c
+    }
+
+    /// Exact IEEE-754 widening conversion from OCP FP8 E5M2 to binary32.
+    #[inline]
+    pub fn to_f32(self) -> f32 {
+        F16((self.0 as u16) << 8).to_f32()
+    }
+
+    /// Round-to-nearest-even narrowing conversion from binary32 to OCP FP8 E5M2.
+    #[inline]
+    pub fn from_f32(value: f32) -> Self {
+        let bits = value.to_bits();
+        let sign: u8 = truncating_cast((bits >> 24) & 0x80);
+        let exp = (bits >> 23) & 0xff;
+        let mant = bits & 0x007f_ffff;
+
+        if exp == 0xff {
+            if mant == 0 {
+                return F8E5M2(sign | 0x7c);
+            }
+            let payload: u8 = truncating_cast((mant >> 21) & 0x03);
+            return F8E5M2(sign | 0x7e | payload);
+        }
+        if exp > 142 {
+            return F8E5M2(sign | 0x7c);
+        }
+        if exp < 110 {
+            return F8E5M2(sign);
+        }
+        if exp <= 112 {
+            let sig = mant | 0x0080_0000;
+            let shift = 134 - exp;
+            let half = 1_u32 << (shift - 1);
+            let mask = (1_u32 << shift) - 1;
+            let rem = sig & mask;
+            let q = sig >> shift;
+            let round_up: u32 = if rem > half || (rem == half && (q & 1) != 0) { 1 } else { 0 };
+            let low: u8 = truncating_cast(q + round_up);
+            return F8E5M2(sign | low);
+        }
+        let e5_exp = (exp - 112) << 2;
+        let e5_mant = mant >> 21;
+        let rem = mant & 0x001f_ffff;
+        let round_up: u32 = if rem > 0x0010_0000 || (rem == 0x0010_0000 && (e5_mant & 1) != 0) { 1 } else { 0 };
+        let combined: u8 = truncating_cast(e5_exp + e5_mant + round_up);
+        F8E5M2(sign | combined)
+    }
+}
+
+impl Default for F8E5M2 {
+    #[inline]
+    fn default() -> Self {
+        F8E5M2::ZERO
+    }
+}
+
+impl From<F8E5M2> for f32 {
+    #[inline]
+    fn from(value: F8E5M2) -> f32 {
+        value.to_f32()
+    }
+}
+
+// ---- Pure-SIMD Batch Dequantization / Quantization Helpers
+
+/// Vectorized `Bf16` → `f32` conversion (`(zext(bits) << 16).from_bits()`).
+#[inline]
+pub fn dequant_bf16_to_f32<const N: usize>(bits: Simd<u16, N>) -> Simd<f32, N>
+where
+    LaneCount<N>: SupportedLaneCount,
+{
+    let wide: Simd<u32, N> = intrinsics::simd_truncating_cast(bits);
+    let shifted = intrinsics::simd_shl(wide, intrinsics::simd_splat(16_u32));
+    bits_to_floats(shifted)
+}
+
+/// Vectorized round-to-nearest-even `f32` → `Bf16` conversion.
+#[inline]
+pub fn quant_f32_to_bf16<const N: usize>(values: Simd<f32, N>) -> Simd<u16, N>
+where
+    LaneCount<N>: SupportedLaneCount,
+{
+    let bits = floats_to_bits(values);
+    let abs_bits = intrinsics::simd_and(bits, intrinsics::simd_splat(0x7fff_ffff_u32));
+    let is_nan: Simd<i32, N> = intrinsics::simd_gt(abs_bits, intrinsics::simd_splat(0x7f80_0000_u32));
+    let shr16 = intrinsics::simd_shr(bits, intrinsics::simd_splat(16_u32));
+    let lsb = intrinsics::simd_and(shr16, intrinsics::simd_splat(1_u32));
+    let bias = intrinsics::simd_wrapping_add(intrinsics::simd_splat(0x0000_7fff_u32), lsb);
+    let rounded = intrinsics::simd_shr(intrinsics::simd_wrapping_add(bits, bias), intrinsics::simd_splat(16_u32));
+    let nan_bits = intrinsics::simd_or(shr16, intrinsics::simd_splat(0x0040_u32));
+    let chosen = intrinsics::simd_select(is_nan, nan_bits, rounded);
+    intrinsics::simd_truncating_cast(chosen)
+}
+
+/// Pure-SIMD IEEE-754 `F16` → `f32` conversion (bit-exact across all 65,536 bit patterns, including subnormals).
+#[inline]
+pub fn dequant_f16_to_f32<const N: usize>(bits: Simd<u16, N>) -> Simd<f32, N>
+where
+    LaneCount<N>: SupportedLaneCount,
+{
+    let wide: Simd<u32, N> = intrinsics::simd_truncating_cast(bits);
+    let sign = intrinsics::simd_shl(
+        intrinsics::simd_and(wide, intrinsics::simd_splat(0x8000_u32)),
+        intrinsics::simd_splat(16_u32),
+    );
+    let em = intrinsics::simd_and(wide, intrinsics::simd_splat(0x7fff_u32));
+
+    // Normal path: ((em << 13) + (112 << 23))
+    let normal_bits = intrinsics::simd_wrapping_add(
+        intrinsics::simd_shl(em, intrinsics::simd_splat(13_u32)),
+        intrinsics::simd_splat(112_u32 << 23),
+    );
+
+    // Subnormal / zero path (em < 0x0400): (em as f32) * 2^-24
+    let sub_f = intrinsics::simd_mul(
+        intrinsics::simd_sub(
+            bits_to_floats(intrinsics::simd_or(em, intrinsics::simd_splat(0x4b00_0000_u32))),
+            intrinsics::simd_splat(8388608.0_f32),
+        ),
+        intrinsics::simd_splat(5.960464477539063e-8_f32), // 2^-24
+    );
+    let sub_bits = floats_to_bits(sub_f);
+
+    // Inf / NaN path (em >= 0x7c00)
+    let mant = intrinsics::simd_and(em, intrinsics::simd_splat(0x03ff_u32));
+    let mant_nz: Simd<i32, N> = intrinsics::simd_ne(mant, intrinsics::simd_splat(0_u32));
+    let qnan_flag = intrinsics::simd_select(
+        mant_nz,
+        intrinsics::simd_splat(0x0040_0000_u32),
+        intrinsics::simd_splat(0_u32),
+    );
+    let special_bits = intrinsics::simd_or(
+        intrinsics::simd_or(intrinsics::simd_splat(0x7f80_0000_u32), qnan_flag),
+        intrinsics::simd_shl(mant, intrinsics::simd_splat(13_u32)),
+    );
+
+    let is_sub: Simd<i32, N> = intrinsics::simd_lt(em, intrinsics::simd_splat(0x0400_u32));
+    let is_special: Simd<i32, N> = intrinsics::simd_ge(em, intrinsics::simd_splat(0x7c00_u32));
+    let body = intrinsics::simd_select(is_sub, sub_bits, intrinsics::simd_select(is_special, special_bits, normal_bits));
+    bits_to_floats(intrinsics::simd_or(body, sign))
+}
+
+/// Pure-SIMD OCP FP8 `F8E5M2` → `f32` conversion (bit-exact across all 256 byte patterns).
+#[inline]
+pub fn dequant_f8e5m2_to_f32<const N: usize>(bytes: Simd<u8, N>) -> Simd<f32, N>
+where
+    LaneCount<N>: SupportedLaneCount,
+{
+    let wide: Simd<u32, N> = intrinsics::simd_truncating_cast(bytes);
+    let sign = intrinsics::simd_shl(
+        intrinsics::simd_and(wide, intrinsics::simd_splat(0x80_u32)),
+        intrinsics::simd_splat(24_u32),
+    );
+    let em = intrinsics::simd_and(wide, intrinsics::simd_splat(0x7f_u32));
+    let mant = intrinsics::simd_and(em, intrinsics::simd_splat(0x03_u32));
+
+    let normal_bits = intrinsics::simd_wrapping_add(
+        intrinsics::simd_shl(em, intrinsics::simd_splat(21_u32)),
+        intrinsics::simd_splat(112_u32 << 23),
+    );
+
+    // Subnormal / zero path (em < 4): (mant as f32) * 2^-16
+    let sub_f = intrinsics::simd_mul(
+        intrinsics::simd_sub(
+            bits_to_floats(intrinsics::simd_or(mant, intrinsics::simd_splat(0x4b00_0000_u32))),
+            intrinsics::simd_splat(8388608.0_f32),
+        ),
+        intrinsics::simd_splat(1.52587890625e-5_f32), // 2^-16
+    );
+    let sub_bits = floats_to_bits(sub_f);
+
+    let mant_nz: Simd<i32, N> = intrinsics::simd_ne(mant, intrinsics::simd_splat(0_u32));
+    let qnan_flag = intrinsics::simd_select(
+        mant_nz,
+        intrinsics::simd_splat(0x0040_0000_u32),
+        intrinsics::simd_splat(0_u32),
+    );
+    let special_bits = intrinsics::simd_or(
+        intrinsics::simd_or(intrinsics::simd_splat(0x7f80_0000_u32), qnan_flag),
+        intrinsics::simd_shl(mant, intrinsics::simd_splat(21_u32)),
+    );
+
+    let is_sub: Simd<i32, N> = intrinsics::simd_lt(em, intrinsics::simd_splat(4_u32));
+    let is_special: Simd<i32, N> = intrinsics::simd_ge(em, intrinsics::simd_splat(0x7c_u32));
+    let body = intrinsics::simd_select(is_sub, sub_bits, intrinsics::simd_select(is_special, special_bits, normal_bits));
+    bits_to_floats(intrinsics::simd_or(body, sign))
+}
+
+/// Pure-SIMD OCP FP8 `F8E4M3` → `f32` conversion (bit-exact across all 256 byte patterns).
+#[inline]
+pub fn dequant_f8e4m3_to_f32<const N: usize>(bytes: Simd<u8, N>) -> Simd<f32, N>
+where
+    LaneCount<N>: SupportedLaneCount,
+{
+    let wide: Simd<u32, N> = intrinsics::simd_truncating_cast(bytes);
+    let sign = intrinsics::simd_shl(
+        intrinsics::simd_and(wide, intrinsics::simd_splat(0x80_u32)),
+        intrinsics::simd_splat(24_u32),
+    );
+    let em = intrinsics::simd_and(wide, intrinsics::simd_splat(0x7f_u32));
+    let mant = intrinsics::simd_and(em, intrinsics::simd_splat(0x07_u32));
+
+    let normal_bits = intrinsics::simd_wrapping_add(
+        intrinsics::simd_shl(em, intrinsics::simd_splat(20_u32)),
+        intrinsics::simd_splat(120_u32 << 23),
+    );
+
+    // Subnormal / zero path (em < 8): (mant as f32) * 2^-9
+    let sub_f = intrinsics::simd_mul(
+        intrinsics::simd_sub(
+            bits_to_floats(intrinsics::simd_or(mant, intrinsics::simd_splat(0x4b00_0000_u32))),
+            intrinsics::simd_splat(8388608.0_f32),
+        ),
+        intrinsics::simd_splat(0.001953125_f32), // 2^-9
+    );
+    let sub_bits = floats_to_bits(sub_f);
+
+    let is_sub: Simd<i32, N> = intrinsics::simd_lt(em, intrinsics::simd_splat(8_u32));
+    let is_nan: Simd<i32, N> = intrinsics::simd_eq(em, intrinsics::simd_splat(0x7f_u32));
+    let body = intrinsics::simd_select(
+        is_sub,
+        sub_bits,
+        intrinsics::simd_select(is_nan, intrinsics::simd_splat(0x7fc0_0000_u32), normal_bits),
+    );
+    bits_to_floats(intrinsics::simd_or(body, sign))
+}
+
+/// Pure-SIMD packed signed INT4 (two's complement `-8..=7`, low nibble first) → `(low_f32, high_f32)`.
+#[inline]
+pub fn dequant_i4_to_f32<const N: usize>(packed: Simd<u8, N>) -> (Simd<f32, N>, Simd<f32, N>)
+where
+    LaneCount<N>: SupportedLaneCount,
+{
+    let mask_lo = intrinsics::simd_splat(0x0f_u8);
+    let sign_flip = intrinsics::simd_splat(0x08_u8);
+    let magic = intrinsics::simd_splat(0x4b00_0000_u32);
+    let bias = intrinsics::simd_splat(8388616.0_f32); // 2^23 + 8
+
+    let lo_biased: Simd<u32, N> = intrinsics::simd_truncating_cast(
+        intrinsics::simd_xor(intrinsics::simd_and(packed, mask_lo), sign_flip),
+    );
+    let hi_biased: Simd<u32, N> = intrinsics::simd_truncating_cast(
+        intrinsics::simd_xor(intrinsics::simd_shr(packed, intrinsics::simd_splat(4_u8)), sign_flip),
+    );
+
+    let lo = intrinsics::simd_sub(bits_to_floats(intrinsics::simd_or(lo_biased, magic)), bias);
+    let hi = intrinsics::simd_sub(bits_to_floats(intrinsics::simd_or(hi_biased, magic)), bias);
+    (lo, hi)
+}
+
+/// Pure-SIMD packed unsigned UINT4 (`0..=15`, low nibble first) → `(low_f32, high_f32)`.
+#[inline]
+pub fn dequant_u4_to_f32<const N: usize>(packed: Simd<u8, N>) -> (Simd<f32, N>, Simd<f32, N>)
+where
+    LaneCount<N>: SupportedLaneCount,
+{
+    let mask_lo = intrinsics::simd_splat(0x0f_u8);
+    let magic = intrinsics::simd_splat(0x4b00_0000_u32);
+    let bias = intrinsics::simd_splat(8388608.0_f32);
+
+    let lo_u32: Simd<u32, N> = intrinsics::simd_truncating_cast(intrinsics::simd_and(packed, mask_lo));
+    let hi_u32: Simd<u32, N> = intrinsics::simd_truncating_cast(intrinsics::simd_shr(packed, intrinsics::simd_splat(4_u8)));
+
+    let lo = intrinsics::simd_sub(bits_to_floats(intrinsics::simd_or(lo_u32, magic)), bias);
+    let hi = intrinsics::simd_sub(bits_to_floats(intrinsics::simd_or(hi_u32, magic)), bias);
+    (lo, hi)
+}
