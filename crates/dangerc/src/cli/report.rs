@@ -119,6 +119,17 @@ pub(crate) fn check(inv: &Invocation, explorer: &str, output: ExploreOutput) -> 
     ExitCode::from(output.exit_code as u8)
 }
 
+/// A transient status line only on an interactive terminal. Captured
+/// output and JSON must contain completed results only.
+pub(crate) struct Progress(pub bool);
+impl Drop for Progress {
+    fn drop(&mut self) {
+        if self.0 {
+            eprint!("\r\x1b[2K");
+        }
+    }
+}
+
 pub(crate) struct Report<'a> {
     inv: &'a Invocation,
     explorer: &'static str,
@@ -153,6 +164,15 @@ impl<'a> Report<'a> {
             skipped: 0,
             deferred: 0,
         }
+    }
+
+    pub fn checking(&self, case: &Case) -> Progress {
+        let active =
+            self.color && std::io::stderr().is_terminal() && !self.inv.json && !self.inv.verbose;
+        if active {
+            eprint!("  Checking {}  {}", case.describe(), case.mode);
+        }
+        Progress(active)
     }
 
     pub fn record(

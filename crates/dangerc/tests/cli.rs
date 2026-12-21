@@ -375,6 +375,7 @@ fn tests_reuse_binaries_and_keep_incomplete_separate_from_expected_failures() {
     assert_eq!(json.lines().count(), 1);
     assert_eq!(json.matches("\"matched\":true").count(), 4, "{json}");
     assert_eq!(json.matches("\"outcome\":\"fail\"").count(), 2);
+    assert!(!json.contains("\"states\":null"), "{json}");
     assert!(json.contains("\"passed\":4,\"failed\":0"));
     let failed = p.run(&["check", "my counter.dg", "--variant=racy", "--json"]);
     assert_eq!(failed.status.code(), Some(1));

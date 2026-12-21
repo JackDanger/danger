@@ -330,13 +330,10 @@ struct StepPanic {
     choices: Vec<usize>,
 }
 
-/// How a process's step attempt ended, and the successor states (with the sender each received
-/// from) along every path through its choices.
-type Successors<S> = Result<(Status, Vec<Successor<S>>), StepPanic>;
-
-/// Every way process `pid` can step from `state`: one successor per path through its choices.
-fn successors<M: Model>(state: &M::State, pid: usize) -> Successors<M::State> {
-    let mut found = Vec::new();
+/// Every way process `pid` can step from `state`, in choice order. The
+/// caller drains the buffer after each call, retaining its allocation.
+fn successors<M: Model>(state: &M::State, pid: usize, found: &mut Vec<Successor<M::State>>) -> Result<Status, StepPanic> {
+    debug_assert!(found.is_empty());
     let mut prefix = Vec::new();
     loop {
         let mut successor = state.clone();
@@ -354,11 +351,11 @@ fn successors<M: Model>(state: &M::State, pid: usize) -> Successors<M::State> {
                 };
                 found.push(Successor { state: successor, sender: action, spurious: oracle.spurious })
             }
-            Ok(other) => return Ok((other, found)),
+            Ok(other) => return Ok(other),
         }
         match oracle.next_prefix() {
             Some(next) => prefix = next,
-            None => return Ok((Status::Ran, found)),
+            None => return Ok(Status::Ran),
         }
     }
 }
@@ -466,6 +463,8 @@ impl<M: Model> Explorer<M> {
 
         let mut frontier: VecDeque<(u32, M::State)> = VecDeque::from([(0, init)]);
         let mut transitions: u64 = 0;
+        let mut nexts = Vec::new();
+        let show_progress = std::env::var_os("DANGER_CHECK_PROGRESS").is_some();
         while let Some((current, state)) = frontier.pop_front() {
             if self.nodes.len() > options.max_states {
                 println!("stopped after {} states, the bound that --max-states sets", self.nodes.len());
@@ -474,11 +473,11 @@ impl<M: Model> Explorer<M> {
             let mut enabled = 0u64;
             let mut waiting_on_lock = Vec::new();
             for pid in 0..self.processes {
-                let stepped = successors::<M>(&state, pid);
+                let stepped = successors::<M>(&state, pid, &mut nexts);
                 if let Some(race) = crate::hb::take() {
                     self.race.get_or_insert((race, current, pid));
                 }
-                let (status, nexts) = match stepped {
+                let status = match stepped {
                     Ok(found) => found,
                     Err(StepPanic { message, choices }) => {
                         let overflow = is_overflow(&message);
@@ -503,9 +502,10 @@ impl<M: Model> Explorer<M> {
                 if !nexts.is_empty() {
                     enabled |= 1 << pid;
                 }
-                for Successor { state: next, sender, spurious } in nexts {
+                for Successor { state: next, sender, spurious } in nexts.drain(..) {
                     transitions += 1;
                     let fp = fingerprint(&next);
+                    let mut enqueue = false;
                     let target = match self.seen.get(&fp) {
                         Some(&id) => id,
                         None => {
@@ -513,15 +513,20 @@ impl<M: Model> Explorer<M> {
                             if let Some(broken) = self.invariants.iter().find(|inv| !(inv.holds)(&next)) {
                                 println!("\nINVARIANT VIOLATED: `{}`", broken.name);
                                 println!("  It holds in every state before the last one of this trace, and is false in that one.");
+                                println!("explored {} states and {transitions} transitions before the violation", self.nodes.len());
                                 self.print_trace(id, None);
                                 println!("  `{}` is false here.", broken.name);
                                 return Verdict::Fail;
                             }
                             if self.nodes.len().is_multiple_of(1_000_000) {
-                                println!("  {} states, {} in the frontier", self.nodes.len(), frontier.len());
+                                if show_progress {
+                                    eprint!("\r\x1b[2K  Checking {}  •  {} states", self.name, self.nodes.len());
+                                } else {
+                                    println!("  {} states, {} in the frontier", self.nodes.len(), frontier.len());
+                                }
                             }
                             if self.constraints.iter().all(|c| (c.holds)(&next)) {
-                                frontier.push_back((id, next.clone()));
+                                enqueue = true;
                             } else {
                                 self.outside.insert(id);
                             }
@@ -541,6 +546,11 @@ impl<M: Model> Explorer<M> {
                             println!("  The last step is the one `{}` rejects.", refinement.name());
                             return Verdict::Fail;
                         }
+                    }
+                    // Refinements borrow the successor. Once checked, move
+                    // that same state into the FIFO instead of cloning it.
+                    if enqueue {
+                        frontier.push_back((target, next));
                     }
                     if let Some(live) = &mut self.liveness {
                         live.edges[current as usize].push(Edge { to: target, pid: pid as u16, sender, spurious });
@@ -602,7 +612,8 @@ impl<M: Model> Explorer<M> {
     }
 
     fn step_to(&self, state: &M::State, pid: usize, target: u32) -> M::State {
-        let Ok((_, nexts)) = successors::<M>(state, pid) else { replay_diverged() };
+        let mut nexts = Vec::new();
+        if successors::<M>(state, pid, &mut nexts).is_err() { replay_diverged() }
         let Some(next) = nexts.into_iter().map(|successor| successor.state).find(|s| self.seen.get(&fingerprint(s)) == Some(&target)) else {
             replay_diverged()
         };

@@ -87,6 +87,7 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
             });
         }
         for case in cases {
+            let progress = report.checking(&case);
             let started = Instant::now();
             let output = cargo::check(&cargo::CheckRequest {
                 manifest: manifest.clone(),
@@ -103,6 +104,7 @@ pub(crate) fn cargo(inv: &Invocation, manifest: PathBuf) -> Result<ExitCode, Str
                 stream: false,
             })?;
             let label = if module.is_empty() { "<root>" } else { &module };
+            drop(progress);
             report.record(Some(label), &case, output, started.elapsed());
         }
     }
@@ -122,6 +124,7 @@ pub(crate) fn file(inv: &Invocation, source: &Source) -> Result<ExitCode, String
     for case in &cases {
         source.known_variants(&case.variants)?;
         let started = Instant::now();
+        let progress = report.checking(case);
         let output = if local {
             // Atomicity is a runtime option. Coarse and fine tests of
             // the same generated model and features use one executable.
@@ -134,6 +137,12 @@ pub(crate) fn file(inv: &Invocation, source: &Source) -> Result<ExitCode, String
                 binary = source.build_checker(&case.variants)?;
             }
             let mut cmd = Command::new(&binary);
+            if progress.0 {
+                cmd.env("DANGER_CHECK_PROGRESS", "1")
+                    .stderr(std::process::Stdio::inherit());
+            } else {
+                cmd.env_remove("DANGER_CHECK_PROGRESS");
+            }
             cmd.args(&inv.passthrough);
             if case.mode == "fine" {
                 cmd.arg("--fine");
@@ -163,6 +172,7 @@ pub(crate) fn file(inv: &Invocation, source: &Source) -> Result<ExitCode, String
             }
             .run()?
         };
+        drop(progress);
         report.record(None, case, output, started.elapsed());
     }
     if weak && !inv.json {
