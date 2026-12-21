@@ -190,6 +190,7 @@ fn file_cases(
                 project_root: None,
                 crate_name: &source.stem,
                 danger_model: true,
+                edition: "2021",
                 variants: &case.variants,
                 model: case.model.as_deref(),
                 spec: case.spec.as_deref(),

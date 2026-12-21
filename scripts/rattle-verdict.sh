@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-verdict.sh [-O3 | --llvm [--target x86_64|aarch64] [--target-cpu NAME]] [--crate-name NAME] [--crate-dir DIR] [--release] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
+usage="usage: rattle-verdict.sh [-O3 | --llvm [--target x86_64|aarch64] [--target-cpu NAME]] [--crate-name NAME] [--edition YEAR] [--crate-dir DIR] [--release] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
 
 Proves a single-file Danger native program safe with the Rattle fork, on the build host, and
 writes the executable that the verdict compiles. A failed proof fails the script. The steps are
@@ -42,12 +42,17 @@ its own. The script reruns itself as \`DANGER_LIMIT 10m bash ...\`: each example
   DANGER_LIMIT    a command that runs the rest of its arguments within the time limit its first
                   gives, and within whatever memory limit the host sets (default timeout)"
 
-arguments=("$@") level=() llvm= crate_name= crate_dir= target=x86_64 target_cpu= options_in=() positional=()
+arguments=("$@") level=() llvm= edition=2021 crate_name= crate_dir= target=x86_64 target_cpu= options_in=() positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     -O3) level=(-O3); shift ;;
     --llvm) llvm=1; shift ;;
     --crate-name) crate_name=$2; shift 2 ;;
+    --edition)
+      case ${2:-} in
+        2015|2018|2021|2024) edition=$2; shift 2 ;;
+        *) echo "--edition takes 2015, 2018, 2021 or 2024" >&2; exit 2 ;;
+      esac ;;
     --crate-dir) crate_dir=$2; shift 2 ;;
     --target-cpu) target_cpu=$2; shift 2 ;;
     --target) target=$2; shift 2 ;;
@@ -84,7 +89,7 @@ crates=(core os access global alloc heap std)
 
 options=()
 case "$source_file" in
-  *.rs) options+=(--edition "$name/2021") ;;
+  *.rs) options+=(--edition "$name/$edition") ;;
 esac
 for option in "${options_in[@]}"; do
   case $option in

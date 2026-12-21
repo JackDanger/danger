@@ -43,7 +43,7 @@ danger build hello.rs --release -o bin/hello
 danger test hello.rs -- --list
 ```
 
-Single files default to Rust 2021. For a crate with dependencies, pass the package directory so Cargo resolves the dependency graph. Select a backend explicitly with `danger build --backend NAME` or `danger run --backend NAME`. See [backend setup](backends.md) before sending sources to a build host.
+Single `.rs` files default to Rust 2021. Use `--edition 2024` for Rust 2024 with rustc, a Rattle backend or the MIR explorer. Cargo reads each crate’s edition from its manifest. For a crate with dependencies, pass the package directory so Cargo resolves the dependency graph. Select a backend explicitly with `danger build --backend NAME` or `danger run --backend NAME`. See [backend setup](backends.md) before sending sources to a build host.
 
 ## Check a model
 

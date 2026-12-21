@@ -46,8 +46,8 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
     if inv.fine && !checking {
         return Err("--fine applies only to check and test".into());
     }
-    if inv.edition.is_some() && !local_rust {
-        return Err("--edition is for standalone .rs files with rustc. Cargo uses the edition in Cargo.toml.".into());
+    if inv.edition.is_some() && !rust {
+        return Err("--edition is for standalone .rs files. Cargo uses the edition in Cargo.toml.".into());
     }
     if inv.output.is_some() && !compile {
         return Err("--output applies only to build and run".into());

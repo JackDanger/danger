@@ -295,7 +295,7 @@ impl Source {
             verdict: invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release)),
             output: &output,
         };
-        if invocation.on_host { return build.execute(&invocation.passthrough); }
+        if invocation.on_host { return build.execute("2021", &invocation.passthrough); }
         build.compile("2021", &[], invocation.verbose)?;
         if invocation.command == "build" {
             println!("{}", output.display());
@@ -496,6 +496,7 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
             project_root: direct.project_root.as_deref(),
             crate_name: &direct.crate_name,
             danger_model: false,
+            edition: invocation.edition.as_deref().unwrap_or("2021"),
             variants: &invocation.variants,
             model: None,
             spec: None,
@@ -559,8 +560,9 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
         verdict,
         output: &output,
     };
-    if invocation.on_host { return build.execute(&invocation.passthrough); }
-    build.compile(invocation.edition.as_deref().unwrap_or("2021"), options, invocation.verbose)?;
+    let edition = invocation.edition.as_deref().unwrap_or("2021");
+    if invocation.on_host { return build.execute(edition, &invocation.passthrough); }
+    build.compile(edition, options, invocation.verbose)?;
     match invocation.command.as_str() {
         "build" => {
             println!("{}", output.display());
@@ -628,6 +630,7 @@ fn drive_model(invocation: &Invocation, file: &Path) -> Result<ExitCode, String>
             project_root: None,
             crate_name: &source.stem,
             danger_model: true,
+            edition: "2021",
             variants: &invocation.variants,
             model: invocation.model.as_deref(),
             spec: invocation.spec.as_deref(),

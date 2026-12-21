@@ -536,6 +536,33 @@ fn probes_require_opt_in_and_never_echo_startup_output() {
 
 #[cfg(unix)]
 #[test]
+fn selected_rust_edition_reaches_every_build_and_exploration_path() {
+    let p = Project::new("editions");
+    p.file("hello.rs", "fn main() {}");
+    for (args, expected) in [
+        (&["build", "--backend=rattle"][..], "--edition 2024"),
+        (&["build", "--backend=rattle-o3"], "--edition 2024"),
+        (&["build", "--backend=llvm", "--verdict"], "--edition 2024"),
+        (&["run", "--backend=rattle", "--on-host"], "--edition 2024"),
+        (&["check", "--explorer=mir"], "hello/2024"),
+    ] {
+        let result = p
+            .cmd()
+            .env("DANGER_BUILD_HOST", "cat > script; exit 19")
+            .args(args)
+            .args(["hello.rs", "--edition=2024"])
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let script = fs::read_to_string(p.0.join("script"))
+            .unwrap_or_else(|_| panic!("{args:?}: {}", String::from_utf8_lossy(&result.stderr)));
+        assert!(script.contains(expected), "{args:?}: {expected} missing");
+        fs::remove_file(p.0.join("script")).unwrap();
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn host_execution_quotes_argv_and_never_implicitly_runs_or_downloads_junk() {
     let p = Project::new("on-host");
     p.file("app.rt", "fn main() {}");

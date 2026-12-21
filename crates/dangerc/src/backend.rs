@@ -137,9 +137,9 @@ impl Build<'_> {
         Ok(())
     }
 
-    pub fn execute(&self, args: &[String]) -> Result<std::process::ExitCode, String> {
+    pub fn execute(&self, edition: &str, args: &[String]) -> Result<std::process::ExitCode, String> {
         self.validate()?;
-        self.remote_build()?.execute(args)
+        self.remote_build(edition)?.execute(args)
     }
 
     pub fn compile(&self, edition: &str, rust_options: &[&str], verbose: bool) -> Result<(), String> {
@@ -150,7 +150,7 @@ impl Build<'_> {
         let started = Instant::now();
         match self.backend {
             Backend::Rustc => self.rustc(edition, rust_options)?,
-            _ => write_executable(self.output, &self.remote_build()?.download(false)?)?,
+            _ => write_executable(self.output, &self.remote_build(edition)?.download(false)?)?,
         }
         if verbose {
             eprintln!("danger: {} back end {:.2} s", self.describe(), started.elapsed().as_secs_f64());
@@ -195,7 +195,12 @@ impl Build<'_> {
 
     /// Sends the program (or crate directory) and `scripts/rattle-build.sh` to the build host's
     /// shell, which builds it there and writes the executable to standard output.
-    fn remote_build(&self) -> Result<RemoteBuild, String> {
+    fn remote_build(&self, edition: &str) -> Result<RemoteBuild, String> {
+        let edition_flag = match edition {
+            "2021" => String::new(),
+            "2015" | "2018" | "2024" => format!(" --edition {edition}"),
+            _ => return Err("unsupported Rust edition".into()),
+        };
         let host = BuildHost::choose()?;
         for variant in self.variants {
             validate_feature_name("variant", variant)?;
@@ -225,10 +230,10 @@ impl Build<'_> {
             _ => String::new(),
         };
         script += &if self.verdict {
-            format!("bash \"$dir/rattle-verdict.sh\" --crate-name {name}{crate_dir_flag}{level}{release}{features} {remote_source} \"$dir/{name}\" >&2\n")
+            format!("bash \"$dir/rattle-verdict.sh\" --crate-name {name}{crate_dir_flag}{level}{release}{features}{edition_flag} {remote_source} \"$dir/{name}\" >&2\n")
         } else {
             format!(
-                "bash \"$dir/rattle-build.sh\" --backend {backend} --crate-name {name} --target {target}{release}{cpu}{features} {remote_source} \"$dir/{name}\" >&2\n",
+                "bash \"$dir/rattle-build.sh\" --backend {backend} --crate-name {name} --target {target}{release}{cpu}{features}{edition_flag} {remote_source} \"$dir/{name}\" >&2\n",
                 backend = self.backend.name(),
                 target = self.target.name(),
             )
@@ -365,6 +370,7 @@ pub struct Explore<'a> {
     /// True for `.dg` files (`rattle mir --danger-model` + `danger: explore` option probe),
     /// false for `.rt` files/crates (`rattle mir` + direct `rattle interpret --explore`).
     pub danger_model: bool,
+    pub edition: &'a str,
     pub variants: &'a [String],
     pub model: Option<&'a str>,
     pub spec: Option<&'a str>,
@@ -449,7 +455,7 @@ impl Explore<'_> {
         }
         if self.danger_model || self.source.extension().is_some_and(|ext| ext == "rs") {
             mir_flags.push("--edition".to_string());
-            mir_flags.push(format!("{name}/2021"));
+            mir_flags.push(format!("{name}/{}", self.edition));
         }
         for v in self.variants {
             validate_feature_name("variant", v)?;
