@@ -1986,6 +1986,23 @@ fn ordinary_install_discovers_all_models_and_can_replay_a_fault_without_a_module
         assert!(guide.contains(part), "{guide}");
     }
     assert!(!guide.contains("NAME") && !guide.contains("more.dg"));
+    assert!(!guide.contains("--explorer local"), "{guide}");
+    let configured = stdout(
+        p.cmd()
+            .env("PATH", "")
+            .env("DANGER_BUILD_HOST", "exit 97")
+            .output()
+            .unwrap(),
+    );
+    for part in [
+        "in the Cargo package with Rattle",
+        "in isolation",
+        "danger check --explorer local",
+        "danger test --explorer local",
+    ] {
+        assert!(configured.contains(part), "{configured}");
+    }
+    assert!(!p.0.join("cache").exists() && !p.0.join("target").exists());
     let plan = stdout(
         p.cmd()
             .env("PATH", "")
@@ -2095,6 +2112,17 @@ fn users_can_preview_a_mir_only_model_before_setting_up_the_host() {
     assert!(
         show.contains("needs Rattle") && show.contains("danger test --list"),
         "{show}"
+    );
+    let configured = stdout(
+        p.cmd()
+            .env("PATH", "")
+            .env("DANGER_BUILD_HOST", "exit 97")
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        configured.contains("with Rattle") && !configured.contains("--explorer local"),
+        "{configured}"
     );
     let plan = stdout(
         p.cmd()

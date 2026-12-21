@@ -235,6 +235,7 @@ impl CargoGuide {
         let count = entries.len();
         let noun = if count == 1 { "model" } else { "models" };
         let mut blocked = 0;
+        let mut all_standalone = true;
         let mut ready = true;
         let mut trials = 0;
         let mut fault = None;
@@ -255,7 +256,9 @@ impl CargoGuide {
                     let checks = program.expectations.len() * if local { 2 } else { 1 } + specs;
                     trials += checks;
                     ready &= !program.expectations.is_empty();
-                    if local && models::reason(program).is_some() {
+                    let needs_mir = models::reason(program).is_some();
+                    all_standalone &= !needs_mir;
+                    if local && needs_mir {
                         blocked += 1;
                         "needs Rattle".into()
                     } else {
@@ -281,6 +284,7 @@ impl CargoGuide {
                 }
                 Err(_) => {
                     ready = false;
+                    all_standalone = false;
                     "check source".into()
                 }
             };
@@ -305,7 +309,7 @@ impl CargoGuide {
             let action = if local {
                 "Explore all models locally"
             } else {
-                "Explore all models with Rattle"
+                "Explore models in the Cargo package with Rattle"
             };
             if blocked == 0 {
                 hint("danger check", action);
@@ -343,6 +347,14 @@ impl CargoGuide {
         hint("danger test --cargo", "Run Rust tests");
         if local && blocked == 0 {
             println!("\nLocal checks explore each model separately. No Rattle setup needed.");
+        } else if !local && all_standalone {
+            println!(
+                "\nThese commands explore each model in isolation without building the package."
+            );
+            hint("danger check --explorer local", "Check default schedules");
+            if ready {
+                hint("danger test --explorer local", "Check expected outcomes");
+            }
         }
     }
 
