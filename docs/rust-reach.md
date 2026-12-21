@@ -299,6 +299,10 @@ How long until an existing Rust program runs with Danger depends on the program:
   stubs ([gzippy-port.md](gzippy-port.md)); these steps replace the stubs.
 - **A typical crate from crates.io:** about 26 agent-weeks of serial work for 58–100% of the top 200
   to compile. Steps that touch different passes can run in parallel.
+- **Incremental Rust → Danger adoption (mixed `.rs` + `.dg` in one Cargo project):** tracked as
+  **F4** in [rattle-fork.md](rattle-fork.md), scheduled immediately once multi-module `.dg` lowering
+  and the F3 explorer are ready so Rust teams can port one module at a time and get `danger check`
+  and `antt` verdicts while the full Cargo project still compiles.
 
 Every estimate is a judgment, not a measurement. The corpus delta after each step is the
 measurement. After steps 1 and 4, replace the "expected" ratio with the measured one.

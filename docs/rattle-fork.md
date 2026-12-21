@@ -432,12 +432,47 @@ have (`--leads-to P,Q`, `--eventually-always P`, `--fair PROC,...`), and so do s
 **Where it stands:** [explorer.md](explorer.md) has what `rattle interpret --explore` does, its
 proof obligations, its runs on native programs and the prototype's examples, and its speed.
 
-**Gate:**
+- **Gate:**
 - `rattle test` on every ported example reproduces every verdict in its `expect` lines, in both
   atomicity modes.
 - On the slow Paxos pass, the state count is within 10% of the prototype's.
 
-### F4: queries
+### F4: mixed `.rs` + `.dg` inside a single Cargo project
+
+Let a Rust team adopt Danger **one module at a time** inside an existing Cargo package: keep the
+whole project compiling and running while getting `danger check` (exhaustive interleaving and
+property checking) and `antt` verdicts on the `.dg` modules right away.
+
+**Why this comes immediately after F3:** almost every piece already exists separately (`danger build
+<Cargo.toml>` compiles multi-crate Rust packages, F2 lowers `.dg` to MIR, F3 explores MIR, and
+`--hosted` / `rattle shims` already links Rattle crates with `rustc` crates). This milestone connects
+them into one workflow.
+
+**Dependencies (must be ready first):**
+1. **Multi-module `.dg` lowering (lift F2's single-file limit):** allow a `.dg` module (`mod foo;`
+   finding `foo.dg` alongside `.rs` files) without requiring it to own `main`, scoping generated
+   `shared` state, mailboxes, and `aux` hooks to the module or library crate rather than assuming one
+   whole-program file.
+2. **Cargo discovery for `.dg` + `.rs`:** `danger build <Cargo.toml>` and `danger check <Cargo.toml>`
+   recognize `.dg` modules inside a Cargo package (and workspace member crates) and lower them
+   through the fork together with the surrounding `.rs` modules.
+3. **Explorer speed & module-scoped entry (from F3):** `danger check <Cargo.toml> [--module NAME]`
+   runs the MIR explorer on a `.dg` module's `model` / `proc` / `invariant` / `property` items
+   without needing to execute unrelated `.rs` application startup, treating outside crates as
+   `--opaque` where appropriate.
+4. **Per-crate / boundary verdicts:** allow `antt` verification on converted `.dg` crates/modules
+   while the remaining unconverted `.rs` crates still build unproved (or via `rustc` + `rattle shims`
+   / `--hosted` boundaries), with clear reporting of which crates are proved vs. unproved.
+
+**Gate:**
+- Convert a real concurrent module inside an existing Rust Cargo project (first target: a scheduler
+  or ordered-writer module in `gzippy`) from `.rs` to `.dg` in place.
+- `danger check` model-checks the `.dg` module's invariants/liveness directly from the Cargo project.
+- `danger build --release --backend llvm` (and `--backend rattle-o3` where supported) compiles the
+  mixed `.rs` + `.dg` project into one binary that passes tests and does not regress speed against
+  `rustc -O`.
+
+### F5: queries
 
 - **The query:** `DangerModel(ItemId)` reads `Key::Mir` and produces the explorer's step table.
 - **Where it lives:** in `driver/src/query.rt`, with its specs in
@@ -445,7 +480,7 @@ proof obligations, its runs on native programs and the prototype's examples, and
 - **Effect:** editing a predicate rebuilds only the predicate, and editing one process rebuilds
   only its step table.
 
-### F5: proofs
+### F6: proofs
 
 **What the existing proofs already cover:**
 - Rattle proves the parser, the engine and the safety of the interpreter.
