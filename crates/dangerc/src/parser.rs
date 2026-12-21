@@ -30,8 +30,7 @@ struct Clause {
 pub fn parse(tokens: Vec<Token>) -> Result<Program> {
     reject_reserved_and_v2(&tokens)?;
     let mut p = Parser { tokens, at: 0, fresh: 0, machine_states: None };
-    let mut program = Program::default();
-    program.unwinds = p.panic_setting()?;
+    let mut program = Program { unwinds: p.panic_setting()?, ..Program::default() };
     while !p.done() {
         let attrs = p.attributes()?;
         let line = p.line();

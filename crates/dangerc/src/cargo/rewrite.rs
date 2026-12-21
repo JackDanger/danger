@@ -480,7 +480,7 @@ fn without_derives(text: &str, dropped: Option<&[Vec<String>]>) -> Result<String
         let Some((open, close)) = attribute.arguments.filter(|_| is_named(&attribute.path, "derive")) else { continue };
         let mut kept = Vec::new();
         for (segments, text) in derive_entries(&tokens, open, close) {
-            let is_dropped = dropped.map_or(true, |list| list.iter().any(|path| path.iter().map(String::as_str).eq(segments.iter().copied())));
+            let is_dropped = dropped.is_none_or(|list| list.iter().any(|path| path.iter().map(String::as_str).eq(segments.iter().copied())));
             if !is_dropped {
                 kept.push(text);
             }
@@ -599,7 +599,7 @@ enum Step {
 /// Rewrites the files of one crate.
 pub struct Rewriter<'a> {
     pub scope: &'a Scope,
-    pub programs: &'a HashMap<String, PathBuf>,
+    pub macros: &'a HashMap<String, super::host::MacroCrate>,
     pub expanders: &'a mut HashMap<String, Expander>,
     pub expansions: usize,
 }
@@ -665,9 +665,9 @@ impl Rewriter<'_> {
     }
 
     fn expand(&mut self, found: &Found, kind: MacroKind, attribute: &str, item: &str) -> Result<Result<String, String>, String> {
-        let program = self.programs.get(&found.package).ok_or_else(|| format!("no expander for {}", found.package))?;
+        let program = self.macros.get(&found.package).ok_or_else(|| format!("no expander for {}", found.package))?;
         if !self.expanders.contains_key(&found.package) {
-            self.expanders.insert(found.package.clone(), Expander::start(program)?);
+            self.expanders.insert(found.package.clone(), Expander::start(&program.expander)?);
         }
         let expander = self.expanders.get_mut(&found.package).ok_or("the expander did not start")?;
         self.expansions += 1;

@@ -49,13 +49,6 @@ impl Json {
         }
     }
 
-    pub fn bool(&self) -> Option<bool> {
-        match self {
-            Json::Bool(value) => Some(*value),
-            _ => None,
-        }
-    }
-
     pub fn is_null(&self) -> bool {
         matches!(self, Json::Null)
     }

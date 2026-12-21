@@ -29,6 +29,7 @@ pub struct Package {
     pub dir: PathBuf,
     pub lib: Option<Target>,
     pub bins: Vec<Target>,
+    #[cfg(test)]
     pub has_build_script: bool,
     pub authors: Vec<String>,
     pub description: String,
@@ -227,15 +228,12 @@ fn read_package(package: &Json) -> Result<Package, String> {
     let edition = package.get("edition").str().unwrap_or("2015").to_string();
     let mut lib = None;
     let mut bins = Vec::new();
-    let mut has_build_script = false;
     for target in package.get("targets").array() {
         let kinds = target.get("kind").strings();
         if kinds.iter().any(|kind| matches!(kind.as_str(), "lib" | "rlib" | "dylib" | "proc-macro")) {
             lib = Some(read_target(target, &edition));
         } else if kinds.iter().any(|kind| kind == "bin") {
             bins.push(read_target(target, &edition));
-        } else if kinds.iter().any(|kind| kind == "custom-build") {
-            has_build_script = true;
         }
     }
     Ok(Package {
@@ -245,7 +243,8 @@ fn read_package(package: &Json) -> Result<Package, String> {
         dir,
         lib,
         bins,
-        has_build_script,
+        #[cfg(test)]
+        has_build_script: package.get("targets").array().iter().any(|t| t.get("kind").strings().iter().any(|k| k == "custom-build")),
         authors: package.get("authors").strings(),
         description: text_of(package.get("description")),
         homepage: text_of(package.get("homepage")),

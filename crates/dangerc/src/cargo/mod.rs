@@ -403,8 +403,7 @@ fn prepare(
     work: &Path,
     units: &[Unit],
     outputs: &HashMap<String, scripts::Output>,
-    programs: &HashMap<String, PathBuf>,
-    definitions: &HashMap<String, Vec<host::MacroDef>>,
+    macros: &HashMap<String, host::MacroCrate>,
     model_check: Option<(&str, &[String], Option<&str>)>,
 ) -> Result<Prepared, String> {
     let dir = work.join("prepared");
@@ -444,15 +443,15 @@ fn prepare(
         }
         for reached in scope.reach.values() {
             for (_, macro_package) in reached {
-                if let Some(found) = definitions.get(macro_package) {
-                    scope.definitions.insert(macro_package.clone(), found.clone());
+                if let Some(found) = macros.get(macro_package) {
+                    scope.definitions.insert(macro_package.clone(), found.definitions.clone());
                 }
             }
         }
         let root_text = std::fs::read_to_string(&unit.target.root).map_err(|e| format!("cannot read {}: {e}", unit.target.root.display()))?;
         scope.macro_use = macro_use_crates(&root_text);
 
-        let mut rewriter = Rewriter { scope: &scope, programs, expanders: &mut expanders, expansions: 0 };
+        let mut rewriter = Rewriter { scope: &scope, macros, expanders: &mut expanders, expansions: 0 };
         let mut files = Vec::new();
         source_files(&copy, true, &mut files)?;
         for file in files {
@@ -678,9 +677,7 @@ pub fn build(request: &Request) -> Result<Option<PathBuf>, String> {
     eprintln!("danger: build scripts (cargo check) {:.1} s, {} ran", started.elapsed().as_secs_f64(), outputs.len());
     let started = Instant::now();
     let crates = host::build(&graph, &outputs, &work, &macros)?;
-    let programs: HashMap<String, PathBuf> = crates.iter().map(|(id, found)| (id.clone(), found.expander.clone())).collect();
-    let definitions: HashMap<String, Vec<host::MacroDef>> = crates.iter().map(|(id, found)| (id.clone(), found.definitions.clone())).collect();
-    let prepared = prepare(&graph, request.release, &work, &units, &outputs, &programs, &definitions, None)?;
+    let prepared = prepare(&graph, request.release, &work, &units, &outputs, &crates, None)?;
     eprintln!(
         "danger: {} procedural macro crates, {} expansions, {} crates prepared {:.1} s",
         crates.len(),
@@ -799,16 +796,13 @@ pub fn check(request: &CheckRequest) -> Result<CheckOutput, String> {
     let bin_name = if use_lib { None } else { units.last().map(|unit| unit.target.name.clone()) };
     let outputs = scripts::run(&graph, &work, &request.selection, bin_name.as_deref(), false, true)?;
     let crates = host::build(&graph, &outputs, &work, &macros)?;
-    let programs: HashMap<String, PathBuf> = crates.iter().map(|(id, found)| (id.clone(), found.expander.clone())).collect();
-    let definitions: HashMap<String, Vec<host::MacroDef>> = crates.iter().map(|(id, found)| (id.clone(), found.definitions.clone())).collect();
     let prepared = prepare(
         &graph,
         false,
         &work,
         &units,
         &outputs,
-        &programs,
-        &definitions,
+        &crates,
         Some((chosen_module.as_str(), &request.variants, request.spec.as_deref())),
     )?;
     if request.stream {

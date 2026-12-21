@@ -136,7 +136,6 @@ fn derive_arguments(tokens: &Tokens, open: usize, close: usize) -> Result<(Strin
 
 /// A procedural macro crate, ready to expand.
 pub struct MacroCrate {
-    pub package: String,
     pub definitions: Vec<MacroDef>,
     pub expander: PathBuf,
 }
@@ -710,7 +709,7 @@ pub fn build(graph: &Graph, scripts: &HashMap<String, Output>, work: &Path, macr
         let rlib = host.built.get(id).cloned().ok_or_else(|| format!("{id} was not compiled"))?;
         let found = definitions.remove(id).unwrap_or_default();
         let expander = host.expander(id, &found, &rlib)?;
-        crates.insert(id.clone(), MacroCrate { package: id.clone(), definitions: found, expander });
+        crates.insert(id.clone(), MacroCrate { definitions: found, expander });
     }
     Ok(crates)
 }

@@ -201,7 +201,7 @@ fn lex(text: &str) -> Result<Vec<Token>, String> {
     let mut lexer = Lexer { text, at: 0 };
     let mut list = Vec::new();
     if lexer.rest().starts_with("#!") && !lexer.rest().starts_with("#![") {
-        lexer.at = lexer.rest().find('\n').map_or(text.len(), |offset| offset);
+        lexer.at = lexer.rest().find('\n').unwrap_or(text.len());
     }
     while let Some(c) = lexer.peek(0) {
         let start = lexer.at;
@@ -289,11 +289,7 @@ fn lex(text: &str) -> Result<Vec<Token>, String> {
             lexer.suffix();
             Kind::Literal
         } else if c == '\'' {
-            let is_char = match (lexer.peek(1), lexer.peek(2)) {
-                (Some('\\'), _) => true,
-                (Some(_), Some('\'')) => true,
-                _ => false,
-            };
+            let is_char = matches!((lexer.peek(1), lexer.peek(2)), (Some('\\'), _) | (Some(_), Some('\'')));
             lexer.bump();
             if is_char {
                 lexer.quoted('\'')?;

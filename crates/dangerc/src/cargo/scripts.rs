@@ -75,10 +75,9 @@ pub fn run(
             Some("build-script-executed") => {
                 outputs.entry(message.get("package_id").text().to_string()).or_insert_with(|| read_output(&message));
             }
-            Some("compiler-message") if message.get("message").get("level").str() == Some("error") => {
-                if message.get("package_id").str() != Some(graph.root.as_str()) {
-                    non_root_error = true;
-                }
+            Some("compiler-message") if message.get("message").get("level").str() == Some("error")
+                && message.get("package_id").str() != Some(graph.root.as_str()) => {
+                non_root_error = true;
             }
             _ => {}
         }
