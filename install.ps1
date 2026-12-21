@@ -2,7 +2,7 @@
 # checker runtime, examples, and two precompiled demo checkers.
 param(
     [string]$Prefix = $(if ($env:DANGER_PREFIX) { $env:DANGER_PREFIX } else { Join-Path $HOME '.danger' }),
-    [string]$Version = '0.1.16',
+    [string]$Version = '0.1.17',
     [string]$Archive,
     [string]$Sums,
     [switch]$NoPath
@@ -34,7 +34,7 @@ param(
             Write-Host "Downloading Danger $Version for Windows x64..."
             $ProgressPreference = 'SilentlyContinue'
             Invoke-WebRequest -UseBasicParsing -Uri "$Base/SHA256SUMS" -OutFile $Manifest
-            if ($Version -eq '0.1.16' -and (Get-FileHash -Algorithm SHA256 -LiteralPath $Manifest).Hash -ne '8257495883dd819bb4d5fa30dd8ba6d9810bab30c29d605caf86be8b85c7324f') {
+            if ($Version -eq '0.1.17' -and (Get-FileHash -Algorithm SHA256 -LiteralPath $Manifest).Hash -ne '1f5909062f21c20bcc6763052446f56152aa5f5450a4256dfad4229b73232265') {
                 throw 'Unexpected checksum manifest.'
             }
             Invoke-WebRequest -UseBasicParsing -Uri "$Base/$File" -OutFile $Tarball
