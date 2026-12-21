@@ -5,8 +5,8 @@ Run `danger help backends` for setup and `danger build --help` for compiler flag
 | `--backend` | Compiler | Targets |
 |---|---|---|
 | `rustc` | Cargo for packages, rustc for standalone Rust and Rust generated from `.dg` | Cargo targets, or the host platform for standalone files |
-| `rattle` | Rattle’s development compiler | x86-64 Linux |
-| `rattle-o3` | Rattle with `-O3` | x86-64 Linux |
+| `rattle` | Rattle’s development compiler | x86-64 Linux, or ARM64 macOS / Linux with a `--target`-capable Rattle binary |
+| `rattle-o3` | Rattle with `-O3` | x86-64 Linux, or ARM64 macOS / Linux with a `--target`-capable Rattle binary |
 | `llvm` | Rattle MIR, `mir-llvm`, Clang and lld | x86-64 Linux or `--target aarch64` Linux |
 
 For a standalone `.dg`, the CLI generates one native Rust file with its runtime embedded. Both local rustc and Rattle compile that file. A mixed Cargo package with `.dg` modules uses the fork's own lowering with a Rattle backend. A `.rt` file or project chooses `rattle` by default, `rattle-o3` for `--release` or `llvm` for `--target aarch64`. Choose `--explorer` separately when checking a model.
@@ -78,7 +78,7 @@ danger run hello.rs --backend rattle --on-host
 - `danger doctor` inspects local tools and configuration. Only `--probe` contacts the build host. It sends no project source.
 - `build` downloads a Linux executable. Keep connection banners off standard output. `run --on-host` executes in the build's temporary directory with standard input closed. It forwards arguments, output and exit status. It does not stage additional runtime data files.
 - For a custom local launch, set `DANGER_RUNNER` to an executable that accepts the Linux binary path followed by its arguments. For a foreign Linux architecture the built-in runner uses `qemu-aarch64` or `qemu-x86_64`.
-- Remote builds send code to the selected host. Standalone inputs include referenced modules and literal include files. Rattle projects can include `.antt` proofs. For a linked `src/main.rt` or `src/lib.rt`, both the link and the target `.rt` file must be tracked in the same Git checkout. Danger copies the entry file contents and looks for modules in the original project. Other symlinks are skipped during standalone source discovery. Alternate Cargo builds run build scripts and macro expanders locally, then send prepared sources, dependencies and build-script outputs. Only build projects and use hosts you trust.
+- Remote builds send code to the selected host. Standalone inputs include referenced modules and literal include files. Rattle projects can include `.antt` proofs. For a linked `src/main.rt` or `src/lib.rt`, both the link and the target `.rt` file must be tracked in the same Git checkout. Danger copies the entry file contents and looks for modules in the original project. Other symlinks are skipped during standalone source discovery. Alternate Cargo builds run build scripts and macro expanders locally, then send prepared sources, dependencies and build-script outputs. When cross-building a Cargo package (for example from an ARM Mac to Linux x86-64 or AArch64), install the matching Rust target (`rustup target add x86_64-unknown-linux-gnu` or `aarch64-unknown-linux-gnu`) so build scripts see the exact target `cfg`s. Only build projects and use hosts you trust.
 - Rattle supports a subset of Rust. If a crate requires an unsupported compiler feature or native dependency, `danger build --cargo` uses your usual Cargo build for Rust sources.
 
 ## Proof selection

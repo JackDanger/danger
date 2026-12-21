@@ -8,7 +8,53 @@ use std::process::Command;
 
 use super::json::Json;
 
-pub const PLATFORM: &str = "x86_64-unknown-linux-gnu";
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TargetPlatform {
+    pub triple: &'static str,
+    pub arch: &'static str,
+    pub os: &'static str,
+    pub vendor: &'static str,
+}
+
+impl TargetPlatform {
+    pub const X86_64_LINUX: Self = Self {
+        triple: "x86_64-unknown-linux-gnu",
+        arch: "x86_64",
+        os: "linux",
+        vendor: "unknown",
+    };
+    pub const AARCH64_LINUX: Self = Self {
+        triple: "aarch64-unknown-linux-gnu",
+        arch: "aarch64",
+        os: "linux",
+        vendor: "unknown",
+    };
+    pub const AARCH64_MACOS: Self = Self {
+        triple: "aarch64-apple-darwin",
+        arch: "aarch64",
+        os: "macos",
+        vendor: "apple",
+    };
+
+    pub fn for_build(target: crate::backend::Target, local_host: bool) -> Self {
+        match target {
+            crate::backend::Target::X86_64 => Self::X86_64_LINUX,
+            crate::backend::Target::Aarch64 if local_host && cfg!(target_os = "macos") => Self::AARCH64_MACOS,
+            crate::backend::Target::Aarch64 => Self::AARCH64_LINUX,
+        }
+    }
+}
+
+pub fn has_lockfile(manifest: &Path) -> bool {
+    let mut dir = manifest.parent();
+    while let Some(current) = dir {
+        if current.join("Cargo.lock").is_file() {
+            return true;
+        }
+        dir = current.parent();
+    }
+    false
+}
 
 #[derive(Clone, Debug)]
 pub struct Target {
@@ -105,7 +151,7 @@ fn run(command: &mut Command, what: &str) -> Result<String, String> {
 fn workspace(manifest: &Path) -> Result<Json, String> {
     let text = run(
         Command::new("cargo")
-            .args(["metadata", "--format-version=1", "--no-deps", "--offline", "--locked", "--manifest-path"])
+            .args(["metadata", "--format-version=1", "--no-deps", "--offline", "--manifest-path"])
             .arg(manifest),
         "cargo metadata",
     )?;
@@ -118,7 +164,7 @@ pub(crate) fn target_directory(manifest: &Path) -> Result<PathBuf, String> {
     let text = run(
         Command::new("cargo")
             .env_remove("CARGO_TARGET_DIR")
-            .args(["metadata", "--format-version=1", "--no-deps", "--offline", "--locked", "--manifest-path"])
+            .args(["metadata", "--format-version=1", "--no-deps", "--offline", "--manifest-path"])
             .arg(manifest),
         "cargo metadata",
     )?;
@@ -168,17 +214,17 @@ impl Graph {
     /// Only resolve the selected platform. Use the same lockfile for build
     /// scripts. Preserve the existing policy of keeping an existing lock
     /// pinned for alternate backends even if --locked was omitted.
-    pub fn load(manifest: &Path, work: &Path, selection: &Selection) -> Result<Graph, String> {
+    pub fn load(manifest: &Path, work: &Path, selection: &Selection, platform: TargetPlatform) -> Result<Graph, String> {
         let manifest = manifest.canonicalize().map_err(|e| format!("cannot find {}: {e}", manifest.display()))?;
         let mut command = Command::new("cargo");
         command
-            .args(["metadata", "--format-version", "1", "--filter-platform", PLATFORM, "--manifest-path"])
+            .args(["metadata", "--format-version", "1", "--filter-platform", platform.triple, "--manifest-path"])
             .arg(&manifest)
             // Share Cargo's rustc target-info cache with the subsequent
             // check. Otherwise each metadata call re-probes the compiler.
             .env("CARGO_TARGET_DIR", work.join("check"))
             .args(selection.arguments());
-        if !selection.locked && manifest.parent().is_some_and(|dir| dir.join("Cargo.lock").exists()) {
+        if !selection.locked && has_lockfile(&manifest) {
             command.arg("--locked");
         }
         let text = run(&mut command, "cargo metadata")?;
@@ -321,9 +367,29 @@ fn read_package(package: &Json) -> Result<Package, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::Graph;
+    use super::{has_lockfile, target_directory, Graph, TargetPlatform};
     use crate::cargo::json::Json;
     use std::path::PathBuf;
+
+    #[test]
+    fn selects_platform_for_target_and_handles_lockfile_free_libs() {
+        assert_eq!(TargetPlatform::for_build(crate::backend::Target::X86_64, false), TargetPlatform::X86_64_LINUX);
+        assert_eq!(TargetPlatform::for_build(crate::backend::Target::Aarch64, false), TargetPlatform::AARCH64_LINUX);
+        #[cfg(target_os = "macos")]
+        assert_eq!(TargetPlatform::for_build(crate::backend::Target::Aarch64, true), TargetPlatform::AARCH64_MACOS);
+
+        let dir = std::env::temp_dir().join(format!("danger-lockfree-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        let manifest = dir.join("Cargo.toml");
+        std::fs::write(&manifest, "[package]\nname = \"lockfree\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
+        assert!(!has_lockfile(&manifest));
+        let td = target_directory(&manifest).unwrap();
+        assert_eq!(td.canonicalize().ok().unwrap_or(td), dir.join("target").canonicalize().ok().unwrap_or_else(|| dir.join("target")));
+        assert!(!dir.join("Cargo.lock").exists(), "target_directory must not create Cargo.lock");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn reads_renames_and_proc_macros() {

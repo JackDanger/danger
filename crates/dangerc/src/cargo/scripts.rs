@@ -9,7 +9,40 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::json::Json;
-use super::metadata::{Graph, Selection};
+use super::metadata::{has_lockfile, Graph, Selection, TargetPlatform};
+
+fn host_target_triple() -> Option<String> {
+    let output = Command::new("rustc").arg("-vV").output().ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .find_map(|line| line.strip_prefix("host: ").map(|s| s.trim().to_string()))
+}
+
+fn has_rustc_target(triple: &str) -> bool {
+    let Ok(output) = Command::new("rustc")
+        .args(["--print", "target-libdir", "--target", triple])
+        .output()
+    else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let dir = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+    dir.is_dir()
+        && std::fs::read_dir(&dir)
+            .ok()
+            .is_some_and(|mut entries| entries.any(|entry| {
+                entry.ok().is_some_and(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|n| n.starts_with("libcore-") && n.ends_with(".rlib"))
+                })
+            }))
+}
 
 /// What one build script printed.
 #[derive(Clone, Debug, Default)]
@@ -32,21 +65,32 @@ pub fn run(
     graph: &Graph,
     work: &Path,
     selection: &Selection,
+    platform: TargetPlatform,
     bin: Option<&str>,
     release: bool,
     allow_root_error: bool,
 ) -> Result<HashMap<String, Output>, String> {
     let mut command = Command::new("cargo");
+    let locked = selection.locked || has_lockfile(&graph.manifest);
     command
         .args(["check", "--message-format=json", "--manifest-path"])
         .arg(&graph.manifest)
         .arg("--target-dir")
         .arg(work.join("check"))
-        // The host may need platform-specific crates outside the Linux
-        // graph. Let Cargo fetch them unless the caller requested offline.
-        .args(Selection { locked: true, ..selection.clone() }.arguments())
+        // Keep an existing lockfile pinned, while allowing lockfile-free library crates.
+        .args(Selection { locked, ..selection.clone() }.arguments())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    if host_target_triple().as_deref() != Some(platform.triple) {
+        if has_rustc_target(platform.triple) {
+            command.args(["--target", platform.triple]);
+        } else {
+            eprintln!(
+                "danger: rustc target {} is not installed; running build scripts for the host target. Run `rustup target add {}` for exact cross-target build scripts.",
+                platform.triple, platform.triple
+            );
+        }
+    }
     match bin {
         Some(name) => {
             command.args(["--bin", name]);

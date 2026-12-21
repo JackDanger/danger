@@ -28,7 +28,7 @@ use std::time::Instant;
 
 use crate::backend::{self, Backend, LIBRARY_SCRIPT};
 use cfg::Cfg;
-use metadata::{Graph, Package, Target};
+use metadata::{Graph, Package, Target, TargetPlatform};
 pub use metadata::Selection;
 use rewrite::{Rewriter, Scope, OUT_COPY};
 
@@ -369,13 +369,20 @@ fn macro_use_crates(text: &str) -> Vec<String> {
 }
 
 /// What a package's build script and features make `cfg` see.
-fn cfg_of(graph: &Graph, output: Option<&scripts::Output>, id: &str, release: bool) -> Result<Cfg, String> {
-    let mut cfg = Cfg { features: graph.node(id).features, debug_assertions: !release, ..Cfg::default() };
+fn cfg_of(graph: &Graph, output: Option<&scripts::Output>, id: &str, release: bool, platform: TargetPlatform) -> Result<Cfg, String> {
+    let mut cfg = Cfg {
+        features: graph.node(id).features,
+        debug_assertions: !release,
+        target_arch: platform.arch.to_string(),
+        target_os: platform.os.to_string(),
+        target_vendor: platform.vendor.to_string(),
+        ..Cfg::default()
+    };
     for line in output.map(|output| output.cfgs.as_slice()).unwrap_or_default() {
         match scripts::split_cfg(line)? {
             (name, Some(value)) if name == "feature" => cfg.features.push(value),
             (name, _) if cfg::is_fixed(&name) => {
-                return Err(format!("{id}'s build script sets `cfg({line})`, which the target fixes; Danger builds for x86-64 Linux"));
+                return Err(format!("{id}'s build script sets `cfg({line})`, which the target fixes; Danger builds for {}", platform.triple));
             }
             (name, Some(value)) => cfg.valued.push((name, value)),
             (name, None) => cfg.options.push(name),
@@ -437,6 +444,7 @@ struct Prepared {
 fn prepare(
     graph: &Graph,
     release: bool,
+    platform: TargetPlatform,
     work: &Path,
     units: &[Unit],
     outputs: &HashMap<String, scripts::Output>,
@@ -476,7 +484,7 @@ fn prepare(
             }
             None => None,
         };
-        let mut scope = Scope { cfg: cfg_of(graph, output, &unit.package, release)?, out_dir, ..Scope::default() };
+        let mut scope = Scope { cfg: cfg_of(graph, output, &unit.package, release, platform)?, out_dir, ..Scope::default() };
         for (extern_name, dep_package) in &unit.dep_packages {
             scope.reach.insert(extern_name.clone(), macro_reach(graph, dep_package));
         }
@@ -693,20 +701,21 @@ pub fn build(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -
         return Ok(with_cargo(request)?.map_or(Product::Library, Product::Executable));
     }
     let host = backend::BuildHost::choose()?;
+    let platform = TargetPlatform::for_build(request.target, backend::BuildHost::is_local());
     let started = Instant::now();
     let (work, _lock) = crate::home::project_cache(&request.manifest)?;
-    let graph = Graph::load(&request.manifest, &work, &request.selection)?;
+    let graph = Graph::load(&request.manifest, &work, &request.selection, platform)?;
     let root_pkg = graph.package(&graph.root)?;
     let has_dg = !dg_modules(&root_pkg.dir)?.is_empty();
     if verbose { eprintln!("danger: cargo metadata {:.2} s, {} packages", started.elapsed().as_secs_f64(), graph.packages.len()); }
     let (units, macros) = units(&graph, request)?;
     let started = Instant::now();
     let bin_name = if request.lib { None } else { units.last().map(|unit| unit.target.name.clone()) };
-    let outputs = scripts::run(&graph, &work, &request.selection, bin_name.as_deref(), request.release, has_dg)?;
+    let outputs = scripts::run(&graph, &work, &request.selection, platform, bin_name.as_deref(), request.release, has_dg)?;
     if verbose { eprintln!("danger: build scripts (cargo check) {:.1} s, {} ran", started.elapsed().as_secs_f64(), outputs.len()); }
     let started = Instant::now();
     let crates = host::build(&graph, &outputs, &work, &macros)?;
-    let prepared = prepare(&graph, request.release, &work, &units, &outputs, &crates, None)?;
+    let prepared = prepare(&graph, request.release, platform, &work, &units, &outputs, &crates, None)?;
     if verbose {
     eprintln!(
         "danger: {} procedural macro crates, {} expansions, {} crates prepared {:.1} s",

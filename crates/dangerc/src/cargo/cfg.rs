@@ -1,15 +1,33 @@
 //! The conditions of `cfg` and `cfg_attr`, as the fork evaluates them for one crate
-//! (`syntax/expand/src/conditions.rt`): the target is x86-64 Linux, tests are off, and a panic
-//! aborts. A derive's input is configured with these before the macro sees it, as rustc does.
+//! (`syntax/expand/src/conditions.rt`): tests are off, a panic aborts, and target_* predicates
+//! match the selected build target. A derive's input is configured with these before the macro sees
+//! it, as rustc does.
 
 use super::tokens::{Kind, Tokens};
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct Cfg {
     pub features: Vec<String>,
     pub options: Vec<String>,
     pub valued: Vec<(String, String)>,
     pub debug_assertions: bool,
+    pub target_arch: String,
+    pub target_os: String,
+    pub target_vendor: String,
+}
+
+impl Default for Cfg {
+    fn default() -> Self {
+        Self {
+            features: Vec::new(),
+            options: Vec::new(),
+            valued: Vec::new(),
+            debug_assertions: false,
+            target_arch: "x86_64".to_string(),
+            target_os: "linux".to_string(),
+            target_vendor: "unknown".to_string(),
+        }
+    }
 }
 
 /// Whether the target or the build fixes this name, as the fork's `is_fixed_condition` says.
@@ -83,13 +101,13 @@ impl Cfg {
             "feature" => self.features.iter().any(|feature| feature == value),
             "panic" => value == "abort",
             "target_abi" | "target_env" => value.is_empty(),
-            "target_arch" => value == "x86_64",
+            "target_arch" => value == self.target_arch,
             "target_endian" => value == "little",
             "target_family" => value == "unix",
             "target_has_atomic" => matches!(value, "8" | "16" | "32" | "64" | "ptr"),
-            "target_os" => value == "linux",
+            "target_os" => value == self.target_os,
             "target_pointer_width" => value == "64",
-            "target_vendor" => value == "unknown",
+            "target_vendor" => value == self.target_vendor,
             _ if is_fixed(name) => false,
             _ => self.valued.iter().any(|(given, given_value)| given == name && given_value == value),
         }
@@ -108,10 +126,14 @@ mod tests {
 
     #[test]
     fn evaluates_as_the_fork_does() {
-        let cfg = Cfg { features: vec!["std".into()], options: vec!["fast".into()], valued: vec![("level".into(), "3".into())], debug_assertions: true };
-        assert!(holds(&cfg, r#"all(feature = "std", fast, level = "3", unix, target_os = "linux")"#));
-        assert!(!holds(&cfg, r#"any(feature = "alloc", windows, test, target_os = "macos")"#));
+        let cfg = Cfg { features: vec!["std".into()], options: vec!["fast".into()], valued: vec![("level".into(), "3".into())], debug_assertions: true, ..Cfg::default() };
+        assert!(holds(&cfg, r#"all(feature = "std", fast, level = "3", unix, target_os = "linux", target_arch = "x86_64")"#));
+        assert!(!holds(&cfg, r#"any(feature = "alloc", windows, test, target_os = "macos", target_arch = "aarch64")"#));
         assert!(holds(&cfg, r#"not(any(slow, level = "2"),)"#));
         assert!(holds(&cfg, "debug_assertions"));
+
+        let arm_macos = Cfg { target_arch: "aarch64".into(), target_os: "macos".into(), target_vendor: "apple".into(), ..Cfg::default() };
+        assert!(holds(&arm_macos, r#"all(target_arch = "aarch64", target_os = "macos", target_vendor = "apple")"#));
+        assert!(!holds(&arm_macos, r#"any(target_arch = "x86_64", target_os = "linux")"#));
     }
 }

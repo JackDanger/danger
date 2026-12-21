@@ -257,6 +257,8 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         } else if ok && !rust && rattle_detail.contains("macOS ARM64 compiler") {
             let chosen = backend.unwrap_or(Backend::RattleO3).name();
             println!("\nBuild native macOS ARM64 executables with `danger build --backend {chosen} --unproved <file>`.");
+        } else if !ok && backend == Some(Backend::Llvm) {
+            println!("\nFor --backend llvm, build mir-llvm (`scripts/build-toolchain.sh`) and ensure clang (clang-19+) and ld.lld are on PATH on the build host.");
         } else if ok && mixed {
             println!("\nRun `danger check` for default schedules or `danger test --list` to preview all model checks.");
             println!("For Rust, use `danger check --cargo` or `danger test --cargo`.");
