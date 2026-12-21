@@ -28,9 +28,63 @@ Danger is more powerful than a language L when four things hold:
 | Part | Holds? | Evidence |
 |---|---|---|
 | Conservative | **No.** Only for the Rust dialect Rattle reads | Programs that need unwinding, `union`, `repr(packed)`, `repr(C)` on enums, `asm!`, `core::arch`, procedural macros or build scripts do not compile. Each is a row in the ledger in [syntax-v3.md](syntax-v3.md); unwinding is designed in [unwinding.md](unwinding.md). |
-| No guarantee lost | **Yes for release builds on x86-64**, which carry a verdict, with Rattle's own back ends or LLVM. Not for rustc, AArch64 or `--unproved` builds | Ownership, borrowing, lifetimes, `Send` and `Sync` are checked, and Rattle's borrow checker accepts conditional-return borrows rustc's NLL refuses (Rattle's GUIDE, "Borrow checking"). An unproved Rattle build has known type-checker holes through which safe code can make a borrow `'static`, pass any type as `Copy` or `Send`, or index without a bounds check (Rattle's `docs/THREAT_MODEL_DETAILS.md`, "Safe code can corrupt memory in an unproved build"). A verdict rules those out. `danger build --release` with `rattle`, `rattle-o3` or `llvm` proves the emitted program, runtime included, safe with the trusted compiler against a standard library that Bazel proved without debug assertions, or fails. Rattle's back ends ship the executable the verdict compiles; LLVM compiles the whole-program MIR the verdict wrote, checked by its SHA-256, and fails rather than stub a function it can't compile. All six examples and all 14 variants get verdicts, in 3 to 9 s each, and so do `bench/word_frequency.rs`, `bench/generic_dispatch.rs`, `bench/alias_kernel.rs` and `bench/mpmc_handwritten.rs`; a read out of bounds through a raw pointer gets none. Proving costs the release binary nothing measured: on `mpmc_queue`, Rattle O3 ran in 501.2 ms with a verdict against 535.8 ms for `rustc -O`, and LLVM ran `alias_kernel` in 308.8 ms with a verdict against 309.6 ms without, and `mpmc_handwritten` in 536.0 against 533.6 ms. An LLVM verdict trusts more than a Rattle one: mir-llvm's lowering, `runtime.c`, compiler-rt, clang-19 and lld, and the `noalias`, `readonly` and `dereferenceable` facts it takes from `.references` files that the trusted compiler writes but no proof checks, which also assume the program and library obey Tree Borrows, which MIR's semantics doesn't state ([proof-track.md](proof-track.md) plans the proofs that remove these assumptions). Not covered either way: AnTT's own trust base, which the threat model lists. The library's arithmetic wraps on overflow in a release build as rustc's does (`scripts/release-wrap.sh`). A verdict says only that the program is safe: it may still panic or loop. rustc has open soundness holes of its own and no verdict to close them. |
+| No guarantee lost | **Yes for release builds on x86-64**, which carry a verdict, with Rattle's own back ends or LLVM. Not for rustc, AArch64 (see "AArch64 verdicts") or `--unproved` builds | Ownership, borrowing, lifetimes, `Send` and `Sync` are checked, and Rattle's borrow checker accepts conditional-return borrows rustc's NLL refuses (Rattle's GUIDE, "Borrow checking"). An unproved Rattle build has known type-checker holes through which safe code can make a borrow `'static`, pass any type as `Copy` or `Send`, or index without a bounds check (Rattle's `docs/THREAT_MODEL_DETAILS.md`, "Safe code can corrupt memory in an unproved build"). A verdict rules those out. `danger build --release` with `rattle`, `rattle-o3` or `llvm` proves the emitted program, runtime included, safe with the trusted compiler against a standard library that Bazel proved without debug assertions, or fails. Rattle's back ends ship the executable the verdict compiles; LLVM compiles the whole-program MIR the verdict wrote, checked by its SHA-256, and fails rather than stub a function it can't compile. All six examples and all 14 variants get verdicts, in 3 to 9 s each, and so do `bench/word_frequency.rs`, `bench/generic_dispatch.rs`, `bench/alias_kernel.rs` and `bench/mpmc_handwritten.rs`; a read out of bounds through a raw pointer gets none. Proving costs the release binary nothing measured: on `mpmc_queue`, Rattle O3 ran in 501.2 ms with a verdict against 535.8 ms for `rustc -O`, and LLVM ran `alias_kernel` in 308.8 ms with a verdict against 309.6 ms without, and `mpmc_handwritten` in 536.0 against 533.6 ms. An LLVM verdict trusts more than a Rattle one: mir-llvm's lowering, `runtime.c`, compiler-rt, clang-19 and lld, and the `noalias`, `readonly` and `dereferenceable` facts it takes from `.references` files that the trusted compiler writes but no proof checks, which also assume the program and library obey Tree Borrows, which MIR's semantics doesn't state ([proof-track.md](proof-track.md) plans the proofs that remove these assumptions). Not covered either way: AnTT's own trust base, which the threat model lists. The library's arithmetic wraps on overflow in a release build as rustc's does (`scripts/release-wrap.sh`). A verdict says only that the program is safe: it may still panic or loop. rustc has open soundness holes of its own and no verdict to close them. |
 | Strictly more | Yes | See "The separation". Rust can state none of these properties in the language. Its ecosystem has loom and Miri, which explore or check executions of test harnesses. Danger checks the program's own stated invariants, temporal properties and refinements over sequentially consistent executions, and refuses a program whose weak orderings could make that unsound. |
 | No speed lost | Mostly, through the LLVM release build | Release builds wrap on overflow as `rustc -O`'s do, and the LLVM path emits Rust's `noalias` (the price: `unsafe` code must obey Tree Borrows). On a quiet host, the LLVM release build is as fast as `rustc -O` or faster on six of seven benchmarks: 307 against 412 ms on `alias_kernel`, 129 against 160 on `word_frequency`, 375 against 400 on `collatz`, and level on `sieve_matmul` and the contended queue. It is behind on `generic_dispatch`, 403 against 324 ms, until a lemma about `split_first_mut` lets it emit `inbounds` on the slice iterator's step. The numbers and causes are in [llvm-backend.md](llvm-backend.md). On AArch64, Rust's `Relaxed` costs an acquire load (`ldar` or `ldapr`) and a release store (`stlr`) where rustc emits a plain `ldr` and `str`, and acquire-release read-modify-writes, until Rattle's machine gains a relaxed mode. A bare `ldr` is unsound against the machine, which forbids load buffering (`Relaxed.antt`), and so is a bare `str`, which lets a reader see stale data after a flag (`Views.antt`); herd7 checks both. The relaxed store's `str` is written (the fork's `wip/mir-llvm-speed`, `mir-llvm --machine weak`, with `tests/weak_stores.sh`) and ships when four things land: the `Weak` machine in `logic/semantics/machine` with core's `relaxed_` functions (`wip/weak`), adequacy over `Weak` (M3), the mapping of `str` stores and `ldapr` loads onto `Weak` (proof-track.md), and a verdict that records its machine, which `--verified` needs before it takes `--machine weak`. Loads stay `ldar` or `ldapr` and read-modify-writes keep acquire. x86-64 pays nothing. The cost has not been measured on hardware ([llvm-backend.md](llvm-backend.md)). |
+
+## AArch64 verdicts
+
+`danger build --verdict --target aarch64` is refused (`crates/dangerc/src/backend.rs`), and stays refused. A verdict proves the
+whole-program MIR safe against a host, and mir-llvm compiles that MIR for AArch64 unchanged. So the
+question is whether AArch64 Linux is a model of that host. The host is `linux_host` in the fork's
+`logic/linux/host/src/Host.antt`: `target = x86_64`, and `system_calls = linux_calls`, the x86-64
+table in `logic/linux/calls/src/Rows.antt`. It is not a model of AArch64, because of the table.
+Paths below are in the fork under `rattle/`.
+
+| Where the target could matter | On AArch64 | Holds? |
+|---|---|---|
+| Layout | mir-llvm's `layout.rs` ports Rattle's algorithm and reads no target. The `Target` fields that layout uses (`third_party/minirust/logic/semantics/language/src/Target.antt`) are 8-byte pointers aligned to 8, integers aligned to at most 16, and little-endian. AArch64 Linux has the same values. | Yes |
+| Pointer size | 64 bits on both. | Yes |
+| Page size | `Target.page_size` is 4096, and the rules for unmapping and remapping use it (`logic/contracts/tests/src/Memory/Unmapped.antt`, `HasSmallPages`). Some AArch64 kernels use 16 or 64 KiB pages. | Only on 4 KiB-page kernels, which Graviton, Debian and Ubuntu use. This would be a trusted hypothesis |
+| Atomics | `max_atomic_size` is 8 and `has_fetch` is false. ARMv8.0 has 8-byte exclusive pairs, and the outline helpers use LSE where the core has it. | Yes |
+| Memory model | mir-llvm keeps every access acquire/release or `seq_cst` (`ldar` or `ldapr`, `stlr`, `acq_rel` helpers). [`proofs/src/Replay.antt`](../proofs/src/Replay.antt) proves that every `aarch64.cat` execution of that lowering replays on Rattle's machine, up to a race on a plain access. The step from that race to a run of the machine that faults is assumed: a thread whose reads returned the same values makes the same next access, and an access that no read reaches through `addr`, `data` or `ctrl` happens whatever the read returned ([proof-track.md](proof-track.md), "Without `Weak`"). The `seq_cst`-as-`volatile` obligation is open on both targets. | Yes, with these items added to the trust list |
+| Runtime routines | `runtime.c`'s AArch64 code (`svc`, `tpidr_el0`, `clone`, the signal return, the 31 `rattle_aarch64_` system-call functions), and compiler-rt's `lse.S`. Tested only under `qemu-aarch64`, which runs threads with x86-64's ordering. | Trusted, as `runtime.c` is on x86-64 |
+| **System calls** | The verdict assumes that each call reads and writes what its row says. AArch64's kernel uses asm-generic's ABI. `runtime.c` converts `struct stat` for `fstat`, `newfstatat`, `stat` and `lstat`, and makes the 29 legacy calls through their successors. Nothing converts the other rows. | **No** |
+
+The hypothesis that fails is "every system call answers as its row in `linux_calls` says". It is
+false on AArch64 for at least these rows:
+
+- **`epoll_wait` and `epoll_pwait`.** Each has `Model.outCounted 2 12`: the kernel writes at most
+  12 bytes for each event it returns. `struct epoll_event` is packed, and so 12 bytes, only on
+  x86-64. The kernel's `include/uapi/linux/eventpoll.h` packs it `#ifdef __x86_64__`, so on
+  AArch64 it is 16 bytes. `rattle_aarch64_epoll_wait` passes the buffer straight to
+  `epoll_pwait`, and `epoll_pwait` has an AArch64 number. So a proved program that sizes its buffer
+  as the row allows gets up to 4 bytes per event written past the end. That is a memory-safety
+  failure, not just a wrong answer.
+- **`epoll_ctl_add` and `epoll_ctl_mod`** (`Model.inStruct 12`). The kernel reads 16 bytes, 4 past
+  the buffer. It takes `data` from offset 8, where x86-64 has it at offset 4.
+- **`openat`'s flags.** Four `O_` bits have different values. x86-64's `O_DIRECTORY` (`0o200000`)
+  is AArch64's `O_DIRECT`, and its `O_NOFOLLOW` (`0o400000`) is AArch64's `O_LARGEFILE`. So an
+  open that a proof relies on not following a link does follow it. This changes the meaning of the
+  call but not the shape of its answer. Nobody has checked whether `std` or the compiler sets
+  these bits.
+
+Only `stat`, `epoll` and `open` have been compared. The table's other rows have not been audited
+against asm-generic's structs and constants.
+
+What would make AArch64 verdicts sound on the same terms as x86-64 ones:
+
+- Either an AArch64 host in the logic, with its own target record and call table that the verdict
+  names, or `runtime.c` conversions that show the program x86-64's ABI on every row, as it already
+  does for `stat`. For `epoll_wait`, the conversion would read into a 16-byte-per-event buffer and
+  pack each event down to 12 bytes.
+- An audit of every row, kept as a test beside `target.rs`'s
+  `every_call_has_an_aarch64_route`.
+- A 4 KiB page size, checked when the program starts.
+
+On top of the x86-64 LLVM list, the trust list would then add `Replay.antt`'s assumed step from a
+race to a fault, the `aarch64.cat` facts that herd7 checks (`proofs/litmus/check.sh`), the AArch64
+runtime and its conversions, and the 4 KiB pages. Until then, an AArch64 build is unproved.
 
 ## The separation
 
