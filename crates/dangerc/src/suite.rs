@@ -213,6 +213,7 @@ fn file_cases(
             project_root: None,
             crate_name: &source.stem,
             danger_model: true,
+            unwinds: source.program.unwinds,
             edition: "2021",
             variants: &[],
             model: None,

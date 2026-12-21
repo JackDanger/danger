@@ -1,8 +1,25 @@
 # Unwinding
 
-Danger supports Rust's unwinding on the LLVM back end only, for crates that ask for it (per Jack,
-2026-12-20). A crate without the setting keeps today's meaning: a panic aborts, and no destructor
-runs ([syntax-v3.md](syntax-v3.md), S8).
+The MIR interpreter and the LLVM back end support experimental unwinding
+for crates that ask for it. Other crates abort on panic without running
+destructors ([syntax-v3.md](syntax-v3.md), S8).
+
+## Try the two models
+
+Use a matching compiler and library from this checkout. Run
+`danger doctor --backend rattle` to inspect the selected toolchain.
+
+```sh
+danger test examples/unwind_linear.dg --explorer mir
+danger test examples/unwind_worker.dg --explorer mir
+danger check examples/unwind_worker.dg --explorer mir --variant torn
+```
+
+The last command prints the schedule that violates `balanced` and exits
+with status 1. The tests pass when the expected violations occur. Add
+`--fine` to explore the second atomicity mode. From the repository root,
+`scripts/verify.sh --mir-unwind` runs the full suite with both modes for
+the two unwind files. Without that option the local checker defers them.
 
 Compiler paths are relative to [`rattle/rattle/`](../rattle/rattle/).
 Paths beginning with `docs/`, `proofs/`, `examples/`, `crates/` or `bench/`
@@ -57,16 +74,16 @@ the `.dg` program asks.
   items of the build's setting, so the library is proved once per setting, as it is once per
   `debug_assertions`.
 - **Where the attribute is read.** `#![panic(unwind)]` is a crate option beside `targets`
-  (`compiler/resolve/src/collect/options.rt`). In an abort build it is refused: "crate NAME is
-  `#![panic(unwind)]`, which needs `--panic unwind`, which only the LLVM back end runs". The
-  mode is read when the crate resolves, and a change to it resolves the crate again.
+  (`compiler/resolve/src/collect/options.rt`). Resolution refuses the attribute
+  in an abort build. The MIR explorer selects `--panic unwind` automatically for
+  a standalone `.dg` model with this attribute. A mode change resolves the crate again.
 - **One setting per program.** The interface records `--panic` (`Contents.unwinds`,
   `specs/Formats/InterfaceContents.antt`), and a crate refuses a dependency built with the other
   setting: "a dependency was built with the other `--panic` setting". The driver's cache key
   (`options_of`) includes it.
 - **Rattle's back ends refuse `--panic unwind`.** The steps that write Rattle code (`build`,
-  `object`, `link`) refuse the option, so `rattle build` of an unwind crate fails with the
-  message above. This follows principle 1 of syntax-v3: a back end that cannot run a program with
+  `object`, `link`) refuse the option. The interpreter accepts it when the MIR and
+  its facts were built in the same mode. This follows principle 1 of syntax-v3: a back end that cannot run a program with
   its meaning rejects it. `compiler/backend` is not touched.
 - **Barriers are decided by `mir-llvm` from the compiler's facts in the `.rtu` file** ("Where
   barriers come from", section 2), never from MIR alone. The library is
@@ -782,16 +799,18 @@ interleaving point.
 `Unwind.antt` and `Poison.antt` share the gap that `Mailboxes.antt` and `Locks.antt` already
 have: each is about one component of the state, not Danger's whole state.
 
-`danger test` already runs every expectation with `--fine`, which gives each send and unlock its
-own transition. That cross-check covers tails without change.
+For the MIR explorer, run `danger test` once with `--explorer mir` and once with
+`--explorer mir --fine`. The latter gives sends and unlocks their own transitions.
 
 ### Danger's own `lock`
 
-`lock a { .. }` on a `shared` `Mutex` lowers to Rattle's own `Mutex`, which has no poison flag. In
-an unwind crate, a panic inside the block unlocks and unwinds. The protected data may be half
-updated, and the next thread sees it. The checker explores exactly that: the unlock is in the
-panicking step, and every `invariant` is checked at the step's end. A program that needs the
-data whole after a caught panic states that as an invariant.
+A panic inside a Danger `lock` block drops the guard during cleanup. The
+Rust dialect mutex records poison. The [Danger lock helper](../rattle/rattle/library/std/src/danger.rt)
+takes the guard from either result of `lock` or `Condvar::wait`, leaving the
+poison flag visible to Rust callers. The next process can inspect data exactly
+as the panicking process left it. In `unwind_worker.dg` the auditor acquires
+the lock before reading the pair. It records a mismatch in auxiliary state
+so the invariant never reads protected fields without a guard.
 
 A leveled lock is not affected. S6 forbids calling a function that is not total while one is
 held, so no panic can occur under it.
@@ -800,9 +819,9 @@ held, so no panic can occur under it.
 
 `danger-rt` runs a model's step as a Rust closure under `catch_unwind` and reports a panic as a
 failure (**read**: `crates/danger-rt/src/check.rs`, `StepPanic`). It cannot hold a thread
-partway through a tail. For a file with `#![panic(unwind)]` the prototype keeps reporting every
-panic as a violation and prints that caught panics are not explored. Only the fork's explorer
-gives the unwind verdicts of section 8.
+partway through a tail. For a file with `#![panic(unwind)]`, local `danger check` gives
+no verdict and `danger test` marks the expectations deferred. Both print
+the command for rerunning the same input with the MIR explorer.
 
 ## 7. Release speed
 
@@ -999,11 +1018,10 @@ standing.
 
 ## Where U4 to U10 stand
 
-U4 to U10 are written on the fork's branch `wip/unwind`, off `fork/danger`. Nothing on it
-has been built, run or proved: per [AGENTS.md](../AGENTS.md), "Write first, build later", the
-integration build reports its errors, and none of the *Done when* tests below has run yet.
-`proofs/src/Unwind.antt` and `proofs/src/Poison.antt` are on this repo's `main`, and
-`proofs/check.sh` has not checked them yet.
+The implementation lives under `rattle/rattle`. The [unwinding](../proofs/src/Unwind.antt)
+and [poisoning](../proofs/src/Poison.antt) models are checked by `proofs/check.sh`.
+Those proofs address individual transitions. The tests below exercise the
+implementation on bounded inputs.
 
 **Where the code departs from the plan above:**
 
@@ -1036,11 +1054,16 @@ integration build reports its errors, and none of the *Done when* tests below ha
   possible break of a guarded value, on any path. That covers `Helpers.antt`'s case and refuses
   every repair guard. A mark clears a function's `unsafe` reasons. It never clears a linear site,
   a coroutine or `extern "C"`.
-- **`danger test` defers an unwind file's expectations.** The local checker cannot explore
-  a caught panic, so `danger check` refuses a verdict. The two bundled examples are
-  experimental. With the compiler tested on 2026-12-21, `--explorer mir` rejected
-  `expect [] => barrier;` in `unwind_linear.dg` and the lock reads in the `balanced`
-  invariant in `unwind_worker.dg`. Neither set of expectations has a confirmed verdict.
+- **The MIR explorer runs the two bundled unwind examples.** The compiler
+  emits facts for the program and a separate unwind standard library. A
+  call may be followed by a store of its return local before the `unwound`
+  test. The [interpreter](../rattle/rattle/compiler/interpreter/src/denotation/frame.rt)
+  skips only that matching store when handling a panic, because no result
+  was initialized. An unrelated store cannot count as part of the call.
+  In both atomicity modes `unwind_linear.dg` aborts at a barrier when a linear
+  ticket is live and passes without it. The ticket is declared in a Rattle
+  module so it has no implicit Rust drop. In `unwind_worker.dg` the normal
+  worker passes and `torn` violates `balanced`.
 
 **Closed since, as written:**
 

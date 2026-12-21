@@ -3,11 +3,13 @@ set -uo pipefail
 root=$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 quick=false
 parallel=false
+mir_unwind=false
 while (( $# )); do
     case $1 in
         --quick) quick=true ;;
         --parallel) parallel=true ;;
-        -h|--help) echo "usage: scripts/verify.sh [--quick] [--parallel]"; exit 0 ;;
+        --mir-unwind) mir_unwind=true ;;
+        -h|--help) echo "usage: scripts/verify.sh [--quick] [--parallel] [--mir-unwind]"; exit 0 ;;
         *) echo "unknown option: $1" >&2; exit 2 ;;
     esac
     shift
@@ -18,6 +20,13 @@ check_example() {
     # Positional arguments also work on Apple's Bash 3.2 with nounset.
     shift
     if $quick; then set -- --quick; fi
+    # Catching a panic needs compiler-produced unwind facts. The MIR
+    # explorer checks one atomicity mode per invocation.
+    if $mir_unwind && grep -qF '#![panic(unwind)]' "$example"; then
+        "$root/danger" test "$example" "$@" --explorer mir &&
+            "$root/danger" test "$example" "$@" --explorer mir --fine
+        return
+    fi
     "$root/danger" test "$example" "$@" -- --max-states 200000000 \
         2> >(grep -v '^danger: ' >&2)
 }

@@ -474,11 +474,13 @@ fn deferred_checks_are_labeled_and_explain_how_to_run_them() {
         "unwinds.dg",
         include_str!("../../../examples/unwind_linear.dg"),
     );
-    assert!(error(p.run(&["check", "unwinds.dg"])).contains("No verdict was produced"));
+    let notice = error(p.run(&["check", "unwinds.dg", "--variant", "no_ticket"]));
+    assert!(notice.contains("No verdict was produced"), "{notice}");
+    assert!(notice.contains("danger check unwinds.dg --explorer mir --variant no_ticket"), "{notice}");
     assert!(stdout(p.run(&["example"])).contains("experimental"));
     let out = stdout(p.run(&["test", "unwinds.dg"]));
     assert!(
-        out.contains("deferred") && out.contains("--explorer mir"),
+        out.contains("deferred") && out.contains("danger test unwinds.dg --explorer mir"),
         "{out}"
     );
     let json = stdout(p.run(&["test", "--json", "unwinds.dg"]));

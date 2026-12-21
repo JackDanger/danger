@@ -430,6 +430,9 @@ pub struct Explore<'a> {
     /// True for `.dg` files (`rattle mir --danger-model` + `danger: explore` option probe),
     /// false for `.rt` files/crates (`rattle mir` + direct `rattle interpret --explore`).
     pub danger_model: bool,
+    /// Compile the library and the model alike, then let the interpreter
+    /// load the unwind facts emitted beside each MIR input.
+    pub unwinds: bool,
     pub edition: &'a str,
     pub variants: &'a [String],
     pub model: Option<&'a str>,
@@ -538,6 +541,7 @@ impl Explore<'_> {
     }
 
     fn script_parts(&self, options: &str) -> Result<(String, String), String> {
+        let panic = if self.unwinds { " --panic unwind" } else { "" };
         let name = self.crate_name;
         validate_feature_name("crate", name)?;
         let mut mir_flags = Vec::new();
@@ -591,10 +595,12 @@ impl Explore<'_> {
              bazel_library=${{RATTLE_LIBRARY:-$sources/bazel-bin/library}}\n\
              mir_llvm=${{MIR_LLVM:-$fork_root/mir-llvm}}\n\
              [ -x \"$rattle\" ] || {{ echo \"no Rattle compiler at $rattle. Set RATTLE on the build host.\" >&2; exit 1; }}\n\
-             build_mode=debug\nbackend=\ndanger_model={model}\npanic_options=()\n\
+             build_mode=debug\nbackend=\ndanger_model={model}\nunwinds={unwinds}\npanic_options=({panic_options})\n\
              cat > \"$dir/rattle-library.sh\" <<'{END_OF_TEXT}'\n{LIBRARY_SCRIPT}{END_OF_TEXT}\n\
              source \"$dir/rattle-library.sh\"\nheap=()\n",
             model = if self.danger_model { "1" } else { "" },
+            unwinds = if self.unwinds { "1" } else { "" },
+            panic_options = panic.trim_start(),
         );
         if !has_no_model_heap {
             script.push_str("if [[ $rattle_help == *--model-heap* ]]; then heap=('--model-heap'); fi\n");
@@ -614,12 +620,12 @@ impl Explore<'_> {
                library_interfaces+=(--interface \"$library/$crate/$crate.rti\" --codegen-interface \"$library/$crate/$crate.rtc\")\n\
                library_mir+=(\"$library/$crate/$crate.rtm\")\n\
              done\n\
-             \"$rattle\" mir {mir_flags_str} {options} --library-crates \"$crate_list\" --crate-name {name} \"${{library_interfaces[@]}}\" --output \"$out/{name}.rtm\" {remote_source}\n"
+             \"$rattle\" mir{panic} {mir_flags_str} {options} --library-crates \"$crate_list\" --crate-name {name} \"${{library_interfaces[@]}}\" --output \"$out/{name}.rtm\" {remote_source}\n"
         );
 
         if self.danger_model {
             script += &format!(
-                "\"$rattle\" interpret --explore --depth-first --max-states 64 --model-heap --crate-name {name} --output \"$out/{name}.start\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" > \"$out/{name}.run\" 2> \"$out/{name}.err\" < /dev/null || true\n\
+                "\"$rattle\" interpret --explore{panic} --depth-first --max-states 64 --model-heap --crate-name {name} --output \"$out/{name}.start\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" > \"$out/{name}.run\" 2> \"$out/{name}.err\" < /dev/null || true\n\
                  explore_opts=$(sed -n 's/^danger: explore //p' \"$out/{name}.run\" \"$out/{name}.err\" | head -1)\n\
                  if [[ $rattle_help != *--daemon* ]]; then\n\
                    explore_opts=$(printf '%s\\n' \"$explore_opts\" | sed -E 's/--daemon [^ ]+//g')\n\
@@ -634,7 +640,7 @@ impl Explore<'_> {
         }
 
         script += &format!(
-            "\"$rattle\" interpret --explore ${{heap[@]+\"${{heap[@]}}\"}} {defaults_str} ${{parsed_opts[@]+\"${{parsed_opts[@]}}\"}} {extra_str} --crate-name {name} --output \"$out/{name}.end\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" < /dev/null\n"
+            "\"$rattle\" interpret --explore{panic} ${{heap[@]+\"${{heap[@]}}\"}} {defaults_str} ${{parsed_opts[@]+\"${{parsed_opts[@]}}\"}} {extra_str} --crate-name {name} --output \"$out/{name}.end\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" < /dev/null\n"
         );
         Ok((setup, script))
     }

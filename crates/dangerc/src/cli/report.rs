@@ -39,6 +39,45 @@ fn command_text(argv: &[String]) -> String {
         .join(" ")
 }
 
+pub(crate) fn unwind_notice(inv: &Invocation) -> String {
+    let mut args = vec![
+        "danger".into(),
+        inv.command.clone(),
+        inv.file.to_string_lossy().into_owned(),
+        "--explorer".into(),
+        "mir".into(),
+    ];
+    for variant in &inv.variants {
+        args.extend(["--variant".into(), variant.clone()]);
+    }
+    for (flag, value) in [
+        ("--model", &inv.model),
+        ("--spec", &inv.spec),
+        ("--module", &inv.module),
+    ] {
+        if let Some(value) = value {
+            args.extend([flag.into(), value.clone()]);
+        }
+    }
+    if inv.fine {
+        args.push("--fine".into());
+    }
+    format!(
+        "The local checker cannot follow caught panics. No verdict was produced.\n  Run `{}` with the experimental MIR explorer.\n  To check your setup, run `danger doctor --backend rattle`.",
+        command_text(&args)
+    )
+}
+
+// Keep the initial diagnostic, which long counterexamples can push
+// off the end of the twelve lines shown before a replay command.
+fn excerpt(output: &str) -> Vec<&str> {
+    let mut lines = output.lines().filter(|s| !s.is_empty()).collect::<Vec<_>>();
+    if lines.len() > 12 {
+        lines.splice(3..lines.len() - 9, ["…"]);
+    }
+    lines
+}
+
 fn interrupted(code: i32) -> Option<&'static str> {
     match code {
         124 => Some("The checker timed out. No verdict was produced."),
@@ -103,6 +142,16 @@ impl Outcome {
         let word = summary.split([',', ' ']).next().unwrap_or("");
         let (status, verdict) = match (output.exit_code, word) {
             (0, "PASS") => ("pass", Some(Verdict::Pass)),
+            (1, "FAIL")
+                if output
+                    .stdout
+                    .lines()
+                    .any(|s| s.starts_with("the run faulted: ")) =>
+            {
+                // A fault in the interpreter can include a recorded panic
+                // in the trace. It cannot confirm an expected assertion.
+                ("error", None)
+            }
             (1, "FAIL") => (
                 "fail",
                 verdict_of(&output.stdout).filter(|v| *v != Verdict::Pass),
@@ -658,17 +707,8 @@ impl<'a> Report<'a> {
         println!("  {mark}  {name:<12}  {mode:<6}  {verdict}{states}{timing}");
         if !ok {
             let combined = format!("{}\n{}", output.stdout.trim_end(), output.stderr.trim_end());
-            for line in combined
-                .lines()
-                .rev()
-                .take(12)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-            {
-                if !line.is_empty() {
-                    println!("    | {line}");
-                }
+            for line in excerpt(&combined) {
+                println!("    | {line}");
             }
             if let Some(reason) = interrupted(output.exit_code) {
                 println!("    {reason}");
@@ -708,7 +748,7 @@ impl<'a> Report<'a> {
             }
             println!("{summary}");
             if self.deferred > 0 {
-                println!("Unwinding is experimental. No local verdict was produced.\nOnly compatible fork builds can check these models with --explorer mir.");
+                println!("{}", unwind_notice(self.inv));
             }
         }
         if self.failed == 0 {
@@ -724,10 +764,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn long_failures_keep_the_diagnostic_and_the_summary() {
+        assert_eq!(excerpt("\nreason\n\nresult\n"), ["reason", "result"]);
+        let output = format!("reason\n{}result", "line\n".repeat(14));
+        let kept = excerpt(&output);
+        assert_eq!(kept[0], "reason");
+        assert_eq!(kept[3], "…");
+        assert_eq!(kept.last(), Some(&"result"));
+    }
+
+    #[test]
+    fn unwind_barriers_are_distinct_from_panics_and_interpreter_faults() {
+        let read = |reason: &str| {
+            Outcome::read(&ExploreOutput {
+            exit_code: 1,
+            stdout: format!("{reason}\nCounterexample:\ndanger: expect barrier\npanicked at handler.dg:3:5\nRESULT: FAIL, 5 states"),
+            stderr: String::new(),
+        })
+        };
+        let abort = "the run aborted (UserAbort), as a failed assertion or a panic does";
+        let barrier = read(&format!(
+            "{abort}; a panic aborts at a barrier: a linear value is live at the call"
+        ));
+        assert_eq!(barrier.verdict, Some(Verdict::Barrier));
+        assert_eq!(read(abort).verdict, Some(Verdict::Assertion));
+        let fault = read("the run faulted: MisplacedCheck");
+        assert_eq!(fault.status, "error");
+        assert_eq!(fault.verdict, None);
+    }
+
+    #[test]
     fn incomplete_or_failed_tool_never_counts_as_an_expected_violation() {
         for (code, text) in [
             (1, "thread 'main' panicked at compiler.rs"),
             (1, "RESULT: PASS, 10 states"),
+            (1, "BARRIER ABORT: linear value\nRESULT: INCOMPLETE"),
             (0, "INVARIANT VIOLATED: `foo`\nRESULT: FAIL"),
             (2, "ASSERTION FAILED\nRESULT: INCOMPLETE, 23 states"),
             (1, "RESULT: PASS\nRESULT: INCOMPLETE, 1 states"),

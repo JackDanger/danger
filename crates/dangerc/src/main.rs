@@ -572,6 +572,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
             project_root: direct.project_root.as_deref(),
             crate_name: &direct.crate_name,
             danger_model: false,
+            unwinds: false,
             edition: invocation.edition.as_deref().unwrap_or("2021"),
             variants: &invocation.variants,
             model: None,
@@ -734,6 +735,7 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source) 
             project_root: None,
             crate_name: &source.stem,
             danger_model: true,
+            unwinds: source.program.unwinds,
             edition: "2021",
             variants: &invocation.variants,
             model: invocation.model.as_deref(),
@@ -747,7 +749,7 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source) 
         return Ok(cli::report::check(invocation, "mir", output));
     }
     if invocation.command == "check" && source.program.unwinds {
-        return Err(UNWIND_NOTICE.into());
+        return Err(cli::report::unwind_notice(invocation));
     }
     source.generate(invocation.model.as_deref()).map_err(|message| {
         if source.program.unwinds {
@@ -780,10 +782,6 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source) 
     Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
 }
 
-/// The local checker catches every panic as a violation. It cannot track
-/// unwinding through a stack frame or a user's `catch_unwind`.
-const UNWIND_NOTICE: &str = "unwind crate: caught panics are not explored by the local checker. No verdict was produced.\n  Unwinding is experimental. A compatible fork build is required for --explorer mir.";
-
 fn verdict_of(output: &str) -> Option<Verdict> {
     for line in output.lines() {
         for kind in ["INVARIANT", "TRANSITION", "REFINEMENT", "LIVENESS"] {
@@ -808,7 +806,11 @@ fn verdict_of(output: &str) -> Option<Verdict> {
                 return Some(Verdict::Violates(name.to_string()));
             }
         }
-        if line.starts_with("BARRIER ABORT") {
+        // MIR reports the barrier before printing the panic site. An
+        // expectation echoed in a counterexample is never a verdict.
+        if line.starts_with("BARRIER ABORT")
+            || (line.starts_with("the run aborted (UserAbort)") && line.contains("; a panic aborts at a barrier: "))
+        {
             return Some(Verdict::Barrier);
         }
         if line.starts_with("OVERFLOW") || line.contains("with overflow") || line.contains("Overflow") || line.contains("overflowed") {

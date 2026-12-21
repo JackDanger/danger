@@ -872,6 +872,7 @@ fn explore_script_wires_flags_for_dg_and_rattle() {
         project_root: None,
         crate_name: "peterson",
         danger_model: true,
+        unwinds: true,
         edition: "2021",
         variants: &["bug".to_string()],
         model: Some("small"),
@@ -887,6 +888,9 @@ fn explore_script_wires_flags_for_dg_and_rattle() {
     }
     .build_script()
     .unwrap();
+    assert!(dg_script.contains("unwinds=1\npanic_options=(--panic unwind)"));
+    assert!(dg_script.contains("\"$rattle\" mir --panic unwind "));
+    assert_eq!(dg_script.matches("interpret --explore --panic unwind ").count(), 2);
     assert!(dg_script.contains("'--danger-model'"), "{dg_script}");
     assert!(dg_script.contains("'peterson/2021'"), "{dg_script}");
     assert!(dg_script.contains("'peterson/bug'"), "{dg_script}");
@@ -904,6 +908,7 @@ fn explore_script_wires_flags_for_dg_and_rattle() {
         project_root: None,
         crate_name: "hello",
         danger_model: false,
+        unwinds: false,
         edition: "2021",
         variants: &[],
         model: None,
@@ -914,6 +919,7 @@ fn explore_script_wires_flags_for_dg_and_rattle() {
     }
     .build_script()
     .unwrap();
+    assert!(rt_script.contains("unwinds=\npanic_options=()"));
     assert!(!rt_script.contains("'--danger-model'"), "{rt_script}");
     assert!(!rt_script.contains("danger: explore"), "{rt_script}");
     assert!(rt_script.contains("$rattle_help == *--model-heap*"), "{rt_script}");
@@ -925,6 +931,7 @@ fn explore_script_wires_flags_for_dg_and_rattle() {
         project_root: None,
         crate_name: "hello",
         danger_model: false,
+        unwinds: false,
         edition: "2021",
         variants: &[],
         model: None,
