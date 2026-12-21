@@ -24,7 +24,13 @@ require_sources() {
 # needed, and no standard-library MIR for a build that won't interpret it.
 named=()
 lib_flags=()
-if [[ ${backend:-} == rattle* && ! -x $mir_llvm/library.sh && -z ${check:-} ]]; then
+# A checkout can have an unrelated Bazel build (e.g. after changing
+# compilers). Never infer interface compatibility from file existence.
+from_sources=
+if [[ -z ${RATTLE_LIBRARY:-} && -f $sources/library/core/src/lib.rt ]]; then
+  from_sources=1
+fi
+if [[ ${backend:-} == rattle* && -z ${check:-} && -n $from_sources ]]; then
   require_sources
   for crate in "${crates[@]}"; do
     deps=${below_lib[$crate]// /,}
@@ -36,13 +42,31 @@ fi
 
 # Build into a new directory, then publish it atomically. Concurrent
 # invocations can never use a partially prepared standard library.
-toolchain_inputs=("$rattle")
-[[ ! -e $bazel_library/std/std.rti ]] || toolchain_inputs+=("$bazel_library/std/std.rti")
-toolchain=$(cat "${toolchain_inputs[@]}" | sha256sum | cut -c1-16)
+if [[ -n $from_sources ]]; then
+  # Names matter as well as bytes. Sort relative names for reproducible keys
+  # across source checkouts, including paths with spaces.
+  toolchain=$(
+    {
+      sha256sum < "$rattle"
+      cd "$sources/library"
+      LC_ALL=C find . -type f \( -name '*.rt' -o -name '*.rs' \) -print0 |
+        LC_ALL=C sort -z | xargs -0 sha256sum
+    } | sha256sum | cut -c1-16
+  )
+else
+  # Preserve the key installed by prebuilt proof kits without sources.
+  toolchain_inputs=("$rattle")
+  [[ ! -e $bazel_library/std/std.rti ]] || toolchain_inputs+=("$bazel_library/std/std.rti")
+  toolchain=$(cat "${toolchain_inputs[@]}" | sha256sum | cut -c1-16)
+fi
 library=${MIR_CACHE:-$fork_root/mir}/$toolchain/$build_mode
 if [[ -n ${unwinds:-} ]]; then library=$library-unwind; fi
 # A prebuilt kit can legitimately have no checkout or library source.
 if [[ ! -s $library/std/std.rtm ]]; then require_sources; fi
+if [[ -n $from_sources ]]; then
+  # library.sh generates all interfaces when no Bazel library is supplied.
+  bazel_library="$library/no-bazel-library"
+fi
 if [[ -x $mir_llvm/library.sh ]]; then
   "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" \
     --mode "$build_mode" "${panic_options[@]}" --output "$library"

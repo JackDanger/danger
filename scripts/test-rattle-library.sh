@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Linux host test. Exercise the same helper that the CLI sends over stdin.
+set -euo pipefail
+helper="$(cd "$(dirname "$0")" && pwd)/rattle-library.sh"
+work=$(mktemp -d)
+trap 'find "$work" -depth -delete' EXIT
+sources="$work/My Rattle"
+rattle="$sources/compiler"
+fork_root=$work
+mir_llvm="$work/mir-llvm"
+bazel_library="$sources/bazel-bin/library"
+build_mode=debug
+MIR_CACHE="$work/MIR"
+panic_options=()
+unset check unwinds danger_model RATTLE_LIBRARY
+mkdir -p "$sources/library/core/src" "$bazel_library/core" "$bazel_library/std" "$mir_llvm"
+echo source > "$sources/library/core/src/lib.rt"
+echo stale > "$bazel_library/core/core.rti"
+echo stale > "$bazel_library/std/std.rti"
+cat > "$rattle" <<'SH'
+#!/usr/bin/env bash
+[[ $1 == --help ]] || exit 2
+echo '--library-crates'
+SH
+cat > "$mir_llvm/library.sh" <<'SH'
+#!/usr/bin/env bash
+set -eu
+while (( $# > 0 )); do
+  case "$1" in
+    --library) [[ ! -f $2/core/core.rti ]] || exit 7 ;;
+    --output) mkdir -p "$2/std"; echo ok > "$2/std/std.rtm" ;;
+  esac
+  shift 2
+done
+SH
+chmod +x "$rattle" "$mir_llvm/library.sh"
+(
+  backend=rattle-o3
+  build_mode=release
+  source "$helper"
+  [[ ${named[0]} == "core=$sources/library/core/src/lib.rt" ]]
+  [[ ${#lib_flags[@]} == 14 && ! -d $MIR_CACHE ]]
+)
+key() (
+  backend=
+  source "$helper"
+  [[ -s "$library/std/std.rtm" ]]
+  printf '%s' "$library"
+)
+first=$(key)
+[[ $first == "$(key)" ]]
+echo changed >> "$sources/library/core/src/lib.rt"
+second=$(key)
+[[ $first != "$second" ]]
+echo changed > "$sources/library/core/src/other file.rt"
+third=$(key)
+[[ $second != "$third" ]]
+mv "$sources/library/core/src/other file.rt" "$sources/library/core/src/renamed.rt"
+fourth=$(key)
+[[ $third != "$fourth" ]]
+echo '# new compiler' >> "$rattle"
+[[ $fourth != "$(key)" ]]
+# A binary-only release kit uses the existing compiler-only key.
+(
+  sources="$work/empty"
+  bazel_library="$work/absent"
+  mir_llvm="$work/absent"
+  cached="$MIR_CACHE/$(sha256sum < "$rattle" | cut -c1-16)/debug"
+  mkdir -p "$cached/std"
+  echo prebuilt > "$cached/std/std.rtm"
+  [[ $(key) == "$cached" ]]
+)

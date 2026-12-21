@@ -24,6 +24,8 @@ danger run "$RATTLE_SOURCES/tests/first_programs/bank"
 
 Upstream revision `3237c1496` was tested with `.rt` and `.rs` files, Cargo binaries, and the MIR explorer. A direct development build needs no Bazel outputs or LLVM tools. The first MIR check can take longer while Danger prepares the standard library.
 
+When using a source checkout, Danger compiles the library from that same checkout. An old `bazel-bin` directory can stay in place. MIR checks cache the library by the compiler binary, library source names and contents, build mode and panic strategy. To supply compatible prebuilt interfaces explicitly, set `RATTLE_LIBRARY` on the Linux host. Unset it to return to source discovery.
+
 For a prebuilt toolchain, set `DANGER_TOOLCHAIN` to the directory containing `bin/rattle`. For LLVM, set `MIR_LLVM` to a built `tools/mir-llvm` directory and make Clang 19 and lld available on the Linux host. To check `.dg` models through MIR or compile mixed crates, use the [Danger fork](rattle-fork.md). The probe lists supported features and detects an installed release proof kit.
 
 ## Build from another machine
