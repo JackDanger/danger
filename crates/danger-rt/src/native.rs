@@ -25,13 +25,15 @@ impl<M> Mailboxes<M> {
 
     /// For one reader that always takes the head. The reader can sleep only
     /// on an empty queue, so only the first insertion needs a wake-up.
+    /// On Apple Silicon unconditional notification measured faster than
+    /// testing the queue on every send. Keep the test on futex platforms.
     pub fn send_fifo(&self, to: usize, from: usize, message: M) {
         let (queue, ready) = &self.boxes[to];
         let wake = {
             let mut shared = queue.lock().unwrap();
-            let empty = shared.is_empty();
+            let notify = cfg!(all(target_os = "macos", target_arch = "aarch64")) || shared.is_empty();
             shared.push_back((from, message));
-            empty
+            notify
         };
         if wake {
             ready.notify_one();
