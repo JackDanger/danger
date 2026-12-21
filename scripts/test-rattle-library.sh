@@ -132,4 +132,31 @@ if [[ -x $writer ]]; then
   wait "$first_writer"
   [[ $(cat "$out/std/std.rtm") == unwind ]]
   [[ -z $(find "$work/MIR with spaces" -name 'debug-unwind.*' -print -quit) ]]
+  # A MIR-only cache cannot stand in for the native reference compiler.
+  if "$writer" --rattle "$rattle" --sources "$sources" --mode debug --native --output "$out" \
+      > "$work/native.log" 2>&1; then exit 12; fi
+  grep -q 'separate --output' "$work/native.log"
+  cat > "$rattle" <<'FAKE'
+#!/usr/bin/env bash
+set -eu
+step=$1
+shift
+while (( $# )); do
+  case "$1" in
+    --output|--codegen-output|--export-output) echo "$step" > "$2"; shift ;;
+    --interface|--codegen-interface) [[ -s $2 ]]; shift ;;
+    *.rtb) [[ -s $1 ]] ;;
+  esac
+  shift
+done
+FAKE
+  for mode in debug release; do
+    out="$work/MIR with spaces/$mode"
+    "$writer" --rattle "$rattle" --sources "$sources" --mode "$mode" --native --output "$out"
+    for crate in core std; do
+      for ext in rti rtc rtb rtg rtm baseline.rto rto rts; do
+        [[ -s $out/$crate/$crate.$ext ]]
+      done
+    done
+  done
 fi

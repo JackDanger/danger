@@ -12,7 +12,8 @@ run time for `is_x86_feature_detected!` and `is_aarch64_feature_detected!`.
 - **Each intrinsic has a body in `core::simd`'s portable operations,** which says what the
   instruction does lane by lane, so every back end compiles a program that calls one, even where
   detection would never let it run. `_mm_prefetch` and `_mm256_zeroupper` change no value, so their
-  bodies do nothing. The SHA-256 steps and the float conversions are still
+  bodies do nothing. The two packed float conversions use scalar casts in lane
+  order where LLVM does not select a vector instruction. The SHA-256 steps are still
   declared in an `unsafe extern "Rattle"` block, so on Rattle's back ends a program that calls one
   fails to link, with "no object defines `core::arch::x86_64::extern-NAME`".
 - **Those that read or write memory are `unsafe`, and the others are safe,** as in Rust since 1.87.

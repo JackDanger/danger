@@ -1,7 +1,8 @@
 #!/bin/bash
+# Modified by Jack Danger for Danger, 2026.
 set -uo pipefail
 
-usage="usage: differential.sh --rattle COMPILER --sources RATTLE_DIR --library BAZEL_BIN_LIBRARY --work DIR [--modes debug,release] PROGRAM...
+usage="usage: differential.sh --rattle COMPILER --sources RATTLE_DIR [--library BAZEL_BIN_LIBRARY] --work DIR [--modes debug,release] PROGRAM...
 
 Builds each program with every back end, in each mode, and compares each run's exit status, stdout and
 stderr with Rattle's own unoptimized build in the same mode, leaving out the lines that timeout
@@ -33,7 +34,7 @@ while [ $# -gt 0 ]; do
     *) programs+=("$1"); shift ;;
   esac
 done
-[ -n "$rattle" ] && [ -n "$sources" ] && [ -n "$bazel_library" ] && [ -n "$work" ] && [ ${#programs[@]} -gt 0 ] || { echo "$usage" >&2; exit 2; }
+[ -n "$rattle" ] && [ -n "$sources" ] && [ -n "$work" ] && [ ${#programs[@]} -gt 0 ] || { echo "$usage" >&2; exit 2; }
 
 here=$(dirname "$(realpath "$0")")
 crates=(core os access heap global alloc std)
@@ -70,10 +71,20 @@ program_stderr_digest() {
 
 failures=0
 printf '%-14s %-8s %-14s %-8s %-13s %-13s %s\n' program mode back-end status stdout stderr agrees
-toolchain=$(cat "$rattle" "$bazel_library/std/std.rti" | sha256sum | cut -c1-16)
+toolchain=$(
+  {
+    sha256sum < "$rattle" || exit 1
+    if [[ -n $bazel_library && -f $bazel_library/std/std.rti ]]; then
+      sha256sum < "$bazel_library/std/std.rti" || exit 1
+    fi
+    cd "$sources/library" || exit 1
+    LC_ALL=C find . -type f \( -name '*.rt' -o -name '*.rs' \) -print0 |
+      LC_ALL=C sort -z | xargs -0 sha256sum
+  } | sha256sum | cut -c1-16
+) || exit 1
 for mode in ${modes//,/ }; do
   library=$work/library/$toolchain/$mode
-  "$here/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" --mode "$mode" \
+  "$here/library.sh" --native --rattle "$rattle" --sources "$sources" --library "$bazel_library" --mode "$mode" \
     --output "$library" || { echo "no $mode library"; failures=$((failures + 1)); continue; }
   named=() interfaces=() library_mir=()
   for crate in "${crates[@]}"; do

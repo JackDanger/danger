@@ -1,7 +1,7 @@
 #!/bin/bash
 set -euo pipefail
 
-usage="usage: library.sh --rattle COMPILER --sources RATTLE_DIR --library BAZEL_BIN_LIBRARY --mode debug|release [--panic unwind] --output DIR
+usage="usage: library.sh --rattle COMPILER --sources RATTLE_DIR [--library BAZEL_BIN_LIBRARY] --mode debug|release [--panic unwind | --native] --output DIR
 
 Writes the standard library into DIR/CRATE/, in the files that \`rattle build\` and compile.sh read:
 each crate's interface, objects and MIR, with the MIR's .references beside it. In debug mode the
@@ -10,9 +10,9 @@ built again without debug assertions, as Rust builds its release standard librar
 integer overflow wraps. With --panic unwind, or when BAZEL_BIN_LIBRARY has no interfaces, as when the
 compiler reads another interface format than Bazel's, every crate's interface and MIR are written
 again, and with --panic unwind the facts that \`mir-llvm emit --unwind\` reads beside each MIR; no
-objects, since only the LLVM back end reads such a library. DIR appears whole or not at all, so a finished DIR can be
-reused."
-rattle= sources= library= mode= output= panic=abort
+objects by default. With --native, also prepare both native Rattle backends from source if needed.
+DIR appears whole or not at all, so a finished DIR can be reused."
+rattle= sources= library= mode= output= panic=abort native=false
 while [ $# -gt 0 ]; do
   case $1 in
     --rattle) rattle=$2; shift 2 ;;
@@ -21,20 +21,36 @@ while [ $# -gt 0 ]; do
     --mode) mode=$2; shift 2 ;;
     --output) output=$2; shift 2 ;;
     --panic) panic=$2; shift 2 ;;
+    --native) native=true; shift ;;
     -h|--help) echo "$usage"; exit 0 ;;
     *) echo "$usage" >&2; exit 2 ;;
   esac
 done
-[ -n "$rattle" ] && [ -n "$sources" ] && [ -n "$library" ] && [ -n "$output" ] || { echo "$usage" >&2; exit 2; }
+[ -n "$rattle" ] && [ -n "$sources" ] && [ -n "$output" ] || { echo "$usage" >&2; exit 2; }
 case $mode in debug|release) ;; *) echo "$usage" >&2; exit 2 ;; esac
 case $panic in abort|unwind) ;; *) echo "$usage" >&2; exit 2 ;; esac
-[ -d "$output" ] && exit 0
-writes_interfaces=false
-[ "$panic" = unwind ] || [ ! -e "$library/core/core.rti" ] && writes_interfaces=true
+if [[ $native == true && $panic == unwind ]]; then echo "$usage" >&2; exit 2; fi
+check_output() {
+  [[ -d $output ]] || return 1
+  if [[ $native == true && ( ! -f $output/std/std.rtb || ! -f $output/std/std.rts ) ]]; then
+    echo "$output has only MIR. Use a separate --output for --native." >&2
+    exit 1
+  fi
+}
+if [[ -d $output ]]; then check_output; exit 0; fi
 
 crates=(core os access heap global alloc std)
 built_extensions=(rti rtc rtb rtg rto baseline.rto rts)
 crate_list=$(IFS=,; echo "${crates[*]}")
+have_library=false
+if [[ -n $library && -e $library/core/core.rti ]]; then have_library=true; fi
+if [[ $native == true && $mode == debug && $have_library == true ]]; then
+  for crate in "${crates[@]}"; do
+    for extension in "${built_extensions[@]}"; do
+      if [[ ! -f $library/$crate/$crate.$extension ]]; then have_library=false; fi
+    done
+  done
+fi
 deps_of() {
   case "$1" in
     core) echo "" ;;
@@ -68,13 +84,13 @@ for crate in "${crates[@]}"; do
   mkdir -p "$building/$crate"
   root=$sources/library/$crate/src/lib.rt
   lower_crates=$(deps_of "$crate")
-  if [ "$writes_interfaces" = true ]; then
+  if [[ $panic == unwind || ( $have_library == false && $native == false ) ]]; then
     interfaces=()
     for lower in $lower_crates; do
       interfaces+=(--interface "$building/$lower/$lower.rti" --codegen-interface "$building/$lower/$lower.rtc")
     done
     step "$crate" interface rti ${interfaces[@]+"${interfaces[@]}"} --codegen-output "$building/$crate/$crate.rtc" "$root"
-  elif [ "$mode" = debug ]; then
+  elif [[ $mode == debug && $have_library == true ]]; then
     for extension in "${built_extensions[@]}"; do
       [ ! -e "$library/$crate/$crate.$extension" ] || cp -L -- "$library/$crate/$crate.$extension" "$building/$crate/"
     done
@@ -106,4 +122,5 @@ if mv -T -- "$building" "$output" 2>/dev/null; then
 elif [[ ! -d $output ]] && mv -- "$building" "$output" 2>/dev/null; then
   :
 fi
-[ -d "$output" ]
+# A competing writer may have published a MIR-only directory first.
+check_output
