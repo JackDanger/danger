@@ -4,16 +4,18 @@ When it is unclear whether something in Danger's design works, write a proof of 
 and run it, instead of arguing it in prose. A design document cites the proof by file and
 declaration name.
 
-```
-ANTT_HOME=/path/to/rattle/antt ANTT=/path/to/antt proofs/check.sh
+From the root of this checkout, run
+
+```sh
+proofs/check.sh
 ```
 
-A checkout of the fork has both, once its bootstrap has run:
-- `ANTT_HOME=FORK/antt`;
-- `ANTT=FORK/rattle/build/cargo/release/antt`.
-
-`check.sh` checks every declaration with `--no-cache`, so nothing is taken on trust from an
-earlier run.
+The script uses this repository's `rattle/antt` library and its release binary
+when available. Otherwise Cargo builds the checker on first use. Each run
+checks every declaration with `--no-cache` in its own temporary project.
+Only Rust, Cargo and Python 3 are needed. To use an existing checker or
+another library, set `ANTT` to the executable or `ANTT_HOME` to the directory
+that contains `lib/native`.
 
 | File | What it settles |
 |---|---|
