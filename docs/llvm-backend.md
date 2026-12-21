@@ -157,6 +157,23 @@ compiled whole by exactly one back end, std included. So the LLVM path does not 
 Every function is `nounwind`, since a Rattle panic aborts and nothing unwinds. That matches rustc
 with `panic=abort`.
 
+#### Reference conversions
+
+A reference made from a raw pointer inherits the lower bound 1 from
+[the pointer layout](../rattle/rattle/logic/semantics/language/src/Layout/Scalars.antt).
+On these targets a null pointer has address zero. For defined addresses,
+[NonNull.antt](../proofs/src/NonNull.antt) checks both directions of the
+equivalence on the conversions actually reached in a trace. This justifies
+the non-null condition alone. The proof says nothing about the value
+stored at an address or which threads may change it.
+
+[The differential test](../rattle/rattle/tools/mir-llvm/tests/programs/static_reference.rs)
+reads two internal atomics through the same helper. One stays at −1. The
+other must yield 42 after joining its writer. The emitter retains LLVM's
+`nonnull` operand bundle. In a trial on LLVM 19 a separate `icmp ne ptr`
+condition let LLVM fold more globals, but gzippy's Parquet decode executed
+40.08 billion user instructions instead of 37.96 billion.
+
 **`noalias`, following Rust's rules.** Reference parameters get the attributes rustc gives them:
 
 | Parameter | Attributes |

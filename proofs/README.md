@@ -87,3 +87,10 @@ explains where the compiler requests unrolling.
 sum is equivalent to adding the low bits at the narrower width. The
 [LLVM design](../docs/llvm-backend.md#narrow-integer-offsets) describes how
 the emitter keeps the original wide value available for indexing.
+
+## Non-null references
+
+[NonNull.antt](src/NonNull.antt) checks that the pointer layout's lower
+bound and the LLVM non-null assumption accept the same traces of defined
+addresses. See [reference lowering](../docs/llvm-backend.md#reference-conversions)
+for the target assumptions and the separate mutable-static test.
