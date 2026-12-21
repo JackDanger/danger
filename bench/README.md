@@ -68,3 +68,11 @@ Rattle O3 used the same handwritten sources, with the fork checkout at
 The stream change preserves the sender ID. The model's lack of selective
 receives and timeouts permits a blocking FIFO. Rust programmers can choose
 that same data structure directly.
+
+A [51-round follow-up](linux-contention.csv) used the same binaries and cores
+with `--tasks peterson counter --rounds 51 --seed 74`. In Danger, Rattle,
+rustc order, Peterson took 55.29, 42.51 and 50.55 ms. The counter took
+44.63, 57.48 and 45.86 ms. Danger and rustc traded places on the counter.
+Peterson remained slower in Danger. Its x86-64 worker loop contains atomic
+exchanges and polling loads with no runtime call in the spin loop. The timing
+difference remains unexplained.
