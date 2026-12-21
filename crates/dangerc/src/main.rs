@@ -25,6 +25,10 @@ use backend::{Backend, Target};
 use home::Home;
 
 const USAGE: &str = "usage:
+  danger demo
+      Check a shared counter and its broken variant in both atomicity modes.
+  danger --version
+      Print the installed release and host architecture.
   danger check <file.dg> [--variant NAME]... [--model NAME] [--spec NAME] [--fine] [-- checker options]
       Model-check the program: explore every interleaving of its step semantics. --variant selects
       a `variant`; --model picks a named `model` block of params; --spec explores one of the
@@ -125,10 +129,29 @@ struct Invocation {
     passthrough: Vec<String>,
 }
 
-const COMMANDS: &str = "check, test, run, build or emit";
+const COMMANDS: &str = "demo, check, test, run, build or emit";
 
-fn parse_args() -> Result<Invocation, String> {
-    parse_args_from(std::env::args().skip(1))
+fn version() -> String {
+    let release = option_env!("DANGER_RELEASE_VERSION").unwrap_or("development");
+    format!("Danger {release} ({} {})", std::env::consts::OS, std::env::consts::ARCH)
+}
+
+fn demo() -> Result<ExitCode, String> {
+    let root = Home::find()?.root;
+    let mut file = root.join("examples/counter.dg");
+    if !file.is_file() {
+        file = root.join("bench/agent/counter/counter.dg");
+    }
+    let source = Source::load(&file)?;
+    let invocation = parse_args_from(["test".to_owned(), source.display.clone()].into_iter())?;
+    println!("Two workers increment a shared counter twice each. The expected count is 4.");
+    println!("Checking atomic increments and a broken version that reads and writes separately.\n");
+    let result = test(&source, &invocation)?;
+    if result == ExitCode::SUCCESS {
+        println!("\nThe atomic counter passed. Danger found a lost update in the racy version.");
+        println!("See the failing schedule with\n  danger check \"{}\" --variant racy", source.display);
+    }
+    Ok(result)
 }
 
 fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
@@ -724,7 +747,23 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
 }
 
 fn drive() -> Result<ExitCode, String> {
-    let invocation = parse_args()?;
+    let mut args = std::env::args().skip(1).peekable();
+    match args.peek().map(String::as_str) {
+        None => {
+            println!("{}\n\n  danger demo       Check a counter for lost updates\n  danger --help     Show commands and options", version());
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some("-V" | "--version" | "version") => {
+            println!("{}", version());
+            return Ok(ExitCode::SUCCESS);
+        }
+        Some("demo") => {
+            if args.nth(1).is_some() { return Err("usage: danger demo".to_owned()); }
+            return demo();
+        }
+        _ => {}
+    }
+    let invocation = parse_args_from(args)?;
     if let Some(manifest) = cargo::manifest_of(&invocation.file) {
         return drive_cargo(&invocation, manifest);
     }

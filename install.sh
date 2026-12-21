@@ -31,7 +31,9 @@ esac
 ext=
 case $(uname -s) in
   Linux) target=$arch-unknown-linux-gnu ;;
-  Darwin) target=$arch-apple-darwin ;;
+  Darwin)
+    if [ "$(sysctl -n sysctl.proc_translated 2>/dev/null || true)" = 1 ]; then arch=aarch64; fi
+    target=$arch-apple-darwin ;;
   MINGW*|MSYS*) target=x86_64-pc-windows-msvc; ext=.exe ;;
   *) fail "unsupported system $(uname -s)" ;;
 esac
@@ -53,6 +55,7 @@ if [ -n "$archive$sums" ]; then
   cp "$archive" "$tmp/$file"
   cp "$sums" "$tmp/SHA256SUMS"
 else
+  echo "Downloading Danger $version for $target..."
   for name in SHA256SUMS "$file"; do
     url=${url_template//\{version\}/$version}
     fetch "${url//\{file\}/$name}" "$tmp/$name"
@@ -73,7 +76,11 @@ if [ ! -d "$dest" ]; then
 fi
 [ -x "$dest/bin/danger$ext" ] || fail "incomplete installation in $dest"
 if [ -x "$dest/lib/danger/counter$ext" ]; then
-  "$dest/lib/danger/counter$ext" | grep 'observed 4000000'
+  "$dest/lib/danger/counter$ext" >"$tmp/demo.log" 2>&1 && grep -q 'observed 4000000' "$tmp/demo.log" || {
+    cat "$tmp/demo.log" >&2
+    fail "the bundled counter failed its self-test"
+  }
+  echo "Verified the download and ran the counter successfully."
 fi
 # Git Bash cannot rely on permission to create NTFS symlinks.
 if [ -n "$ext" ]; then
@@ -92,9 +99,11 @@ else
     mv -f "$tmp/$name" "$prefix/bin/$name"
   done
 fi
-echo "Installed Danger $version for $target in $prefix/bin"
+echo "Installed Danger $version in $prefix/bin"
+original_path=$PATH
+cargo_bin=${CARGO_HOME:-$HOME/.cargo}/bin
 if [ -z "$archive" ]; then
-  export PATH="${CARGO_HOME:-$HOME/.cargo}/bin:$PATH"
+  export PATH="$cargo_bin:$PATH"
   if ! (rustc -V && cargo -V) >/dev/null 2>&1 && [ "${DANGER_NO_RUSTUP:-0}" != 1 ]; then
     if [ -n "$ext" ]; then
       echo "For custom programs install Rust MSVC from https://rustup.rs and Visual Studio C++ Build Tools."
@@ -104,18 +113,42 @@ if [ -z "$archive" ]; then
       sh "$tmp/rustup.sh" -y --profile minimal --default-toolchain stable --no-modify-path
     fi
   fi
+  if [ "$(uname -s)" = Darwin ] && ! xcrun --find clang >/dev/null 2>&1; then
+    echo "For custom programs, install the Apple command line tools with xcode-select --install"
+  fi
   if [ "${DANGER_NO_PATH:-0}" != 1 ]; then
-    case ${SHELL:-} in
-      */zsh) profile="$HOME/.zshrc" ;;
-      *) profile="$HOME/.bashrc" ;;
-    esac
-    printf -v line 'export PATH=%q:%q:$PATH' "$prefix/bin" "${CARGO_HOME:-$HOME/.cargo}/bin"
-    if ! grep -Fqx "$line" "$profile" 2>/dev/null; then
-      printf '\n%s\n' "$line" >> "$profile"
+    # Use an existing user bin directory when possible. Do not replace a
+    # different installation or write to a system-wide location.
+    local_bin="$HOME/.local/bin"
+    if [ "$prefix" = "$(cd "$HOME" && pwd -P)/.danger" ] && [ -z "$ext" ] &&
+        [[ :$original_path: == *":$local_bin:"* ]] && [ -w "$local_bin" ] &&
+        ! command -v danger >/dev/null && [ ! -L "$local_bin/danger" ]; then
+      ln -s "$prefix/bin/danger" "$local_bin/danger" || true
+    fi
+    if ! (PATH=$original_path; command -v danger >/dev/null &&
+          [ "$(command -v danger)" -ef "$prefix/bin/danger" ] &&
+          command -v rustc >/dev/null && command -v cargo >/dev/null); then
+      case ${SHELL:-} in
+        */zsh) profile="${ZDOTDIR:-$HOME}/.zshrc" ;;
+        *) profile="$HOME/.bashrc" ;;
+      esac
+      printf -v line 'export PATH=%q:%q:$PATH' "$prefix/bin" "$cargo_bin"
+      if ! grep -Fqx "$line" "$profile" 2>/dev/null; then
+        printf '\n%s\n' "$line" >> "$profile"
+        echo "Added Danger to $profile."
+      fi
+      printf '\nTo use Danger in this terminal, run\n  %s\n' "$line"
     fi
   fi
 fi
-echo "Open a new terminal or use $prefix/bin/danger"
-echo "Try: danger test \"$dest/lib/danger/examples/counter.dg\""
+cmd=danger
+if [ -n "$archive" ] || [ "${DANGER_NO_PATH:-0}" = 1 ]; then
+  printf -v cmd '%q' "$prefix/bin/danger"
+fi
+if "$prefix/bin/danger" --version >/dev/null 2>&1; then
+  printf '\nTry the lost-update demo\n  %s demo\n' "$cmd"
+else
+  printf '\nTry the counter\n  %s test %q\n' "$cmd" "$dest/lib/danger/examples/counter.dg"
+fi
 )
 install_danger "$@"

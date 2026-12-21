@@ -2,10 +2,14 @@
 
 The [Bash installer](../install.sh) downloads one checksummed archive from
 [GitHub Releases](https://github.com/JackDanger/danger/releases), checks it
-against the pinned manifest, runs the included native counter, and adds
-`~/.danger/bin` to your Bash or Zsh profile. Open a new terminal to use
-`danger`. On Windows x64, run the installer in Git Bash. The final line
-prints the path to the bundled model for your version.
+against the pinned manifest, runs the included native counter and prints a command you can use immediately.
+Try `danger demo` to check both the safe and broken counter. Use `danger
+--version` to confirm the release and host architecture.
+
+On macOS and Linux, the default install links into an existing writable
+`~/.local/bin` on your PATH when the name is available. Otherwise it
+prints the exact command to update the current shell and records it in
+your Bash or Zsh profile. On Windows x64, run the installer in Git Bash.
 
 The CLI, checker runtime, examples, and compiled demo are included. Checking or
 building your own programs requires a native linker and Rust. If Rust is missing
