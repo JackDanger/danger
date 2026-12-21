@@ -1,5 +1,6 @@
 mod ast;
 mod backend;
+mod cargo;
 mod diag;
 mod gen;
 mod lexer;
@@ -59,6 +60,16 @@ const USAGE: &str = "usage:
       x86-64 with any back end but rustc has a verdict unless --unproved is given, and links a
       library proved without debug assertions; the library's own arithmetic, such as an integer
       sum, still panics on overflow, which Rust's rule also allows.
+  danger build <Cargo.toml or folder> [--bin NAME | --lib] [--backend NAME] [--release]
+               [--target-cpu NAME] [--features LIST] [--no-default-features] [--output PATH]
+  danger run <Cargo.toml or folder> [same options] [-- program arguments]
+      Build a Cargo package, unproved, with every crate it depends on. Cargo vendors the
+      dependencies, as Cargo.lock pins them, and runs their build scripts (cargo check); each
+      script's cfgs, environment and OUT_DIR reach the fork. Procedural macros run on this host,
+      compiled by rustc against proc-macro2, and the fork reads what they write. The fork then
+      compiles every crate on the build host with rattle, rattle-o3 or llvm; rustc is plain
+      `cargo build`. --lib compiles the package's library and links nothing.
+      docs/rust-reach.md describes it, and what it can't build.
   danger emit <file.dg> [--variant NAME]... [--model NAME]
       Write the generated Rust for both builds and print where it went.";
 
@@ -80,6 +91,9 @@ struct Invocation {
     target_cpu: Option<String>,
     verdict: Option<bool>,
     output: Option<PathBuf>,
+    bin: Option<String>,
+    lib: bool,
+    selection: cargo::Selection,
     passthrough: Vec<String>,
 }
 
@@ -104,6 +118,9 @@ fn parse_args() -> Result<Invocation, String> {
         target_cpu: None,
         verdict: None,
         output: None,
+        bin: None,
+        lib: false,
+        selection: cargo::Selection::default(),
         passthrough: Vec::new(),
     };
     while let Some(arg) = args.next() {
@@ -120,6 +137,10 @@ fn parse_args() -> Result<Invocation, String> {
             "--unproved" => invocation.verdict = Some(false),
             "--target-cpu" => invocation.target_cpu = Some(args.next().ok_or("--target-cpu takes a name")?),
             "--output" => invocation.output = Some(PathBuf::from(args.next().ok_or("--output takes a path")?)),
+            "--bin" => invocation.bin = Some(args.next().ok_or("--bin takes a name")?),
+            "--lib" => invocation.lib = true,
+            "--features" => invocation.selection.features.push(args.next().ok_or("--features takes a list")?),
+            "--no-default-features" => invocation.selection.no_default_features = true,
             "--" => invocation.passthrough.extend(args.by_ref()),
             other => return Err(format!("unknown option {other}\n{}", usage())),
         }
@@ -256,8 +277,47 @@ impl Source {
     }
 }
 
+/// `danger build` and `danger run` of a Cargo package.
+fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, String> {
+    if !matches!(invocation.command.as_str(), "build" | "run") {
+        return Err(format!("danger {} reads a .dg file; a Cargo package takes build or run", invocation.command));
+    }
+    if invocation.verdict == Some(true) {
+        return Err("a Cargo build is unproved for now: a verdict over crates from crates.io needs proofs of their unsafe code (docs/rust-reach.md)".to_string());
+    }
+    if invocation.target != Target::X86_64 || !invocation.variants.is_empty() {
+        return Err("a Cargo build is for x86-64 and has no variants".to_string());
+    }
+    if invocation.lib && (invocation.bin.is_some() || invocation.command == "run") {
+        return Err("--lib builds no program, so it takes neither --bin nor run".to_string());
+    }
+    let request = cargo::Request {
+        manifest,
+        bin: invocation.bin.clone(),
+        lib: invocation.lib,
+        backend: invocation.backend,
+        release: invocation.release,
+        target_cpu: invocation.target_cpu.clone(),
+        output: invocation.output.clone(),
+        selection: invocation.selection.clone(),
+    };
+    let Some(executable) = cargo::build(&request)? else {
+        println!("{}: every crate compiles", request.manifest.display());
+        return Ok(ExitCode::SUCCESS);
+    };
+    if invocation.command == "build" {
+        println!("{}", executable.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    let status = Command::new(&executable).args(&invocation.passthrough).status().map_err(|e| format!("cannot run {}: {e}", executable.display()))?;
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
 fn drive() -> Result<ExitCode, String> {
     let invocation = parse_args()?;
+    if let Some(manifest) = cargo::manifest_of(&invocation.file) {
+        return drive_cargo(&invocation, manifest);
+    }
     let source = Source::load(&invocation.file)?;
     if invocation.command == "test" {
         return test(&source, &invocation);

@@ -85,6 +85,7 @@ def main():
     parser.add_argument("results")
     parser.add_argument("--compiler", default="", help="what compiled the run, for the report's header")
     parser.add_argument("--baseline", help="an earlier run's results, to show the change")
+    parser.add_argument("--cargo", action="store_true", help="the results are from `danger build --lib` through Cargo")
     arguments = parser.parse_args()
     results = [json.loads(line) for line in open(arguments.results)]
     by_key = {f"{r['name']}@{r['version']}": r for r in results}
@@ -118,8 +119,13 @@ def main():
     out("# Corpus: the top crates on crates.io, compiled by Danger's Rust dialect")
     out("")
     out("`scripts/corpus.sh` writes this page; do not edit it by hand. Each crate is compiled as a library,")
-    out("unproved, with its dependencies from `corpus/crates.lock`, its default features and Cargo's")
-    out("unified features, and no build script or procedural macro run.")
+    if arguments.cargo:
+        out("unproved, by `danger build --lib` as the only dependency of an empty package. Cargo resolves its")
+        out("dependencies, moved to `corpus/crates.lock`'s versions where Cargo allows, and build scripts and")
+        out("procedural macros run on the host as `docs/rust-reach.md` describes.")
+    else:
+        out("unproved, with its dependencies from `corpus/crates.lock`, its default features and Cargo's")
+        out("unified features, and no build script or procedural macro run.")
     if arguments.compiler:
         out(f"Compiler: {arguments.compiler}.")
     out("")
