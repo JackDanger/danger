@@ -108,7 +108,23 @@ pub(crate) fn protect_program_args(args: &mut Vec<OsString>) -> Result<(), Strin
     Ok(())
 }
 
-fn danger_options(args: &mut Vec<OsString>, project: Option<PathBuf>) -> Result<(), String> {
+// These short options accept attached values, e.g. -pserver. Only
+// normalize them inside Danger. Cargo still receives the original argv.
+fn option_parts(text: &str) -> (&str, Option<&str>) {
+    for short in ["-p", "-F"] {
+        if let Some(value) = text.strip_prefix(short).filter(|v| !v.is_empty()) {
+            return (short, Some(value.strip_prefix('=').unwrap_or(value)));
+        }
+    }
+    text.split_once('=')
+        .map_or((text, None), |(k, v)| (k, Some(v)))
+}
+
+fn danger_options(
+    args: &mut Vec<OsString>,
+    project: Option<PathBuf>,
+    member: Option<PathBuf>,
+) -> Result<(), String> {
     let cmd = args[0].to_string_lossy().into_owned();
     let mut input = None;
     let mut package = None;
@@ -128,9 +144,7 @@ fn danger_options(args: &mut Vec<OsString>, project: Option<PathBuf>) -> Result<
             continue;
         }
         let text = arg.to_str().ok_or("expected a UTF-8 option name")?;
-        let (flag, inline) = text
-            .split_once('=')
-            .map_or((text, None), |(k, v)| (k, Some(v)));
+        let (flag, inline) = option_parts(text);
         let flag = match flag {
             "-r" => "--release",
             "-F" => "--features",
@@ -220,10 +234,13 @@ fn danger_options(args: &mut Vec<OsString>, project: Option<PathBuf>) -> Result<
         "no Cargo.toml, src/main.rt or src/lib.rt found. Pass a file or a project directory. See `danger {cmd} --help`."))?;
     if let Some(name) = package {
         let manifest = super::manifest_of(&file).ok_or("--package needs a Cargo project")?;
-        file = super::metadata::member_manifest(
-            &manifest,
-            name.to_str().ok_or("expected a UTF-8 package name")?,
-        )?;
+        file = match member {
+            Some(path) => path,
+            None => super::metadata::member_manifest(
+                &manifest,
+                name.to_str().ok_or("expected a UTF-8 package name")?,
+            )?,
+        };
     }
     args.push(file.into_os_string());
     args.extend(options);
@@ -277,6 +294,8 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
     let mut cargo_only = false;
     let mut backend = false;
     let mut explicit_manifest = None;
+    let mut packages = Vec::new();
+    let mut member = None;
     let mut positional = None;
     let mut forwarded = Vec::new();
     let mut iter = args[1..].iter().peekable();
@@ -297,9 +316,7 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
             break;
         }
         let text = arg.to_str().unwrap_or("");
-        let (flag, inline) = text
-            .split_once('=')
-            .map_or((text, None), |(k, v)| (k, Some(v)));
+        let (flag, inline) = option_parts(text);
         match flag {
             "--backend" => {
                 if checking {
@@ -340,6 +357,8 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
                 });
                 if flag == "--manifest-path" {
                     explicit_manifest = value.map(PathBuf::from);
+                } else if matches!(flag, "-p" | "--package") {
+                    packages.push(value);
                 }
                 continue;
             }
@@ -380,7 +399,24 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
                 danger = true;
             } else if let Some(dir) = path.parent() {
                 if checking {
-                    danger = !cargo_only && !super::model_modules(dir)?.is_empty();
+                    // A single -p selects the package whose models matter,
+                    // even from a virtual root. Cargo owns globs, multiple
+                    // packages, unknown package specs and Cargo-only flags.
+                    if !cargo_only {
+                        let scope = match packages.as_slice() {
+                            [] => Some(dir),
+                            [Some(name)] => {
+                                member = name
+                                    .to_str()
+                                    .and_then(|n| super::metadata::member_manifest(path, n).ok());
+                                member.as_deref().and_then(Path::parent)
+                            }
+                            _ => None,
+                        };
+                        if let Some(package_dir) = scope {
+                            danger = !super::model_modules(package_dir)?.is_empty();
+                        }
+                    }
                 } else if positional.is_some() && !super::dg_modules(dir)?.is_empty() {
                     // An explicit mixed package must not silently drop its .dg modules.
                     super::metadata::ensure_shared_roots(path)?;
@@ -391,7 +427,7 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
         }
     }
     if danger {
-        danger_options(args, project)?;
+        danger_options(args, project, member)?;
         return Ok(None);
     }
     let explain = !checking

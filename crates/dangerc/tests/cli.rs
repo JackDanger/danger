@@ -1566,3 +1566,44 @@ fn library_type_check_json_needs_a_real_receipt_and_retains_diagnostics() {
         "{json}"
     );
 }
+
+#[test]
+fn check_and_test_discover_models_in_the_selected_workspace_member() {
+    let p = Project::new("workspace-discovery");
+    p.file(
+        "Cargo.toml",
+        "[workspace]\nmembers=['app','plain']\nresolver='2'\n",
+    );
+    p.file("app/Cargo.toml", APP);
+    p.file("app/src/main.rs", RUST);
+    p.file(
+        "app/src/counter.dg",
+        include_str!("../../../bench/agent/counter/counter.dg"),
+    );
+    p.file("plain/Cargo.toml", &APP.replace("tiny-app", "plain"));
+    p.file("plain/src/main.rs", RUST);
+    for args in [
+        vec!["check", "-p", "tiny-app"],
+        vec!["test", "--package=tiny-app"],
+        vec!["c", "-ptiny-app"],
+    ] {
+        let out = p
+            .cmd()
+            .env("DANGER_TOOLCHAIN", p.0.join("missing"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(error(out).contains("DANGER_TOOLCHAIN"));
+    }
+    let listed = stdout(p.run(&["test", "-ptiny-app", "--list", "--json"]));
+    assert!(
+        listed.contains("counter") && listed.contains(r#""planned":"#),
+        "{listed}"
+    );
+    assert!(!p.0.join("target").exists() && !p.0.join("Cargo.lock").exists());
+    stdout(p.run(&["check", "-p", "plain"]));
+    stdout(p.run(&["check", "--cargo", "-p", "tiny-app"]));
+    stdout(p.run(&["check", "-p", "tiny-app", "-p", "plain"]));
+    stdout(p.run(&["check", "-p", "tiny-app", "--offline"]));
+    assert!(stdout(p.run(&["test", "-p", "tiny-app", "small_test"])).contains("small_test"));
+}

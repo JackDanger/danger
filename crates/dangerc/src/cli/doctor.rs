@@ -56,17 +56,39 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
     }
     let project = crate::cli::project()?;
     let rattle_project = project.as_deref().is_some_and(|p| p.is_dir());
+    let cargo = project
+        .as_deref()
+        .filter(|path| path.is_file())
+        .map(super::CargoGuide::inspect);
+    let mixed = cargo.as_ref().is_some_and(super::CargoGuide::mixed);
     let rust = backend.map_or(!rattle_project, |b| b == Backend::Rustc);
-    let needs_cargo = rust || project.as_deref().is_some_and(|p| p.is_file());
+    let needs_cargo = rust || cargo.is_some();
     let mut rows = Vec::new();
     rows.push(Row {
         name: "Project",
         state: "info",
         detail: project
             .as_ref()
-            .map(|p| p.display().to_string())
+            .map(|p| {
+                if json {
+                    return p.display().to_string();
+                }
+                let title = match &cargo {
+                    Some(guide) => guide.title(),
+                    None if super::rattle_entry(p) == Some("src/lib.rt") => "Rattle library",
+                    None => "Rattle project",
+                };
+                format!("{title}  {}", p.display())
+            })
             .unwrap_or_else(|| "No project here. Try `danger demo`.".into()),
     });
+    if mixed {
+        rows.push(Row {
+            name: "Models",
+            state: "info",
+            detail: "Default check and test use the Danger fork of Rattle for .dg models.".into(),
+        });
+    }
     for tool in ["cargo", "rustc"] {
         let (state, detail) = match version(tool) {
             Ok(v) => ("ok", v),
@@ -115,6 +137,10 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         {
             ("warning", e)
         }
+        Err(_) if mixed && backend.is_none() => (
+            "warning",
+            "Model checks require Rattle. See `danger help backends`.".into(),
+        ),
         Err(_) => (
             "optional",
             "No Rattle toolchain configured. See `danger help backends`.".into(),
@@ -160,8 +186,30 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
                 "\nTry `danger check` to explore src/main.rt or `{}` to run it.",
                 super::projects::rattle_run()
             );
+            if project
+                .as_ref()
+                .is_some_and(|p| p.join("src/lib.rt").is_file())
+            {
+                println!("Use `danger check --lib` to type-check src/lib.rt.");
+            }
+        } else if ok && mixed {
+            println!("\nUse `danger test --list` to preview model checks and `danger doctor --backend rattle` to check setup.");
+            println!("For Rust, use `danger check --cargo` or `danger test --cargo`.");
         } else if ok && rust {
-            println!("\nTry `danger demo` to see a lost update and its failing schedule.");
+            match cargo {
+                Some(guide) if guide.workspace => println!(
+                    "\nUse `danger check --workspace` for all members or `danger build -p NAME` for one."
+                ),
+                Some(guide) if guide.models.is_none() => println!(
+                    "\nUse `danger check --cargo` for Rust or `danger test --list` to inspect .dg models."
+                ),
+                Some(_) => println!(
+                    "\nTry `danger check` to type-check Rust or `danger test` to run its tests."
+                ),
+                None => {
+                    println!("\nTry `danger demo` to see a lost update and its failing schedule.")
+                }
+            }
         }
     }
     Ok(if ok {

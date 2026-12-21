@@ -9,7 +9,7 @@ Start here
   new        Create a Cargo project or a Rattle program with --rattle
   demo       See two workers lose an update, with the failing schedule
   example    Browse bundled models or save one to edit
-  doctor     Inspect the project, Rust tools and optional Rattle setup
+  doctor     Inspect the project and its compiler setup
 
 Work on a project
   build, b   Compile a Cargo project or a .rs, .rt or .dg file
@@ -213,6 +213,8 @@ To run a Linux binary locally with a wrapper, set DANGER_RUNNER to the
 wrapper executable. It receives the binary path and program arguments.
 
 A .rt file or a directory with src/main.rt or src/lib.rt selects Rattle.
+When both are present, --lib selects src/lib.rt. Cargo.toml takes priority
+in the same directory. Select a .rt file explicitly to use Rattle there.
 Ordinary Cargo projects use rustc. The Rattle backends support a subset
 of Rust. Upstream Rattle can run MIR checks on .rt and supported Rust.
 For .dg through MIR or mixed Cargo builds, use the Danger fork.
@@ -271,7 +273,7 @@ rustc, tree and update. Use danger help build for compiler selection.",
         "backends" => BACKENDS,
         "demo" => "See a lost update in the bundled counter model.\n\nUsage: danger demo [--trace | --source]\n\n  --trace    Show the complete failing schedule\n  --source   Print the exact .dg source without compiling it\n\nThe demo succeeds when the atomic variant passes and the racy one fails.",
         "example" => "Browse bundled Danger models or save one to edit.\n\nUsage: danger example [NAME] [--path | -o FILE]\n\n  danger example                       List models\n  danger example counter               Print the source\n  danger example counter --path        Print the installed source path\n  danger example counter -o count.dg   Create a new file without overwriting\n  danger test count.dg                 Check all its expectations",
-        "doctor" => "Inspect the current project and toolchain.\n\nUsage: danger doctor [--backend NAME] [--probe] [--json]\n\nChecks Rust tools and the checker runtime by default. Rattle is optional.\nUse --backend to require a specific backend. By default this checks\nlocal configuration only. Add --probe to contact the Rattle host and\ncheck the compiler, libraries and optional tools without sending source.",
+        "doctor" => "Inspect the current project and toolchain.\n\nUsage: danger doctor [--backend NAME] [--probe] [--json]\n\nChecks the runtime and tools for the current project. Rattle projects\nrequire Rattle. For Cargo, use --backend rattle to require that compiler\nor --backend rustc for Rust. By default this checks\nlocal configuration only. Add --probe to contact the Rattle host and\ncheck the compiler, libraries and optional tools without sending source.",
         "emit" => "Write the native Rust program and its model checker.\n\nUsage: danger emit FILE.dg [--model NAME]\n\nPrints the generated crate directory. The native program is NAME.rs and\nthe checker is src/check.rs. DANGER_TARGET_DIR selects the cache root.\n\n  danger emit counter.dg",
         "completions" => r#"Print a shell completion script. This command leaves your profile unchanged.
 

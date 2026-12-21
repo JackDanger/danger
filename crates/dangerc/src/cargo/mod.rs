@@ -76,12 +76,10 @@ pub fn dg_modules(package_dir: &Path) -> Result<Vec<(String, PathBuf)>, String> 
         for entry in entries {
             let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
             let path = entry.path();
-            if entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", path.display()))?.is_symlink() {
-                continue;
-            }
-            if path.is_dir() {
+            let kind = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", path.display()))?;
+            if kind.is_dir() {
                 walk(src, &path, found)?;
-            } else if path.extension().is_some_and(|ext| ext == "dg") {
+            } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "dg") {
                 let rel = path.strip_prefix(src).unwrap_or(&path);
                 let mut parts: Vec<String> = rel
                     .components()

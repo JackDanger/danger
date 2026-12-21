@@ -29,7 +29,158 @@ pub(crate) fn project() -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
+// Keep the welcome screen and doctor in sync without invoking Cargo. Look
+// only at this manifest and its own model sources, never workspace members.
+struct CargoGuide {
+    workspace: bool,
+    models: Option<Vec<(String, PathBuf)>>,
+}
+
+impl CargoGuide {
+    fn inspect(manifest: &Path) -> Self {
+        let mut workspace = false;
+        let mut package = false;
+        let mut section_is_workspace = false;
+        let mut has_members = false;
+        if let Ok(text) = std::fs::read_to_string(manifest) {
+            for line in text.lines() {
+                let header = line.split('#').next().unwrap_or("").trim();
+                if let Some(name) = header.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    section_is_workspace = name.trim() == "workspace";
+                    match name.trim() {
+                        "workspace" => workspace = true,
+                        "package" | "project" => package = true,
+                        _ => {}
+                    }
+                } else if section_is_workspace
+                    && header
+                        .split_once('=')
+                        .is_some_and(|(key, _)| key.trim() == "members")
+                {
+                    has_members = true;
+                }
+            }
+        }
+        // A package often includes an empty [workspace] just to opt out
+        // of the enclosing workspace. Its useful entry point is the package.
+        let workspace = workspace && (!package || has_members);
+        let dir = manifest.parent().unwrap_or(Path::new("."));
+        let models = if workspace && !package {
+            Some(Vec::new())
+        } else if dir.join("src").is_symlink() {
+            None
+        } else {
+            crate::cargo::model_modules(dir).ok()
+        };
+        Self { workspace, models }
+    }
+
+    fn mixed(&self) -> bool {
+        self.models.as_ref().is_some_and(|m| !m.is_empty())
+    }
+
+    fn title(&self) -> &'static str {
+        if self.workspace {
+            "Cargo workspace"
+        } else if self.mixed() {
+            "Cargo project with .dg models"
+        } else {
+            "Cargo project"
+        }
+    }
+
+    fn welcome(&self, manifest: &Path) {
+        println!("{}  {}\n", self.title(), manifest.display());
+        if self.workspace {
+            hint("danger build --workspace", "Compile every workspace member");
+            hint("danger build -p NAME", "Compile one workspace member");
+            hint(
+                "danger test -p NAME --list",
+                "List checks in a package with .dg models",
+            );
+        }
+        match self.models.as_deref() {
+            Some([]) if self.workspace => {
+                hint("danger check --workspace", "Type-check every member");
+            }
+            Some([]) => {
+                hint("danger build", "Compile with Cargo");
+                hint("danger check", "Type-check Rust");
+                hint("danger test", "Run Rust tests");
+            }
+            Some([(name, _), ..]) => {
+                let module = if name.is_empty() { "crate" } else { name };
+                if self.workspace {
+                    println!();
+                }
+                let check = if module.starts_with('-') || module.contains(char::is_control) {
+                    "danger check --module NAME".to_owned()
+                } else {
+                    format!("danger check --module {}", shell_arg(module))
+                };
+                hint(&check, "Explore a .dg model with Rattle");
+                hint(
+                    "danger test --list",
+                    "List model checks without running them",
+                );
+                hint("danger check --cargo", "Type-check Rust");
+                hint("danger test --cargo", "Run Rust tests");
+                hint("danger help backends", "Set up the Danger fork of Rattle");
+            }
+            None => {
+                hint("danger check --cargo", "Type-check Rust");
+                hint("danger test --cargo", "Run Rust tests");
+                hint("danger test --list", "Inspect .dg models in src/");
+            }
+        }
+    }
+}
+
+fn hint(command: &str, action: &str) {
+    if command.chars().count() <= 34 {
+        println!("  {command:<34}  {action}");
+    } else {
+        println!("  {command}\n    {action}");
+    }
+}
+
+fn shell_arg(value: &str) -> String {
+    if value
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "_./:+-=".contains(c))
+    {
+        value.to_owned()
+    } else {
+        let quote = if cfg!(windows) { "''" } else { "'\\''" };
+        format!("'{}'", value.replace('\'', quote))
+    }
+}
+
 pub(crate) fn unknown(name: &str) -> String {
+    unknown_command(name, false)
+}
+
+fn unknown_command(name: &str, help: bool) -> String {
+    if name.contains(char::is_control) {
+        return "unknown command. Run `danger --help` to list commands.".into();
+    }
+    let path = Path::new(name);
+    if !name.starts_with('-')
+        && (matches!(
+            path.extension().and_then(|s| s.to_str()),
+            Some("rs" | "rt" | "dg")
+        ) || path.file_name().is_some_and(|s| s == "Cargo.toml")
+            || (!help
+                && path.is_dir()
+                && (crate::cargo::manifest_of(path).is_some() || rattle_entry(path).is_some())))
+    {
+        let command = if help {
+            "danger help check".into()
+        } else {
+            format!("danger check {}", shell_arg(name))
+        };
+        return format!("expected a command before the path. Try `{command}`.");
+    }
     let mut suggestion = None;
     for candidate in completions::commands().chain(["backends"]) {
         // Accept a single missing, added or changed character or a transposition.
@@ -59,6 +210,7 @@ pub(crate) fn unknown(name: &str) -> String {
     }
     match suggestion {
         Some("backends") => format!("unknown command `{name}`. Try `danger help backends`."),
+        Some(cmd) if help => format!("unknown command `{name}`. Did you mean `danger help {cmd}`?"),
         Some(cmd) => format!("unknown command `{name}`. Did you mean `danger {cmd}`?"),
         None => format!("unknown command `{name}`. Run `danger --help` to list commands."),
     }
@@ -70,30 +222,41 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
         match project()? {
             Some(path) if path.is_dir() && rattle_entry(&path) == Some("src/lib.rt") => {
                 println!("Rattle library  {}\n", path.display());
-                println!("  danger check           Type-check src/lib.rt");
-                println!("  danger build --verdict Check the crate's proofs with a proof kit");
-                println!("  danger help backends   Configure a toolchain or build host\n");
+                hint("danger check", "Type-check src/lib.rt");
+                hint(
+                    "danger build --verdict",
+                    "Check the crate's proofs with a proof kit",
+                );
+                hint(
+                    "danger help backends",
+                    "Configure a toolchain or build host",
+                );
             }
             Some(path) if path.is_dir() => {
                 println!("Rattle project  {}\n", path.display());
-                println!("  danger build           Compile src/main.rt for Linux");
-                println!("  {:<22} Run the program", projects::rattle_run());
-                println!("  danger check           Explore the program with Rattle");
-                println!("  danger help backends   Configure a toolchain or build host\n");
+                hint("danger build", "Compile src/main.rt for Linux");
+                hint(projects::rattle_run(), "Run the program");
+                hint("danger check", "Explore the program with Rattle");
+                if path.join("src/lib.rt").is_file() {
+                    hint("danger check --lib", "Type-check src/lib.rt");
+                }
+                hint(
+                    "danger help backends",
+                    "Configure a toolchain or build host",
+                );
             }
-            Some(manifest) => {
-                println!("Cargo project  {}\n", manifest.display());
-                println!("  danger build     Compile with Cargo");
-                println!("  danger check     Type-check Rust or explore a .dg model");
-                println!("  danger test      Run Rust tests or model expectations\n");
-            }
+            Some(manifest) => CargoGuide::inspect(&manifest).welcome(&manifest),
             None => {
-                println!("  danger new my-app      Create a Rust project with Cargo");
-                println!("  danger run FILE.rs     Compile and run a single Rust file");
-                println!("  danger build FILE.rt   Compile a Rattle program for Linux\n");
+                hint("danger new my-app", "Create a Rust project with Cargo");
+                hint("danger run FILE.rs", "Compile and run a single Rust file");
+                hint("danger check FILE.dg", "Explore a model locally");
+                hint("danger build FILE.rt", "Compile a Rattle program for Linux");
             }
         }
-        println!("  danger demo      See a lost update and its failing schedule\n  danger doctor    Inspect your toolchain\n  danger --help    List commands");
+        println!();
+        hint("danger demo", "See a lost update and its failing schedule");
+        hint("danger doctor", "Inspect your toolchain");
+        hint("danger --help", "List commands");
         return Ok(Some(ExitCode::SUCCESS));
     };
     let command = command.to_str().ok_or("expected a UTF-8 command name")?;
@@ -114,7 +277,7 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
         None
     };
     if let Some(name) = page {
-        let text = help::page(projects::alias(name)).ok_or_else(|| unknown(name))?;
+        let text = help::page(projects::alias(name)).ok_or_else(|| unknown_command(name, true))?;
         if name.is_empty() {
             println!("{}\n", crate::version())
         }
