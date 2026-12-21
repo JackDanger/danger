@@ -48,8 +48,32 @@ kit=${RATTLE_PROOFS:-${RATTLE_PROOFS_ROOT:-$fork_root/proofs}/$default_kit}
   exit 1
 }
 kit=$(realpath "$kit")
+resolve_mir_llvm() {
+  if [ -n "${MIR_LLVM:-}" ]; then
+    echo "$MIR_LLVM"
+  elif [ -x "$fork_root/mir-llvm/target/release/mir-llvm" ]; then
+    echo "$fork_root/mir-llvm"
+  elif [ -x "$fork_root/rattle/rattle/tools/mir-llvm/target/release/mir-llvm" ]; then
+    echo "$fork_root/rattle/rattle/tools/mir-llvm"
+  else
+    echo "$fork_root/mir-llvm"
+  fi
+}
+resolve_clang() {
+  if [ -n "${CLANG:-}" ]; then
+    echo "$CLANG"
+    return
+  fi
+  for cand in clang-19 clang-20 clang-18 clang; do
+    if command -v "$cand" > /dev/null 2>&1; then
+      echo "$cand"
+      return
+    fi
+  done
+  echo clang-19
+}
 if [ "$target" = aarch64 ] && [ -z "$check" ]; then
-  mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
+  mir_llvm=$(resolve_mir_llvm)
   if ! grep -q 'rattle_aarch64_epoll_ctl_add' "$mir_llvm/runtime/runtime.c"; then
     echo "cargo-verdict: the AArch64 runtime needs the system-call conversions for the x86-64 proof. Update MIR_LLVM on the build host." >&2
     exit 1
@@ -225,8 +249,8 @@ if [ "${#trusted_boundary[@]}" -eq 0 ]; then
   fi
 
   sha256=$(sha256sum "$out/verdict" | cut -d' ' -f1)
-  mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
-  clang=${CLANG:-clang-19}
+  mir_llvm=$(resolve_mir_llvm)
+  clang=$(resolve_clang)
   command -v "$clang" > /dev/null || { echo "an --llvm build needs $clang on PATH" >&2; exit 1; }
   references=()
   for crate in "${crates[@]}"; do references+=(--references "$kit/references/$crate.rtm.references"); done
@@ -286,8 +310,8 @@ case $backend in
       --library-crates "$crate_list" "${named[@]}" "${inputs[@]}"
     exit 0 ;;
   llvm)
-    mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
-    clang=${CLANG:-clang-19}
+    mir_llvm=$(resolve_mir_llvm)
+    clang=$(resolve_clang)
     command -v "$clang" > /dev/null || { echo "the llvm back end needs $clang on PATH" >&2; exit 1; }
     build_mode=debug
     [ -n "$release" ] && build_mode=release

@@ -108,6 +108,17 @@ pub struct Build<'a> {
     pub output: &'a Path,
 }
 
+/// Default target architecture when `--target` is not passed.
+/// Local Rattle builds default to the host architecture (e.g. AArch64 on Apple Silicon),
+/// while remote builds via `DANGER_BUILD_HOST` keep defaulting to x86-64.
+pub fn default_target(backend: Backend) -> Target {
+    match backend {
+        Backend::Rustc => Target::host(),
+        Backend::Rattle | Backend::RattleO3 if BuildHost::is_local() => Target::host(),
+        Backend::Rattle | Backend::RattleO3 | Backend::Llvm => Target::X86_64,
+    }
+}
+
 /// A release build for x86-64 with a Rattle or LLVM back end, whose executable is compiled from the
 /// MIR that the verdict proved, carries a verdict unless `--unproved` says otherwise.
 pub fn verdict_by_default(backend: Backend, target: Target, release: bool) -> bool {
@@ -121,8 +132,14 @@ impl Build<'_> {
     }
 
     pub(crate) fn validate(&self) -> Result<(), String> {
-        if self.target == Target::Aarch64 && matches!(self.backend, Backend::Rattle | Backend::RattleO3) {
-            return Err(format!("the {} back end builds for x86-64 only; AArch64 needs --backend llvm", self.backend.name()));
+        if self.verdict
+            && self.target == Target::Aarch64
+            && matches!(self.backend, Backend::Rattle | Backend::RattleO3)
+        {
+            return Err(format!(
+                "the {} back end does not support --verdict on aarch64 yet; pass --unproved, build for x86_64, or use --backend llvm",
+                self.backend.name()
+            ));
         }
         if self.backend == Backend::Rustc && self.target != Target::host() {
             return Err(format!(
@@ -617,17 +634,36 @@ impl Explore<'_> {
         }
 
         script += &format!(
-            "\"$rattle\" interpret --explore \"${{heap[@]}}\" {defaults_str} ${{parsed_opts[@]+\"${{parsed_opts[@]}}\"}} {extra_str} --crate-name {name} --output \"$out/{name}.end\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" < /dev/null\n"
+            "\"$rattle\" interpret --explore ${{heap[@]+\"${{heap[@]}}\"}} {defaults_str} ${{parsed_opts[@]+\"${{parsed_opts[@]}}\"}} {extra_str} --crate-name {name} --output \"$out/{name}.end\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" < /dev/null\n"
         );
         Ok((setup, script))
     }
 }
 
+fn is_native_macos_binary(path: &Path, target: Target) -> bool {
+    if !cfg!(target_os = "macos") || target != Target::host() {
+        return false;
+    }
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut header = [0u8; 16];
+    if std::io::Read::read_exact(&mut file, &mut header).is_err() {
+        return false;
+    }
+    let cpu = match target {
+        Target::Aarch64 => [0x0c, 0x00, 0x00, 0x01],
+        Target::X86_64 => [0x07, 0x00, 0x00, 0x01],
+    };
+    header[0..4] == [0xcf, 0xfa, 0xed, 0xfe]
+        && header[4..8] == cpu
+        && header[12..16] == [0x02, 0x00, 0x00, 0x00]
+}
+
 /// Run a native program by absolute path (even when the user wrote -o tool).
-/// A Rattle artifact targets Linux regardless of where this CLI is running.
 pub fn run_program(path: &Path, backend: Backend, target: Target, args: &[String]) -> Result<std::process::ExitCode, String> {
     let binary = path.canonicalize().map_err(|e| format!("cannot find {}: {e}", path.display()))?;
-    let mut cmd = if backend == Backend::Rustc {
+    let mut cmd = if backend == Backend::Rustc || is_native_macos_binary(&binary, target) {
         Command::new(&binary)
     } else if let Some(wrapper) = std::env::var_os("DANGER_RUNNER").filter(|v| !v.is_empty()) {
         let mut cmd = Command::new(wrapper);

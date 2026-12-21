@@ -3,10 +3,29 @@
 # usable without Bazel outputs, a proof kit, or the fork's LLVM tools.
 crates=(core os access heap global alloc std)
 crate_list=$(IFS=,; echo "${crates[*]}")
-declare -A below_lib=([core]="" [os]="core" [access]="core os" [heap]="core access os" [global]="core" [alloc]="core global" [std]="core access alloc global heap os")
+deps_of() {
+  case "$1" in
+    core) echo "" ;;
+    os) echo "core" ;;
+    access) echo "core os" ;;
+    heap) echo "core access os" ;;
+    global) echo "core" ;;
+    alloc) echo "core global" ;;
+    std) echo "core access alloc global heap os" ;;
+    *) echo "unknown library crate $1" >&2; return 1 ;;
+  esac
+}
+if command -v sha256sum >/dev/null 2>&1; then
+  hash256_cmd=(sha256sum)
+elif command -v shasum >/dev/null 2>&1; then
+  hash256_cmd=(shasum -a 256)
+else
+  echo "Need sha256sum or shasum on PATH." >&2
+  exit 1
+fi
 rattle_help=$("$rattle" --help 2>&1 || true)
 if [[ $rattle_help != *--library-crates* ]]; then
-  echo "Cannot run the Rattle compiler. Check RATTLE and the architecture of the Linux build host." >&2
+  echo "Cannot run the Rattle compiler. Check RATTLE and the architecture of the build host." >&2
   exit 1
 fi
 if [[ -n ${danger_model:-} && $rattle_help != *--danger-model* ]]; then
@@ -33,7 +52,8 @@ fi
 if [[ ${backend:-} == rattle* && -z ${check:-} && -n $from_sources ]]; then
   require_sources
   for crate in "${crates[@]}"; do
-    deps=${below_lib[$crate]// /,}
+    deps=$(deps_of "$crate")
+    deps=${deps// /,}
     named+=("$crate=$sources/library/$crate/src/lib.rt${deps:+,$deps}")
     [[ $build_mode != release ]] || lib_flags+=(--no-debug-assertions "$crate")
   done
@@ -47,17 +67,17 @@ if [[ -n $from_sources ]]; then
   # across source checkouts, including paths with spaces.
   toolchain=$(
     {
-      sha256sum < "$rattle"
+      "${hash256_cmd[@]}" < "$rattle"
       cd "$sources/library"
       LC_ALL=C find . -type f \( -name '*.rt' -o -name '*.rs' \) -print0 |
-        LC_ALL=C sort -z | xargs -0 sha256sum
-    } | sha256sum | cut -c1-16
+        LC_ALL=C sort -z | xargs -0 "${hash256_cmd[@]}"
+    } | "${hash256_cmd[@]}" | cut -c1-16
   )
 else
   # Preserve the key installed by prebuilt proof kits without sources.
   toolchain_inputs=("$rattle")
   [[ ! -e $bazel_library/std/std.rti ]] || toolchain_inputs+=("$bazel_library/std/std.rti")
-  toolchain=$(cat "${toolchain_inputs[@]}" | sha256sum | cut -c1-16)
+  toolchain=$(cat "${toolchain_inputs[@]}" | "${hash256_cmd[@]}" | cut -c1-16)
 fi
 library=${MIR_CACHE:-$fork_root/mir}/$toolchain/$build_mode
 if [[ -n ${unwinds:-} ]]; then library=$library-unwind; fi
@@ -69,7 +89,7 @@ if [[ -n $from_sources ]]; then
 fi
 if [[ -x $mir_llvm/library.sh ]]; then
   "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" \
-    --mode "$build_mode" "${panic_options[@]}" --output "$library"
+    --mode "$build_mode" ${panic_options[@]+"${panic_options[@]}"} --output "$library"
 elif [[ ! -s $library/std/std.rtm ]]; then
   mkdir -p "$(dirname -- "$library")"
   (
@@ -79,14 +99,19 @@ elif [[ ! -s $library/std/std.rtm ]]; then
       mkdir -p "$tmp/$c"
       flags=(--library-crates "$crate_list" --crate-name "$c")
       [[ $build_mode != release ]] || flags+=(--no-debug-assertions "$c")
-      for b in ${below_lib[$c]}; do
+      for b in $(deps_of "$c"); do
         flags+=(--interface "$tmp/$b/$b.rti" --codegen-interface "$tmp/$b/$b.rtc")
       done
       lib_root="$sources/library/$c/src/lib.rt"
       "$rattle" interface "${flags[@]}" --output "$tmp/$c/$c.rti" --codegen-output "$tmp/$c/$c.rtc" "$lib_root"
       "$rattle" mir "${flags[@]}" --output "$tmp/$c/$c.rtm" "$lib_root"
     done
-    mv -T "$tmp" "$library" 2>/dev/null || [[ -s $library/std/std.rtm ]]
+    if mv -T "$tmp" "$library" 2>/dev/null; then
+      :
+    elif [[ ! -d $library ]] && mv "$tmp" "$library" 2>/dev/null; then
+      :
+    fi
+    [[ -s $library/std/std.rtm ]]
   )
 fi
 for crate in "${crates[@]}"; do named+=("$crate=$library/$crate/$crate.rti"); done

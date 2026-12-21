@@ -7,7 +7,7 @@ I use this to assert thread and process schedules that even the most exhaustive 
 
 Ask your agent "rewrite the queuing parts of this in danger" and it'll show you the exact state combinations and whether your code violates its invariants.
 
-It runs anywhere Rust runs. If you're building on x86, you can use Rattle's superfast backend for your dev cycle (until someone ports that to RISC, [_hint_](https://github.com/xymoxy/rattle) [_hint_](https://github.com/roscopeco/rattle/tree/arm64-verified) people):
+It runs anywhere Rust runs. You can use Rattle's superfast backend for your dev cycle on both x86-64 and ARM64 / Apple Silicon — huge thanks to [xymoxy](https://github.com/xymoxy/rattle) for building the native ARM64 and macOS Rattle backend we're using, [bthnmrgz](https://github.com/bthnmrgz) for its ARM64 optimization passes, and [roscopeco](https://github.com/roscopeco/rattle/tree/arm64-verified) for pushing verified ARM64 Rattle forward:
 
 ```
 danger build --backend rattle
@@ -20,6 +20,8 @@ curl -fsSL https://raw.githubusercontent.com/JackDanger/danger/main/install.sh |
 ```
 
 ## Native performance
+
+On these concurrency workloads, Danger runs **1.4×–4× faster than `rustc`** on contended runtime coordination, and **20×–58× faster** where its model lets the compiler eliminate contention or fold work at compile time.
 
 Median **milliseconds per run** on my AMD EPYC 7282. Lower is faster. Rustc is the latest v 1.100.1
 
@@ -107,7 +109,14 @@ If your program imports another local Rattle crate, try `danger build --rattle-d
 
 For supported Rust code, try `danger build --backend rattle` or `danger check --explorer mir --bin server`. From a Mac, you can build and run on a [configured Linux host](docs/backends.md) with `danger run --on-host`.
 
-The standard installer includes the local checker. Rattle supports a subset of Rust and needs its own toolchain. The [Danger fork](docs/rattle-fork.md) adds in-crate checking and native builds of [mixed Rust and Danger packages](examples/mixed_cargo). With a configured Rattle toolchain, Danger checks Cargo models in their parent crate. You can still choose `--explorer local` for self-contained modules.
+The standard installer includes the local checker. Rattle supports a subset of Rust and needs its own toolchain. The [Danger fork of Rattle](rattle/) ([design & build notes](docs/rattle-fork.md)) lives directly in this repository and adds in-crate checking, weak-memory proofs, and native builds of [mixed Rust and Danger packages](examples/mixed_cargo). With a configured Rattle toolchain, Danger checks Cargo models in their parent crate. You can still choose `--explorer local` for self-contained modules.
+
+## Contributing & Credits
+
+Danger is a single-repo workspace: the Rust CLI and local checker live in [`crates/`](crates/) and the Danger fork of Rattle, AnTT, and `mir-llvm` lives in [`rattle/`](rattle/). See [CONTRIBUTING.md](CONTRIBUTING.md) to get a checkout building and tested in seconds.
+
+- **Rattle, AnTT, and the formal x86 model:** built on Anthropic's [`anthropics/rattle`](https://github.com/anthropics/rattle) (Apache 2.0; see [`rattle/NOTICE`](rattle/NOTICE) and [`rattle/CHANGES.md`](rattle/CHANGES.md)).
+- **ARM64 / Apple Silicon Rattle backend:** grateful to [xymoxy](https://github.com/xymoxy/rattle) for building the native ARM64 & macOS Rattle port and direct Mach-O / AArch64 backend we use, [bthnmrgz](https://github.com/bthnmrgz) for its ARM64 optimization passes, and [roscopeco](https://github.com/roscopeco/rattle/tree/arm64-verified) for the verified ARM64 Rattle work.
 
 
 ## Where to go next

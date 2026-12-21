@@ -14,8 +14,10 @@
 - **Trunk-based development with tight feedback loops** (per Jack, 2026-12-20). Nobody relies on
   Danger yet and git makes going backward cheap, so do not maintain `wip/*` branch queues,
   `wip/integration` triage choreography, or heavy CI gates on every change.
-  - Work directly on the trunk branch (`main` in `danger`, `danger` in `danger-rattle`). Use
+  - Work directly on the trunk branch (`main`, with the Rattle fork living in `rattle/`). Use
     short-lived branches only for speculative experiments we may throw away.
+  - When editing `.rt` or `.antt` files under `rattle/`, read `rattle/skills/rattle/SKILL.md` and
+    `rattle/skills/antt/SKILL.md` first.
   - Iterate in seconds, not hours: implement and run features end-to-end (`--unproved` while
     iterating) against real targets (`gzippy`, `bench/`, examples) before investing in formal
     proofs. Once the design and speed are right, write proofs with direct `antt` feedback on the

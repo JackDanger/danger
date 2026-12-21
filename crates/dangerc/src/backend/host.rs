@@ -47,6 +47,10 @@ pub(crate) fn executable(file: &Path) -> bool {
 }
 
 impl BuildHost {
+    pub(crate) fn is_local() -> bool {
+        env::var("DANGER_BUILD_HOST").map_or(true, |shell| shell.trim().is_empty())
+    }
+
     pub(crate) fn description(&self, backend: Option<super::Backend>) -> Result<String, String> {
         let lookup = |key: &str| {
             self.environment
@@ -64,13 +68,21 @@ impl BuildHost {
             return Ok("DANGER_BUILD_HOST is set (remote tools not probed).".into());
         };
         if backend == Some(super::Backend::Llvm) {
-            let ml = lookup("MIR_LLVM")
-                .or_else(|| configured("DANGER_FORK_ROOT").map(|p| p.join("mir-llvm")));
-            if !ml.is_some_and(|p| {
+            let candidates = [
+                lookup("MIR_LLVM"),
+                configured("DANGER_FORK_ROOT").map(|p| p.join("mir-llvm")),
+                configured("DANGER_FORK_ROOT").map(|p| p.join("rattle/rattle/tools/mir-llvm")),
+                lookup("RATTLE_SOURCES").map(|p| p.join("tools/mir-llvm")),
+                crate::home::Home::find()
+                    .ok()
+                    .map(|h| h.root.join("rattle/rattle/tools/mir-llvm")),
+            ];
+            let has_mir_llvm = candidates.into_iter().flatten().any(|p| {
                 executable(&p.join("target/release/mir-llvm")) && executable(&p.join("compile.sh"))
-            }) {
+            });
+            if !has_mir_llvm {
                 return Err(
-                    "LLVM needs a built mir-llvm. Set MIR_LLVM to the tools/mir-llvm directory."
+                    "LLVM needs a built mir-llvm. Run `scripts/build-toolchain.sh` or set MIR_LLVM to tools/mir-llvm."
                         .into(),
                 );
             }
@@ -86,23 +98,64 @@ impl BuildHost {
 fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
 rattle=${RATTLE:-$fork_root/rattle/rattle/build/rattle}
 sources=${RATTLE_SOURCES:-$fork_root/rattle/rattle}
-mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
+if [[ -n ${MIR_LLVM:-} ]]; then
+  mir_llvm=$MIR_LLVM
+elif [[ -x $fork_root/mir-llvm/target/release/mir-llvm ]]; then
+  mir_llvm=$fork_root/mir-llvm
+elif [[ -x $sources/tools/mir-llvm/target/release/mir-llvm ]]; then
+  mir_llvm=$sources/tools/mir-llvm
+else
+  mir_llvm=$fork_root/mir-llvm
+fi
 fail_probe() { printf 'danger-probe %s\n' "$1"; exit 2; }
-[[ $(uname -s) == Linux ]] || fail_probe linux
+host_os=$(uname -s)
+[[ $host_os == Linux || $host_os == Darwin ]] || fail_probe os
 [[ -x $rattle ]] || fail_probe compiler
-for tool in tar base64 sha256sum mktemp; do command -v "$tool" >/dev/null || fail_probe tools; done
+for tool in tar base64 mktemp; do command -v "$tool" >/dev/null || fail_probe tools; done
+if command -v sha256sum >/dev/null 2>&1; then
+  hash256() { sha256sum; }
+elif command -v shasum >/dev/null 2>&1; then
+  hash256() { shasum -a 256; }
+else
+  fail_probe tools
+fi
 if [[ ! -f $sources/library/core/src/lib.rt || ! -f $sources/library/std/src/lib.rt ]]; then
-  toolchain=$(sha256sum <"$rattle" | cut -c1-16)
+  toolchain=$(hash256 <"$rattle" | cut -c1-16)
   [[ -s ${MIR_CACHE:-$fork_root/mir}/$toolchain/debug/std/std.rtm ]] || fail_probe library
 fi
 help=$("$rattle" --help 2>&1 || true)
-[[ $help == *--library-crates* ]] || fail_probe incompatible
+if [[ $help != *--library-crates* ]]; then
+  if [[ $host_os == Darwin ]]; then fail_probe darwin-incompatible; else fail_probe incompatible; fi
+fi
+if [[ $host_os == Darwin && $help != *arm64-macos* && $help != *arm64-link* && $help != *--target* ]]; then
+  fail_probe darwin-target
+fi
 printf 'danger-probe ready\n'
+if [[ $host_os == Darwin ]]; then
+  printf 'danger-probe os-darwin\n'
+else
+  printf 'danger-probe os-linux\n'
+fi
+[[ $help != *--target* && $help != *arm64-link* ]] || printf 'danger-probe arm64\n'
+[[ $help != *arm64-macos* ]] || printf 'danger-probe arm64-macos\n'
 [[ $help != *--explore* ]] || printf 'danger-probe explorer\n'
 [[ $help != *--danger-model* ]] || printf 'danger-probe models\n'
-if [[ -x $mir_llvm/target/release/mir-llvm && -x $mir_llvm/compile.sh ]] &&
-  command -v "${CLANG:-clang-19}" >/dev/null && (command -v ld.lld >/dev/null || command -v ld.lld-19 >/dev/null); then
-  printf 'danger-probe llvm\n'
+if [[ -x $mir_llvm/target/release/mir-llvm && -x $mir_llvm/compile.sh ]]; then
+  clang_ok=
+  if [[ -n ${CLANG:-} ]]; then
+    command -v "$CLANG" >/dev/null && clang_ok=1
+  else
+    for cand in clang-19 clang-20 clang-18 clang; do
+      if command -v "$cand" >/dev/null; then clang_ok=1; break; fi
+    done
+  fi
+  lld_ok=
+  for cand in ld.lld ld.lld-19 ld.lld-20 ld.lld-18; do
+    if command -v "$cand" >/dev/null; then lld_ok=1; break; fi
+  done
+  if [[ -n $clang_ok && -n $lld_ok ]]; then
+    printf 'danger-probe llvm\n'
+  fi
 fi
 kit=${RATTLE_PROOFS:-${RATTLE_PROOFS_ROOT:-$fork_root/proofs}/current-release}
 if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe proof-kit\n'; fi
@@ -115,11 +168,13 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
             .collect();
         if !output.status.success() || !features.contains(&"ready") {
             return Err(match features.first().copied() {
-                Some("linux") => "Rattle builds need a Linux host. Set DANGER_BUILD_HOST to a Linux shell.",
+                Some("os") => "Rattle builds need a Linux or macOS host. Set DANGER_BUILD_HOST to a Linux shell.",
                 Some("compiler") => "No Rattle compiler found on the build host. Set RATTLE to the executable.",
+                Some("darwin-incompatible") => "The configured Rattle compiler cannot run on macOS (it may be a Linux binary). Use a native macOS ARM64 Rattle compiler or set DANGER_BUILD_HOST to a Linux shell.",
+                Some("darwin-target") => "The configured Rattle compiler on macOS does not support arm64-macos / --target. Use a macOS ARM64 Rattle compiler or set DANGER_BUILD_HOST to a Linux shell.",
                 Some("incompatible") => "The compiler did not run or recognize --help. Check RATTLE and the host architecture.",
                 Some("library") => "Missing Rattle standard library. Set RATTLE_SOURCES to the matching rattle/ directory on the build host.",
-                Some("tools") => "The Linux host needs tar, base64, sha256sum and mktemp.",
+                Some("tools") => "The build host needs tar, base64, mktemp, and sha256sum or shasum.",
                 _ => "Could not probe Rattle. Check that the configured build host accepts a Bash script on stdin.",
             }.into());
         }
@@ -129,7 +184,19 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
                     .into(),
             );
         }
-        let mut capabilities = vec!["Linux compiler"];
+        let is_darwin = features.contains(&"os-darwin");
+        let mut capabilities = vec![if is_darwin {
+            if features.contains(&"arm64-macos") || features.contains(&"arm64") {
+                "macOS ARM64 compiler"
+            } else {
+                "macOS compiler"
+            }
+        } else {
+            "Linux compiler"
+        }];
+        if !is_darwin && features.contains(&"arm64") {
+            capabilities.push("ARM64 target");
+        }
         for (feature, label) in [
             ("explorer", "MIR explorer"),
             ("models", ".dg models"),
@@ -140,7 +207,21 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
                 capabilities.push(label);
             }
         }
-        Ok(capabilities.join(", "))
+        let mut summary = capabilities.join(", ");
+        let mut missing = Vec::new();
+        if !features.contains(&"proof-kit") && (is_darwin || features.contains(&"os-linux")) {
+            missing.push("unproved only");
+        }
+        if !features.contains(&"explorer") && (is_darwin || features.contains(&"os-linux")) {
+            missing.push("no --explore");
+        }
+        if !features.contains(&"models") && (is_darwin || features.contains(&"os-linux")) {
+            missing.push("no --danger-model");
+        }
+        if !missing.is_empty() {
+            summary.push_str(&format!(" ({})", missing.join(", ")));
+        }
+        Ok(summary)
     }
 
     pub(crate) fn choose() -> Result<Self, String> {
@@ -176,6 +257,15 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
         // A bootstrapped checkout is also usable directly. Accept the repository
         // root or its rattle/ subdirectory, and allow the fast-loop compiler.
         let fork = configured("DANGER_FORK_ROOT");
+        let in_repo_sources = home.root.join("rattle/rattle");
+        let in_repo_compiler = || {
+            [
+                in_repo_sources.join("build/rattle"),
+                in_repo_sources.join("build/fast/rattle"),
+            ]
+            .into_iter()
+            .find(|p| executable(p))
+        };
         let compiler = configured("RATTLE").or_else(|| {
             // Accept a normal Rattle installation on PATH when it resolves
             // to the same checkout as its library. Never guess a library
@@ -183,11 +273,13 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
             if fork.is_some() || configured("RATTLE_SOURCES").is_some() {
                 return None;
             }
-            let paths = env::var_os("PATH")?;
-            env::split_paths(&paths)
-                .filter(|dir| dir.is_absolute())
-                .map(|dir| dir.join("rattle"))
-                .find(|file| executable(file))
+            let from_path = env::var_os("PATH").and_then(|paths| {
+                env::split_paths(&paths)
+                    .filter(|dir| dir.is_absolute())
+                    .map(|dir| dir.join("rattle"))
+                    .find(|file| executable(file))
+            });
+            from_path.or_else(in_repo_compiler)
         });
         let sources = configured("RATTLE_SOURCES")
             .or_else(|| fork.as_ref().map(|p| p.join("rattle/rattle")))
@@ -198,7 +290,7 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
                     .map(Path::to_owned)
             });
         let Some(mut sources) = sources else {
-            return Err("Rattle is not configured. The standard Danger install includes the Rust backend.\n  On Linux, set RATTLE_SOURCES to a built Rattle checkout's rattle directory.\n  For a configured Linux host, set DANGER_BUILD_HOST='ssh HOST bash -s'.\n  Run `danger doctor` for setup details.".into());
+            return Err("Rattle is not configured. The standard Danger install includes the Rust backend.\n  Locally, set RATTLE and RATTLE_SOURCES to a Rattle binary and checkout's rattle directory.\n  For a remote Linux host, set DANGER_BUILD_HOST='ssh HOST bash -s'.\n  Run `danger doctor` for setup details.".into());
         };
         if sources.join("rattle/library/core/src/lib.rt").is_file() {
             sources.push("rattle");
@@ -209,7 +301,15 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
         let sources = sources
             .canonicalize()
             .map_err(|e| format!("cannot open {}: {e}", sources.display()))?;
-        let compiler = compiler.unwrap_or_else(|| sources.join("build/rattle"));
+        let compiler = compiler.unwrap_or_else(|| {
+            let built = sources.join("build/rattle");
+            if executable(&built) {
+                built
+            } else {
+                let fast = sources.join("build/fast/rattle");
+                if executable(&fast) { fast } else { built }
+            }
+        });
         if !executable(&compiler) {
             return Err(format!(
                 "no Rattle compiler at {}. Set RATTLE to the built compiler binary.",
@@ -223,9 +323,18 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
             ),
             ("RATTLE_SOURCES", sources.clone()),
         ];
+        let default_mir_llvm = fork
+            .as_ref()
+            .map(|p| p.join("mir-llvm"))
+            .filter(|p| executable(&p.join("target/release/mir-llvm")))
+            .unwrap_or_else(|| sources.join("tools/mir-llvm"));
+        if configured("MIR_LLVM").is_none()
+            && (fork.is_none() || default_mir_llvm.join("compile.sh").is_file())
+        {
+            environment.push(("MIR_LLVM", default_mir_llvm));
+        }
         if fork.is_none() {
             for (key, path) in [
-                ("MIR_LLVM", sources.join("tools/mir-llvm")),
                 ("MIR_CACHE", home.work.join("mir")),
                 ("DANGER_BUILD_DIR", home.work.join("build")),
                 ("RATTLE_VERDICTS", home.work.join("verdicts")),
@@ -357,5 +466,39 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
             return Err(format!("{description} returned no artifact {}. Run `danger doctor` to check the toolchain.",self.place));
         }
         Ok(out.stdout)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::BuildHost;
+
+    fn fake_host(shell: &str) -> BuildHost {
+        BuildHost {
+            shell: shell.into(),
+            environment: Vec::new(),
+            place: "on test host".into(),
+            locations: None,
+        }
+    }
+
+    #[test]
+    fn probe_reports_macos_arm64_and_missing_fork_capabilities() {
+        let host = fake_host(
+            "cat >/dev/null; printf 'danger-probe ready\\ndanger-probe os-darwin\\ndanger-probe arm64\\ndanger-probe arm64-macos\\n'",
+        );
+        let summary = host.probe(Some(super::super::Backend::RattleO3)).unwrap();
+        assert!(summary.contains("macOS ARM64 compiler"), "got: {summary}");
+        assert!(summary.contains("unproved only"), "got: {summary}");
+        assert!(summary.contains("no --explore"), "got: {summary}");
+        assert!(summary.contains("no --danger-model"), "got: {summary}");
+    }
+
+    #[test]
+    fn probe_explains_darwin_incompatible_rattle_clearly() {
+        let host = fake_host("cat >/dev/null; printf 'danger-probe darwin-incompatible\\n'; exit 2");
+        let err = host.probe(Some(super::super::Backend::Rattle)).unwrap_err();
+        assert!(err.contains("cannot run on macOS"), "got: {err}");
+        assert!(err.contains("DANGER_BUILD_HOST"), "got: {err}");
     }
 }

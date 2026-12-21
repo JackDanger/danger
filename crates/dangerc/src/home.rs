@@ -159,14 +159,64 @@ pub(super) fn project_cache(manifest: &Path) -> Result<(PathBuf, std::fs::File),
         Some(dir) => PathBuf::from(dir)
             .join("danger-cargo")
             .join(source_key(manifest)),
-        None => manifest
-            .parent()
-            .unwrap_or(Path::new("."))
-            .join("target/danger-cargo"),
+        None => crate::cargo::target_directory(manifest)?.join("danger-cargo"),
     };
     let file = lock(&dir)?;
     let dir = dir
         .canonicalize()
         .map_err(|e| format!("cannot open {}: {e}", dir.display()))?;
     Ok((dir, file))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::project_cache;
+    use std::fs;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    #[test]
+    fn project_cache_uses_workspace_target_dir_for_member_manifests() {
+        let root = std::env::temp_dir().join(format!(
+            "danger-home-ws-{}-{}",
+            std::process::id(),
+            COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let member = root.join("crates/foo");
+        fs::create_dir_all(member.join("src")).unwrap();
+        fs::write(
+            root.join("Cargo.toml"),
+            "[workspace]\nresolver = \"2\"\nmembers = [\"crates/foo\"]\n",
+        )
+        .unwrap();
+        fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"foo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        fs::write(member.join("src/lib.rs"), "").unwrap();
+
+        let member_manifest = member.join("Cargo.toml").canonicalize().unwrap();
+        // Verify cargo::target_directory directly so env vars like CARGO_TARGET_DIR in the test
+        // harness don't mask workspace target discovery.
+        let target_dir = crate::cargo::target_directory(&member_manifest).unwrap();
+        let expected_target = root.canonicalize().unwrap().join("target");
+        assert_eq!(target_dir, expected_target);
+        assert!(!member.join("target").exists());
+        assert!(!root.join("Cargo.lock").exists());
+
+        // When neither DANGER_TARGET_DIR nor CARGO_TARGET_DIR is set, project_cache lands in the
+        // workspace target directory and never creates a member-local target directory.
+        let custom_set = ["DANGER_TARGET_DIR", "CARGO_TARGET_DIR"]
+            .into_iter()
+            .any(|k| std::env::var_os(k).is_some_and(|v| !v.is_empty()));
+        if !custom_set {
+            let (cache, _lock) = project_cache(&member_manifest).unwrap();
+            assert_eq!(cache, expected_target.join("danger-cargo"));
+            assert!(!member.join("target").exists());
+        }
+
+        fs::remove_dir_all(&root).unwrap();
+    }
 }

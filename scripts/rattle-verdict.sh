@@ -197,8 +197,25 @@ in_kit mir --crate-name "$name" "${options[@]}" --library-crates "$crate_list" -
   "${all_interfaces[@]}" "$source_file"
 references=(--references "$work/$name.rtm.references")
 for crate in "${crates[@]}"; do references+=(--references "$kit/references/$crate.rtm.references"); done
-mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
-clang=${CLANG:-clang-19}
+if [ -n "${MIR_LLVM:-}" ]; then
+  mir_llvm=$MIR_LLVM
+elif [ -x "$fork_root/mir-llvm/target/release/mir-llvm" ]; then
+  mir_llvm=$fork_root/mir-llvm
+elif [ -x "$fork_root/rattle/rattle/tools/mir-llvm/target/release/mir-llvm" ]; then
+  mir_llvm=$fork_root/rattle/rattle/tools/mir-llvm
+else
+  mir_llvm=$fork_root/mir-llvm
+fi
+clang=${CLANG:-}
+if [ -z "$clang" ]; then
+  clang=clang-19
+  for cand in clang-19 clang-20 clang-18 clang; do
+    if command -v "$cand" > /dev/null 2>&1; then
+      clang=$cand
+      break
+    fi
+  done
+fi
 command -v "$clang" > /dev/null || { echo "an --llvm build needs $clang on PATH; install clang-19 and lld-19, or set CLANG" >&2; exit 1; }
 if [ "$target" = aarch64 ] && ! grep -q 'rattle_aarch64_epoll_ctl_add' "$mir_llvm/runtime/runtime.c"; then
   echo "rattle-verdict: $mir_llvm's runtime doesn't convert AArch64's system calls to the verdict's x86-64 table, so an AArch64 build of it would be unproved" >&2

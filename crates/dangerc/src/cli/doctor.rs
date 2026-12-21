@@ -186,13 +186,14 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         }
         Err(_) if needs_mir && backend.is_none() => (
             "error",
-            "See `danger help backends` for Linux setup.".into(),
+            "See `danger help backends` for Rattle setup.".into(),
         ),
         Err(_) => (
             "optional",
             "No Rattle toolchain configured. See `danger help backends`.".into(),
         ),
     };
+    let rattle_detail = detail.clone();
     rows.push(Row {
         name: "Rattle",
         state,
@@ -236,16 +237,26 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
         if ok && !rust && project.as_deref().and_then(super::rattle_entry) == Some("src/lib.rt") {
             println!("\nTry `danger check` to type-check src/lib.rt or `danger build --verdict` to check its crate proofs.");
         } else if ok && rattle_project && !rust {
-            println!(
-                "\nTry `danger check` to explore src/main.rt or `{}` to run it.",
-                super::projects::rattle_run()
-            );
+            if rattle_detail.contains("no --explore") {
+                println!(
+                    "\nBuild native executables with `danger build --backend {} --unproved`.",
+                    backend.unwrap_or(Backend::RattleO3).name()
+                );
+            } else {
+                println!(
+                    "\nTry `danger check` to explore src/main.rt or `{}` to run it.",
+                    super::projects::rattle_run()
+                );
+            }
             if project
                 .as_ref()
                 .is_some_and(|p| p.join("src/lib.rt").is_file())
             {
                 println!("Use `danger check --lib` to type-check src/lib.rt.");
             }
+        } else if ok && !rust && rattle_detail.contains("macOS ARM64 compiler") {
+            let chosen = backend.unwrap_or(Backend::RattleO3).name();
+            println!("\nBuild native macOS ARM64 executables with `danger build --backend {chosen} --unproved <file>`.");
         } else if ok && mixed {
             println!("\nRun `danger check` for default schedules or `danger test --list` to preview all model checks.");
             println!("For Rust, use `danger check --cargo` or `danger test --cargo`.");

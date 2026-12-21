@@ -51,7 +51,7 @@ if [[ -n $check ]]; then
   [[ -z $target_cpu ]] || { echo "--lib does not generate machine code. Omit --target-cpu." >&2; exit 2; }
   [[ -z $unwinds && ${#emit_options[@]} -eq 0 ]] || { echo "LLVM emission options require a program. Omit --lib." >&2; exit 2; }
   case $backend:$target in
-    rattle:x86_64|rattle-o3:x86_64|llvm:x86_64|llvm:aarch64) ;;
+    rattle:x86_64|rattle-o3:x86_64|rattle:aarch64|rattle-o3:aarch64|llvm:x86_64|llvm:aarch64) ;;
     *) echo "$usage" >&2; exit 2 ;;
   esac
 fi
@@ -65,11 +65,29 @@ fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
 rattle=${RATTLE:-$fork_root/rattle/rattle/build/rattle}
 sources=${RATTLE_SOURCES:-$fork_root/rattle/rattle}
 bazel_library=${RATTLE_LIBRARY:-$sources/bazel-bin/library}
-mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
+if [ -n "${MIR_LLVM:-}" ]; then
+  mir_llvm=$MIR_LLVM
+elif [ -x "$fork_root/mir-llvm/target/release/mir-llvm" ]; then
+  mir_llvm=$fork_root/mir-llvm
+elif [ -x "$sources/tools/mir-llvm/target/release/mir-llvm" ]; then
+  mir_llvm=$sources/tools/mir-llvm
+else
+  mir_llvm=$fork_root/mir-llvm
+fi
+clang=${CLANG:-}
+if [ -z "$clang" ]; then
+  clang=clang-19
+  for cand in clang-19 clang-20 clang-18 clang; do
+    if command -v "$cand" > /dev/null 2>&1; then
+      clang=$cand
+      break
+    fi
+  done
+fi
 [ -x "$rattle" ] || { echo "no Rattle compiler at $rattle. Set RATTLE on the build host." >&2; exit 1; }
 if [[ $backend == llvm && -z $check ]]; then
-  command -v "${CLANG:-clang-19}" > /dev/null || { echo "the llvm back end needs ${CLANG:-clang-19} and ld.lld on PATH; install clang-19 and lld-19, or set CLANG" >&2; exit 1; }
-  [ -x "$mir_llvm/target/release/mir-llvm" ] || { echo "no mir-llvm at $mir_llvm/target/release/mir-llvm. Set MIR_LLVM to the built tools/mir-llvm directory on the build host." >&2; exit 1; }
+  command -v "$clang" > /dev/null || { echo "the llvm back end needs $clang and ld.lld on PATH; install clang-19 and lld-19, or set CLANG" >&2; exit 1; }
+  [ -x "$mir_llvm/target/release/mir-llvm" ] || { echo "no mir-llvm at $mir_llvm/target/release/mir-llvm. Run scripts/build-toolchain.sh or set MIR_LLVM to the built tools/mir-llvm directory on the build host." >&2; exit 1; }
 fi
 panic_options=()
 if [ -n "$unwinds" ]; then
@@ -86,30 +104,44 @@ if [[ -f $helper ]]; then
 else
   # The standalone benchmark harnesses send only this file to a host
   # with a built mir-llvm. Their existing invocation remains self-contained.
+  if command -v sha256sum >/dev/null 2>&1; then
+    hash256_cmd=(sha256sum)
+  elif command -v shasum >/dev/null 2>&1; then
+    hash256_cmd=(shasum -a 256)
+  else
+    echo "Need sha256sum or shasum on PATH." >&2
+    exit 1
+  fi
+  rattle_help=$("$rattle" --help 2>&1 || true)
   crates=(core os access heap global alloc std)
   crate_list=$(IFS=,; echo "${crates[*]}")
   toolchain_inputs=("$rattle")
   [ ! -e "$bazel_library/std/std.rti" ] || toolchain_inputs+=("$bazel_library/std/std.rti")
-  toolchain=$(cat "${toolchain_inputs[@]}" | sha256sum | cut -c1-16)
+  toolchain=$(cat "${toolchain_inputs[@]}" | "${hash256_cmd[@]}" | cut -c1-16)
   library=${MIR_CACHE:-$fork_root/mir}/$toolchain/$build_mode
   [ -z "$unwinds" ] || library=$library-unwind
   "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" --mode "$build_mode" \
-    "${panic_options[@]}" --output "$library"
+    ${panic_options[@]+"${panic_options[@]}"} --output "$library"
   lib_flags=() named=()
   for crate in "${crates[@]}"; do named+=("$crate=$library/$crate/$crate.rti"); done
+fi
+
+if [[ ($backend == rattle || $backend == rattle-o3) && $target == aarch64 && $rattle_help != *--target* ]]; then
+  echo "this Rattle compiler targets x86-64 only; AArch64 needs a Rattle binary with --target support or --backend llvm" >&2
+  exit 2
 fi
 
 options=()
 case "$source_file" in
   *.rs) options+=(--edition "$name/$edition") ;;
 esac
-for feature in "${features[@]}"; do options+=(--feature "$name/$feature"); done
+for feature in ${features[@]+"${features[@]}"}; do options+=(--feature "$name/$feature"); done
 if [ -n "$release" ]; then options+=(--no-debug-assertions "$name"); fi
 
 if [[ -n $check ]]; then
   work=$(mktemp -d "$output.check.XXXXXX")
   trap 'find "$work" -depth -delete' EXIT
-  flags=(--crate-name "$name" --library-crates "$crate_list" "${options[@]}")
+  flags=(--crate-name "$name" --library-crates "$crate_list" ${options[@]+"${options[@]}"})
   for crate in core std; do
     flags+=(--interface "$library/$crate/$crate.rti" --codegen-interface "$library/$crate/$crate.rtc")
   done
@@ -121,11 +153,29 @@ fi
 
 case $backend in
   rattle|rattle-o3)
-    [ "$target" = x86_64 ] || { echo "Rattle's own back end targets x86-64 only" >&2; exit 2; }
+    target_flags=()
+    if [[ $rattle_help == *--target* ]]; then
+      case $target in
+        aarch64)
+          if [[ $(uname -s) == Darwin ]]; then
+            target_flags=(--target arm64-macos)
+          else
+            target_flags=(--target aarch64-linux)
+          fi
+          ;;
+        x86_64)
+          target_flags=(--target x86_64-linux)
+          ;;
+        *) echo "no target $target" >&2; exit 2 ;;
+      esac
+    elif [[ $target != x86_64 ]]; then
+      echo "this Rattle compiler targets x86-64 only; AArch64 needs a Rattle binary with --target support or --backend llvm" >&2
+      exit 2
+    fi
     optimize=()
     [ "$backend" = rattle-o3 ] && optimize=(-O3)
-    "$rattle" build --unproved "${optimize[@]}" "${lib_flags[@]}" "${options[@]}" --crate-name "$name" --output "$output" \
-      --library-crates "$crate_list" "${named[@]}" "$name=$source_file,core,std" 2> >(grep -v '^note: this build checks no proof' >&2)
+    "$rattle" build --unproved ${optimize[@]+"${optimize[@]}"} ${target_flags[@]+"${target_flags[@]}"} ${lib_flags[@]+"${lib_flags[@]}"} ${options[@]+"${options[@]}"} --crate-name "$name" --output "$output" \
+      --library-crates "$crate_list" ${named[@]+"${named[@]}"} "$name=$source_file,core,std" 2> >(grep -v '^note: this build checks no proof' >&2 || true)
     ;;
   llvm)
     interfaces=() library_mir=()
@@ -133,9 +183,9 @@ case $backend in
       interfaces+=(--interface "$library/$crate/$crate.rti" --codegen-interface "$library/$crate/$crate.rtc")
       library_mir+=("$library/$crate/$crate.rtm")
     done
-    "$rattle" mir "${panic_options[@]}" --crate-name "$name" --output "$output.rtm" --library-crates "$crate_list" "${options[@]}" \
+    "$rattle" mir ${panic_options[@]+"${panic_options[@]}"} --crate-name "$name" --output "$output.rtm" --library-crates "$crate_list" ${options[@]+"${options[@]}"} \
       "${interfaces[@]}" "$source_file"
-    MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --crate "$name" --target "$target" "${emit_options[@]}" \
+    MIR_LLVM=$mir_llvm/target/release/mir-llvm CLANG=$clang CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --crate "$name" --target "$target" ${emit_options[@]+"${emit_options[@]}"} \
       --output "$output" "${library_mir[@]}" "$output.rtm"
     ;;
   *) echo "$usage" >&2; exit 2 ;;

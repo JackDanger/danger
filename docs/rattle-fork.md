@@ -1,15 +1,15 @@
 # Danger on Rattle: the fork plan
 
-Danger is built as a fork of Rattle: the private repo
-[JackDanger/danger-rattle](https://github.com/JackDanger/danger-rattle), which tracks
-`anthropics/rattle`. The fork keeps Rattle's front end, borrow checker, MIR, back ends, query engine
-and proofs. It adds Danger's syntax ([syntax.md](syntax.md)), a library that gives the syntax its
-native meaning, and an explorer that gives the same MIR its model meaning. A second back end, on LLVM, reads the
-same MIR for release builds on any architecture; [syntax-v3.md](syntax-v3.md) sets the rules that
-keep one meaning across back ends. The standalone LLVM path
-in [roadmap.md](roadmap.md) is the fallback if the fork cannot be built or kept up.
+Danger's fork of [`anthropics/rattle`](https://github.com/anthropics/rattle) lives directly in
+[`rattle/`](../rattle/) inside this repository (folded in from `JackDanger/danger-rattle`). The fork
+keeps Rattle's front end, borrow checker, MIR, back ends, query engine and proofs. It adds Danger's
+syntax ([syntax.md](syntax.md)), a library that gives the syntax its native meaning, and an explorer
+that gives the same MIR its model meaning. A second back end, on LLVM, reads the same MIR for
+release builds on any architecture; [syntax-v3.md](syntax-v3.md) sets the rules that keep one
+meaning across back ends. The standalone LLVM path in [roadmap.md](roadmap.md) is the fallback if
+the fork cannot be built or kept up.
 
-Paths below are relative to `rattle/` in the fork.
+Paths below are relative to `rattle/rattle/` in this repository.
 
 ## Build host
 

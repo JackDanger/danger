@@ -8,6 +8,7 @@ pub(crate) use direct::direct_files;
 mod host;
 mod json;
 mod metadata;
+pub(crate) use metadata::target_directory;
 mod native;
 pub(crate) mod rattle;
 mod rattle_graph;

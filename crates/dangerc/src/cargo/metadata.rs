@@ -112,6 +112,24 @@ fn workspace(manifest: &Path) -> Result<Json, String> {
     Json::parse(&text)
 }
 
+/// The Cargo workspace's target directory for `manifest`, without resolving dependencies or
+/// requiring a lockfile.
+pub(crate) fn target_directory(manifest: &Path) -> Result<PathBuf, String> {
+    let text = run(
+        Command::new("cargo")
+            .args(["metadata", "--format-version=1", "--no-deps", "--manifest-path"])
+            .arg(manifest),
+        "cargo metadata",
+    )?;
+    let metadata = Json::parse(&text).map_err(|e| format!("cannot read cargo metadata's output: {e}"))?;
+    let dir = metadata
+        .get("target_directory")
+        .str()
+        .filter(|dir| !dir.is_empty())
+        .ok_or_else(|| format!("cargo metadata reported no target_directory for {}", manifest.display()))?;
+    Ok(PathBuf::from(dir))
+}
+
 pub(super) fn member_manifest(manifest: &Path, name: &str) -> Result<PathBuf, String> {
     let metadata = workspace(manifest)?;
     let mut members = Vec::new();

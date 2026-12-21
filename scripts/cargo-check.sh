@@ -34,13 +34,21 @@ fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
 rattle=${RATTLE:-$fork_root/rattle/rattle/build/rattle}
 sources=${RATTLE_SOURCES:-$fork_root/rattle/rattle}
 bazel_library=${RATTLE_LIBRARY:-$sources/bazel-bin/library}
-mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
+if [ -n "${MIR_LLVM:-}" ]; then
+  mir_llvm=$MIR_LLVM
+elif [ -x "$fork_root/mir-llvm/target/release/mir-llvm" ]; then
+  mir_llvm=$fork_root/mir-llvm
+elif [ -x "$sources/tools/mir-llvm/target/release/mir-llvm" ]; then
+  mir_llvm=$sources/tools/mir-llvm
+else
+  mir_llvm=$fork_root/mir-llvm
+fi
 [ -x "$rattle" ] || { echo "no Rattle compiler at $rattle. Set RATTLE on the build host." >&2; exit 1; }
 
 panic_options=()
 build_mode=debug
 backend=
-danger_model=${model[*]}
+danger_model=${model[*]+"${model[*]}"}
 source "$(dirname -- "${BASH_SOURCE[0]}")/rattle-library.sh"
 
 options=()
@@ -69,9 +77,9 @@ for i in "${!names[@]}"; do
     IFS=, read -r -a deps <<< "${below[$i]}"
     for dep in "${deps[@]}"; do interfaces+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc"); done
   fi
-  common=(--crate-name "$name" --library-crates "$crate_list" "${options[@]}" "${interfaces[@]}")
+  common=(--crate-name "$name" --library-crates "$crate_list" ${options[@]+"${options[@]}"} "${interfaces[@]}")
   if [ "$i" -eq "$last" ]; then
-    "$rattle" mir "${model[@]}" "${common[@]}" --output "$out/$name.rtm" "$root"
+    "$rattle" mir ${model[@]+"${model[@]}"} "${common[@]}" --output "$out/$name.rtm" "$root"
   else
     "$rattle" interface "${common[@]}" --output "$out/$name.rti" --codegen-output "$out/$name.rtc" "$root"
     "$rattle" mir "${common[@]}" --output "$out/$name.rtm" "$root"
@@ -83,7 +91,7 @@ parsed_opts=()
 defaults=()
 has_max_states= no_liveness= no_heap=
 forward=()
-for arg in "${extra[@]}"; do
+for arg in ${extra[@]+"${extra[@]}"}; do
   case $arg in
     --no-liveness) no_liveness=1; continue ;;
     --max-states|--max-states=*) has_max_states=1 ;;
@@ -97,10 +105,10 @@ if [ "${#model[@]}" -gt 0 ]; then
     "${library_mir[@]}" "${mirs[@]}" > "$out/$program.run" 2> "$out/$program.err" < /dev/null || true
   explore_opts=$(sed -n 's/^danger: explore //p' "$out/$program.run" "$out/$program.err" | head -1)
   if [[ $rattle_help != *--daemon* ]]; then
-    explore_opts=$(printf '%s\\n' "$explore_opts" | sed -E 's/--daemon [^ ]+//g')
+    explore_opts=$(printf '%s\n' "$explore_opts" | sed -E 's/--daemon [^ ]+//g')
   fi
   if [ -n "$no_liveness" ]; then
-    explore_opts=$(printf '%s\\n' "$explore_opts" | sed -E 's/--leads-to [^ ]+//g; s/--eventually-always [^ ]+//g')
+    explore_opts=$(printf '%s\n' "$explore_opts" | sed -E 's/--leads-to [^ ]+//g; s/--eventually-always [^ ]+//g')
   fi
   read -r -a parsed_opts <<< "$explore_opts"
 fi
@@ -108,5 +116,5 @@ fi
 [ -n "$has_max_states" ] || defaults+=(--max-states 200000)
 [ -z "$fine" ] || defaults+=(--fine)
 
-exec "$rattle" interpret --explore "${defaults[@]}" "${parsed_opts[@]}" "${forward[@]}" \
+exec "$rattle" interpret --explore ${defaults[@]+"${defaults[@]}"} ${parsed_opts[@]+"${parsed_opts[@]}"} ${forward[@]+"${forward[@]}"} \
   --crate-name "$program" --output "$out/$program.end" "${library_mir[@]}" "${mirs[@]}" < /dev/null

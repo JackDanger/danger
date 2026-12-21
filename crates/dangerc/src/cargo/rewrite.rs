@@ -587,6 +587,82 @@ fn relative_path(from: &Path, to: &Path) -> String {
     parts.join("/")
 }
 
+fn matcher_metavariables<'a>(tokens: &Tokens<'a>, from: usize, to: usize) -> Vec<&'a str> {
+    let mut bound = Vec::new();
+    let mut at = from;
+    while at < to {
+        if tokens.is_punct(at, b'$')
+            && tokens.kind(at + 1) == Some(Kind::Ident)
+            && tokens.is_punct(at + 2, b':')
+        {
+            bound.push(tokens.spelling(at + 1));
+            at += 3;
+            continue;
+        }
+        at += 1;
+    }
+    bound
+}
+
+fn contains_bound_metavariable(tokens: &Tokens, bound: &[&str]) -> bool {
+    if bound.is_empty() {
+        return false;
+    }
+    for at in 0..tokens.len() {
+        if tokens.is_punct(at, b'$')
+            && tokens.kind(at + 1) == Some(Kind::Ident)
+            && bound.contains(&tokens.spelling(at + 1))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn spliced_is_items(tokens: &Tokens) -> bool {
+    let mut at = 0;
+    while at < tokens.len() {
+        if tokens.kind(at) == Some(Kind::OuterDoc) || tokens.kind(at) == Some(Kind::InnerDoc) {
+            at += 1;
+        } else if tokens.is_punct(at, b'#') && tokens.kind(at + 1) == Some(Kind::Open(b'[')) {
+            at = tokens.partner[at + 1] + 1;
+        } else if tokens.is_punct(at, b'#')
+            && tokens.is_punct(at + 1, b'!')
+            && tokens.kind(at + 2) == Some(Kind::Open(b'['))
+        {
+            at = tokens.partner[at + 2] + 1;
+        } else {
+            break;
+        }
+    }
+    if at >= tokens.len() {
+        return true;
+    }
+    if matches!(
+        tokens.spelling(at),
+        "pub"
+            | "mod"
+            | "fn"
+            | "struct"
+            | "enum"
+            | "union"
+            | "trait"
+            | "impl"
+            | "type"
+            | "const"
+            | "static"
+            | "use"
+            | "extern"
+            | "macro_rules"
+            | "unsafe"
+            | "async"
+            | "default"
+    ) {
+        return true;
+    }
+    tokens.is_punct(tokens.len() - 1, b';')
+}
+
 /// Whether a call stands where a statement or an item may, so its output needs no brackets.
 fn is_statement(tokens: &Tokens, first: usize, open: usize, close: usize) -> bool {
     let before = first.checked_sub(1).and_then(|index| tokens.kind(index));
@@ -645,10 +721,20 @@ impl Rewriter<'_> {
             if tokens.kind(at) == Some(Kind::Ident) {
                 at += 1;
             }
-            return Ok(Step::Continue(match tokens.kind(at) {
-                Some(Kind::Open(_)) => tokens.partner[at] + 1,
-                _ => at,
-            }));
+            let Some(Kind::Open(_)) = tokens.kind(at) else {
+                return Ok(Step::Continue(at));
+            };
+            let close = tokens.partner[at];
+            let mut edits = Vec::new();
+            self.macro_rules_includes(tokens, at, close, imports, folder, depth, &mut edits)?;
+            if edits.is_empty() {
+                return Ok(Step::Continue(close + 1));
+            }
+            let start = tokens.list[index].start;
+            let end = tokens.list[close].end;
+            let shifted = edits.into_iter().map(|(s, e, r)| (s - start, e - start, r)).collect();
+            let text = apply(&tokens.text[start..end], shifted);
+            return Ok(Step::Replace { first: index, last: close, text });
         }
         if tokens.is_punct(index, b'#') && tokens.is_punct(index + 1, b'!') && tokens.kind(index + 2) == Some(Kind::Open(b'[')) {
             return Ok(Step::Continue(tokens.partner[index + 2] + 1));
@@ -763,7 +849,7 @@ impl Rewriter<'_> {
         let is_built_in = named.len() == 1 || (named.len() == 2 && matches!(named[0], "std" | "core"));
         let name = named.last().copied().unwrap_or("");
         if is_built_in && matches!(name, "include" | "include_str" | "include_bytes") {
-            return self.include(tokens, first, name, open, close, imports, folder, depth);
+            return self.include(tokens, first, name, open, close, imports, folder, depth, None);
         }
         let wrap = |text: String| if is_statement(tokens, first, open, close) { text } else { format!("({text})") };
         match self.scope.resolve(MacroKind::Bang, segments, imports) {
@@ -781,7 +867,120 @@ impl Rewriter<'_> {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn include(&mut self, tokens: &Tokens, first: usize, name: &str, open: usize, close: usize, imports: &Imports, folder: &Path, depth: usize) -> Result<Step, String> {
+    fn macro_rules_includes(
+        &mut self,
+        tokens: &Tokens,
+        open: usize,
+        close: usize,
+        imports: &Imports,
+        folder: &Path,
+        depth: usize,
+        edits: &mut Vec<(usize, usize, String)>,
+    ) -> Result<(), String> {
+        let mut at = open + 1;
+        while at < close {
+            let Some(Kind::Open(_)) = tokens.kind(at) else {
+                break;
+            };
+            let matcher_close = tokens.partner[at];
+            let bound = matcher_metavariables(tokens, at + 1, matcher_close);
+            at = matcher_close + 1;
+            if !(tokens.is_punct(at, b'=') && tokens.is_punct(at + 1, b'>')) {
+                break;
+            }
+            at += 2;
+            let Some(Kind::Open(_)) = tokens.kind(at) else {
+                break;
+            };
+            let body_open = at;
+            let body_close = tokens.partner[body_open];
+            self.scan_macro_body(tokens, body_open + 1, body_close, &bound, imports, folder, depth, edits)?;
+            at = body_close + 1;
+            if tokens.is_punct(at, b';') {
+                at += 1;
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn scan_macro_body(
+        &mut self,
+        tokens: &Tokens,
+        from: usize,
+        to: usize,
+        bound: &[&str],
+        imports: &Imports,
+        folder: &Path,
+        depth: usize,
+        edits: &mut Vec<(usize, usize, String)>,
+    ) -> Result<(), String> {
+        let mut at = from;
+        while at < to {
+            if tokens.is_ident(at, "macro_rules") && tokens.is_punct(at + 1, b'!') {
+                let mut open = at + 2;
+                if tokens.kind(open) == Some(Kind::Ident) {
+                    open += 1;
+                }
+                if let Some(Kind::Open(_)) = tokens.kind(open) {
+                    let close = tokens.partner[open];
+                    self.macro_rules_includes(tokens, open, close, imports, folder, depth, edits)?;
+                    at = close + 1;
+                    continue;
+                }
+            }
+            if tokens.is_punct(at, b'#') && tokens.is_punct(at + 1, b'!') && tokens.kind(at + 2) == Some(Kind::Open(b'[')) {
+                at = tokens.partner[at + 2] + 1;
+                continue;
+            }
+            if tokens.kind(at) == Some(Kind::Ident) || tokens.is_path_separator(at) {
+                if let Some((segments, after)) = tokens.path(at) {
+                    let named: Vec<&str> = segments.iter().copied().filter(|s| !s.is_empty()).collect();
+                    let is_built_in = named.len() == 1 || (named.len() == 2 && matches!(named[0], "std" | "core"));
+                    let name = named.last().copied().unwrap_or("");
+                    if is_built_in
+                        && matches!(name, "include" | "include_str" | "include_bytes")
+                        && tokens.is_punct(after, b'!')
+                        && matches!(tokens.kind(after + 1), Some(Kind::Open(_)))
+                    {
+                        let open = after + 1;
+                        let close = tokens.partner[open];
+                        if let Step::Replace { first, last, text } =
+                            self.include(tokens, at, name, open, close, imports, folder, depth, Some(bound))?
+                        {
+                            edits.push((tokens.list[first].start, tokens.list[last].end, text));
+                        }
+                        at = close + 1;
+                        continue;
+                    }
+                    at = after;
+                    continue;
+                }
+            }
+            if let Some(Kind::Open(_)) = tokens.kind(at) {
+                let close = tokens.partner[at];
+                self.scan_macro_body(tokens, at + 1, close, bound, imports, folder, depth, edits)?;
+                at = close + 1;
+                continue;
+            }
+            at += 1;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn include(
+        &mut self,
+        tokens: &Tokens,
+        first: usize,
+        name: &str,
+        open: usize,
+        close: usize,
+        imports: &Imports,
+        folder: &Path,
+        depth: usize,
+        in_macro: Option<&[&str]>,
+    ) -> Result<Step, String> {
         let literal = literal_path(tokens, open + 1, close);
         let suffix = out_dir_suffix(tokens, open + 1, close);
         let scope: &Scope = self.scope;
@@ -802,13 +1001,27 @@ impl Rewriter<'_> {
             (None, Some(_), None) => return Ok(missing()),
             (None, None, _) => return Ok(Step::Continue(close + 1)),
         };
+        if in_macro.is_some() && !file.is_file() {
+            return Ok(Step::Continue(close + 1));
+        }
         let content = std::fs::read_to_string(&file).map_err(|e| format!("cannot read {}, which `include!` names: {e}", file.display()))?;
         let content_tokens = Tokens::lex(&content).map_err(|e| format!("{}: {e}", file.display()))?;
+        if let Some(bound) = in_macro {
+            if contains_bound_metavariable(&content_tokens, bound) {
+                return Ok(Step::Continue(close + 1));
+            }
+        }
         let merged = imports.merged(&Imports::of(&content_tokens));
         let included_folder = file.parent().map(Path::to_path_buf).unwrap_or_default();
         let text = self.text(&content, &merged, &included_folder, depth + 1)?;
-        let text = if is_statement(tokens, first, open, close) { text } else { format!("({text})") };
-        Ok(Step::Replace { first, last: close, text })
+        let stmt = is_statement(tokens, first, open, close);
+        let last = if stmt && tokens.is_punct(close + 1, b';') && spliced_is_items(&content_tokens) {
+            close + 1
+        } else {
+            close
+        };
+        let text = if stmt { text } else { format!("({text})") };
+        Ok(Step::Replace { first, last, text })
     }
 }
 
@@ -893,5 +1106,64 @@ mod tests {
         assert_eq!(out_dir_suffix(&call, 0, call.len()).as_deref(), Some("/gen.rs"));
         assert_eq!(relative_path(Path::new("/p/src/a"), Path::new("/p/src/__danger_out/x.bin")), "../__danger_out/x.bin");
         assert_eq!(unquote("r#\"a\"#").as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn splices_includes_inside_macro_rules_bodies() {
+        let root = std::env::temp_dir().join(format!("danger-rewrite-macro-include-{}", std::process::id()));
+        let src = root.join("src");
+        let out_orig = root.join("out_orig");
+        let out_copy = src.join(OUT_COPY);
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::create_dir_all(&out_orig).unwrap();
+        std::fs::create_dir_all(&out_copy).unwrap();
+        std::fs::write(
+            out_orig.join("private.rs"),
+            "#[doc(hidden)]\npub mod __private228 {\n    pub use crate::private::*;\n}\n",
+        )
+        .unwrap();
+        std::fs::write(src.join("extra.rs"), "pub const EXTRA: u32 = 7;\n").unwrap();
+        std::fs::write(src.join("captures.rs"), "let _ = $x;\n").unwrap();
+
+        let mut scope = Scope::default();
+        scope.out_dir = Some((out_orig.clone(), out_copy.clone()));
+        let macros = HashMap::new();
+        let mut expanders = HashMap::new();
+        let mut rewriter = Rewriter { scope: &scope, macros: &macros, expanders: &mut expanders, expansions: 0 };
+
+        let input = r#"macro_rules! crate_root {
+    (include!("extra.rs")) => {
+        // Matcher must not be rewritten, transcriber is rewritten.
+        const S: &str = include_str!(concat!(env!("OUT_DIR"), "/data.txt"));
+        include!("extra.rs");
+    };
+    ($p:expr) => {
+        include!($p);
+        include!("missing_conditional.rs");
+    };
+    ($x:ident) => {
+        include!("captures.rs");
+    };
+    () => {
+        macro_rules! tri {
+            ($expr:expr) => { $expr };
+        }
+        pub mod __private {}
+        include!(concat!(env!("OUT_DIR"), "/private.rs"));
+    };
+}
+"#;
+        let rewritten = rewriter.file(input, &src).unwrap();
+        assert!(rewritten.contains("(include!(\"extra.rs\")) =>"), "matcher was altered:\n{rewritten}");
+        assert!(rewritten.contains("pub mod __private228"), "OUT_DIR include was not spliced:\n{rewritten}");
+        assert!(!rewritten.contains("}\n;"), "stray semicolon after spliced item:\n{rewritten}");
+        assert!(!rewritten.contains("include!(concat!(env!(\"OUT_DIR\"), \"/private.rs\"))"), "include remained:\n{rewritten}");
+        assert!(rewritten.contains("pub const EXTRA: u32 = 7;"), "literal include was not spliced:\n{rewritten}");
+        assert!(rewritten.contains("include_str!(\"__danger_out/data.txt\")"), "include_str OUT_DIR not rewritten:\n{rewritten}");
+        assert!(rewritten.contains("include!($p);"), "metavariable include was altered:\n{rewritten}");
+        assert!(rewritten.contains("include!(\"missing_conditional.rs\");"), "missing macro include failed:\n{rewritten}");
+        assert!(rewritten.contains("include!(\"captures.rs\");"), "metavariable-capturing include should be skipped:\n{rewritten}");
+
+        std::fs::remove_dir_all(&root).unwrap();
     }
 }

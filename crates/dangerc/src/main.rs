@@ -306,7 +306,7 @@ impl Source {
     fn drive_native(&self, invocation: &Invocation) -> Result<ExitCode, String> {
         self.known_variants(&invocation.variants)?;
         let backend = invocation.backend.unwrap_or(Backend::Rustc);
-        let target = invocation.target.unwrap_or_else(|| if backend == Backend::Rustc { Target::host() } else { Target::X86_64 });
+        let target = invocation.target.unwrap_or_else(|| backend::default_target(backend));
         let output = invocation.output.clone().unwrap_or_else(|| {
             let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
             let target_suffix = if target == Target::Aarch64 { "-aarch64" } else { "" };
@@ -587,7 +587,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     let backend = match invocation.backend {
         Some(b) => b,
         None if direct.is_rattle => {
-            if invocation.target == Some(Target::Aarch64) {
+            if invocation.target == Some(Target::Aarch64) && !backend::BuildHost::is_local() {
                 Backend::Llvm
             } else if invocation.release && !library {
                 Backend::RattleO3
@@ -603,7 +603,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     if matches!(backend, Backend::Rattle | Backend::RattleO3) && invocation.target_cpu.is_some() {
         return Err("--target-cpu with Rattle sources needs --backend llvm".into());
     }
-    let target = invocation.target.unwrap_or_else(|| if backend == Backend::Rustc { Target::host() } else { Target::X86_64 });
+    let target = invocation.target.unwrap_or_else(|| backend::default_target(backend));
     let verdict = invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release));
     if library && backend != Backend::Rustc && (invocation.output.is_some() || invocation.target_cpu.is_some()) {
         return Err("Rattle library checks do not link native code. Omit --output and --target-cpu.".into());
