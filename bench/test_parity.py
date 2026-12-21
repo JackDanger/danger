@@ -19,3 +19,9 @@ class Parity(unittest.TestCase):
         for rows in ("", "1,2\n", "nan,1,1\n", "0,1,1\n"):
             with self.assertRaises(ValueError):
                 self.result(rows)
+
+    def test_both_danger_backends_must_pass_if_present(self):
+        header = "a-danger,a-rattle,a-rustc,a-dgo3\n"
+        self.assertTrue(check(io.StringIO(header + "1,2,2,2\n")))
+        self.assertFalse(check(io.StringIO(header + "1,2,2,3\n")))
+        self.assertFalse(check(io.StringIO(header + "3,2,2,1\n")))

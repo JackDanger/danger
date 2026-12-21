@@ -116,6 +116,15 @@ M1 Pro. The timed process performs the shared reduction and logging. These
 numbers say nothing about hashing data supplied at runtime. See the
 [earlier runtime checksum, samples and reproduction steps](bench/README.md#two-host-comparison).
 
+### Eight cores with runtime inputs
+
+Eight workers claim 1,024 blocks at runtime and perform 512 million hash
+steps. On the AMD EPYC, Danger scaled from 648.18 ms on one core to
+84.94 ms on eight (7.63×), using 7.76 CPUs at the median. Standalone
+rustc took 84.47 ms and Rattle O3 took 82.88 ms. Danger with the Rattle
+O3 backend took 82.96 ms. Both Danger paths missed the strict median
+target. See the [model, timings and CPU samples](bench/agent/blocks/README.md).
+
 ### Earlier Apple Silicon measurements
 
 Danger can see which processes use a lock and which messages a receiver

@@ -14,7 +14,11 @@ would confound compiler and CPU differences.
 This measures the cost of the source abstraction and the runtime together.
 For a comparison of code generators on one input, see [the backend benchmarks](../docs/llvm-backend.md#benchmark-the-f2-gate).
 
-## Run all seven workloads
+## Run all eight workloads
+
+The [eight-worker blocks workload](agent/blocks/README.md) measures CPU
+utilization and scaling on runtime-assigned work. It was added after the
+seven-workload comparison below.
 
 Use an empty staging directory. On a Danger checkout with Cargo, run
 

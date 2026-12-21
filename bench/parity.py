@@ -11,7 +11,8 @@ def check(stream):
     rows = csv.reader(stream)
     header = next(rows, [])
     tasks = [key.removesuffix("-danger") for key in header if key.endswith("-danger")]
-    expected = {f"{task}-{tool}" for task in tasks for tool in TOOLS}
+    tools = TOOLS + ("dgo3",) if any(k.endswith("-dgo3") for k in header) else TOOLS
+    expected = {f"{task}-{tool}" for task in tasks for tool in tools}
     if not tasks or set(header) != expected or len(header) != len(expected):
         raise ValueError("expected one Danger, Rattle and rustc column per workload")
     samples = {key: [] for key in header}
@@ -25,13 +26,16 @@ def check(stream):
         raise ValueError("no measured rounds")
     passed = True
     for task in tasks:
-        times = {tool: statistics.median(samples[f"{task}-{tool}"]) for tool in TOOLS}
+        times = {tool: statistics.median(samples[f"{task}-{tool}"]) for tool in tools}
         best = min(TOOLS[1:], key=times.get)
-        delta = times["danger"] / times[best] - 1
-        ok = times["danger"] <= times[best]
-        passed &= ok
-        print("PASS" if ok else "FAIL", task,
-              *(f"{k}={v:.6f}" for k, v in times.items()), f"vs {best} {delta:+.3%}")
+        for candidate in ("danger", "dgo3"):
+            if candidate not in times:
+                continue
+            delta = times[candidate] / times[best] - 1
+            ok = times[candidate] <= times[best]
+            passed &= ok
+            print("PASS" if ok else "FAIL", task, f"{candidate}={times[candidate]:.6f}",
+                  *(f"{k}={times[k]:.6f}" for k in TOOLS[1:]), f"vs {best} {delta:+.3%}")
     return passed
 
 
