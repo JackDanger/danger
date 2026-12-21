@@ -22,6 +22,18 @@ if command -v zsh >/dev/null; then "$cli" completions zsh | zsh -n; fi
 if command -v fish >/dev/null; then "$cli" completions fish | fish --no-execute; fi
 "$cli" build --help | grep -F "Usage: danger build"
 "$cli" doctor --json | grep -F '"ok":true'
+# Exercise the unpacked checkers before any Cargo invocation can hide a
+# missing binary. Git Bash's launcher needs env and bash, so use its exe.
+offline="$cli"
+if [[ -f "$prefix/bin/danger.cmd" ]]; then
+    installed=("$prefix"/versions/*/bin/danger.exe)
+    [[ ${#installed[@]} == 1 ]]
+    offline=${installed[0]}
+fi
+PATH='' "$offline" demo --trace > offline-demo
+grep -F 'The atomic counter passed' offline-demo
+grep -F 'Counterexample' offline-demo >/dev/null
+test ! -e "$DANGER_TARGET_DIR"
 "$cli" demo --source > counter-source
 "$cli" example counter -o "my counter.dg"
 cmp counter-source "my counter.dg"
@@ -33,7 +45,6 @@ if "$cli" check "my counter.dg" --variant racy --json > result.json; then
   exit 1
 fi
 grep -F '"verdict":"violates nothing_lost"' result.json >/dev/null
-"$cli" demo --trace | grep -F 'The atomic counter passed'
 mkdir -p app/src
 cat > app/src/main.rs <<'RS'
 fn main() { println!("arg={}", std::env::args().nth(1).unwrap()); }

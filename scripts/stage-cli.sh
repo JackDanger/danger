@@ -25,10 +25,10 @@ export CARGO_NET_OFFLINE=true DANGER_TARGET_DIR="$work/models"
 manifest=("$work"/models/danger/counter-*/Cargo.toml)
 [[ ${#manifest[@]} == 1 && -f ${manifest[0]} ]]
 for variant in atomic racy; do
-  features=()
-  [[ $variant == atomic ]] || features=(--features racy)
-  CARGO_PROFILE_RELEASE_STRIP=debuginfo cargo build --quiet --release --offline \
-    --manifest-path "${manifest[0]}" --target-dir "$work/checkers" "${features[@]}"
+  # Apple ships Bash 3.2, where nounset treats an empty array as unbound.
+  args=(--quiet --release --offline --manifest-path "${manifest[0]}" --target-dir "$work/checkers")
+  [[ $variant == atomic ]] || args+=(--features racy)
+  CARGO_PROFILE_RELEASE_STRIP=debuginfo cargo build "${args[@]}"
   cp "$work"/checkers/release/counter-*-check"$ext" "$lib/demo/$variant$ext"
 done
 # Run real checks with the compiler and cache unavailable. A missing or
