@@ -87,15 +87,13 @@ pub fn run(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let platform = graph.platform;
-    if host_target_triple().as_deref() != Some(platform.triple) {
-        if has_rustc_target(platform.triple) {
-            command.args(["--target", platform.triple]);
-        } else if has_scripts {
-            eprintln!(
-                "danger: rustc target {} is not installed; running build scripts for the host target. Run `rustup target add {}` for exact cross-target build scripts.",
-                platform.triple, platform.triple
-            );
-        }
+    let cross = host_target_triple().as_deref() != Some(platform.triple);
+    // Cargo runs build scripts on the host, but their TARGET and CARGO_CFG_*
+    // must describe the output. Host cfgs can select the wrong assembly kernel.
+    // Ask Cargo even without a local rust-std. A .dg root can need only
+    // its build script's output, with no Rust dependency to cross-compile.
+    if cross && (has_scripts || has_rustc_target(platform.triple)) {
+        command.args(["--target", platform.triple]);
     }
     match bin {
         Some(name) => {
@@ -157,8 +155,16 @@ pub fn run(
     let status = child.wait().map_err(|e| format!("cargo check failed: {e}"))?;
     let errors = errors.join().unwrap_or_default();
     if !status.success() && !(allow_root_error && root_error && !other_error && status.code() == Some(101)) {
+        let install = format!("rustup target add {}", platform.triple);
+        let hint = if cross && has_scripts && !rendered.contains(&install)
+            && !errors.contains(&install) && !has_rustc_target(platform.triple)
+        {
+            format!("The Rust target is missing. Install it with `{install}`.\n")
+        } else {
+            String::new()
+        };
         return Err(format!(
-            "Cargo could not prepare this package for Rattle.\n{rendered}{errors}"
+            "Cargo could not prepare this package for Rattle.\n{hint}{rendered}{errors}"
         ));
     }
     Ok(outputs)

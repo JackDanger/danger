@@ -1104,6 +1104,68 @@ fn rattle_projects_can_share_a_tracked_main_without_following_other_links() {
 
 #[cfg(unix)]
 #[test]
+fn missing_rust_target_never_runs_build_scripts_with_host_cfgs() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("cross-build-script");
+    p.file("Cargo.toml", APP);
+    p.file("build.rs", "fn main() {}");
+    p.file("src/main.rs", RUST);
+    p.file(
+        "tools/rustc",
+        r#"#!/bin/sh
+case "$*" in
+  -vV) echo 'host: x86_64-unknown-linux-gnu' ;;
+  '--print target-libdir --target '*) echo "$PWD/missing-libdir" ;;
+  *) PATH=${PATH#*:} exec rustc "$@" ;;
+esac
+"#,
+    );
+    p.file(
+        "tools/cargo",
+        r#"#!/bin/sh
+if [ "$1" = check ]; then
+  echo "$*" > checked
+  echo "missing core for target" >&2
+  exit 101
+fi
+PATH=${PATH#*:} exec "$real_cargo" "$@"
+"#,
+    );
+    for tool in ["tools/rustc", "tools/cargo"] {
+        fs::set_permissions(p.0.join(tool), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let mut paths = vec![p.0.join("tools")];
+    paths.extend(std::env::split_paths(&std::env::var_os("PATH").unwrap()));
+    let result = p
+        .cmd()
+        .env("PATH", std::env::join_paths(paths).unwrap())
+        .env("real_cargo", env!("CARGO"))
+        .env("DANGER_BUILD_HOST", "cat > sent")
+        .args([
+            "build",
+            "--backend=llvm",
+            "--target=aarch64",
+            "--offline",
+            "--unproved",
+        ])
+        .output()
+        .unwrap();
+    let report = error(result);
+    assert!(
+        report.contains("rustup target add aarch64-unknown-linux-gnu")
+            && report.contains("missing core for target"),
+        "{report}"
+    );
+    let args = fs::read_to_string(p.0.join("checked")).unwrap();
+    assert!(
+        args.contains("--target aarch64-unknown-linux-gnu"),
+        "{args}"
+    );
+    assert!(args.contains("--offline") && !p.0.join("sent").exists());
+}
+
+#[cfg(unix)]
+#[test]
 fn alternative_cargo_builds_obey_lock_and_feature_options_without_vendoring() {
     use std::os::unix::fs::PermissionsExt;
     let p = Project::new("cargo-policy");
