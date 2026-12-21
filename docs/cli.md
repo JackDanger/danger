@@ -9,14 +9,25 @@ Run `danger` to see commands for the nearest project. Use `danger help build` fo
 | Rust package or workspace | Cargo | `cargo check` | `cargo test` |
 | Standalone `.rs` | rustc | rustc type check | `rustc --test` and the test binary |
 | Standalone `.dg` | Generate native Rust and compile it | Local model checker | Compare expectations in coarse and fine modes |
-| `.rt` or a directory with `src/main.rt` | Rattle on Linux | Rattle MIR explorer | Use `danger check` |
+| Rattle program or a directory with `src/main.rt` | Rattle on Linux | Rattle MIR explorer | Use `danger check` |
+| Rattle library (`lib.rt` or `--lib`) | Compile without linking. Only programs can run. | Type-check the library | Use a program to explore schedules |
 | Cargo package containing model declarations in `src/*.dg` or subdirectories | Select a [fork backend](backends.md) to compile mixed sources | MIR in the parent crate | MIR expectations and specifications |
 
-With no path, Danger looks for the nearest `Cargo.toml` or `src/main.rt`, starting at your working directory. Cargo takes precedence in a directory with both. You can always pass a source file, directory or manifest. A `.dg` extension alone doesn't make a Rust-compatible Cargo source a model.
+With no path, Danger looks for the nearest `Cargo.toml`, `src/main.rt` or `src/lib.rt`, starting at your working directory. Cargo takes precedence in a directory with both. You can always pass a source file, directory or manifest. A `.dg` extension alone doesn't make a Rust-compatible Cargo source a model.
 
 ### Start a project
 
 Run `danger new my-app` to create a Cargo application or `danger init --lib` in an existing Rust library directory. Both use Cargo's normal options. For Rattle, run `danger new --rattle my-worker` or `danger init --rattle`. These write `src/main.rt` without overwriting a file. From that directory, `danger doctor --probe` checks the toolchain, `danger run` executes it on x86-64 Linux and `danger check` explores it. From a Mac or Windows PC, use `danger run --on-host` with a [trusted Linux build host](backends.md#build-from-another-machine).
+
+Create a Rattle library with `danger new --rattle --lib math`. In an existing Rattle project, `danger init --rattle --lib` adds `src/lib.rt`. With both entry points present, the default is `src/main.rt`. Use `--lib` to select `src/lib.rt`.
+
+```sh
+danger check math
+danger build math --lib --verdict
+danger build helpers.rs --lib --backend rattle
+```
+
+A Rattle library build checks the crate on the configured host. It does not produce an executable or a Rust `.rlib`. A library check has no schedule to explore. Use an executable that calls your library to check schedules. The optional `--verdict` requires matching proof tools and checks the library’s contracts, theorem and MIR typing. It gives no verdict about programs using the library. Standalone Rattle release builds on x86-64 request these proofs by default.
 
 The short commands `b`, `c`, `r` and `t` mean build, check, run and test. You can select a Rust toolchain with `danger +stable build` or `danger +nightly test`. This uses rustup for that invocation only. Common Cargo commands such as `danger fmt --check`, `danger clippy --all-targets` and `danger tree` pass through to Cargo.
 

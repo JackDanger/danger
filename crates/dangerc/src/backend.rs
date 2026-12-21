@@ -141,7 +141,7 @@ impl Build<'_> {
 
     pub fn execute(&self, edition: &str, args: &[String]) -> Result<std::process::ExitCode, String> {
         self.validate()?;
-        self.remote_build(edition)?.execute(args)
+        self.remote_build(edition, false)?.execute(args)
     }
 
     pub fn compile(&self, edition: &str, rust_options: &[&str], verbose: bool) -> Result<(), String> {
@@ -152,7 +152,7 @@ impl Build<'_> {
         let started = Instant::now();
         match self.backend {
             Backend::Rustc => self.rustc(edition, rust_options)?,
-            _ => write_executable(self.output, &self.remote_build(edition)?.download(false)?)?,
+            _ => write_executable(self.output, &self.remote_build(edition, false)?.download(false)?)?,
         }
         if verbose {
             eprintln!("danger: {} back end {:.2} s", self.describe(), started.elapsed().as_secs_f64());
@@ -195,9 +195,21 @@ impl Build<'_> {
         Ok(())
     }
 
+    /// Use the same no-link protocol as an alternate Cargo library build.
+    /// The host returns a compilation receipt, never executable bytes.
+    pub fn compile_library(&self, edition: &str, verbose: bool) -> Result<(), String> {
+        self.validate()?;
+        let started = Instant::now();
+        self.remote_build(edition, true)?.download(true)?;
+        if verbose {
+            eprintln!("danger: Rattle library {:.2} s", started.elapsed().as_secs_f64());
+        }
+        Ok(())
+    }
+
     /// Sends the program (or crate directory) and `scripts/rattle-build.sh` to the build host's
     /// shell, which builds it there and writes the executable to standard output.
-    fn remote_build(&self, edition: &str) -> Result<RemoteBuild, String> {
+    fn remote_build(&self, edition: &str, library: bool) -> Result<RemoteBuild, String> {
         let edition_flag = match edition {
             "2021" => String::new(),
             "2015" | "2018" | "2024" => format!(" --edition {edition}"),
@@ -231,11 +243,12 @@ impl Build<'_> {
             Backend::Llvm => format!(" --llvm --target {}{cpu}", self.target.name()),
             _ => String::new(),
         };
+        let lib = if library { " --lib" } else { "" };
         script += &if self.verdict {
-            format!("bash \"$dir/rattle-verdict.sh\" --crate-name {name}{crate_dir_flag}{level}{release}{features}{edition_flag} {remote_source} \"$dir/{name}\" >&2\n")
+            format!("bash \"$dir/rattle-verdict.sh\" --crate-name {name}{crate_dir_flag}{level}{release}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n")
         } else {
             format!(
-                "bash \"$dir/rattle-build.sh\" --backend {backend} --crate-name {name} --target {target}{release}{cpu}{features}{edition_flag} {remote_source} \"$dir/{name}\" >&2\n",
+                "bash \"$dir/rattle-build.sh\" --backend {backend} --crate-name {name} --target {target}{release}{cpu}{features}{edition_flag}{lib} {remote_source} \"$dir/{name}\" >&2\n",
                 backend = self.backend.name(),
                 target = self.target.name(),
             )
@@ -244,7 +257,11 @@ impl Build<'_> {
             host,
             script,
             output: name.to_owned(),
-            description: format!("{} build of {}", self.describe(), self.source.display()),
+            description: if library {
+                format!("Rattle library build of {}", self.source.display())
+            } else {
+                format!("{} build of {}", self.describe(), self.source.display())
+            },
             target: self.target,
         })
     }
@@ -396,10 +413,11 @@ fn stage_source(script: &mut String, source: &Path, root: Option<&Path>, name: &
     if let Some(dir) = folder.filter(|_| matches!(source.extension().and_then(|e|e.to_str()), Some("rs" | "rt"))) {
         let sources = crate::cargo::direct_files(dir, source)?;
         files = sources.files;
-        if let Some(main) = sources.linked_main {
-            let encoded = base64_encode(main.as_bytes());
+        if let Some(entry) = sources.linked_entry {
+            let file = if source.ends_with("src/lib.rt") { "lib.rt" } else { "main.rt" };
+            let encoded = base64_encode(entry.as_bytes());
             script.push_str(&format!(
-                "mkdir -p \"$dir/crate/src\"\nbase64 -d > \"$dir/crate/src/main.rt\" <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n"
+                "mkdir -p \"$dir/crate/src\"\nbase64 -d > \"$dir/crate/src/{file}\" <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n"
             ));
         }
     }

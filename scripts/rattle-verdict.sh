@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-verdict.sh [-O3 | --llvm [--target x86_64|aarch64] [--target-cpu NAME]] [--crate-name NAME] [--edition YEAR] [--crate-dir DIR] [--release] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
+usage="usage: rattle-verdict.sh [-O3 | --llvm [--target x86_64|aarch64] [--target-cpu NAME]] [--lib] [--crate-name NAME] [--edition YEAR] [--crate-dir DIR] [--release] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
 
 Proves a single-file Danger native program safe with the Rattle fork, on the build host, and
 writes the executable that the verdict compiles. A failed proof fails the script. The steps are
@@ -9,6 +9,9 @@ Bazel's for a program: the crate's bodies, its theorem against the proved standa
 contracts, and the verdict that links every crate's theorem and compiles their MIR. A .rs file has
 no contracts, so the theorem says only that the program is safe. The crate's proofs/Lib.antt makes
 Rattle's auto the default tactic, which closes the range goals of the shifts that --release masks.
+
+With --lib, checks a standalone library's contracts, theorem, MIR types and static initializers.
+It writes compiled to OUTPUT. No executable or whole-program verdict is produced.
 
 With --llvm, the verdict writes the whole program's MIR that it verified in place of an executable,
 and tools/mir-llvm's compile.sh --verified compiles that file and nothing else, after checking its
@@ -42,11 +45,13 @@ its own. The script reruns itself as \`DANGER_LIMIT 10m bash ...\`: each example
   DANGER_LIMIT    a command that runs the rest of its arguments within the time limit its first
                   gives, and within whatever memory limit the host sets (default timeout)"
 
-arguments=("$@") level=() llvm= edition=2021 crate_name= crate_dir= target=x86_64 target_cpu= options_in=() positional=()
+arguments=("$@") level=() llvm='' check='' edition=2021 crate_name='' crate_dir='' target=x86_64 target_cpu=''
+options_in=() positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     -O3) level=(-O3); shift ;;
     --llvm) llvm=1; shift ;;
+    --lib) check=1; shift ;;
     --crate-name) crate_name=$2; shift 2 ;;
     --edition)
       case ${2:-} in
@@ -63,6 +68,10 @@ while [ $# -gt 0 ]; do
   esac
 done
 [ ${#positional[@]} -eq 2 ] || { echo "$usage" >&2; exit 2; }
+if [[ -n $check ]]; then
+  [[ -z $target_cpu ]] || { echo "--lib does not generate machine code. Omit --target-cpu." >&2; exit 2; }
+  [[ -z $crate_dir || -d $crate_dir ]] || { echo "No crate directory at $crate_dir." >&2; exit 2; }
+fi
 [ -z "$llvm" ] || [ ${#level[@]} -eq 0 ] || { echo "$usage" >&2; exit 2; }
 [ -n "$llvm" ] || [ -z "$target_cpu" ] || { echo "$usage" >&2; exit 2; }
 case $target in
@@ -105,24 +114,32 @@ work=$(mktemp -d "$output.proof.XXXXXX")
 trap 'find "$work" -type f -delete; find "$work" -depth -type d -empty -delete' EXIT
 mkdir "$work/theorem.cache" "$work/verdict.cache"
 printf '%s\n' "pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic" > "$work/Lib.antt"
-antt_args=()
-has_lib_antt=0
+antt_args=() spec_args=()
+has_lib_antt=0 has_specs=0
 if [ -n "$crate_dir" ] && [ -d "$crate_dir" ]; then
   crate_dir=$(realpath "$crate_dir")
-  if [ -d "$crate_dir/proofs" ]; then
+  for sub in proofs specs lemmas; do
+    [[ -d $crate_dir/$sub ]] || continue
+    # Fail if discovery fails. Missing proof inputs must not silently
+    # turn a library with written specifications into a default check.
+    find "$crate_dir/$sub" -type f -name '*.antt' -print0 | LC_ALL=C sort -z > "$work/inputs"
     while IFS= read -r -d '' f; do
-      rel=${f#"$crate_dir/proofs/"}
-      [ "$rel" = "Lib.antt" ] && has_lib_antt=1
-      antt_args+=(--antt "$rel=$f")
-    done < <(find "$crate_dir/proofs" -type f -name '*.antt' -print0 | sort -z)
-  fi
-  for spec_sub in specs lemmas; do
-    if [ -d "$crate_dir/$spec_sub" ]; then
-      while IFS= read -r -d '' f; do
-        rel=${f#"$crate_dir/$spec_sub/"}
+      rel=${f#"$crate_dir/$sub/"}
+      if [[ $sub == proofs ]]; then
+        [[ $rel != Lib.antt ]] || has_lib_antt=1
+        antt_args+=(--antt "$rel=$f")
+        # The contracts step reads the members of impls as well as specs.
+        if [[ $rel == Impls.antt || $rel == Impls/* ]]; then
+          spec_args+=(--antt "../proofs/$rel=$f")
+        fi
+      elif [[ -n $check ]]; then
+        [[ $sub != lemmas ]] || rel="Lemmas/$rel"
+        [[ $rel != Lib.antt ]] || has_specs=1
+        spec_args+=(--antt "$rel=$f")
+      else
         antt_args+=(--spec "$rel=$f")
-      done < <(find "$crate_dir/$spec_sub" -type f -name '*.antt' -print0 | sort -z)
-    fi
+      fi
+    done < "$work/inputs"
   done
 fi
 if [ "$has_lib_antt" -eq 0 ]; then
@@ -142,11 +159,27 @@ export GLIBC_TUNABLES=glibc.malloc.top_pad=67108864:glibc.malloc.hugetlb=1:glibc
 in_kit() { env -C "$kit/src" "$rattle" "$@"; }
 
 started=$SECONDS
-in_kit bodies --crate-name "$name" "${options[@]}" --threads 1 --output "$work/$name.rtb" \
-  --export-output "$work/$name.rtg" "${interfaces[@]}" "$source_file"
+logic=(--logic-hashes "$kit/bazel/logic.hashes" "${theorem_logic[@]}" --checked-logic "$kit/bazel/checked_logic")
+own=()
+if [[ -n $check ]]; then
+  if (( ! has_specs )); then spec_args+=(--antt "Lib.antt=$work/Lib.antt"); fi
+  in_kit contracts --crate-name "$name" "${options[@]}" --output "$work/$name.contracts" --threads 8 \
+    "${logic[@]}" "${interfaces[@]}" "${contracts[@]}" "${spec_args[@]}" --untracked "$source_file"
+  own=(--contracts "$work/$name.contracts")
+else
+  in_kit bodies --crate-name "$name" "${options[@]}" --threads 1 --output "$work/$name.rtb" \
+    --export-output "$work/$name.rtg" "${interfaces[@]}" "$source_file"
+fi
 in_kit theorem --crate-name "$name" "${options[@]}" --output "$work/theorem" --threads 12 \
-  --logic-hashes "$kit/bazel/logic.hashes" "${theorem_logic[@]}" --checked-logic "$kit/bazel/checked_logic" \
-  "${interfaces[@]}" "${contracts[@]}" "${antt_args[@]}" --untracked "$source_file"
+  "${logic[@]}" "${interfaces[@]}" "${contracts[@]}" "${own[@]}" "${antt_args[@]}" --untracked "$source_file"
+if [[ -n $check ]]; then
+  # No link step will check the theorem's MIR and initializers for us.
+  in_kit typing --crate-name "$name" --output "$work/$name.typed" --threads 8 \
+    "${logic[@]}" "${contracts[@]}" "$work/theorem"
+  printf 'compiled\n' > "$output"
+  echo "danger: $name passed crate proofs and MIR typing (kit $(basename "$kit")). No executable linked." >&2
+  exit 0
+fi
 in_kit verdict --crate-name "$name" "${options[@]}" --output "$work/verdict" --threads 12 \
   --logic-hashes "$kit/bazel/linux_logic.hashes" "${verdict_logic[@]}" --checked-logic "$kit/bazel/checked_linux_logic" \
   "${level[@]}" ${llvm:+--mir} --no-fallback "${bodies[@]}" --bodies "$work/$name.rtb" "${theorems[@]}" "$work/theorem"

@@ -68,10 +68,12 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
     if inv.lib && (inv.bin.is_some() || cmd == "run" || (cargo && inv.output.is_some())) {
         return Err("--lib cannot be combined with --bin, run or a Cargo --output".into());
     }
-    if inv.lib && !(cargo || (local_rust && matches!(cmd, "check" | "build"))) {
-        return Err(
-            "--lib applies to Cargo projects or standalone Rust build and check with rustc".into(),
-        );
+    if inv.lib
+        && !cargo
+        && (!matches!(cmd, "check" | "build")
+            || inv.file.extension().is_some_and(|ext| ext == "dg"))
+    {
+        return Err("--lib is for Cargo projects and standalone .rs or .rt libraries".into());
     }
     if !cargo && (inv.bin.is_some() || inv.module.is_some() || inv.selection != Default::default())
     {

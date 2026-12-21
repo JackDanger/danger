@@ -1,9 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--crate-name NAME] [--edition YEAR] [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--no-alias-attributes] [--panic-unwind] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
+usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--lib] [--crate-name NAME] [--edition YEAR] [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--no-alias-attributes] [--panic-unwind] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
 
-Builds a single-file Danger native program with the Rattle fork, on the build host. With --release,
+Builds a standalone program on the Rattle build host. With --lib, checks the library's interfaces
+and MIR without a main function or linker, then writes compiled to OUTPUT. With --release,
 the program and its standard library are built without debug assertions, so integer overflow wraps
 as in Rust's release builds; otherwise it panics. --target-cpu sets the processor that LLVM builds
 may assume. --no-alias-attributes leaves noalias and readonly off an LLVM build's parameters, to
@@ -22,10 +23,12 @@ section 7 measures an unwind crate against rustc -O.
   CLANG           the clang that compiles an llvm build (default clang-19)
 install.sh's toolchain sets each of these when \`danger build\` runs it on this machine."
 
-backend= edition=2021 crate_name= target=x86_64 release= target_cpu= unwinds= features=() emit_options=() positional=()
+backend='' check='' edition=2021 crate_name='' target=x86_64 release='' target_cpu='' unwinds=''
+features=() emit_options=() positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     --backend) backend=$2; shift 2 ;;
+    --lib) check=1; shift ;;
     --crate-name) crate_name=$2; shift 2 ;;
     --edition)
       case ${2:-} in
@@ -44,6 +47,14 @@ while [ $# -gt 0 ]; do
 done
 [ ${#positional[@]} -eq 2 ] && [ -n "$backend" ] || { echo "$usage" >&2; exit 2; }
 source_file=${positional[0]} output=${positional[1]}
+if [[ -n $check ]]; then
+  [[ -z $target_cpu ]] || { echo "--lib does not generate machine code. Omit --target-cpu." >&2; exit 2; }
+  [[ -z $unwinds && ${#emit_options[@]} -eq 0 ]] || { echo "LLVM emission options require a program. Omit --lib." >&2; exit 2; }
+  case $backend:$target in
+    rattle:x86_64|rattle-o3:x86_64|llvm:x86_64|llvm:aarch64) ;;
+    *) echo "$usage" >&2; exit 2 ;;
+  esac
+fi
 [ -z "$unwinds" ] || [ "$backend" = llvm ] || { echo "--panic-unwind is for the LLVM back end only" >&2; exit 2; }
 name=${crate_name:-$(basename "$source_file")}
 name=${name%.*}
@@ -56,7 +67,7 @@ sources=${RATTLE_SOURCES:-$fork_root/rattle/rattle}
 bazel_library=${RATTLE_LIBRARY:-$sources/bazel-bin/library}
 mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
 [ -x "$rattle" ] || { echo "no Rattle compiler at $rattle. Set RATTLE on the build host." >&2; exit 1; }
-if [ "$backend" = llvm ]; then
+if [[ $backend == llvm && -z $check ]]; then
   command -v "${CLANG:-clang-19}" > /dev/null || { echo "the llvm back end needs ${CLANG:-clang-19} and ld.lld on PATH; install clang-19 and lld-19, or set CLANG" >&2; exit 1; }
   [ -x "$mir_llvm/target/release/mir-llvm" ] || { echo "no mir-llvm at $mir_llvm/target/release/mir-llvm. Set MIR_LLVM to the built tools/mir-llvm directory on the build host." >&2; exit 1; }
 fi
@@ -70,6 +81,7 @@ if [ -n "$unwinds" ]; then
 fi
 helper=$(dirname -- "${BASH_SOURCE[0]}")/rattle-library.sh
 if [[ -f $helper ]]; then
+  # shellcheck source=scripts/rattle-library.sh
   source "$helper"
 else
   # The standalone benchmark harnesses send only this file to a host
@@ -93,6 +105,19 @@ case "$source_file" in
 esac
 for feature in "${features[@]}"; do options+=(--feature "$name/$feature"); done
 if [ -n "$release" ]; then options+=(--no-debug-assertions "$name"); fi
+
+if [[ -n $check ]]; then
+  work=$(mktemp -d "$output.check.XXXXXX")
+  trap 'find "$work" -depth -delete' EXIT
+  flags=(--crate-name "$name" --library-crates "$crate_list" "${options[@]}")
+  for crate in core std; do
+    flags+=(--interface "$library/$crate/$crate.rti" --codegen-interface "$library/$crate/$crate.rtc")
+  done
+  "$rattle" interface "${flags[@]}" --output "$work/$name.rti" --codegen-output "$work/$name.rtc" "$source_file"
+  "$rattle" mir "${flags[@]}" --output "$work/$name.rtm" "$source_file"
+  printf 'compiled\n' > "$output"
+  exit 0
+fi
 
 case $backend in
   rattle|rattle-o3)

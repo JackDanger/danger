@@ -5,8 +5,16 @@ pub(crate) mod examples;
 mod help;
 pub(crate) mod projects;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+/// A mixed Rattle package defaults to the executable. Cargo still takes
+/// precedence when both project types are present at the same level.
+pub(crate) fn rattle_entry(dir: &Path) -> Option<&'static str> {
+    ["src/main.rt", "src/lib.rt"]
+        .into_iter()
+        .find(|path| dir.join(path).is_file())
+}
 
 pub(crate) fn project() -> Result<Option<PathBuf>, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("cannot read current directory: {e}"))?;
@@ -14,7 +22,7 @@ pub(crate) fn project() -> Result<Option<PathBuf>, String> {
         if let Some(manifest) = crate::cargo::manifest_of(folder) {
             return Ok(Some(manifest));
         }
-        if folder.join("src/main.rt").is_file() {
+        if rattle_entry(folder).is_some() {
             return Ok(Some(folder.to_owned()));
         }
     }
@@ -60,6 +68,12 @@ pub(crate) fn early(args: &[OsString]) -> Result<Option<ExitCode>, String> {
     let Some((command, options)) = args.split_first() else {
         println!("{}\n", crate::version());
         match project()? {
+            Some(path) if path.is_dir() && rattle_entry(&path) == Some("src/lib.rt") => {
+                println!("Rattle library  {}\n", path.display());
+                println!("  danger check           Type-check src/lib.rt");
+                println!("  danger build --verdict Check the crate's proofs with a proof kit");
+                println!("  danger help backends   Configure a toolchain or build host\n");
+            }
             Some(path) if path.is_dir() => {
                 println!("Rattle project  {}\n", path.display());
                 println!("  danger build           Compile src/main.rt for Linux");

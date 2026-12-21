@@ -138,12 +138,17 @@ pub(super) fn rattle_run() -> &'static str {
 
 fn create_rattle(cmd: &str, options: &[OsString]) -> Result<(), String> {
     let mut dest = None;
+    let mut kind = None;
     let mut flags = true;
     for v in options {
         if flags && v == "--" {
             flags = false;
         } else if flags && v == "--rattle" {
             continue;
+        } else if flags && (v == "--lib" || v == "--bin") {
+            if kind.replace(v == "--lib").is_some() {
+                return Err("choose one of --bin or --lib for a Rattle project".into());
+            }
         } else if (flags && v.as_encoded_bytes().starts_with(b"-"))
             || dest.replace(v.as_os_str()).is_some()
         {
@@ -173,7 +178,10 @@ fn create_rattle(cmd: &str, options: &[OsString]) -> Result<(), String> {
             }
         })?;
     }
-    if dir.join("Cargo.toml").exists() || dir.join("src/main.rs").exists() {
+    if ["Cargo.toml", "src/main.rs", "src/lib.rs"]
+        .iter()
+        .any(|name| dir.join(name).exists())
+    {
         return Err(format!(
             "{} already contains a Rust project. Choose a separate directory.",
             dir.display()
@@ -187,15 +195,31 @@ fn create_rattle(cmd: &str, options: &[OsString]) -> Result<(), String> {
         ));
     }
     fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;
-    let file = src.join("main.rt");
+    let (entry, source, next) = if kind == Some(true) {
+        (
+            "lib.rt",
+            "pub fn answer() -> u32 {\n    42\n}\n",
+            "danger build --lib",
+        )
+    } else {
+        (
+            "main.rt",
+            "fn main() {\n    println!(\"Hello from Rattle!\");\n}\n",
+            rattle_run(),
+        )
+    };
+    let file = src.join(entry);
     fs::File::create_new(&file)
-        .and_then(|mut out| {
-            out.write_all(b"fn main() {\n    println!(\"Hello from Rattle!\");\n}\n")
-        })
+        .and_then(|mut out| out.write_all(source.as_bytes()))
         .map_err(|e| format!("cannot create {}: {e}", file.display()))?;
+    let check = if kind == Some(true) {
+        "danger check --lib"
+    } else {
+        "danger check"
+    };
     eprintln!(
-        "Created {}\n\nFrom the project directory, run\n  danger doctor --probe\n  {}\n  danger check",
-        file.display(), rattle_run()
+        "Created {}\n\nFrom the project directory, run\n  danger doctor --probe\n  {next}\n  {check}",
+        file.display()
     );
     if crate::backend::BuildHost::choose().is_err() {
         eprintln!("\nSet up a Linux compiler first with `danger help backends`.");

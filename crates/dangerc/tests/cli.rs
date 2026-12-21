@@ -1302,3 +1302,112 @@ fn program_help_does_not_skip_the_chosen_rustup_toolchain() {
         "{argv}"
     );
 }
+
+#[test]
+fn rattle_libraries_are_discovered_and_never_run_as_programs() {
+    let p = Project::new("rattle-lib");
+    let start = p
+        .cmd()
+        .env("PATH", "")
+        .args(["new", "--rattle", "--lib", "math"])
+        .output()
+        .unwrap();
+    assert!(start.status.success(), "{start:?}");
+    let guide = String::from_utf8(start.stderr).unwrap();
+    assert!(
+        guide.contains("danger check --lib") && !guide.contains("danger run"),
+        "{guide}"
+    );
+    assert!(p.0.join("math/src/lib.rt").is_file());
+    p.file("math/src/lib.rt", "pub fn twice(x: u32) -> u32 { x + x }");
+    assert!(error(p.run(&["init", "math", "--rattle", "--lib"])).contains("cannot create"));
+    assert!(fs::read_to_string(p.0.join("math/src/lib.rt"))
+        .unwrap()
+        .contains("twice"));
+    let welcome = stdout(p.cmd().current_dir(p.0.join("math/src")).output().unwrap());
+    assert!(
+        welcome.contains("Rattle library") && !welcome.contains("danger run"),
+        "{welcome}"
+    );
+    assert!(error(p.run(&["run", "math"])).contains("no executable"));
+    for args in [
+        &["check", "math", "--explorer", "mir"][..],
+        &["check", "math", "--fine"],
+        &["check", "math/src/lib.rt", "--max-states", "1"],
+    ] {
+        assert!(error(p.run(args)).contains("main function"));
+    }
+    assert!(error(p.run(&["build", "math", "-o", "bin"])).contains("do not link"));
+    assert!(error(p.run(&["new", "--rattle", "--bin", "--lib", "other"])).contains("choose one"));
+    assert!(!p.0.join("other").exists());
+    p.file("app/src/main.rt", "fn main() {}");
+    assert!(error(p.run(&["check", "--lib", "app"])).contains("no library"));
+    p.file("rust/src/lib.rs", "pub fn rust() {}");
+    assert!(error(p.run(&["init", "--rattle", "--lib", "rust"])).contains("Rust project"));
+}
+
+#[cfg(unix)]
+#[test]
+fn rattle_library_checks_select_the_right_source_and_require_confirmation() {
+    let p = Project::new("rattle-lib-select");
+    p.file("Cargo.toml", APP);
+    p.file("app/src/main.rt", "fn main() {}");
+    p.file("app/src/lib.rt", "pub fn a() -> u8 { 1 }");
+    p.file("helper.rs", "pub fn a() -> u8 { 1 }");
+    let script = p.0.join("script");
+    let check = |args: &[&str]| {
+        let message = stdout(
+            p.cmd()
+                .env("SCRIPT", &script)
+                .env(
+                    "DANGER_BUILD_HOST",
+                    r#"cat > "$SCRIPT"; printf 'compiled\n'"#,
+                )
+                .args(args)
+                .output()
+                .unwrap(),
+        );
+        assert!(message.contains("No executable linked"), "{message}");
+        let staged = fs::read_to_string(&script).unwrap();
+        let line = staged
+            .lines()
+            .find(|s| s.starts_with("bash \"$dir/rattle-"))
+            .unwrap();
+        assert!(line.contains(" --lib "), "{line}");
+        (message, line.to_string())
+    };
+    for args in [
+        &["check", "app", "--lib"][..],
+        &["build", "--lib", "app"],
+        &["build", "app/src/lib.rt"],
+    ] {
+        let (msg, line) = check(args);
+        assert!(msg.contains("compiled without proofs"), "{msg}");
+        assert!(
+            line.contains("src/lib.rt") && line.contains("rattle-build.sh"),
+            "{line}"
+        );
+    }
+    let (msg, line) = check(&["build", "app", "--verdict", "--lib"]);
+    assert!(line.contains("rattle-verdict.sh") && msg.contains("crate proofs checked"));
+    let (_, line) = check(&[
+        "build",
+        "--backend",
+        "rattle",
+        "--lib",
+        "helper.rs",
+        "--edition",
+        "2024",
+    ]);
+    assert!(
+        line.contains("--edition 2024") && line.contains("helper.rs"),
+        "{line}"
+    );
+    let denied = p
+        .cmd()
+        .env("DANGER_BUILD_HOST", "cat >/dev/null; echo unexpected")
+        .args(["build", "app", "--lib"])
+        .output()
+        .unwrap();
+    assert!(error(denied).contains("did not confirm"));
+}

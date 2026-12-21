@@ -12,7 +12,7 @@ fn looks_like_input(path: &Path) -> bool {
             Some("rs" | "rt" | "dg")
         )
         || path.join("Cargo.toml").is_file()
-        || path.join("src/main.rt").is_file()
+        || crate::cli::rattle_entry(path).is_some()
 }
 
 fn takes_value(flag: &str) -> bool {
@@ -217,7 +217,7 @@ fn danger_options(args: &mut Vec<OsString>, project: Option<PathBuf>) -> Result<
         return Err("--max-states and --no-liveness apply to model checking only".into());
     }
     let mut file = input.map(PathBuf::from).or(project).ok_or_else(|| format!(
-        "no Cargo.toml or src/main.rt found. Pass a file or a project directory. See `danger {cmd} --help`."))?;
+        "no Cargo.toml, src/main.rt or src/lib.rt found. Pass a file or a project directory. See `danger {cmd} --help`."))?;
     if let Some(name) = package {
         let manifest = super::manifest_of(&file).ok_or("--package needs a Cargo project")?;
         file = super::metadata::member_manifest(
@@ -376,7 +376,7 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
     let selected = explicit.or(project.as_ref());
     if !force_cargo && !danger {
         if let Some(path) = selected {
-            if path.is_dir() && path.join("src/main.rt").is_file() {
+            if path.is_dir() && crate::cli::rattle_entry(path).is_some() {
                 danger = true;
             } else if let Some(dir) = path.parent() {
                 if checking {
@@ -387,7 +387,7 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
                 }
             }
         } else if args.len() == 1 {
-            return Err(format!("no Cargo.toml or src/main.rt found. Pass a file or project directory. See `danger {cmd} --help`."));
+            return Err(format!("no Cargo.toml, src/main.rt or src/lib.rt found. Pass a file or project directory. See `danger {cmd} --help`."));
         }
     }
     if danger {

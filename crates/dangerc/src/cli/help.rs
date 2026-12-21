@@ -40,7 +40,9 @@ PATH defaults to the current project. Pass a directory, Cargo.toml,
 or a .rs, .rt or .dg file. Cargo builds keep the usual target directory.
 Single-file builds print the path of the artifact. A .rs file builds
 on its own. A standalone lib.rs or --lib builds a Rust library (.rlib).
-Pass the project directory to include Cargo dependencies.
+Pass the project directory to include Cargo dependencies. A Rattle
+directory uses src/main.rt first, then src/lib.rt. Use --lib to select
+the library. Rattle library builds check the crate without linking.
 
 Backends  --backend NAME
   rustc       Local Rust compiler (default for Cargo, .rs and .dg)
@@ -120,13 +122,13 @@ Usage: danger check [PATH] [OPTIONS] [-- EXPLORER_OPTIONS...]
 
   Rust          Run cargo check or type-check a standalone .rs file
   Danger .dg    Explore one model locally, including its invariants
-  Rattle .rt    Explore compiled MIR with a configured Rattle toolchain
+  Rattle .rt    Explore a program or type-check a library with Rattle
   Mixed Cargo   Explore a .dg module in its parent crate with Rattle
                 Cargo-only options such as --locked select cargo check.
 
 Model options
   --cargo           Force cargo check, even in a mixed project
-  --lib             Check a Rust library (automatic for lib.rs)
+  --lib             Type-check a library (automatic for lib.rs and lib.rt)
   --edition YEAR    Rust edition of a standalone .rs file (default 2021)
   --variant NAME    Enable a declared variant (repeatable)
   --model NAME      Choose a named set of .dg model parameters
@@ -209,7 +211,7 @@ From a Mac or Windows PC, use danger run --on-host in a Rattle project.
 To run a Linux binary locally with a wrapper, set DANGER_RUNNER to the
 wrapper executable. It receives the binary path and program arguments.
 
-A .rt file or directory with src/main.rt selects Rattle automatically.
+A .rt file or a directory with src/main.rt or src/lib.rt selects Rattle.
 Ordinary Cargo projects use rustc. The Rattle backends support a subset
 of Rust. Upstream Rattle can run MIR checks on .rt and supported Rust.
 For .dg through MIR or mixed Cargo builds, use the Danger fork.
@@ -226,22 +228,24 @@ pub(super) fn page(name: &str) -> Option<&'static str> {
 
 Usage: danger new [OPTIONS] PATH
 
-  --rattle    Create PATH/src/main.rt for Rattle on Linux
-  --lib       Create a Rust library with Cargo
-  --bin       Create a Rust application with Cargo (default)
+  --rattle    Use Rattle instead of Cargo
+  --lib       Create a library (src/lib.rs or src/lib.rt)
+  --bin       Create an application (src/main.rs or src/main.rt, default)
 
 Rust projects accept all cargo new options. Use danger init for an
 existing directory. See danger help backends for Rattle setup.
 
   danger new my-app
   danger new --lib my-library
-  danger new --rattle my-worker",
+  danger new --rattle my-worker
+  danger new --rattle --lib my-library",
         "init" => "Start a project in an existing directory.
 
 Usage: danger init [OPTIONS] [PATH]
 
 The default is cargo init in the current directory. Add --rattle to
-create src/main.rt. Danger will not replace an existing entry point.
+create src/main.rt or --rattle --lib to create src/lib.rt. Danger keeps
+existing entry points intact.
 
   danger init --lib
   danger init --rattle",

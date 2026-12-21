@@ -153,7 +153,9 @@ pub(super) fn run(args: &[OsString]) -> Result<ExitCode, String> {
                 r.detail.replace('\n', "\n                        ")
             );
         }
-        if ok && rattle_project && !rust {
+        if ok && !rust && project.as_deref().and_then(super::rattle_entry) == Some("src/lib.rt") {
+            println!("\nTry `danger check` to type-check src/lib.rt or `danger build --verdict` to check its crate proofs.");
+        } else if ok && rattle_project && !rust {
             println!(
                 "\nTry `danger check` to explore src/main.rt or `{}` to run it.",
                 super::projects::rattle_run()

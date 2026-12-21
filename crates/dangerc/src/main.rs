@@ -420,33 +420,38 @@ fn sanitize_crate_name(raw: &str) -> String {
     name
 }
 
-/// Detects a Rattle crate directory (containing `src/main.rt` without a `Cargo.toml`), a `.rt`
-/// file, or a standalone `.rs` file.
+/// Detect a Rattle project, a `.rt` input or a standalone `.rs` file.
+/// Directory callers can override the default entry with `--lib`.
 fn direct_source_of(path: &Path) -> Option<DirectSource> {
     if path.is_dir() {
-        let entry = path.join("src").join("main.rt");
-        if entry.is_file() {
-            let abs_dir = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-            let crate_name = abs_dir
-                .file_name()
-                .and_then(|s| s.to_str())
-                .map(sanitize_crate_name)
-                .unwrap_or_else(|| "program".to_string());
-            return Some(DirectSource {
-                source: abs_dir.join("src").join("main.rt"),
-                project_root: Some(abs_dir),
-                crate_name,
-                is_rattle: true,
-            });
-        }
-        return None;
+        let entry = cli::rattle_entry(path)?;
+        let root = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+        let crate_name = root
+            .file_name()
+            .and_then(|s| s.to_str())
+            .map(sanitize_crate_name)
+            .unwrap_or_else(|| "program".to_string());
+        return Some(DirectSource {
+            source: root.join(entry),
+            project_root: Some(root),
+            crate_name,
+            is_rattle: true,
+        });
     }
     let ext = path.extension().and_then(|e| e.to_str())?;
     if !matches!(ext, "rt" | "rs") {
         return None;
     }
     let is_rattle = ext == "rt";
-    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    // Preserve a tracked Rattle entry link and its original module root.
+    // direct_files checks the link and its destination before staging it.
+    let abs = if is_rattle && (path.ends_with("src/main.rt") || path.ends_with("src/lib.rt")) {
+        let root = path.parent()?.parent()?;
+        let root = if root.as_os_str().is_empty() { Path::new(".") } else { root };
+        root.canonicalize().unwrap_or_else(|_| root.to_owned()).join("src").join(path.file_name()?)
+    } else {
+        std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    };
     let stem = abs.file_stem().and_then(|s| s.to_str()).unwrap_or("program").to_string();
     // If this is `.../foo/src/main.rt`, treat `.../foo` as the crate directory so sibling modules
     // and `proofs/`/`specs/` are packed together and the crate name is `foo`.
@@ -489,11 +494,26 @@ fn direct_source_of(path: &Path) -> Option<DirectSource> {
     })
 }
 
-fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<ExitCode, String> {
+fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Result<ExitCode, String> {
     if invocation.model.is_some() || invocation.spec.is_some() {
         return Err("--model and --spec apply only to .dg files".into());
     }
-    if invocation.command == "check" && (direct.is_rattle || invocation.explorer.is_some()) {
+    if invocation.lib && invocation.file.is_dir() && direct.is_rattle {
+        let library = invocation.file.join("src/lib.rt");
+        if !library.is_file() {
+            return Err(format!("no library at {}. Omit --lib to use src/main.rt.", library.display()));
+        }
+        direct.source = direct.source.with_file_name("lib.rt");
+    }
+    let library = invocation.lib || matches!(direct.source.file_name().and_then(|n| n.to_str()), Some("lib.rt" | "lib.rs"));
+    if library && invocation.command == "run" {
+        return Err("a library has no executable entry point. Use `danger build` or run a program that calls it.".into());
+    }
+    if library && invocation.command == "check" && (invocation.explorer.is_some() || invocation.fine
+        || !invocation.passthrough.is_empty() || invocation.json) {
+        return Err("library checks type-check the crate. To explore schedules, check a program with a main function.".into());
+    }
+    if !library && invocation.command == "check" && (direct.is_rattle || invocation.explorer.is_some()) {
         if invocation.explorer == Some(Explorer::Prototype) {
             return Err("the prototype explorer checks .dg files only. For Rattle or Rust use --explorer mir.".into());
         }
@@ -520,7 +540,7 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
         None if direct.is_rattle => {
             if invocation.target == Some(Target::Aarch64) {
                 Backend::Llvm
-            } else if invocation.release {
+            } else if invocation.release && !library {
                 Backend::RattleO3
             } else {
                 Backend::Rattle
@@ -536,8 +556,9 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
     }
     let target = invocation.target.unwrap_or_else(|| if backend == Backend::Rustc { Target::host() } else { Target::X86_64 });
     let verdict = invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release));
-    let library = backend == Backend::Rustc
-        && (invocation.lib || direct.source.file_name().is_some_and(|name| name == "lib.rs"));
+    if library && backend != Backend::Rustc && (invocation.output.is_some() || invocation.target_cpu.is_some()) {
+        return Err("Rattle library checks do not link native code. Omit --output and --target-cpu.".into());
+    }
     let home = Home::find()?;
     let output = invocation.output.clone().unwrap_or_else(|| {
         let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
@@ -575,6 +596,12 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
         output: &output,
     };
     let edition = invocation.edition.as_deref().unwrap_or("2021");
+    if library && backend != Backend::Rustc {
+        build.compile_library(edition, invocation.verbose)?;
+        let scope = if verdict { "crate proofs checked" } else { "compiled without proofs" };
+        println!("{}: Rattle library {scope}. No executable linked.", direct.source.display());
+        return Ok(ExitCode::SUCCESS);
+    }
     if invocation.on_host { return build.execute(edition, &invocation.passthrough); }
     if let Err(error) = build.compile(edition, options, invocation.verbose) {
         if backend == Backend::Rustc {

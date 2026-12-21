@@ -116,14 +116,14 @@ impl Sources<'_> {
 
 pub(crate) struct DirectFiles {
     pub files: Vec<PathBuf>,
-    pub linked_main: Option<String>,
+    pub linked_entry: Option<String>,
 }
 
-/// Some Rattle examples share a main.rt with another crate in the same
+/// Some Rattle examples share a main.rt or lib.rt with another crate in the same
 /// checkout. Only accept a tracked link to a tracked .rt file. Never give
 /// tar permission to follow links or search the destination for siblings.
-fn tracked_main(root: &Path, entry: &Path) -> Option<PathBuf> {
-    if entry != root.join("src/main.rt") {
+fn tracked_entry(root: &Path, entry: &Path) -> Option<PathBuf> {
+    if entry != root.join("src/main.rt") && entry != root.join("src/lib.rt") {
         return None;
     }
     let checkout = root.ancestors().find(|dir| dir.join(".git").exists())?;
@@ -160,15 +160,15 @@ pub(crate) fn direct_files(root: &Path, entry: &Path) -> Result<DirectFiles, Str
         .strip_prefix(root)
         .map_err(|_| format!("{} is outside {}", entry.display(), root.display()))?;
     let mut current = root.to_owned();
-    let mut linked_main = None;
+    let mut linked_entry = None;
     for part in relative.components() {
         current.push(part.as_os_str());
         if current.is_symlink() {
-            let target = tracked_main(root, &current).ok_or_else(|| format!(
-                "{} is a symlink. Use a regular entry file or track both src/main.rt and its .rt target in the same Git checkout.",
+            let target = tracked_entry(root, &current).ok_or_else(|| format!(
+                "{} is a symlink. Use a regular entry file or track both the entry file and its .rt target in the same Git checkout.",
                 current.display()
             ))?;
-            linked_main = Some(
+            linked_entry = Some(
                 std::fs::read_to_string(&target)
                     .map_err(|e| format!("cannot read {}: {e}", target.display()))?,
             );
@@ -181,7 +181,7 @@ pub(crate) fn direct_files(root: &Path, entry: &Path) -> Result<DirectFiles, Str
         todo: vec![],
     };
     let dir = relative.parent().unwrap_or(Path::new("")).to_owned();
-    if let Some(text) = &linked_main {
+    if let Some(text) = &linked_entry {
         sources.files.remove(relative);
         sources.scan_text(relative, dir, text);
     } else {
@@ -192,7 +192,7 @@ pub(crate) fn direct_files(root: &Path, entry: &Path) -> Result<DirectFiles, Str
     }
     Ok(DirectFiles {
         files: sources.files.into_iter().collect(),
-        linked_main,
+        linked_entry,
     })
 }
 
