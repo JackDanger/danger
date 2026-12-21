@@ -53,12 +53,6 @@ pub(crate) fn check(
             if let Some(reason) = models::reason(&source.program) {
                 return Err(models::need_mir(name, &reason));
             }
-            if !request.json {
-                eprintln!(
-                    "Checking {} locally as a standalone model, without Cargo dependencies.",
-                    models::label(name)
-                );
-            }
             return crate::drive_loaded_model(&selected, path, source);
         }
         if !request.variants.is_empty() || request.model.is_some() || request.spec.is_some() {

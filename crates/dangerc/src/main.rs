@@ -761,6 +761,7 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source) 
     if matches!(invocation.command.as_str(), "build" | "run") {
         return source.drive_native(invocation);
     }
+    cli::report::local_intro(invocation, &source);
     let mut run = Command::new(source.build_checker(&invocation.variants)?);
     run.args(&invocation.passthrough);
     if invocation.fine {

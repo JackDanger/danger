@@ -294,11 +294,11 @@ pub fn check<M: Model>(name: &str, options: Options) {
     let verdict = Explorer::<M>::new(name, &options).run(&options);
     let seconds = started.elapsed().as_secs_f64();
     let (word, code, next) = match verdict {
-        Verdict::Pass => ("PASS", 0, "Every reachable state of the model was checked; the `model { .. }` values bound how big that model is."),
+        Verdict::Pass => ("PASS", 0, "Every reachable state within the model’s bounds passed."),
         Verdict::Fail => (
             "FAIL",
             1,
-            "The trace above is a shortest run to the failure. Fix the program, or, if that run is allowed, the property that rejects it.",
+            "The trace above shows a shortest schedule that reaches the failure.",
         ),
         Verdict::Incomplete => (
             "INCOMPLETE, the state bound was reached",
@@ -428,19 +428,23 @@ impl<M: Model> Explorer<M> {
 
     fn run(mut self, options: &Options) -> Verdict {
         let fair: Vec<String> = (0..self.processes).filter(|&p| M::is_fair(p)).map(M::process_name).collect();
-        println!(
-            "danger check {}: {} processes, {} invariants, {} liveness properties, {} refinements",
-            self.name,
-            self.processes,
-            self.invariants.len(),
-            self.properties.len() + self.persistence.len(),
-            self.refinements.len()
-        );
+        let count = |n, one: &str, many: &str| format!("{n} {}", if n == 1 { one } else { many });
+        let mut summary = vec![count(self.processes, "process", "processes")];
+        for (n, one, many) in [
+            (self.invariants.len(), "invariant", "invariants"),
+            (self.properties.len() + self.persistence.len(), "liveness property", "liveness properties"),
+            (self.refinements.len(), "refinement", "refinements"),
+        ] {
+            if n > 0 { summary.push(count(n, one, many)); }
+        }
+        println!("danger check {}  ·  {}", self.name, summary.join("  ·  "));
         if self.liveness.is_some() {
             let strong: Vec<String> = (0..self.processes).filter(|&p| M::is_strong(p)).map(M::process_name).collect();
-            println!("assuming weak fairness for: {}", fair.join(", "));
+            if !fair.is_empty() {
+                println!("Assuming weak fairness for {}", fair.join(", "));
+            }
             if !strong.is_empty() {
-                println!("assuming strong fairness for: {}", strong.join(", "));
+                println!("Assuming strong fairness for {}", strong.join(", "));
             }
         }
         let init = M::init();

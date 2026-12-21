@@ -2299,3 +2299,52 @@ fn doctor_only_warns_about_different_builds_and_never_executes_them() {
     );
     assert!(!p.0.join("executed").exists());
 }
+
+#[test]
+fn a_new_rust_user_can_follow_the_suggested_commands_through_an_expected_failure() {
+    let p = Project::new("first-steps");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    p.file("src/counter.rs", "fn existing() {}");
+    let guide = stdout(p.cmd().env("PATH", "").output().unwrap());
+    let save = "danger example counter -o src/counter_model.dg";
+    assert!(guide.contains(save), "{guide}");
+    let checked = p.run(&["check"]);
+    assert!(checked.status.success());
+    let text = String::from_utf8(checked.stderr).unwrap();
+    assert!(
+        text.contains(save) && text.contains("No thread schedules"),
+        "{text}"
+    );
+    assert!(!p.0.join("src/counter_model.dg").exists());
+    let copy = p.run(&["example", "counter", "-o", "src/counter_model.dg"]);
+    assert!(copy.status.success());
+    let hints = String::from_utf8(copy.stderr).unwrap();
+    assert!(
+        hints.contains("danger check src/counter_model.dg --variant racy"),
+        "{hints}"
+    );
+    let result = stdout(p.run(&["check"]));
+    assert!(
+        result.contains("RESULT: PASS") && result.contains("1 invariant"),
+        "{result}"
+    );
+    let fault = p.run(&["check", "--variant", "racy"]);
+    assert_eq!(fault.status.code(), Some(1));
+    let detail = String::from_utf8(fault.stderr).unwrap();
+    assert!(
+        detail.contains("expects `violates nothing_lost` for racy")
+            && detail.contains("danger test src/counter_model.dg"),
+        "{detail}"
+    );
+    let trace = String::from_utf8(fault.stdout).unwrap();
+    assert!(
+        trace.contains("Counterexample") && !trace.contains("Fix the program"),
+        "{trace}"
+    );
+    assert!(stdout(p.run(&["test"])).contains("4 matched, 0 failed"));
+    assert_eq!(
+        fs::read_to_string(p.0.join("src/counter.rs")).unwrap(),
+        "fn existing() {}"
+    );
+}

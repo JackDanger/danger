@@ -91,6 +91,17 @@ pub(super) fn run(args: &[OsString]) -> Result<(), String> {
             out.write_all(&bytes)
                 .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
             eprintln!("Created {}", path.display());
+            if file.file_stem().is_some_and(|stem| stem == "counter") {
+                if let Some(display) = path
+                    .to_str()
+                    .filter(|s| !s.chars().any(char::is_control) && !s.starts_with('-'))
+                {
+                    let target = super::shell_arg(display);
+                    eprintln!("Check the atomic counter, then replay the lost update with");
+                    eprintln!("  danger check {target}\n  danger check {target} --variant racy");
+                    eprintln!("The second command should fail. Run `danger test {target}` to verify both outcomes.");
+                }
+            }
         }
         _ => return Err("usage: danger example [NAME] [--path | -o FILE]".into()),
     }

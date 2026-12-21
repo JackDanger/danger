@@ -238,6 +238,53 @@ fn type_result(
     ExitCode::from(code)
 }
 
+/// A deliberately bad variant is useful on the first run. Point to its
+/// declaration without deciding the outcome before the checker runs.
+pub(crate) fn local_intro(inv: &Invocation, source: &crate::Source) {
+    if inv.json {
+        return;
+    }
+    if let Some(module) = &inv.module {
+        eprintln!("Checking {module} locally in isolation, without Cargo dependencies.");
+    }
+    if inv.variants.is_empty() || inv.spec.is_some() {
+        return;
+    }
+    let selected = inv
+        .variants
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    let Some(expectation) = source
+        .program
+        .expectations
+        .iter()
+        .find(|case| inv.model == case.model && selected == case.variants.iter().collect())
+    else {
+        return;
+    };
+    if expectation.verdict == Verdict::Pass {
+        return;
+    }
+    let file = std::env::current_dir()
+        .ok()
+        .and_then(|dir| source.file.strip_prefix(dir).ok())
+        .unwrap_or(&source.file);
+    let show = file.to_string_lossy();
+    if show.chars().any(char::is_control) {
+        return;
+    }
+    let replay = format!("danger test {}", super::shell_arg(&show));
+    eprintln!(
+        "{} expects `{}` for {}.",
+        show.escape_default(),
+        expectation.verdict,
+        inv.variants.join(" + ")
+    );
+    eprintln!(
+        "A failure still exits with code 1. Use `{replay}` to check the expected outcomes.\n"
+    );
+}
+
 pub(crate) fn check(inv: &Invocation, explorer: &str, output: ExploreOutput) -> ExitCode {
     if inv.json {
         let result = Outcome::read(&output);

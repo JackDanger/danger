@@ -156,6 +156,33 @@ impl CargoGuide {
             .any(|(_, path)| Source::load(path).is_ok_and(|s| models::reason(&s.program).is_some()))
     }
 
+    /// Offer a runnable example in the package, even from a subdirectory.
+    /// Existing Rust modules and symlinks must not become ambiguous.
+    fn starter(&self, manifest: &Path) -> Option<String> {
+        let src = manifest.parent()?.join("src").canonicalize().ok()?;
+        if !src.is_dir() {
+            return None;
+        }
+        let stem = ["counter", "counter_model", "danger_counter"]
+            .into_iter()
+            .find(|stem| {
+                let base = src.join(stem);
+                [base.with_extension("rs"), base.with_extension("dg"), base]
+                    .iter()
+                    .all(|path| {
+                        path.symlink_metadata()
+                            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                    })
+            })?;
+        let file = src.join(format!("{stem}.dg"));
+        let cwd = std::env::current_dir().ok()?.canonicalize().ok()?;
+        let display = file.strip_prefix(&cwd).unwrap_or(&file).to_str()?;
+        if display.chars().any(char::is_control) {
+            return None;
+        }
+        Some(format!("danger example counter -o {}", shell_arg(display)))
+    }
+
     pub(super) fn welcome(&self, manifest: &Path) {
         let name = self
             .package
@@ -187,7 +214,12 @@ impl CargoGuide {
                         "Type-check every workspace member",
                     );
                 }
-                println!("\nTo check schedules, describe a concurrent operation in a .dg file under src/.");
+                if let Some(command) = self.starter(manifest) {
+                    println!("\nTo try schedule checking, save a sample model and run `danger check` again.");
+                    println!("  {command}");
+                } else {
+                    println!("\nTo check schedules, describe a concurrent operation in a .dg file under src/.");
+                }
             }
             Some(entries) => self.models_guide(entries),
             None => {
@@ -314,11 +346,14 @@ impl CargoGuide {
         }
     }
 
-    pub(crate) fn after_cargo(&self) {
+    pub(crate) fn after_cargo(&self, manifest: &Path) {
         let subject = self.package.as_deref().unwrap_or("Cargo’s default targets");
         eprintln!("\nRust type check passed for {subject}. No thread schedules were checked.");
         if self.virtual_root {
             eprintln!("Run `danger` in a workspace member to discover its models.");
+        } else if let Some(command) = self.starter(manifest) {
+            eprintln!("Try `danger demo` without changing files. To add a sample model to this package, run");
+            eprintln!("  {command}\n  danger check");
         } else {
             eprintln!("No models found under src/. Try `danger demo`, then add a .dg model for your own code.");
         }

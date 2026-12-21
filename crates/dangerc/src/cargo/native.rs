@@ -485,7 +485,7 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
                 format!("cannot run cargo: {e}. Install Rust from https://rustup.rs and put cargo on PATH. You can run `danger demo` without Rust.")
             })?;
             if status.success() {
-                guide.after_cargo();
+                guide.after_cargo(path);
             } else {
                 eprintln!("\nCargo could not finish the Rust type check. No thread schedules were checked.");
                 if let Some(command) = &guide.submodule_hint {
