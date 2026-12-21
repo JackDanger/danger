@@ -1,6 +1,7 @@
 mod ast;
 mod backend;
 mod cargo;
+mod checker_cache;
 mod cli;
 mod diag;
 mod demo;
@@ -373,7 +374,8 @@ impl Source {
         if self.show_timings {
             eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());
         }
-        Ok(target_dir.join("release").join(format!("{bin}{}", std::env::consts::EXE_SUFFIX)))
+        let binary = target_dir.join("release").join(format!("{bin}{}", std::env::consts::EXE_SUFFIX));
+        Ok(checker_cache::executable(&self.crate_dir, binary))
     }
 }
 

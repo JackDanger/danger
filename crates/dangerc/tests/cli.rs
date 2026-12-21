@@ -2258,3 +2258,44 @@ fn missing_cargo_has_one_actionable_message_for_the_entire_package() {
     assert_eq!(msg.matches("rustup.rs").count(), 1, "{msg}");
     assert!(msg.contains("danger demo"), "{msg}");
 }
+
+#[cfg(unix)]
+#[test]
+fn doctor_only_warns_about_different_builds_and_never_executes_them() {
+    use std::os::unix::fs::PermissionsExt;
+    let p = Project::new("doctor-duplicates");
+    p.file("Cargo.toml", APP);
+    p.file("src/main.rs", RUST);
+    let script = "#!/bin/sh\ntouch executed\n#".to_owned() + &"a".repeat(20_000);
+    let mut paths = Vec::new();
+    for name in ["one", "two"] {
+        let file = format!("{name}/danger");
+        p.file(&file, &script);
+        fs::set_permissions(p.0.join(file), fs::Permissions::from_mode(0o755)).unwrap();
+        paths.push(p.0.join(name));
+    }
+    paths.extend(
+        std::env::split_paths(&std::env::var_os("PATH").unwrap())
+            .filter(|dir| !dir.join("danger").is_file()),
+    );
+    let check = || {
+        stdout(
+            p.cmd()
+                .env("PATH", std::env::join_paths(&paths).unwrap())
+                .args(["doctor", "--json"])
+                .output()
+                .unwrap(),
+        )
+    };
+    assert!(!check().contains("two/danger"));
+    let mut other = script;
+    other.pop();
+    other.push('b');
+    p.file("two/danger", &other);
+    let report = check();
+    assert!(
+        report.contains("two/danger") && report.contains("one/danger"),
+        "{report}"
+    );
+    assert!(!p.0.join("executed").exists());
+}

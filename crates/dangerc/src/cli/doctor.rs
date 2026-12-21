@@ -39,8 +39,16 @@ fn duplicate_danger_on_path() -> Option<String> {
         if !candidate.is_file() {
             continue;
         }
-        let canon = candidate.canonicalize().unwrap_or_else(|_| candidate.clone());
-        if !canonicals.contains(&canon) {
+        let canon = candidate
+            .canonicalize()
+            .unwrap_or_else(|_| candidate.clone());
+        // A Homebrew installation and the standalone installer can point
+        // to byte-identical builds. Never run other PATH entries to compare.
+        if !canonicals.contains(&canon)
+            && !canonicals
+                .iter()
+                .any(|p| crate::checker_cache::identical(p, &canon))
+        {
             canonicals.push(canon);
             found.push(candidate);
         }
@@ -55,7 +63,7 @@ fn duplicate_danger_on_path() -> Option<String> {
         .collect::<Vec<_>>()
         .join(", ");
     Some(format!(
-        "{active} shadows {others}. Remove the extra install so `danger` runs the version you expect."
+        "{active} runs first on PATH. A different build is installed at {others}. Check `danger --version` if you expected a different one."
     ))
 }
 

@@ -144,9 +144,13 @@ impl Batch {
             if msg.get("reason").text() != "compiler-artifact" {
                 continue;
             }
-            if let Some(job) = self.jobs.get_mut(msg.get("target").get("name").text()) {
+            let id = msg.get("target").get("name").text();
+            if let Some(job) = self.jobs.get_mut(id) {
                 if let Some(path) = msg.get("executable").str() {
-                    job.binary = Some(PathBuf::from(path));
+                    job.binary = Some(crate::checker_cache::executable(
+                        &self.root.join(id),
+                        PathBuf::from(path),
+                    ));
                 }
             }
         }
