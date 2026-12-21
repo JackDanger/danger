@@ -31,6 +31,8 @@ The test succeeds because the file declares both expected results. The last comm
 
 ## Use your Rust code
 
+Run `danger` inside your project to see commands for the package it found. It doesn’t build anything. For a Cargo workspace, start with the commands you already use.
+
 ```sh
 danger build --release
 danger check --workspace --all-targets
@@ -40,7 +42,7 @@ danger run --bin server -- --help
 
 For a fresh Cargo app, run `danger new my-app`. You can use `danger +stable build`, `danger fmt --check` and `danger clippy`. `danger cargo build --help` shows every flag supported by your Cargo version.
 
-A single file works too. Try `danger run hello.rs`, `danger check lib.rs --lib`, or `danger test hello.rs`. A normal Rust check asks the compiler for type errors. Checking schedules requires a model or the optional MIR explorer.
+A single file works too. Try `danger run hello.rs`, `danger check lib.rs --json`, or `danger test hello.rs`. An agent can read `outcome: "type_checked"` or the compiler diagnostics from the JSON result. Checking schedules requires a model or the optional MIR explorer.
 
 For a larger example, [build gzippy and check its scheduler](docs/gzippy-port.md#run-the-current-port). One command runs 21 checks on slot reuse, worker priority and handoff between the decoder and writer.
 

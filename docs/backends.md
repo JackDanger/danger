@@ -48,6 +48,9 @@ A module declared with `mod name;` may link to another `.rt` file. Both paths mu
 
 These builds skip proofs. Use the project's Bazel rules for proofs, external repositories, linked entry points, dynamic targets or target-specific compiler settings. For an x86-64 release build, Danger will require explicit `--unproved` before skipping the usual proof.
 
+### Compatibility check
+
+On [upstream revision `3237c1496`](https://github.com/anthropics/rattle/tree/3237c1496bb7566637d2bacf51c67d8c984d4e56/rattle/examples), the stock compiler accepted 20 libraries and five programs through `--rattle-deps`. The other 19 targets needed Bazel settings or aliases. The chunks, rounding and both ray-tracer test programs ran successfully. The expression compiler CLI was compile-tested. This exercise covers unproved builds.
 
 ## Build from another machine
 

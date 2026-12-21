@@ -54,6 +54,13 @@ fi
 grep -F '"verdict":"violates nothing_lost"' result.json >/dev/null
 "$cli" new --rattle "rattle app"
 grep -F "fn main()" "rattle app/src/main.rt"
+"$cli" new --rattle --lib "rattle library"
+test -s "rattle library/src/lib.rt"
+(cd "rattle library" && "$cli") > library-help
+grep -F 'Rattle library' library-help >/dev/null
+grep -F 'danger check' library-help >/dev/null
+"$cli" b --help | grep -F -- '--rattle-deps' >/dev/null
+"$cli" c --help | grep -F -- '--rattle-deps' >/dev/null
 "$cli" new --vcs none rust-app
 "$cli" b rust-app --offline
 "$cli" r rust-app --offline --quiet | grep -F 'Hello, world!'
@@ -62,6 +69,18 @@ grep -F 'rust-app' metadata >/dev/null
 echo 'pub fn answer() -> i32 { 42 }' > helpers.rs
 "$cli" build helpers.rs --lib --edition 2024 -o libhelpers.rlib
 test -s libhelpers.rlib
+"$cli" check helpers.rs --lib --json > types.json
+grep -F '"outcome":"type_checked"' types.json >/dev/null
+grep -F '"verdict":null' types.json >/dev/null
+echo 'fn main() { let value: u32 = false; }' > broken.rs
+if "$cli" c broken.rs --json > type-error.json; then
+  echo "accepted a Rust type error" >&2
+  exit 1
+else
+  [[ $? == 2 ]]
+fi
+grep -F '"outcome":"error"' type-error.json >/dev/null
+grep -F 'E0308' type-error.json >/dev/null
 mkdir -p app/src
 cat > app/src/main.rs <<'RS'
 fn main() { println!("arg={}", std::env::args().nth(1).unwrap()); }
@@ -72,6 +91,9 @@ printf '%s\n' '[package]' 'name="example-app"' 'version="0.1.0"' 'edition="2021"
 "$cli" test app/src/main.rs -- --exact two_plus_two | grep -F '1 passed'
 "$cli" run app/src/main.rs -- --help | grep -F 'arg=--help'
 cd app
+"$cli" > welcome
+grep -F 'danger build' welcome >/dev/null
+grep -F 'danger check' welcome >/dev/null
 "$cli" check --offline
 "$cli" build --backend=rustc --locked
 "$cli" run --quiet -- 'hello world' | grep -F 'arg=hello world'
