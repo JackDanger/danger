@@ -280,21 +280,14 @@ pub fn copy_executable(source: &Path, dest: &Path) -> Result<(), String> {
     stage_executable(dest, |file| std::io::copy(&mut input, file).map(|_| ()))
 }
 
-/// Packs `.rt`, `.rs`, `.dg`, and `.antt` files from a Rattle crate directory into a base64-encoded
-/// gzip tarball for the build host, skipping build outputs and VCS directories.
-fn pack_rattle_dir(root: &Path) -> Result<String, String> {
-    let mut files = Vec::new();
-    collect_rattle_files(root, root, &mut files)?;
-    if files.is_empty() {
-        return Err(format!("{} contains no .rt, .rs, .dg or .antt files", root.display()));
-    }
-    files.sort();
+/// An archive is only needed for multi-file inputs or a Rattle project.
+fn pack_sources(root: &Path, files: &[PathBuf]) -> Result<String, String> {
     let mut tar = Command::new("tar");
     tar.arg("-C").arg(root).arg("-czf").arg("-");
     #[cfg(target_os = "macos")]
     tar.env("COPYFILE_DISABLE", "1");
     tar.arg("--");
-    for rel in &files {
+    for rel in files {
         tar.arg(rel);
     }
     let output = tar.output().map_err(|e| format!("cannot run tar to pack {}: {e}", root.display()))?;
@@ -308,7 +301,7 @@ fn pack_rattle_dir(root: &Path) -> Result<String, String> {
     Ok(base64_encode(&output.stdout))
 }
 
-fn collect_rattle_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+fn collect_proofs(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
@@ -317,12 +310,13 @@ fn collect_rattle_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Resu
             continue;
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if name.starts_with('.') { continue; }
         if path.is_dir() {
-            if matches!(name, ".git" | "target" | "build") || name.starts_with("bazel-") {
+            if matches!(name, "target" | "build") || name.starts_with("bazel-") {
                 continue;
             }
-            collect_rattle_files(root, &path, out)?;
-        } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "rt" | "rs" | "dg" | "antt")) {
+            collect_proofs(root, &path, out)?;
+        } else if path.is_file() && path.extension().is_some_and(|e| e == "antt") {
             if let Ok(rel) = path.strip_prefix(root) {
                 out.push(rel.to_path_buf());
             }
@@ -389,14 +383,29 @@ pub struct ExploreOutput {
 /// Write exact source bytes, even without a final newline. The returned shell
 /// word quotes the user-provided path separately from the host's scratch path.
 fn stage_source(script: &mut String, source: &Path, root: Option<&Path>, name: &str) -> Result<String, String> {
+    let folder = root.or_else(|| source.parent());
+    let mut files = Vec::new();
+    if let Some(dir) = folder.filter(|_| matches!(source.extension().and_then(|e|e.to_str()), Some("rs" | "rt"))) {
+        files = crate::cargo::direct_files(dir, source)?;
+    }
     if let Some(root) = root {
+        for tree in ["proofs", "specs", "lemmas"] {
+            let dir = root.join(tree);
+            if !dir.is_symlink() && dir.is_dir() {
+                collect_proofs(root, &dir, &mut files)?;
+            }
+        }
+    }
+    if let Some(root) = folder.filter(|_| root.is_some() || files.len() > 1) {
         let rel = source.strip_prefix(root).map_err(|_| format!("{} is not inside {}", source.display(), root.display()))?;
         let rel = rel.to_str().ok_or("expected a UTF-8 source path")?;
         #[cfg(windows)]
         let normalized = rel.replace('\\', "/");
         #[cfg(windows)]
         let rel = normalized.as_str();
-        let encoded = pack_rattle_dir(root)?;
+        files.sort();
+        files.dedup();
+        let encoded = pack_sources(root, &files)?;
         script.push_str(&format!(
             "mkdir -p \"$dir/crate\"\nbase64 -d > \"$dir/crate.tar.gz\" <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n\
              tar -C \"$dir/crate\" -xzf \"$dir/crate.tar.gz\"\n"

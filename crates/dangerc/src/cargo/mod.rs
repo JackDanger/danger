@@ -3,6 +3,8 @@
 //! `docs/rust-reach.md`, "Cargo, build scripts and procedural macros", gives the design.
 
 pub mod cfg;
+mod direct;
+pub(crate) use direct::direct_files;
 mod host;
 mod json;
 mod metadata;

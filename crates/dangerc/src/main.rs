@@ -412,23 +412,6 @@ fn sanitize_crate_name(raw: &str) -> String {
     name
 }
 
-fn has_sibling_sources_or_proofs(dir: &Path, skip: &Path) -> bool {
-    if dir.join("proofs").is_dir() || dir.join("specs").is_dir() || dir.join("lemmas").is_dir() {
-        return true;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else { return false };
-    for entry in entries.flatten() {
-        let p = entry.path();
-        if p == skip {
-            continue;
-        }
-        if p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "rt" | "dg")) {
-            return true;
-        }
-    }
-    false
-}
-
 /// Detects a Rattle crate directory (containing `src/main.rt` without a `Cargo.toml`), a `.rt`
 /// file, or a standalone `.rs` file.
 fn direct_source_of(path: &Path) -> Option<DirectSource> {
@@ -484,7 +467,7 @@ fn direct_source_of(path: &Path) -> Option<DirectSource> {
     }
     let project_root = if is_rattle {
         abs.parent()
-            .filter(|p| has_sibling_sources_or_proofs(p, &abs))
+            .filter(|p| ["proofs", "specs", "lemmas"].iter().any(|dir| p.join(dir).is_dir()))
             .map(Path::to_path_buf)
     } else {
         None
