@@ -739,10 +739,11 @@ fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<
 }
 
 fn drive() -> Result<ExitCode, String> {
-    if let Some(result) = cargo::host_build(&std::env::args_os().skip(1).collect::<Vec<_>>())? {
+    let mut raw = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if let Some(result) = cargo::host_build(&mut raw)? {
         return Ok(result);
     }
-    let mut args = std::env::args().skip(1).peekable();
+    let mut args = raw.into_iter().map(|s| s.into_string().map_err(|_| "Danger source arguments must be UTF-8")).collect::<Result<Vec<_>, _>>()?.into_iter().peekable();
     match args.peek().map(String::as_str) {
         None => {
             println!("{}\n\n  danger demo       Check a counter for lost updates\n  danger --help     Show commands and options", version());

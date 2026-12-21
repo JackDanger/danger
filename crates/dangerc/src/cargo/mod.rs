@@ -538,7 +538,7 @@ fn prepare(
 
 /// Sends the prepared crates to the build host, builds them there, and returns what the build
 /// wrote to its standard output: the executable, or `compiled` for `--lib`.
-fn on_build_host(prepared: &Prepared, request: &Request, work: &Path) -> Result<Vec<u8>, String> {
+fn on_build_host(host: backend::BuildHost, prepared: &Prepared, request: &Request, work: &Path) -> Result<Vec<u8>, String> {
     let archive = work.join("crates.tar.gz");
     let status = Command::new("tar")
         .arg("-C")
@@ -584,7 +584,6 @@ fn on_build_host(prepared: &Prepared, request: &Request, work: &Path) -> Result<
          cat \"$dir/{program}.out\"\n",
         base64(&bytes)
     );
-    let host = backend::BuildHost::choose()?;
     let mut shell = Command::new("sh")
         .arg("-c")
         .arg(&host.shell)
@@ -654,6 +653,8 @@ fn with_cargo(graph: &Graph, request: &Request, work: &Path) -> Result<PathBuf, 
 
 /// Builds the package, and returns the executable's path, or for `--lib`, `None`.
 pub fn build(request: &Request) -> Result<Option<PathBuf>, String> {
+    // Fail before vendoring a workspace or running any build scripts.
+    let host = (request.backend != Backend::Rustc).then(backend::BuildHost::choose).transpose()?;
     let started = Instant::now();
     let package_dir = request.manifest.parent().map(Path::to_path_buf).unwrap_or_default();
     let work = package_dir.join("target").join("danger-cargo");
@@ -661,7 +662,7 @@ pub fn build(request: &Request) -> Result<Option<PathBuf>, String> {
     let root_pkg = graph.package(&graph.root)?;
     let has_dg = !dg_modules(&root_pkg.dir)?.is_empty();
     eprintln!("danger: cargo vendor and metadata {:.1} s, {} packages", started.elapsed().as_secs_f64(), graph.packages.len());
-    if request.backend == Backend::Rustc {
+    let Some(host) = host else {
         // Cargo passes explicit target paths straight to rustc. A package can
         // opt into shared syntax with .dg roots and #[path] for its children.
         // Keep guarding .rs roots against silently ignoring Danger modules.
@@ -679,7 +680,7 @@ pub fn build(request: &Request) -> Result<Option<PathBuf>, String> {
         }
         let built = with_cargo(&graph, request, &work)?;
         return Ok((!request.lib).then_some(built));
-    }
+    };
     let (units, macros) = units(&graph, request)?;
     let started = Instant::now();
     let bin_name = if request.lib { None } else { units.last().map(|unit| unit.target.name.clone()) };
@@ -696,7 +697,7 @@ pub fn build(request: &Request) -> Result<Option<PathBuf>, String> {
         started.elapsed().as_secs_f64()
     );
     let started = Instant::now();
-    let built = on_build_host(&prepared, request, &work)?;
+    let built = on_build_host(host, &prepared, request, &work)?;
     eprintln!("danger: {} back end {:.1} s", request.backend.name(), started.elapsed().as_secs_f64());
     if request.lib {
         if built != b"compiled\n" {

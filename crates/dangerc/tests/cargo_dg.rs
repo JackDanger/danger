@@ -93,7 +93,15 @@ fn cargo_diagnostics_and_failure_status_survive_from_a_subdirectory() {
     let build = |exe| {
         Command::new(exe)
             .current_dir(dir.join("src"))
-            .args(["build", "--offline", "--bin", "missing", "--color", "never"])
+            .args([
+                "build",
+                "--offline",
+                "--quiet",
+                "--bin",
+                "missing",
+                "--color",
+                "never",
+            ])
             .output()
             .unwrap()
     };
@@ -102,5 +110,61 @@ fn cargo_diagnostics_and_failure_status_survive_from_a_subdirectory() {
     assert!(!actual.status.success());
     assert_eq!(actual.status, expected.status);
     assert_eq!(actual.stderr, expected.stderr);
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn danger_owns_build_help_and_backend_selection() {
+    let dir = std::env::temp_dir().join(format!("danger-help-{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let build = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_danger"))
+            .current_dir(&dir)
+            .arg("build")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    for flag in ["-h", "--help"] {
+        let out = build(&[flag]);
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).unwrap();
+        for option in [
+            "Usage: danger build",
+            "--backend",
+            "rustc",
+            "rattle-o3",
+            "llvm",
+            "--verdict",
+            "--workspace",
+        ] {
+            assert!(text.contains(option), "{text}");
+        }
+    }
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname='app'\nversion='0.1.0'\nedition='2021'\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/main.rs"), "fn main() {}").unwrap();
+    for args in [
+        vec!["--backend", "rustc", "--offline"],
+        vec!["--backend=rustc", "--locked", "--workspace"],
+    ] {
+        assert!(build(&args).status.success());
+    }
+    for args in [
+        vec!["--backend", "rattle", "--target", "aarch64"],
+        vec![
+            "--manifest-path=Cargo.toml",
+            "--backend=rattle-o3",
+            "--target=aarch64",
+        ],
+    ] {
+        let out = build(&args);
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("needs --backend llvm"));
+    }
     fs::remove_dir_all(dir).unwrap();
 }
