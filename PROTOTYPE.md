@@ -67,9 +67,19 @@ the message directly to the receive arms. It still checks the destination type,
 binds the sender, evaluates guards and reports an unhandled message. Even for a
 shared inbox, an ordinary receive without `defer` needs no clone to select the head.
 
+For an ordered, reliable inbox without deferrals or timeouts, the process
+is its only reader even when other processes can send. The reader takes
+the waiting FIFO prefix under the mutex and consumes it locally. New sends
+append to the shared suffix. A sender targeting a known FIFO signals only
+on the transition from empty to nonempty. A computed destination keeps the
+general notification path. A selective reader can sleep on a nonempty queue,
+so it must keep the general path for every receive.
+
 [PrivateInbox.antt](proofs/src/PrivateInbox.antt) proves the queue identities
 `no_defer`, `direct` and `older_message_first`. The last explains why an older
-pending message rules out direct transfer. These are proofs of the abstract
+pending message rules out direct transfer. For cross-thread delivery,
+`append_behind_batch`, `refill_empty`, `batch_next` and `blocked_suffix_empty`
+establish order, refill and the condition for sleeping. These are proofs of the abstract
 operations. The compiler's eligibility analysis is covered by tests.
 See the [native measurements](bench/native/README.md).
 

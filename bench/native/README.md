@@ -41,3 +41,21 @@ including thread creation and output. Builds and model checks are untimed.
 Measured on an Apple M1 Pro, macOS 27.2.1 arm64, Rust 1.100.1. Both Danger
 compilers used `--release --backend rustc`. The Rust baselines used `rustc -O`.
 The three inbox baselines differ only in how they transfer the payload.
+
+## Cross-thread FIFO
+
+[Stream](stream.dg) passes 200,000 integers between two threads and checks
+an order-sensitive digest. The old Danger CLI locked the inbox for each receive.
+The new one takes the waiting messages in one batch when it needs a refill.
+The sender still publishes every item immediately.
+
+| Implementation | Median wall time | Middle 50% |
+|---|---:|---:|
+| Danger before, `13d26d9` | 10.44 ms | 10.03–10.82 ms |
+| Danger after, `961a804` | 7.16 ms | 6.79–7.87 ms |
+| [Rust channel](stream.rs) | 7.36 ms | 6.65–8.31 ms |
+
+The optimized binary beat the earlier one in 96 of 100 rounds. It beat Rust in
+53 rounds, too close to call. [Raw samples](stream.csv) use the same machine
+and procedure as above. Run only this workload with
+`python3 bench/native/run.py --task stream`.
