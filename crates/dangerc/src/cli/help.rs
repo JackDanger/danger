@@ -6,10 +6,11 @@ const OVERVIEW: &str = "Compile Rust and Rattle programs and check concurrent Da
 Usage: danger [+TOOLCHAIN] <COMMAND> [OPTIONS]
 
 Start here
-  new        Create a Cargo project or a Rattle program with --rattle
+  new        Create a Cargo project, a Rattle program (--rattle), or a .dg model (--model)
   demo       See two workers lose an update, with the failing schedule
   example    Browse bundled models or save one to edit
   doctor     Inspect the project and its compiler setup
+  toolchain  Install or inspect the prebuilt Rattle + LLVM toolchain
 
 Work on a project
   build, b   Compile a Cargo project or a .rs, .rt or .dg file
@@ -209,6 +210,8 @@ an Apple Silicon executable. On Linux it emits a Linux ARM64 executable.
 Use --unproved for AArch64. Rattle proofs currently require x86_64.
 
 Rattle setup (choose one)
+  Prebuilt Danger Rattle + LLVM toolchain (macOS ARM64 or Linux x86-64)
+    danger toolchain install
   Built checkout on Linux
     export RATTLE_SOURCES=/path/to/rattle
     export RATTLE=\"$RATTLE_SOURCES/build/rattle\"
@@ -244,13 +247,14 @@ for proof flags.";
 pub(super) fn page(name: &str) -> Option<&'static str> {
     Some(match name {
         "" | "help" => OVERVIEW,
-        "new" => "Create a Rust or Rattle project.
+        "new" => "Create a Rust or Rattle project, or add a standalone .dg model.
 
 Usage: danger new [OPTIONS] PATH
 
-  --rattle    Use Rattle instead of Cargo
-  --lib       Create a library (src/lib.rs or src/lib.rt)
-  --bin       Create an application (src/main.rs or src/main.rt, default)
+  --rattle        Use Rattle instead of Cargo
+  --model [NAME]  Create a standalone .dg concurrency model (default: handoff)
+  --lib           Create a library (src/lib.rs or src/lib.rt)
+  --bin           Create an application (src/main.rs or src/main.rt, default)
 
 Rust projects accept all cargo new options. Use danger init for an
 existing directory. See danger help backends for Rattle setup.
@@ -258,17 +262,20 @@ existing directory. See danger help backends for Rattle setup.
   danger new my-app
   danger new --lib my-library
   danger new --rattle my-worker
-  danger new --rattle --lib my-library",
-        "init" => "Start a project in an existing directory.
+  danger new --rattle --lib my-library
+  danger new --model handoff",
+        "init" => "Start a project or add a concurrency model in an existing directory.
 
 Usage: danger init [OPTIONS] [PATH]
 
 The default is cargo init in the current directory. Add --rattle to
-create src/main.rt or --rattle --lib to create src/lib.rt. Danger keeps
-existing entry points intact.
+create src/main.rt or --rattle --lib to create src/lib.rt. Add --model
+[NAME] inside any Cargo project to create a self-contained src/NAME.dg
+model that runs locally without Rattle. Danger keeps existing files intact.
 
   danger init --lib
-  danger init --rattle",
+  danger init --rattle
+  danger init --model handoff",
         "cargo" => "Pass arguments directly to your installed Cargo.
 
 Usage: danger cargo <COMMAND> [OPTIONS]

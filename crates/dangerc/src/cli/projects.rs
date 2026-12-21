@@ -89,6 +89,12 @@ pub(crate) fn route(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String
             if flags().any(|v| v == "--rattle") {
                 create_rattle(cmd, options)?;
                 Ok(Some(ExitCode::SUCCESS))
+            } else if flags().any(|v| {
+                v.to_str()
+                    .is_some_and(|s| s == "--model" || s.starts_with("--model="))
+            }) {
+                create_model(cmd, options)?;
+                Ok(Some(ExitCode::SUCCESS))
             } else {
                 cargo(args).map(Some)
             }
@@ -125,15 +131,123 @@ fn launch(command: &mut Command, tool: &str) -> Result<ExitCode, String> {
     }
 }
 
-/// The default Rattle artifact is a Linux x86-64 executable. Prefer
-/// instructions that work here, but never select remote execution implicitly.
+/// Prefer instructions that execute locally when the host can run the built artifact.
 pub(super) fn rattle_run() -> &'static str {
     let runner = std::env::var_os("DANGER_RUNNER").is_some_and(|v| !v.is_empty());
-    if runner || cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+    let local_native = crate::backend::BuildHost::is_local()
+        && (cfg!(all(target_os = "linux", target_arch = "x86_64"))
+            || cfg!(all(target_os = "macos", target_arch = "aarch64")));
+    if runner || local_native {
         "danger run"
     } else {
         "danger run --on-host"
     }
+}
+
+const MODEL_TEMPLATE: &str = "\
+// A single reusable slot. The producer waits for acknowledgement before reuse.
+param ITEMS: u64 = 200_000;
+model { ITEMS = 2; }
+variant publish_early;
+shared ready: bool = false;
+shared slot: u64 = 0;
+
+proc producer {
+    for i in 1..ITEMS + 1 {
+        loop {
+            let full = load ready;
+            if !full { break; }
+        }
+        if publish_early { store ready = true; }
+        store slot = i;
+        if !publish_early { store ready = true; }
+    }
+}
+
+proc consumer {
+    let mut sum: u64 = 0;
+    for i in 1..ITEMS + 1 {
+        loop {
+            let full = load ready;
+            if full { break; }
+        }
+        let value = load slot;
+        aux { assert!(value == i, \"expected {i}, received {value}\"); }
+        sum += value;
+        store ready = false;
+    }
+    log!(\"sum {sum}\");
+}
+
+expect [] => pass;
+expect [publish_early] => assertion;
+";
+
+fn valid_model_name(name: &str) -> bool {
+    let mut chars = name.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn create_model(cmd: &str, options: &[OsString]) -> Result<(), String> {
+    let mut name: Option<String> = None;
+    let mut dir = Path::new(".");
+    let mut idx = 0;
+    while idx < options.len() {
+        let Some(arg) = options[idx].to_str() else {
+            return Err(format!("invalid UTF-8 argument for `danger {cmd} --model`"));
+        };
+        if let Some(val) = arg.strip_prefix("--model=") {
+            if name.replace(val.to_string()).is_some() {
+                return Err("pass only one model name".into());
+            }
+        } else if arg == "--model" {
+            if let Some(next) = options.get(idx + 1).and_then(|v| v.to_str()) {
+                if !next.starts_with('-') && name.is_none() {
+                    name = Some(next.to_string());
+                    idx += 1;
+                }
+            }
+        } else if arg.starts_with('-') {
+            return Err(format!(
+                "unknown option `{arg}` for `danger {cmd} --model [NAME]`"
+            ));
+        } else if name.is_none() {
+            name = Some(arg.to_string());
+        } else if dir == Path::new(".") {
+            dir = Path::new(arg);
+        } else {
+            return Err(format!("usage: danger {cmd} --model [NAME]"));
+        }
+        idx += 1;
+    }
+    let raw = name.as_deref().unwrap_or("handoff");
+    let stem = raw.strip_suffix(".dg").unwrap_or(raw);
+    if !valid_model_name(stem) {
+        return Err(format!(
+            "invalid model name `{raw}`: use ASCII letters, digits, and underscores (starting with a letter or `_`)"
+        ));
+    }
+    let file = if dir.join("Cargo.toml").is_file() || dir.join("src").is_dir() {
+        let src = dir.join("src");
+        fs::create_dir_all(&src).map_err(|e| format!("cannot create {}: {e}", src.display()))?;
+        src.join(format!("{stem}.dg"))
+    } else {
+        dir.join(format!("{stem}.dg"))
+    };
+    fs::File::create_new(&file)
+        .and_then(|mut out| out.write_all(MODEL_TEMPLATE.as_bytes()))
+        .map_err(|e| format!("cannot create {}: {e}", file.display()))?;
+    eprintln!(
+        "Created {}\n\nCheck this model locally (no Rattle required):\n  danger test {}\n  danger check {} --variant publish_early",
+        file.display(),
+        file.display(),
+        file.display()
+    );
+    Ok(())
 }
 
 fn create_rattle(cmd: &str, options: &[OsString]) -> Result<(), String> {

@@ -11,6 +11,7 @@ const COMMANDS: &[&str] = &[
     "demo",
     "emit",
     "doctor",
+    "toolchain",
     "example",
     "help",
     "version",
@@ -56,10 +57,11 @@ fn flags(cmd: &str) -> String {
         "run" => format!("{CARGO} {BUILD} --rattle-deps --on-host"),
         "check" => format!("{CARGO} {CHECK} --rattle-deps --model --variant --spec"),
         "test" => format!("{CARGO} {CHECK} --quick --list --no-run --no-fail-fast"),
-        "new" | "init" => "--rattle --lib --bin --edition --name --vcs --offline".into(),
+        "new" | "init" => "--rattle --model --lib --bin --edition --name --vcs --offline".into(),
         "demo" => "--source --trace".into(),
         "emit" => "--model".into(),
         "doctor" => "--backend --probe --json".into(),
+        "toolchain" => "--version --url --archive --sha256 --target --prefix --force".into(),
         "example" => "--path --output".into(),
         _ => return "--help".into(),
     };
@@ -74,6 +76,7 @@ fn positional(cmd: &str) -> String {
                 .into()
         }
         "example" => EXAMPLES.into(),
+        "toolchain" => "install status path".into(),
         "completions" => SHELLS.into(),
         _ => String::new(),
     }

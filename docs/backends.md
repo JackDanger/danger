@@ -11,6 +11,17 @@ Run `danger help backends` for setup and `danger build --help` for compiler flag
 
 For a standalone `.dg`, the CLI generates one native Rust file with its runtime embedded. Both local rustc and Rattle compile that file. A mixed Cargo package with `.dg` modules uses the fork's own lowering with a Rattle backend. A `.rt` file or project chooses `rattle` by default, `rattle-o3` for `--release` or `llvm` for `--target aarch64`. Choose `--explorer` separately when checking a model.
 
+## Install the prebuilt Rattle + LLVM toolchain
+
+On Apple Silicon macOS (`aarch64-apple-darwin`) and Linux x86-64 (`x86_64-unknown-linux-gnu`), you do not need to bootstrap Rattle from source:
+
+```sh
+danger toolchain install
+danger doctor --backend rattle-o3 --probe
+```
+
+This downloads and SHA-256-verifies the prebuilt `danger-rattle` + `mir-llvm` archive from GitHub Releases into `~/.danger/toolchain/<target>/`, where Danger discovers it automatically (no environment variables required). Check the active toolchain with `danger toolchain status` or print its path with `danger toolchain path`.
+
 ## Use a Rattle checkout on Linux
 
 If `rattle` on your `PATH` points into a built checkout, Danger can find its library automatically. With a working [upstream Rattle](https://github.com/anthropics/rattle) build, point `RATTLE_SOURCES` at the directory containing `build/rattle` and `library/`. Danger also accepts the repository root containing `rattle/`. Set `RATTLE` explicitly if you built a different executable.
