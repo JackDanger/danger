@@ -84,7 +84,7 @@ prove=(--lib --crate-dir "$src" "$src/src/lib.rt")
 run verdict '' 0 --llvm --target aarch64 "${prove[@]}"
 printf 'compiled\n' | cmp - "$work/result"
 [[ $(paste -sd, "$STEPS") == contracts,theorem,typing ]]
-grep -q 'crate proofs and MIR typing' "$work/log"
+grep -Fqx "danger: checked sample contracts, theorem and MIR typing with kit current-release" "$work/log"
 grep -Fqx "Lib.antt=$src/specs/Lib.antt" "$STEPS.contracts"
 grep -Fqx "Lemmas/Math.antt=$src/lemmas/Math.antt" "$STEPS.contracts"
 for f in Impls Impls/Traits; do
