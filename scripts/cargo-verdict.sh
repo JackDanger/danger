@@ -3,19 +3,15 @@ set -euo pipefail
 
 usage="usage: cargo-verdict.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--trust-deps] [--check] DIR OUTPUT
 
-Proves a Cargo package safe with the Rattle fork's antt theorem/verdict pipeline on the build
-host and builds the executable (or checks all crates with --check).
+Checks Cargo crates in dependency order with a matching Rattle proof kit.
+  A successful binary build gets a whole-program verdict by default.
+  --check stops after the crate proofs. No executable is linked.
+  --trust-deps allows dependency proofs to fail. If any fail, lists those
+    dependencies and links without a whole-program verdict. The root crate
+    must still prove. A compiler crash still fails the build.
 
-Every crate in DIR/crates.tsv is checked in topological order against the pinned proof kit
-(core, os, access, global, alloc, heap, std):
-  - When every crate (dependencies + root) proves cleanly, produces a FULL verdict (and for
-    --backend llvm, compiles the SHA-256 verified whole-program MIR via mir-llvm --verified).
-  - With --trust-deps, a third-party dependency crate that fails its antt safety proof is
-    recorded in the Trust Ledger as an unproved boundary crate, while the root crate MUST still
-    pass its antt theorem; if the root crate fails its proof, the build fails.
-
-  RATTLE_PROOFS, RATTLE_PROOFS_ROOT, DANGER_FORK_ROOT, CLANG, MIR_LLVM, RATTLE_VERDICTS,
-  DANGER_LIMIT as in rattle-verdict.sh"
+  RATTLE_PROOFS, RATTLE_PROOFS_ROOT, DANGER_FORK_ROOT, CLANG and MIR_LLVM
+  select the proof kit and tools as in rattle-verdict.sh"
 
 backend= target=x86_64 release= target_cpu= trust_deps= check= positional=()
 while [ $# -gt 0 ]; do
@@ -32,6 +28,10 @@ while [ $# -gt 0 ]; do
 done
 [ ${#positional[@]} -eq 2 ] && [ -n "$backend" ] || { echo "$usage" >&2; exit 2; }
 dir=${positional[0]} output=${positional[1]}
+case $backend in
+  rattle|rattle-o3|llvm) ;;
+  *) echo "$usage" >&2; exit 2 ;;
+esac
 case $target in
   x86_64) ;;
   aarch64) [ "$backend" = llvm ] || { echo "only --backend llvm targets aarch64" >&2; exit 2; } ;;
@@ -47,6 +47,13 @@ kit=${RATTLE_PROOFS:-${RATTLE_PROOFS_ROOT:-$fork_root/proofs}/$default_kit}
   exit 1
 }
 kit=$(realpath "$kit")
+if [ "$target" = aarch64 ] && [ -z "$check" ]; then
+  mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
+  if ! grep -q 'rattle_aarch64_epoll_ctl_add' "$mir_llvm/runtime/runtime.c"; then
+    echo "cargo-verdict: the AArch64 runtime needs the system-call conversions for the x86-64 proof. Update MIR_LLVM on the build host." >&2
+    exit 1
+  fi
+fi
 rattle=$kit/rattle
 crates=(core os access global alloc heap std)
 crate_list=$(IFS=,; echo "${crates[*]}")
@@ -108,34 +115,36 @@ for i in "${!names[@]}"; do
     in_kit bodies --crate-name "$name" "${options[@]}" --threads 1 \
       --output "$out/$name.rtb" --export-output "$out/$name.rtg" "${interfaces[@]}" "$root"
     dep_bodies+=(--bodies "$out/$name.rtb")
-    contracts_ok=1
+    proof_status=0
+    proof_log="$out/$name.contracts.log"
     in_kit contracts --crate-name "$name" "${options[@]}" --output "$out/$name.contracts" --threads 8 \
       --logic-hashes "$kit/bazel/logic.hashes" "${theorem_logic[@]}" --checked-logic "$kit/bazel/checked_logic" \
       "${interfaces[@]}" "${contracts[@]}" --antt "Lib.antt=$out/Lib.antt" --untracked "$root" \
-      > "$out/$name.contracts.log" 2>&1 || contracts_ok=0
-    theorem_ok=0
-    if [ "$contracts_ok" -eq 1 ]; then
-      if in_kit theorem --crate-name "$name" "${options[@]}" --output "$out/$name.theorem" --threads 8 \
+      > "$proof_log" 2>&1 || proof_status=$?
+    if [ "$proof_status" -eq 0 ]; then
+      proof_log="$out/$name.theorem.log"
+      in_kit theorem --crate-name "$name" "${options[@]}" --output "$out/$name.theorem" --threads 8 \
         --logic-hashes "$kit/bazel/logic.hashes" "${theorem_logic[@]}" --checked-logic "$kit/bazel/checked_logic" \
         "${interfaces[@]}" "${contracts[@]}" --contracts "$out/$name.contracts" \
         --antt "Lib.antt=$out/Lib.antt" --untracked "$root" \
-        > "$out/$name.theorem.log" 2>&1; then
-        theorem_ok=1
-      fi
+        > "$proof_log" 2>&1 || proof_status=$?
+    else
+      # A failed contracts pass may have left an incomplete file.
+      rm -f -- "$out/$name.contracts"
     fi
-    if [ "$theorem_ok" -eq 1 ]; then
+    if [ "$proof_status" -eq 0 ]; then
       proved_crates+=("$name")
       dep_theorems+=("$out/$name.theorem")
-    elif [ -n "$trust_deps" ]; then
+    elif [ -n "$trust_deps" ] && [ "$proof_status" -eq 1 ]; then
       trusted_boundary+=("$name")
     else
       echo "cargo-verdict: dependency crate \`$name\` failed its antt safety proof:" >&2
-      if [ "$contracts_ok" -eq 0 ]; then
-        cat "$out/$name.contracts.log" >&2
+      cat "$proof_log" >&2
+      if [ "$proof_status" -eq 1 ]; then
+        echo "  --trust-deps accepts this dependency without a proof and skips the whole-program verdict. --unproved skips all proofs." >&2
       else
-        cat "$out/$name.theorem.log" >&2
+        echo "  The proof tool exited with status $proof_status. Check the build host." >&2
       fi
-      echo "  pass --trust-deps to prove \`$program\` against trusted third-party boundaries, or --unproved to skip proofs." >&2
       exit 1
     fi
   else
@@ -155,16 +164,26 @@ for i in "${!names[@]}"; do
 done
 
 proved=$((SECONDS - started))
-proved_list=$(IFS=', '; echo "core, os, access, global, alloc, heap, std, ${proved_crates[*]}")
+proved_list="core, os, access, global, alloc, heap, std"
+for crate in "${proved_crates[@]}"; do proved_list+=", $crate"; done
+boundary_list=none
+if [ "${#trusted_boundary[@]}" -gt 0 ]; then
+  boundary_list=$(IFS=,; echo "${trusted_boundary[*]}")
+  boundary_list=${boundary_list//,/, }
+fi
+report() {
+  echo "danger: $backend $program • $1 ($proved s, kit $(basename "$kit"))" >&2
+  echo "  proved crates:    $proved_list" >&2
+  echo "  trusted boundary: $boundary_list" >&2
+}
+
+if [ -n "$check" ]; then
+  report "crate proofs only, no executable linked"
+  echo compiled > "$output"
+  exit 0
+fi
 
 if [ "${#trusted_boundary[@]}" -eq 0 ]; then
-  if [ -n "$check" ]; then
-    echo "danger verdict (full): $program proved in $proved s with kit $(basename "$kit")" >&2
-    echo "  proved crates:    $proved_list" >&2
-    echo "  trusted boundary: none" >&2
-    echo compiled > "$output"
-    exit 0
-  fi
   level=()
   llvm=
   case $backend in
@@ -177,11 +196,9 @@ if [ "${#trusted_boundary[@]}" -eq 0 ]; then
     --logic-hashes "$kit/bazel/linux_logic.hashes" "${verdict_logic[@]}" --checked-logic "$kit/bazel/checked_linux_logic" \
     "${level[@]}" ${llvm:+--mir} --no-fallback "${dep_bodies[@]}" "${dep_theorems[@]}"
   proved=$((SECONDS - started))
-  echo "danger verdict (full): $program proved in $proved s with kit $(basename "$kit")" >&2
-  echo "  proved crates:    $proved_list" >&2
-  echo "  trusted boundary: none" >&2
   if [ -z "$llvm" ]; then
     mv -- "$out/verdict" "$output"
+    report "whole-program safety verdict"
     exit 0
   fi
 
@@ -211,20 +228,14 @@ if [ "${#trusted_boundary[@]}" -eq 0 ]; then
     echo "cargo-verdict: mir-llvm stubbed out proved functions it can't compile" >&2
     exit 1
   fi
-  echo "  verified MIR:     sha256 ${sha256:0:16} (compiled by mir-llvm --verified)" >&2
   mv -- "$out/$program" "$output"
+  report "whole-program safety verdict"
+  echo "  verified MIR:     sha256 ${sha256:0:16} (compiled by mir-llvm --verified)" >&2
   exit 0
 fi
 
-# Boundary verdict: root crate (and listed deps) proved safe modulo trusted_boundary.
-boundary_list=$(IFS=', '; echo "${trusted_boundary[*]}")
-echo "danger verdict (boundary): $program proved in $proved s with kit $(basename "$kit")" >&2
-echo "  proved crates:    $proved_list" >&2
-echo "  trusted boundary: $boundary_list (unproved third-party crates; not covered by verdict)" >&2
-if [ -n "$check" ]; then
-  echo compiled > "$output"
-  exit 0
-fi
+report "root crate proved with trusted dependencies"
+echo "  Linking without a whole-program verdict because the listed dependencies are unproved." >&2
 
 # Build executable from the same prepared crates using the kit compiler / mir-llvm.
 case $backend in
@@ -238,7 +249,7 @@ case $backend in
     done
     [ "$backend" = rattle-o3 ] && optimize=(-O3)
     in_kit build --unproved "${optimize[@]}" "${options[@]}" --crate-name "$program" --output "$output" \
-      --library-crates "$crate_list" "${named[@]}" "${inputs[@]}" 2> >(grep -v '^note: this build checks no proof' >&2 || true)
+      --library-crates "$crate_list" "${named[@]}" "${inputs[@]}"
     exit 0 ;;
   llvm)
     mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}

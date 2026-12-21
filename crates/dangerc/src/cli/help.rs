@@ -74,11 +74,13 @@ Cargo projects
 
 Rattle and LLVM
       --target ARCH          x86_64 (default) or aarch64 (LLVM)
-      --verdict              Require a safety proof before linking
-      --trust-deps           With --verdict, permit unproved dependencies
+      --verdict              Require a safety verdict (--lib checks crates)
+      --trust-deps           With --verdict, allow unproved dependencies
       --unproved             Explicitly skip the safety proof
-  Single-file x86-64 release builds request proofs by default. Cargo
-  builds require --verdict to request one. See danger help backends.
+  Standalone x86-64 release builds with these backends request proofs
+  by default. Cargo needs --verdict. If any dependency is trusted, the
+  root crate must prove but the executable has no whole-program verdict.
+  See danger help backends for setup.
 
 Examples
   danger +stable build --release --locked -p server

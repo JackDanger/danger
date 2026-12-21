@@ -59,7 +59,9 @@ danger run hello.rs --backend rattle --on-host
 
 ## Proof selection
 
-For standalone inputs targeting x86-64 Linux, `--release` on a Rattle or LLVM backend requests a proof before linking. If the matching proof kit is absent, the build fails. `--unproved` explicitly opts out. Cargo packages and development builds require `--verdict` to request a proof. `--trust-deps` with `--verdict` records unproved dependencies as trusted boundaries while still requiring a proof of the root crate. Neither a successful compile nor a memory-safety verdict establishes application invariants. See [what Danger checks](power.md).
+For standalone x86-64 Linux programs, `--release` on a Rattle or LLVM backend requests a memory-safety verdict. Cargo builds, ARM64 builds and development builds require an explicit `--verdict`. A missing proof kit stops the build. Use `--unproved` only to opt out deliberately. The default Rust backend uses the standard Rust toolchain and does not issue a Rattle verdict.
+
+A safety verdict and a model check answer different questions. The verdict concerns the compiled program under the proof kit’s assumptions. For `.dg`, that program is the generated native code. To check an invariant or find a failing schedule, run `danger check` on the model. The local explorer searches sequentially consistent schedules and checks for races involving weaker atomic orderings. A refusal or incomplete search gives no pass. Neither command certifies all weak-memory behaviors of an arbitrary program. See [what Danger checks](power.md).
 
 ## Comparing native builds from a checkout
 
@@ -153,20 +155,21 @@ out. It says only that the program is safe, not that it is right: it may still p
 - **Limits**. The rustc path has no Rattle verdict. AArch64 builds and Cargo packages
   do not request one by default. Use `--verdict` with a compatible toolchain to require one.
 
-### Cargo verdicts (full & boundary) and Rattle (`.rt`) builds
+### Cargo proof scope
 
-- **Cargo packages (`--verdict` and `--trust-deps`):**
-  [scripts/cargo-verdict.sh](../scripts/cargo-verdict.sh) checks every crate in `crates.tsv` in
-  topological order against the pinned proof kit (`current` or `current-release`).
-  - When every dependency and the root crate prove cleanly, `danger build Cargo.toml --backend llvm --release --verdict`
-    produces a **full verdict** and compiles the SHA-256 verified whole-program MIR via `mir-llvm --verified`.
-  - When a third-party dependency crate cannot prove (e.g. raw-pointer `unsafe` without `.antt` proofs),
-    strict `--verdict` fails with the exact `antt` obligations. Passing `--verdict --trust-deps` records
-    unproved dependency crates in an explicit **Trust Ledger** (`trusted boundary: ...`) while still
-    requiring the root crate itself to pass its `antt` theorem — a root crate proof failure always fails
-    the build.
-- **Native Rattle (`.rt`) and standalone Rust (`.rs`) builds:**
-  `danger build` and `danger run` accept `.rt` files, Rattle crate directories (`DIR/src/main.rt`,
+With `--backend rattle`, `rattle-o3` or `llvm`, add `--verdict` to require [crate proofs](../scripts/cargo-verdict.sh) in dependency order. The output lists the proved crates and any trusted dependencies. A failed root proof always stops the build.
+
+| Result | What ran |
+|---|---|
+| `whole-program safety verdict` | Every crate proved and the linker checked the program. LLVM compiles the verified MIR and checks its SHA-256. |
+| `crate proofs only` | `--lib` stopped at the crate proofs. There is no executable to verify. |
+| `root crate proved with trusted dependencies` | `--trust-deps` allowed at least one dependency to go unproved. The executable is linked without a whole-program verdict. |
+
+Omit `--trust-deps` to require proofs of every dependency. If you specify it and every dependency proves, the binary still gets a whole-program verdict. The flag cannot bypass a failure of that final verdict. With `--lib --trust-deps` the same dependency exception applies to crate proofs.
+
+### Standalone programs
+
+`danger build` and `danger run` accept `.rt` files, Rattle crate directories (`DIR/src/main.rt`,
   automatically packing sibling `.rt` modules plus `proofs/**/*.antt`, `specs/**/*.antt`, and
   `lemmas/**/*.antt`), and standalone `.rs` files. For `.rt` inputs, `--backend` defaults to `rattle`
   (`rattle-o3` with `--release`, `llvm` with `--target aarch64`) and `--verdict` verifies against the

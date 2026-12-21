@@ -207,7 +207,7 @@ fn file_cases(
         report.record(module, case, output, started.elapsed());
     }
     if weak && !inv.json {
-        println!("The checker explores weak memory orderings that native runs can miss.");
+        println!("The local checker explores sequentially consistent schedules and checks for races involving weaker atomic orderings.");
     }
     Ok(())
 }

@@ -708,8 +708,12 @@ pub fn build(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -
         return remote.execute(args).map(Product::Ran);
     }
     let built = remote.download(request.lib)?;
-    let proof = if request.verdict { "with a verdict" } else { "unproved" };
-    eprintln!("danger: {} ({proof}) back end {:.1} s", request.backend.name(), started.elapsed().as_secs_f64());
+    // Only the build host knows whether --trust-deps consumed an unproved
+    // dependency. It reports the proof scope for both downloads and --on-host.
+    if !request.verdict || verbose {
+        let proof = if request.verdict { "" } else { " (unproved)" };
+        eprintln!("danger: {}{proof} back end {:.1} s", request.backend.name(), started.elapsed().as_secs_f64());
+    }
     if request.lib { return Ok(Product::Library); }
     let output = request.output.clone().unwrap_or_else(|| {
         let release = if request.release { "-release" } else { "" };

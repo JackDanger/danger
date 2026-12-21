@@ -451,6 +451,23 @@ fn tests_reuse_binaries_and_keep_incomplete_separate_from_expected_failures() {
 }
 
 #[test]
+fn weak_atomic_checks_describe_the_schedules_they_explore() {
+    let p = Project::new("weak");
+    p.file(
+        "weak.dg",
+        "shared x: u64 = 0;\nproc p { store@relaxed x = 1; }\nexpect [] => pass;\n",
+    );
+    let output = stdout(p.run(&["test", "weak.dg"]));
+    assert!(
+        output.contains("sequentially consistent schedules"),
+        "{output}"
+    );
+    assert!(output.contains("races involving weaker atomic orderings"));
+    let help = stdout(p.run(&["build", "--help"]));
+    assert!(help.contains("no whole-program verdict"));
+}
+
+#[test]
 fn deferred_checks_are_labeled_and_explain_how_to_run_them() {
     let p = Project::new("deferred");
     p.file(
