@@ -424,14 +424,24 @@ impl Emitter<'_> {
         self.depth += 1;
         self.line(&format!("{head} {{"));
         self.depth += 1;
+        // Poll tightly for a nearby peer. Longer waits benefit from
+        // reducing pressure on the shared cache line on x86-64.
+        self.line("#[cfg(target_arch = \"x86_64\")] let mut __dg_spins = 0u8;");
+        let hints = "std::hint::spin_loop(); ".repeat(4);
+        let retry = format!("#[cfg(target_arch = \"x86_64\")] {{ if __dg_spins < 64 {{ __dg_spins += 1; }} else {{ {hints}}} }}");
         if sending {
-            self.line(&format!("while {slot}.load({sc}) != 0 {{}}"));
+            self.line(&format!("while {slot}.load({sc}) != 0 {{"));
+            self.depth += 1;
+            self.line(&retry);
+            self.depth -= 1;
+            self.line("}");
             self.line(&format!("{slot}.store({var} + 1, {sc});"));
         } else {
             self.line(&format!("let {} = loop {{", c.binding));
             self.depth += 1;
             self.line(&format!("let __dg_word = {slot}.load({sc});"));
             self.line("if __dg_word != 0 { break __dg_word - 1; }");
+            self.line(&retry);
             self.depth -= 1;
             self.line("};");
             self.stmts(c.work);

@@ -172,8 +172,8 @@ variable that changed.
 For loops made entirely of two or more atomic loads paired with conditional
 exits, the first four unsuccessful passes each issue two spin hints. Later
 retries issue seven hints, giving a remote writer more time to acquire the
-cache line. A successful check exits immediately. Single-load handoffs keep
-their tight poll. Every load retains its original ordering.
+cache line. A successful check exits immediately. Ordinary single-load loops
+keep their tight poll. Every load retains its original ordering.
 
 [Stuttering.antt](proofs/src/Stuttering.antt) proves `backoff_preserves_poll`
 for any exit outcomes and finite delay chosen by a private retry counter,
@@ -191,6 +191,10 @@ the flag. Additional shared accesses, another process, weak orderings or
 an unsupported iterator keep the original code. Debug builds, the model
 checker and an explicitly selected publish-before-write branch retain the
 separate flag and payload.
+
+On x86-64 the packed slot polls directly for its first 64 misses, then
+executes four spin hints per retry. Successful probes bypass the hints.
+The same `backoff_preserves_poll` lemma applies with a single exit.
 
 Zero denotes empty. A published word holds the range element plus one.
 [SingleSlot.antt](proofs/src/SingleSlot.antt) proves `encoding_fits` for a

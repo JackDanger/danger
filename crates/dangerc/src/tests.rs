@@ -1035,7 +1035,9 @@ fn pack_only_a_closed_single_writer_single_reader_slot() {
     assert!(native.contains("if __dg_word != 0 { break __dg_word - 1; }"));
     assert!(native.contains("__g.data.store(0, std::sync::atomic::Ordering::SeqCst)"));
     assert!(native.contains("__g.available.store(false,"));
+    assert_eq!(native.matches("if __dg_spins < 64").count(), 2);
     assert!(!checker.contains("__dg_word"));
+    assert!(!checker.contains("__dg_spins"));
     for fallback in [
         format!("{source} proc observer {{ let old = load data; }}"),
         source.replace("store data = n;", "store data = n + 1;"),
