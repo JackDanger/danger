@@ -258,9 +258,11 @@ impl BuildHost {
 }
 
 pub fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt;
     let partial = PathBuf::from(format!("{}.partial", path.display()));
     std::fs::write(&partial, bytes).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
+    #[cfg(unix)]
     std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     std::fs::rename(&partial, path).map_err(|e| format!("cannot write {}: {e}", path.display()))
 }

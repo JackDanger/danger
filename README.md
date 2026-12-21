@@ -14,8 +14,28 @@ native program with real threads and atomics.
 
 ## Getting started
 
-From a checkout with Cargo and rustc on your path, try the [shared counter](bench/agent/counter/counter.dg).
-The first command deliberately fails with exit status 1.
+Install [stable Rust](https://rustup.rs) and a native linker. Open a new
+terminal and check that `rustc -V` and `cargo -V` work. Run from the checkout
+root. The launcher builds the CLI on first use. No release installer, SSH,
+Bazel, or separate Rattle checkout is needed for these commands.
+
+| Host | Linker setup | Launcher |
+|---|---|---|
+| Apple silicon or Intel Mac | `xcode-select --install` | `./danger` |
+| Linux on x86-64 or Arm64 | Debian/Ubuntu users can run `sudo apt install build-essential`. On Fedora use `sudo dnf install gcc`. | `./danger` |
+| Windows x64 | Visual Studio Build Tools with Desktop development with C++ and a Windows SDK, plus the MSVC Rust toolchain | `.\danger.cmd` in PowerShell or cmd |
+| Other x86-64 Rust hosts | A linker for your native Rust target | Replace `./danger` with `cargo run --locked --release -p dangerc --` |
+
+Start with a passing test of the [shared counter](bench/agent/counter/counter.dg).
+
+```sh
+./danger test bench/agent/counter/counter.dg
+./danger run bench/agent/counter/counter.dg --release
+```
+
+Expect four `ok` results, including the expected failure of the racy variant.
+One worker should report `4000000` in the native run. To inspect the bug,
+run the checker directly. This command deliberately exits with status 1.
 
 ```sh
 ./danger check bench/agent/counter/counter.dg --variant racy

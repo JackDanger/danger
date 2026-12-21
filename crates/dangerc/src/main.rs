@@ -279,7 +279,7 @@ impl Source {
              [profile.release]\ndebug = 1\npanic = \"unwind\"\noverflow-checks = true\n\n\
              [profile.release.package.danger-rt]\noverflow-checks = false\n",
             self.stem,
-            self.home.runtime().display()
+            self.home.runtime().to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"")
         );
         write_if_changed(&self.crate_dir.join("Cargo.toml"), &manifest)?;
         write_if_changed(&self.native_source(), &native_rs)?;
@@ -309,7 +309,8 @@ impl Source {
             let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
             let target_suffix = if target == Target::Aarch64 { "-aarch64" } else { "" };
             let release = if invocation.release { "-release" } else { "" };
-            self.home.work.join("danger-build").join(format!("{}{variants}-{}{target_suffix}{release}", self.stem, invocation.backend.name()))
+            let suffix = if invocation.backend == Backend::Rustc { std::env::consts::EXE_SUFFIX } else { "" };
+            self.home.work.join("danger-build").join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", self.stem, invocation.backend.name()))
         });
         backend::Build {
             source: &self.native_source(),
@@ -354,7 +355,7 @@ impl Source {
             ));
         }
         eprintln!("danger: checker build (rustc) {:.2} s", started.elapsed().as_secs_f64());
-        Ok(target_dir.join("release").join(bin))
+        Ok(target_dir.join("release").join(format!("{bin}{}", std::env::consts::EXE_SUFFIX)))
     }
 }
 
