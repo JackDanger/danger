@@ -42,15 +42,36 @@ is a `const bool` read from a cargo feature, so each list of variants is its own
 | `load`, `store`, `swap`, `fetch`, `cas`, `cas_weak` | `std` atomics with the written ordering; `fetch +=` and `-=` check for overflow | one step each (N). An operation inside an expression is hoisted into a temporary that the step computes first. `cas_weak` may also fail spuriously, on an edge that owes no fairness. |
 | `fence` | a `seqcst` fence | a step that does nothing else |
 | `load S until \|v\| C` | spin, then `yield_now` | disabled until `C` holds of the value, then one step |
-| `lock g = M [until C] { .. }` | a guard that unlocks and notifies a `Condvar` when dropped, on every exit | acquire is a step (R), disabled while held or while `C` is false; the unlock joins the step that holds it (L), including on `break`, `continue` and `return` |
-| `receive { .. }` | a mutex-guarded queue per process, scanned for the oldest wanted message; the timeout is 20 ms by default | disabled until a message is eligible; one step per (sender, message) choice, plus the `else` arm. A receive whose arm bodies interleave is lowered arm by arm. |
-| `send to T: M;` | push, and notify | appended to the step (L); `lossy` and `duplicating` receivers branch over 0, 1 or 2 copies |
+| `lock g = M [until C] { .. }` | a guard unlocks on every exit and notifies a condition variable only for mutexes with an `until` site | acquire is a step (R), disabled while held or while `C` is false; the unlock joins the step that holds it (L), including on `break`, `continue` and `return` |
+| `receive { .. }` | take the oldest eligible message, using a shared queue unless delivery is private (below). The default timeout for an `else` arm is 20 ms | disabled until a message is eligible; one step per (sender, message) choice, plus the `else` arm. A receive whose arm bodies interleave is lowered arm by arm. |
+| `send to T: M;` | queue and notify, or transfer locally (below) | appended to the step (L); `lossy` and `duplicating` receivers branch over 0, 1 or 2 copies |
 | messages | one `__Message` enum holds every mailbox's type; `__addressed(Pid<M>, M)` makes `rustc` check that a send matches the receiver | the same |
 | `machine` | the same as the `proc` it desugars to | the same; contracts and laws become assertions |
 | `choose(lo..hi)`, `choose { .. }` | a pseudo-random value or branch | every value or branch |
 | `aux { .. }`, `aux let`, `announce(e)` | erased | runs in the step; `announce` runs each observing monitor's handler |
 | `start p[k];` | opens the process's gate | sets its started flag; starting it twice is an assertion failure |
 | `spec` | absent | a separate model with one process per action, explored by `--spec NAME` |
+
+### Choosing a native mailbox
+
+The native compiler checks the entire program for sends. If every send literally
+names its own unindexed process, no other thread can put a message in that inbox.
+A computed destination, including a reply address, disqualifies the whole program.
+For an ordered, reliable, nonduplicating mailbox without timeouts or `defer`,
+the compiler can then choose a private FIFO. An empty receive still blocks.
+As with a shared inbox, exiting with queued messages leaves them undropped.
+
+If every send immediately precedes a receive and every receive has such a send
+in the same block, the inbox starts and ends each pair empty. The compiler passes
+the message directly to the receive arms. It still checks the destination type,
+binds the sender, evaluates guards and reports an unhandled message. Even for a
+shared inbox, an ordinary receive without `defer` needs no clone to select the head.
+
+[PrivateInbox.antt](proofs/src/PrivateInbox.antt) proves the queue identities
+`no_defer`, `direct` and `older_message_first`. The last explains why an older
+pending message rules out direct transfer. These are proofs of the abstract
+operations. The compiler's eligibility analysis is covered by tests.
+See the [native measurements](bench/native/README.md).
 
 A step starts at an interleaving point and runs local code, `aux` code, sends and unlocks until
 the next one: `(R | N) L*`. `danger check --fine` instead gives every send and unlock its own

@@ -1,0 +1,43 @@
+# What the compiler can remove
+
+The [inbox program](inbox.dg) sends 200,000 one-kilobyte vectors to its own
+worker and receives each one immediately. A general channel supports other
+senders. Danger sees all the send sites and can [rule those senders out](../../PROTOTYPE.md#choosing-a-native-mailbox).
+The source still uses messages. The compiled loop passes the value directly.
+
+| Implementation | Median wall time | Middle 50% |
+|---|---:|---:|
+| Danger before, `371cd86` | 14.97 ms | 14.54–15.49 ms |
+| Danger after, `492aadc` | 11.31 ms | 11.03–11.89 ms |
+| [Rust channel](inbox.rs) | 14.22 ms | 13.84–14.88 ms |
+| Rust local `VecDeque` | 12.13 ms | 11.72–12.63 ms |
+| Rust direct move | 11.46 ms | 10.99–11.86 ms |
+
+The new binary took 24% less time than the old one on this
+workload. It ran faster in 99 of 100 paired rounds. The direct Rust version
+had essentially the same performance. This measures self-delivery only.
+A message sent to a different thread still needs synchronization.
+
+For [two million uncontended lock acquisitions](ordinary_lock.dg), the
+compiler omitted a condition variable that no process could wait on. The
+medians were 20.68 ms before, 20.69 ms after and 20.73 ms for [Rust](ordinary_lock.rs).
+There was no measurable speedup. If any process uses `lock … until` on a mutex,
+every release of that mutex retains its notification.
+
+## Reproduce
+
+From the repository root with Python 3 and Rust installed, run
+
+```sh
+python3 bench/native/run.py --csv /tmp/native.csv
+```
+
+Add `--before PATH_TO_OLDER_DANGER` to include a previous compiler in the
+same randomized rounds. The [runner](run.py) checks both atomicity modes,
+compiles once, warms up each binary three times and checks each result.
+The [samples](samples.csv) are milliseconds for 100 fresh processes per binary,
+including thread creation and output. Builds and model checks are untimed.
+
+Measured on an Apple M1 Pro, macOS 27.2.1 arm64, Rust 1.100.1. Both Danger
+compilers used `--release --backend rustc`. The Rust baselines used `rustc -O`.
+The three inbox baselines differ only in how they transfer the payload.
