@@ -1,29 +1,30 @@
 # Danger
 
-A drop-in replacement for Rust, built on Rattle, that adds formal modeling for safety and speed.
+`danger` is a drop-in replacement for `rustc`, built on [Rattle](https://github.com/anthropics/rattle), that adds formal modeling for safety and speed.
 
-* The compiler can remove repeated locking when it proves a single worker owns the lock
-* Provably unreachable states are not checked at runtime
-* Uses Rattle's instant dev build on x86
-* Uses LLVM to compile to any architecture
-* implements TLA+ and P in the language grammer, which is a superset of both Rattle and Rust grammars
-* All Rust files or Rattle source is valid Danger source, as are native .dg files
+* Compiler guarantees eliminate wasted instructions
+* Dev uses Rattle's instant build on x86
+* Release Uses LLVM to compile to any architecture
+* implements TLA+ and P-syntax in the language grammer
+* `.dg` grammar is a superset of both Rattle and Rust grammars, accepting both
 
 #### Why we need it
 
-In Rust, two threads can each use `AtomicU64::load` followed by `store` and still lose
-an update. Both accesses are atomic but you have to manage the concurrency at runtime.
-Danger gives the upfront concurrency guarantees that you might expect from a
-language with a borrow checker.
+In Rust, two threads can each use `AtomicU64::load` followed by `store` and
+still lose an update. Both accesses are atomic but you have to manage the
+concurrency at runtime. Danger gives the upfront concurrency guarantees that
+you might expect from a language with a borrow checker.
 
-Run `danger build` on your Rust repo right now, then ask your agent to port
-your Rust program to Danger and see it get even faster and safer.
+Run `danger` on your exiting Rust repo, then ask your agent to port your Rust
+program to Danger and see it get even faster and safer.
 
 ## Getting started
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/JackDanger/danger/main/install.sh | bash
 ```
+
+Run `danger demo` to see the compiler catch a race condition.
 
 ## Native performance
 
@@ -44,64 +45,6 @@ Rattle O3 and `rustc -O` compiled the same handwritten `.rs` for each row.
 | Two-thread stream | 1.71 | 5.00 | 5.08 | 2.67 | 4.99 | 10.76 |
 | Single-owner mutex | 0.73 | 24.83 | 25.07 | 1.12 | 22.79 | 24.31 |
 | [Eight workers, runtime inputs](bench/agent/blocks/README.md) | — | — | — | 24.20 | 83.18 | 85.08 |
-
-## See a lost update
-
-Run `danger demo` after [installation](docs/installation.md) to check both
-versions of the [shared counter](bench/agent/counter/counter.dg).
-
-
-```sh
-counter="$HOME/.danger/current/lib/danger/examples/counter.dg"
-danger check "$counter" --variant racy
-```
-
-The model gives each of two workers two increments. Here's what the checker found
-in 12 steps, with the loop bookkeeping omitted.
-
-| Worker | Action | Counter |
-|---|---|---:|
-| 0 | Completes its first increment | 1 |
-| 0 | Reads 1 for its second increment | 1 |
-| 1 | Reads 1 for its first increment | 1 |
-| 0 | Writes 2 | 2 |
-| 1 | Writes 2 using its stale read | 2 |
-| 1 | Completes its second increment | 3 |
-
-The rule `nothing_lost` requires **4** when both workers finish. The fix is the
-equivalent of Rust's `fetch_add`. The example keeps both versions so the agent can
-check that the rule still catches the original mistake.
-
-```sh
-danger check "$counter"
-danger test "$counter"
-danger run "$counter" --release --backend rustc
-```
-
-- **Check** explores all 35 reachable states of the fixed model and reports `PASS`.
-- **Test** checks the file's `expect` lines in both coarse and fine step modes. It fails
-  if the fixed version breaks **or if the broken version stops failing as expected**.
-- **Run** uses the native parameters. Here each worker increments two million times.
-  The final count is four million.
-
-## What to ask your agent
-
-> Review the queue change for lost or duplicate deliveries. Model the smallest case
-> that can wrap a slot, with two producers and one consumer. State the delivery
-> invariant. Keep the old behavior as a failing variant. Run both versions and
-> report the shortest failing schedule, the fix, the model bounds and the verdicts.
-> Tell me which parts of the Rust implementation the model leaves out.
-
-For a starting point, give the agent [the bounded queue](examples/mpmc_queue.dg).
-For a lock, try [Peterson's algorithm](examples/peterson.dg). Its broken variant
-reverses two stores. Danger finds an 11-step trace where both workers enter the
-critical section. The fixed version also checks that each worker eventually gets in
-under the model's fairness assumptions.
-
-**Read a pass in context.** A pass covers the properties, parameters and scheduling
-rules of the model. When the agent translates an existing Rust or Go implementation,
-the translation is an assumption to review. A state limit or an incomplete exploration
-leaves the question open. Ask for the actual verdict and the exact command.
 
 
 ## Incremental adoption in Rust Cargo projects
