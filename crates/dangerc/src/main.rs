@@ -64,9 +64,17 @@ const USAGE: &str = "usage:
       x86-64 with any back end but rustc has a verdict unless --unproved is given, and links a
       library proved without debug assertions; the library's own arithmetic, such as an integer
       sum, still panics on overflow, which Rust's rule also allows.
+  danger build <file.rt | rattle-crate-dir | file.rs> [--backend NAME] [--target NAME] [--release]
+               [--verdict | --unproved] [--target-cpu NAME] [--output PATH]
+  danger run <file.rt | rattle-crate-dir | file.rs> [same options] [-- program arguments]
+      Build or run a Rattle program (`.rt` file or a directory with `src/main.rt`, including sibling
+      `.rt` modules and `proofs/`/`specs/` `.antt` files) or a standalone Rust file (`.rs`). For
+      `.rt` programs, `--backend` defaults to `rattle` (`rattle-o3` with `--release`, `llvm` with
+      `--target aarch64`); `--verdict` proves the crate against the pinned proof kit and its own
+      `proofs/*.antt` files before linking.
   danger build <Cargo.toml or folder> [--bin NAME | --lib] [--backend NAME] [--target NAME]
-               [--release] [--target-cpu NAME] [--features LIST] [--no-default-features]
-               [--output PATH]
+               [--release] [--verdict [--trust-deps] | --unproved] [--target-cpu NAME]
+               [--features LIST] [--no-default-features] [--output PATH]
   danger run <Cargo.toml or folder> [same options] [-- program arguments]
   danger check <Cargo.toml or folder> [--module NAME] [--spec NAME] [--variant NAME]... [--fine]
                [--bin NAME | --lib] [--features LIST] [--no-default-features] [-- explorer options]
@@ -102,11 +110,12 @@ struct Invocation {
     module: Option<String>,
     fine: bool,
     quick: bool,
-    backend: Backend,
+    backend: Option<Backend>,
     target: Option<Target>,
     release: bool,
     target_cpu: Option<String>,
     verdict: Option<bool>,
+    trust_deps: bool,
     output: Option<PathBuf>,
     bin: Option<String>,
     lib: bool,
@@ -117,7 +126,10 @@ struct Invocation {
 const COMMANDS: &str = "check, test, run, build or emit";
 
 fn parse_args() -> Result<Invocation, String> {
-    let mut args = std::env::args().skip(1);
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation, String> {
     let command = args.next().ok_or_else(|| format!("no command given: use {COMMANDS}\n\n{}", usage()))?;
     if matches!(command.as_str(), "-h" | "--help" | "help") {
         return Err(usage());
@@ -126,14 +138,25 @@ fn parse_args() -> Result<Invocation, String> {
         return Err(format!("unknown command `{command}`: use {COMMANDS}\n\n{}", usage()));
     }
     let file = PathBuf::from(args.next().ok_or_else(|| {
-        if matches!(command.as_str(), "build" | "run" | "check" | "test") {
+        if matches!(command.as_str(), "build" | "run") {
+            format!("`danger {command}` needs a .dg, .rt, .rs file, Rattle crate dir, or Cargo package, as in `danger {command} examples/peterson.dg` or `danger {command} src/main.rt`")
+        } else if matches!(command.as_str(), "check" | "test") {
             format!("`danger {command}` needs a .dg file or a Cargo package, as in `danger {command} examples/peterson.dg` or `danger {command} Cargo.toml`")
         } else {
             format!("`danger {command}` needs a .dg file, as in `danger {command} examples/peterson.dg`")
         }
     })?);
-    if cargo::manifest_of(&file).is_none() && file.extension().is_none_or(|e| e != "dg") {
-        if matches!(command.as_str(), "build" | "run" | "check" | "test") {
+    let is_cargo = cargo::manifest_of(&file).is_some();
+    let is_direct_source = direct_source_of(&file).is_some();
+    let is_dg = file.extension().is_some_and(|e| e == "dg");
+    if !is_cargo && !is_dg && !(matches!(command.as_str(), "build" | "run") && is_direct_source) {
+        if matches!(command.as_str(), "build" | "run") {
+            return Err(format!(
+                "`danger {command}` takes a .dg, .rt, or .rs file, a Rattle crate folder (with src/main.rt), a Cargo.toml, or a folder with one, and {} is none of those (options go after the path, as in `danger {command} FILE.rt --backend llvm`)",
+                file.display()
+            ));
+        }
+        if matches!(command.as_str(), "check" | "test") {
             return Err(format!(
                 "`danger {command}` takes a .dg file, a Cargo.toml, or a folder with one, and {} is none of those (options go after the path, as in `danger {command} FILE.dg --variant NAME`)",
                 file.display()
@@ -153,11 +176,12 @@ fn parse_args() -> Result<Invocation, String> {
         module: None,
         fine: false,
         quick: false,
-        backend: Backend::Rustc,
+        backend: None,
         target: None,
         release: false,
         target_cpu: None,
         verdict: None,
+        trust_deps: false,
         output: None,
         bin: None,
         lib: false,
@@ -172,11 +196,12 @@ fn parse_args() -> Result<Invocation, String> {
             "--module" => invocation.module = Some(args.next().ok_or("--module takes a module path")?),
             "--fine" => invocation.fine = true,
             "--quick" => invocation.quick = true,
-            "--backend" => invocation.backend = Backend::parse(&args.next().ok_or("--backend takes a name")?)?,
+            "--backend" => invocation.backend = Some(Backend::parse(&args.next().ok_or("--backend takes a name")?)?),
             "--target" => invocation.target = Some(Target::parse(&args.next().ok_or("--target takes a name")?)?),
             "--release" => invocation.release = true,
             "--verdict" => invocation.verdict = Some(true),
             "--unproved" => invocation.verdict = Some(false),
+            "--trust-deps" => invocation.trust_deps = true,
             "--target-cpu" => invocation.target_cpu = Some(args.next().ok_or("--target-cpu takes a name")?),
             "--output" => invocation.output = Some(PathBuf::from(args.next().ok_or("--output takes a path")?)),
             "--bin" => invocation.bin = Some(args.next().ok_or("--bin takes a name")?),
@@ -304,23 +329,25 @@ impl Source {
 
     fn build_native(&self, invocation: &Invocation) -> Result<PathBuf, String> {
         self.known_variants(&invocation.variants)?;
-        let target = invocation.target.unwrap_or_else(Target::host);
+        let backend = invocation.backend.unwrap_or(Backend::Rustc);
+        let target = invocation.target.unwrap_or_else(|| if backend == Backend::Rustc { Target::host() } else { Target::X86_64 });
         let output = invocation.output.clone().unwrap_or_else(|| {
             let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
             let target_suffix = if target == Target::Aarch64 { "-aarch64" } else { "" };
             let release = if invocation.release { "-release" } else { "" };
-            let suffix = if invocation.backend == Backend::Rustc { std::env::consts::EXE_SUFFIX } else { "" };
-            self.home.work.join("danger-build").join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", self.stem, invocation.backend.name()))
+            let suffix = if backend == Backend::Rustc { std::env::consts::EXE_SUFFIX } else { "" };
+            self.home.work.join("danger-build").join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", self.stem, backend.name()))
         });
         backend::Build {
             source: &self.native_source(),
+            project_root: None,
             crate_name: &self.stem,
             variants: &invocation.variants,
-            backend: invocation.backend,
+            backend,
             target,
             release: invocation.release,
             target_cpu: invocation.target_cpu.as_deref(),
-            verdict: invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(invocation.backend, target, invocation.release)),
+            verdict: invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release)),
             output: &output,
         }
         .run()?;
@@ -381,18 +408,23 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
         "build" | "run" => {}
         other => return Err(format!("danger {other} reads a .dg file; a Cargo package takes build, run, check or test")),
     }
-    if invocation.verdict == Some(true) {
-        return Err("a Cargo build is unproved for now: a verdict over crates from crates.io needs proofs of their unsafe code (docs/rust-reach.md)".to_string());
+    let backend = invocation.backend.unwrap_or(Backend::Rustc);
+    let verdict = invocation.verdict.unwrap_or(false);
+    if verdict && backend == Backend::Rustc {
+        return Err("rustc gives no verdict: --verdict needs --backend llvm, --backend rattle-o3, or --backend rattle".to_string());
+    }
+    if invocation.trust_deps && !verdict {
+        return Err("--trust-deps applies only with --verdict".to_string());
     }
     if !invocation.variants.is_empty() {
         return Err("a Cargo build has no variants; use --features or `danger check --variant`".to_string());
     }
-    let target = invocation.target.unwrap_or(if invocation.backend == Backend::Rustc { Target::host() } else { Target::X86_64 });
-    if invocation.backend == Backend::Rustc && target != Target::host() {
+    let target = invocation.target.unwrap_or(if backend == Backend::Rustc { Target::host() } else { Target::X86_64 });
+    if backend == Backend::Rustc && target != Target::host() {
         return Err(format!("the rustc back end builds for this machine only, not {}", target.name()));
     }
-    if target == Target::Aarch64 && matches!(invocation.backend, Backend::Rattle | Backend::RattleO3) {
-        return Err(format!("the {} back end builds for x86-64 only; AArch64 needs --backend llvm", invocation.backend.name()));
+    if target == Target::Aarch64 && matches!(backend, Backend::Rattle | Backend::RattleO3) {
+        return Err(format!("the {} back end builds for x86-64 only; AArch64 needs --backend llvm", backend.name()));
     }
     if invocation.lib && (invocation.bin.is_some() || invocation.command == "run") {
         return Err("--lib builds no program, so it takes neither --bin nor run".to_string());
@@ -401,9 +433,11 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
         manifest,
         bin: invocation.bin.clone(),
         lib: invocation.lib,
-        backend: invocation.backend,
+        backend,
         target,
         release: invocation.release,
+        verdict,
+        trust_deps: invocation.trust_deps,
         target_cpu: invocation.target_cpu.clone(),
         output: invocation.output.clone(),
         selection: invocation.selection.clone(),
@@ -512,10 +546,188 @@ fn test_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, St
     Ok(ExitCode::SUCCESS)
 }
 
+/// A direct Rattle (`.rt`) or standalone Rust (`.rs`) build target.
+struct DirectSource {
+    source: PathBuf,
+    project_root: Option<PathBuf>,
+    crate_name: String,
+    is_rattle: bool,
+}
+
+fn sanitize_crate_name(raw: &str) -> String {
+    let mut name: String = raw
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() || c == '_' { c } else { '_' })
+        .collect();
+    if !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_') {
+        name.insert(0, '_');
+    }
+    name
+}
+
+fn has_sibling_sources_or_proofs(dir: &Path, skip: &Path) -> bool {
+    if dir.join("proofs").is_dir() || dir.join("specs").is_dir() || dir.join("lemmas").is_dir() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if p == skip {
+            continue;
+        }
+        if p.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "rt" | "dg")) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Detects a Rattle crate directory (containing `src/main.rt` without a `Cargo.toml`), a `.rt`
+/// file, or a standalone `.rs` file.
+fn direct_source_of(path: &Path) -> Option<DirectSource> {
+    if path.is_dir() {
+        let entry = path.join("src").join("main.rt");
+        if entry.is_file() {
+            let abs_dir = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            let crate_name = abs_dir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .map(sanitize_crate_name)
+                .unwrap_or_else(|| "program".to_string());
+            return Some(DirectSource {
+                source: abs_dir.join("src").join("main.rt"),
+                project_root: Some(abs_dir),
+                crate_name,
+                is_rattle: true,
+            });
+        }
+        return None;
+    }
+    let ext = path.extension().and_then(|e| e.to_str())?;
+    if !matches!(ext, "rt" | "rs") {
+        return None;
+    }
+    let is_rattle = ext == "rt";
+    let abs = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let stem = abs.file_stem().and_then(|s| s.to_str()).unwrap_or("program").to_string();
+    // If this is `.../foo/src/main.rt`, treat `.../foo` as the crate directory so sibling modules
+    // and `proofs/`/`specs/` are packed together and the crate name is `foo`.
+    if is_rattle {
+        if let Some(src_dir) = abs.parent() {
+            if src_dir.file_name().and_then(|n| n.to_str()) == Some("src") {
+                if let Some(proj) = src_dir.parent() {
+                    let project_root = proj.to_path_buf();
+                    let crate_name = if matches!(stem.as_str(), "main" | "lib") {
+                        proj.file_name()
+                            .and_then(|s| s.to_str())
+                            .map(sanitize_crate_name)
+                            .unwrap_or_else(|| sanitize_crate_name(&stem))
+                    } else {
+                        sanitize_crate_name(&stem)
+                    };
+                    return Some(DirectSource {
+                        source: abs,
+                        project_root: Some(project_root),
+                        crate_name,
+                        is_rattle: true,
+                    });
+                }
+            }
+        }
+    }
+    let project_root = if is_rattle {
+        abs.parent()
+            .filter(|p| has_sibling_sources_or_proofs(p, &abs))
+            .map(Path::to_path_buf)
+    } else {
+        None
+    };
+    let crate_name = sanitize_crate_name(&stem);
+    Some(DirectSource {
+        source: abs,
+        project_root,
+        crate_name,
+        is_rattle,
+    })
+}
+
+fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<ExitCode, String> {
+    if invocation.trust_deps {
+        return Err("--trust-deps applies only to Cargo packages".to_string());
+    }
+    let backend = match invocation.backend {
+        Some(b) => b,
+        None if direct.is_rattle => {
+            if invocation.target == Some(Target::Aarch64) {
+                Backend::Llvm
+            } else if invocation.release {
+                Backend::RattleO3
+            } else {
+                Backend::Rattle
+            }
+        }
+        None => Backend::Rustc,
+    };
+    if direct.is_rattle && backend == Backend::Rustc {
+        return Err("rustc cannot compile Rattle (.rt) programs; use --backend rattle, --backend rattle-o3, or --backend llvm".to_string());
+    }
+    let target = invocation.target.unwrap_or_else(|| if backend == Backend::Rustc { Target::host() } else { Target::X86_64 });
+    let verdict = invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release));
+    let home = Home::find()?;
+    let output = invocation.output.clone().unwrap_or_else(|| {
+        let variants: String = invocation.variants.iter().map(|v| format!("+{v}")).collect();
+        let target_suffix = if target == Target::Aarch64 { "-aarch64" } else { "" };
+        let release = if invocation.release { "-release" } else { "" };
+        let suffix = if backend == Backend::Rustc { std::env::consts::EXE_SUFFIX } else { "" };
+        home.work.join("danger-build").join(format!("{}{variants}-{}{target_suffix}{release}{suffix}", direct.crate_name, backend.name()))
+    });
+    backend::Build {
+        source: &direct.source,
+        project_root: direct.project_root.as_deref(),
+        crate_name: &direct.crate_name,
+        variants: &invocation.variants,
+        backend,
+        target,
+        release: invocation.release,
+        target_cpu: invocation.target_cpu.as_deref(),
+        verdict,
+        output: &output,
+    }
+    .run()?;
+    if invocation.command == "build" {
+        println!("{}", output.display());
+        return Ok(ExitCode::SUCCESS);
+    }
+    let mut run = if target != Target::host() {
+        let mut qemu = Command::new(format!("qemu-{}", target.name()));
+        qemu.arg(&output);
+        qemu
+    } else {
+        Command::new(&output)
+    };
+    run.args(&invocation.passthrough);
+    let status = run.status().map_err(|e| {
+        if target != Target::host() && e.kind() == std::io::ErrorKind::NotFound {
+            format!(
+                "cannot run the {} build of {}: install qemu-user so that qemu-{} is on PATH",
+                target.name(),
+                direct.source.display(),
+                target.name()
+            )
+        } else {
+            format!("cannot run {}: {e}", direct.source.display())
+        }
+    })?;
+    Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+}
+
 fn drive() -> Result<ExitCode, String> {
     let invocation = parse_args()?;
     if let Some(manifest) = cargo::manifest_of(&invocation.file) {
         return drive_cargo(&invocation, manifest);
+    }
+    if let Some(direct) = direct_source_of(&invocation.file) {
+        return drive_direct_source(&invocation, direct);
     }
     let source = Source::load(&invocation.file)?;
     if invocation.command == "test" {

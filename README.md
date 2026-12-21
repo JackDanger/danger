@@ -140,6 +140,18 @@ from Rust. Public functions keep their exact Rust signatures, and `aux`, `spec`,
 ./danger check examples/mixed_cargo                          # explores work_queue.dg directly
 ./danger check examples/mixed_cargo --spec WorkAccounting    # explores the TLA+ spec standalone
 ./danger build examples/mixed_cargo --backend llvm --release # compiles .rs + .dg to x86-64 native
+./danger build Cargo.toml --backend llvm --release --verdict # full antt memory-safety verdict
+./danger build Cargo.toml --backend llvm --release --verdict --trust-deps # boundary verdict + Trust Ledger
+```
+
+`danger build` and `danger run` also compile native Rattle programs (`.rt` files or crate
+directories containing `src/main.rt` with sibling `.rt` modules and `proofs/`/`specs/` `.antt`
+files) and standalone `.rs` files directly:
+
+```sh
+./danger build path/to/rattle_app                          # instant Rattle dev build
+./danger build path/to/rattle_app --backend llvm --release # full antt verdict + verified LLVM release
+./danger build hello.rs --backend llvm --release           # standalone Rust through Rattle + LLVM
 ```
 
 See [examples/mixed_cargo](examples/mixed_cargo) for a complete working mixed `.rs` + `.dg` Cargo

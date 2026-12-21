@@ -111,3 +111,22 @@ out. It says only that the program is safe, not that it is right: it may still p
   `scripts/release-wrap.sh` overflows each at every width under Rattle O3 and LLVM verdict builds
   and checks that the output equals `rustc -O`'s.
 - **Not covered:** `rustc` and AArch64 builds, which get no verdict; `--unproved` builds.
+
+### Cargo verdicts (full & boundary) and Rattle (`.rt`) builds
+
+- **Cargo packages (`--verdict` and `--trust-deps`):**
+  [scripts/cargo-verdict.sh](../scripts/cargo-verdict.sh) checks every crate in `crates.tsv` in
+  topological order against the pinned proof kit (`current` or `current-release`).
+  - When every dependency and the root crate prove cleanly, `danger build Cargo.toml --backend llvm --release --verdict`
+    produces a **full verdict** and compiles the SHA-256 verified whole-program MIR via `mir-llvm --verified`.
+  - When a third-party dependency crate cannot prove (e.g. raw-pointer `unsafe` without `.antt` proofs),
+    strict `--verdict` fails with the exact `antt` obligations. Passing `--verdict --trust-deps` records
+    unproved dependency crates in an explicit **Trust Ledger** (`trusted boundary: ...`) while still
+    requiring the root crate itself to pass its `antt` theorem — a root crate proof failure always fails
+    the build.
+- **Native Rattle (`.rt`) and standalone Rust (`.rs`) builds:**
+  `danger build` and `danger run` accept `.rt` files, Rattle crate directories (`DIR/src/main.rt`,
+  automatically packing sibling `.rt` modules plus `proofs/**/*.antt`, `specs/**/*.antt`, and
+  `lemmas/**/*.antt`), and standalone `.rs` files. For `.rt` inputs, `--backend` defaults to `rattle`
+  (`rattle-o3` with `--release`, `llvm` with `--target aarch64`) and `--verdict` verifies against the
+  crate's own `proofs/` and `specs/` directories.

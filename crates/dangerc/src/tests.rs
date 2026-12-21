@@ -39,7 +39,7 @@ fn the_native_program_is_one_file_that_rustc_builds_with_no_crate_and_its_varian
     std::fs::write(&source, &native_rs).unwrap();
     for (variants, expected) in [(vec![], "quiet 2\n"), (vec!["loud".to_string()], "loud 2\n")] {
         let output = dir.join(format!("test{}", variants.len()));
-        Build { source: &source, crate_name: "test", variants: &variants, backend: Backend::Rustc, target: Target::host(), release: false, target_cpu: None, verdict: false, output: &output }
+        Build { source: &source, project_root: None, crate_name: "test", variants: &variants, backend: Backend::Rustc, target: Target::host(), release: false, target_cpu: None, verdict: false, output: &output }
             .run()
             .unwrap();
         let run = std::process::Command::new(&output).output().unwrap();
@@ -52,11 +52,11 @@ fn the_native_program_is_one_file_that_rustc_builds_with_no_crate_and_its_varian
 fn only_the_llvm_back_end_targets_aarch64() {
     let source = std::path::Path::new("unused.rs");
     for backend in [Backend::Rattle, Backend::RattleO3] {
-        let build = Build { source, crate_name: "unused", variants: &[], backend, target: Target::Aarch64, release: false, target_cpu: None, verdict: false, output: source };
+        let build = Build { source, project_root: None, crate_name: "unused", variants: &[], backend, target: Target::Aarch64, release: false, target_cpu: None, verdict: false, output: source };
         assert!(build.run().unwrap_err().contains("x86-64 only"));
     }
     let foreign = if Target::host() == Target::X86_64 { Target::Aarch64 } else { Target::X86_64 };
-    let rustc = Build { source, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: foreign, release: false, target_cpu: None, verdict: false, output: source };
+    let rustc = Build { source, project_root: None, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: foreign, release: false, target_cpu: None, verdict: false, output: source };
     assert!(rustc.run().unwrap_err().contains("builds for this machine only"));
     assert_eq!(Backend::parse("rattle-o3"), Ok(Backend::RattleO3));
     assert!(Backend::parse("gcc").is_err());
@@ -71,8 +71,88 @@ fn a_release_build_for_x86_64_with_a_rattle_or_llvm_back_end_carries_a_verdict_a
     assert!(!verdict_by_default(Backend::Llvm, Target::Aarch64, true));
     assert!(!verdict_by_default(Backend::Rustc, Target::X86_64, true));
     let source = std::path::Path::new("unused.rs");
-    let rustc = Build { source, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: Target::host(), release: true, target_cpu: None, verdict: true, output: source };
+    let rustc = Build { source, project_root: None, crate_name: "unused", variants: &[], backend: Backend::Rustc, target: Target::host(), release: true, target_cpu: None, verdict: true, output: source };
     assert!(rustc.run().unwrap_err().contains("rustc gives no verdict"));
+}
+
+#[test]
+fn rattle_files_and_crate_dirs_are_accepted_and_reject_rustc() {
+    let dir = tempfile_dir("rattle-cli");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::write(dir.join("src").join("main.rt"), "fn main() {}\n").unwrap();
+
+    // Directory with src/main.rt is detected as a Rattle crate.
+    let inv_dir = crate::parse_args_from(["build", &dir.display().to_string()].into_iter().map(String::from)).unwrap();
+    let direct_dir = crate::direct_source_of(&inv_dir.file).unwrap();
+    assert!(direct_dir.is_rattle);
+    assert!(direct_dir.project_root.is_some());
+    assert!(direct_dir.source.ends_with("src/main.rt"));
+
+    // Direct .rt file under src/ detects the crate root and rejects --backend rustc.
+    let main_rt = dir.join("src").join("main.rt");
+    let inv_rustc = crate::parse_args_from(
+        ["build", &main_rt.display().to_string(), "--backend", "rustc"].into_iter().map(String::from),
+    )
+    .unwrap();
+    let direct_file = crate::direct_source_of(&inv_rustc.file).unwrap();
+    let err = crate::drive_direct_source(&inv_rustc, direct_file).unwrap_err();
+    assert!(err.contains("rustc cannot compile Rattle (.rt)"), "got: {err}");
+
+    // Standalone .rs file is accepted by danger build.
+    let hello_rs = dir.join("hello.rs");
+    std::fs::write(&hello_rs, "fn main() {}\n").unwrap();
+    let inv_rs = crate::parse_args_from(["build", &hello_rs.display().to_string()].into_iter().map(String::from)).unwrap();
+    let direct_rs = crate::direct_source_of(&inv_rs.file).unwrap();
+    assert!(!direct_rs.is_rattle);
+    assert!(direct_rs.project_root.is_none());
+    assert_eq!(direct_rs.crate_name, "hello");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cargo_verdict_and_trust_deps_flags_are_validated() {
+    let dir = tempfile_dir("cargo-verdict-flags");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"dummy\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    let manifest = dir.join("Cargo.toml");
+    let inv = crate::parse_args_from(
+        ["build", &manifest.display().to_string(), "--backend", "llvm", "--verdict", "--trust-deps"]
+            .into_iter()
+            .map(String::from),
+    )
+    .unwrap();
+    assert_eq!(inv.verdict, Some(true));
+    assert!(inv.trust_deps);
+
+    let inv_only_trust = crate::parse_args_from(
+        ["build", &manifest.display().to_string(), "--backend", "llvm", "--trust-deps"]
+            .into_iter()
+            .map(String::from),
+    )
+    .unwrap();
+    let err = crate::drive_cargo(&inv_only_trust, manifest.clone()).unwrap_err();
+    assert!(err.contains("--trust-deps applies only with --verdict"), "got: {err}");
+
+    let inv_rustc_verdict = crate::parse_args_from(
+        ["build", &manifest.display().to_string(), "--backend", "rustc", "--verdict"]
+            .into_iter()
+            .map(String::from),
+    )
+    .unwrap();
+    let err = crate::drive_cargo(&inv_rustc_verdict, manifest).unwrap_err();
+    assert!(err.contains("rustc gives no verdict"), "got: {err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+fn tempfile_dir(prefix: &str) -> std::path::PathBuf {
+    let p = std::env::temp_dir().join(format!("danger-test-{prefix}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&p);
+    std::fs::create_dir_all(&p).unwrap();
+    p
 }
 
 const MESSAGES: &str = "#[derive(Clone, Copy)]\nenum Msg { Ping, Pong }\n";

@@ -1,0 +1,281 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+usage="usage: cargo-verdict.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--trust-deps] [--check] DIR OUTPUT
+
+Proves a Cargo package safe with the Rattle fork's antt theorem/verdict pipeline on the build
+host and builds the executable (or checks all crates with --check).
+
+Every crate in DIR/crates.tsv is checked in topological order against the pinned proof kit
+(core, os, access, global, alloc, heap, std):
+  - When every crate (dependencies + root) proves cleanly, produces a FULL verdict (and for
+    --backend llvm, compiles the SHA-256 verified whole-program MIR via mir-llvm --verified).
+  - With --trust-deps, a third-party dependency crate that fails its antt safety proof is
+    recorded in the Trust Ledger as an unproved boundary crate, while the root crate MUST still
+    pass its antt theorem; if the root crate fails its proof, the build fails.
+
+  RATTLE_PROOFS, RATTLE_PROOFS_ROOT, DANGER_FORK_ROOT, CLANG, MIR_LLVM, RATTLE_VERDICTS,
+  DANGER_LIMIT as in rattle-verdict.sh"
+
+backend= target=x86_64 release= target_cpu= trust_deps= check= positional=()
+while [ $# -gt 0 ]; do
+  case $1 in
+    --backend) backend=$2; shift 2 ;;
+    --target) target=$2; shift 2 ;;
+    --release) release=1; shift ;;
+    --target-cpu) target_cpu=$2; shift 2 ;;
+    --trust-deps) trust_deps=1; shift ;;
+    --check) check=1; shift ;;
+    -h|--help) echo "$usage"; exit 0 ;;
+    *) positional+=("$1"); shift ;;
+  esac
+done
+[ ${#positional[@]} -eq 2 ] && [ -n "$backend" ] || { echo "$usage" >&2; exit 2; }
+dir=${positional[0]} output=${positional[1]}
+case $target in
+  x86_64) ;;
+  aarch64) [ "$backend" = llvm ] || { echo "only --backend llvm targets aarch64" >&2; exit 2; } ;;
+  *) echo "no target $target" >&2; exit 2 ;;
+esac
+
+default_kit=current
+[ -z "$release" ] || default_kit=current-release
+fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
+kit=${RATTLE_PROOFS:-${RATTLE_PROOFS_ROOT:-$fork_root/proofs}/$default_kit}
+[ -s "$kit/linux_logic.list" ] || {
+  echo "no proof kit at $kit: a verdict needs one. Install the toolchain with install.sh, or run scripts/rattle-proof-kit.sh on the build host. To build without a verdict, pass --unproved." >&2
+  exit 1
+}
+kit=$(realpath "$kit")
+rattle=$kit/rattle
+crates=(core os access global alloc heap std)
+crate_list=$(IFS=,; echo "${crates[*]}")
+
+theorem_logic=() verdict_logic=()
+while read -r root; do theorem_logic+=(--logic "$root"); done < "$kit/logic.list"
+while read -r root; do verdict_logic+=(--logic "$root"); done < "$kit/linux_logic.list"
+
+options=()
+while IFS= read -r word; do [ -z "$word" ] || options+=("${word//@DIR@/$dir}"); done < "$dir/options.txt"
+names=() roots=() below=()
+while IFS=$'\t' read -r name root deps; do
+  names+=("$name"); roots+=("$dir/$root"); below+=("$deps")
+done < "$dir/crates.tsv"
+[ ${#names[@]} -gt 0 ] || { echo "$dir/crates.tsv lists no crate" >&2; exit 2; }
+last=$((${#names[@]} - 1))
+program=${names[$last]}
+
+out=$dir/verdict-out
+mkdir -p "$out"
+printf '%s\n' "pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic" > "$out/Lib.antt"
+
+base_interfaces=() base_contracts=() base_bodies=() base_theorems=() all_base_interfaces=()
+for crate in core std; do
+  base_interfaces+=(--interface "$kit/library/$crate/$crate.rti" --codegen-interface "$kit/library/$crate/$crate.rtc")
+done
+for crate in "${crates[@]}"; do
+  all_base_interfaces+=(--interface "$kit/library/$crate/$crate.rti" --codegen-interface "$kit/library/$crate/$crate.rtc")
+  base_contracts+=(--contracts "$kit/library/$crate/$crate.contracts")
+  base_bodies+=(--bodies "$kit/library/$crate/$crate.rtb")
+  base_theorems+=("$kit/library/$crate/$crate.theorem")
+done
+
+export GLIBC_TUNABLES=glibc.malloc.top_pad=67108864:glibc.malloc.hugetlb=1:glibc.malloc.tcache_count=1000
+in_kit() { env -C "$kit/src" "$rattle" "$@"; }
+
+proved_crates=()
+trusted_boundary=()
+dep_bodies=("${base_bodies[@]}")
+dep_theorems=("${base_theorems[@]}")
+started=$SECONDS
+
+for i in "${!names[@]}"; do
+  name=${names[$i]} root=${roots[$i]}
+  interfaces=("${base_interfaces[@]}")
+  contracts=("${base_contracts[@]}")
+  if [ "${below[$i]}" != - ]; then
+    IFS=, read -r -a deps <<< "${below[$i]}"
+    for dep in "${deps[@]}"; do
+      interfaces+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc")
+      if [ -f "$out/$dep.contracts" ]; then
+        contracts+=(--contracts "$out/$dep.contracts")
+      fi
+    done
+  fi
+  if [ "$i" -lt "$last" ]; then
+    in_kit interface --crate-name "$name" "${options[@]}" --library-crates "$crate_list" \
+      --output "$out/$name.rti" --codegen-output "$out/$name.rtc" "${interfaces[@]}" "$root"
+    in_kit bodies --crate-name "$name" "${options[@]}" --threads 1 \
+      --output "$out/$name.rtb" --export-output "$out/$name.rtg" "${interfaces[@]}" "$root"
+    dep_bodies+=(--bodies "$out/$name.rtb")
+    contracts_ok=1
+    in_kit contracts --crate-name "$name" "${options[@]}" --output "$out/$name.contracts" --threads 8 \
+      --logic-hashes "$kit/bazel/logic.hashes" "${theorem_logic[@]}" --checked-logic "$kit/bazel/checked_logic" \
+      "${interfaces[@]}" "${contracts[@]}" --antt "Lib.antt=$out/Lib.antt" --untracked "$root" \
+      > "$out/$name.contracts.log" 2>&1 || contracts_ok=0
+    theorem_ok=0
+    if [ "$contracts_ok" -eq 1 ]; then
+      if in_kit theorem --crate-name "$name" "${options[@]}" --output "$out/$name.theorem" --threads 8 \
+        --logic-hashes "$kit/bazel/logic.hashes" "${theorem_logic[@]}" --checked-logic "$kit/bazel/checked_logic" \
+        "${interfaces[@]}" "${contracts[@]}" --contracts "$out/$name.contracts" \
+        --antt "Lib.antt=$out/Lib.antt" --untracked "$root" \
+        > "$out/$name.theorem.log" 2>&1; then
+        theorem_ok=1
+      fi
+    fi
+    if [ "$theorem_ok" -eq 1 ]; then
+      proved_crates+=("$name")
+      dep_theorems+=("$out/$name.theorem")
+    elif [ -n "$trust_deps" ]; then
+      trusted_boundary+=("$name")
+    else
+      echo "cargo-verdict: dependency crate \`$name\` failed its antt safety proof:" >&2
+      if [ "$contracts_ok" -eq 0 ]; then
+        cat "$out/$name.contracts.log" >&2
+      else
+        cat "$out/$name.theorem.log" >&2
+      fi
+      echo "  pass --trust-deps to prove \`$program\` against trusted third-party boundaries, or --unproved to skip proofs." >&2
+      exit 1
+    fi
+  else
+    # Root crate: MUST prove cleanly — never bypassed by --trust-deps.
+    in_kit bodies --crate-name "$name" "${options[@]}" --threads 1 \
+      --output "$out/$name.rtb" --export-output "$out/$name.rtg" "${interfaces[@]}" "$root"
+    dep_bodies+=(--bodies "$out/$name.rtb")
+    if ! in_kit theorem --crate-name "$name" "${options[@]}" --output "$out/$name.theorem" --threads 12 \
+      --logic-hashes "$kit/bazel/logic.hashes" "${theorem_logic[@]}" --checked-logic "$kit/bazel/checked_logic" \
+      "${interfaces[@]}" "${contracts[@]}" --antt "Lib.antt=$out/Lib.antt" --untracked "$root"; then
+      echo "cargo-verdict: root crate \`$name\` failed its antt safety proof." >&2
+      exit 1
+    fi
+    proved_crates+=("$name")
+    dep_theorems+=("$out/$name.theorem")
+  fi
+done
+
+proved=$((SECONDS - started))
+proved_list=$(IFS=', '; echo "core, os, access, global, alloc, heap, std, ${proved_crates[*]}")
+
+if [ "${#trusted_boundary[@]}" -eq 0 ]; then
+  if [ -n "$check" ]; then
+    echo "danger verdict (full): $program proved in $proved s with kit $(basename "$kit")" >&2
+    echo "  proved crates:    $proved_list" >&2
+    echo "  trusted boundary: none" >&2
+    echo compiled > "$output"
+    exit 0
+  fi
+  level=()
+  llvm=
+  case $backend in
+    rattle) ;;
+    rattle-o3) level=(-O3) ;;
+    llvm) llvm=1 ;;
+    *) echo "$usage" >&2; exit 2 ;;
+  esac
+  in_kit verdict --crate-name "$program" "${options[@]}" --output "$out/verdict" --threads 12 \
+    --logic-hashes "$kit/bazel/linux_logic.hashes" "${verdict_logic[@]}" --checked-logic "$kit/bazel/checked_linux_logic" \
+    "${level[@]}" ${llvm:+--mir} --no-fallback "${dep_bodies[@]}" "${dep_theorems[@]}"
+  proved=$((SECONDS - started))
+  echo "danger verdict (full): $program proved in $proved s with kit $(basename "$kit")" >&2
+  echo "  proved crates:    $proved_list" >&2
+  echo "  trusted boundary: none" >&2
+  if [ -z "$llvm" ]; then
+    mv -- "$out/verdict" "$output"
+    exit 0
+  fi
+
+  sha256=$(sha256sum "$out/verdict" | cut -d' ' -f1)
+  mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
+  clang=${CLANG:-clang-19}
+  command -v "$clang" > /dev/null || { echo "an --llvm build needs $clang on PATH" >&2; exit 1; }
+  references=()
+  for crate in "${crates[@]}"; do references+=(--references "$kit/references/$crate.rtm.references"); done
+  for i in "${!names[@]}"; do
+    name=${names[$i]} root=${roots[$i]}
+    all_ifaces=("${all_base_interfaces[@]}")
+    if [ "${below[$i]}" != - ]; then
+      IFS=, read -r -a deps <<< "${below[$i]}"
+      for dep in "${deps[@]}"; do all_ifaces+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc"); done
+    fi
+    in_kit mir --crate-name "$name" "${options[@]}" --library-crates "$crate_list" \
+      --output "$out/$name.rtm" "${all_ifaces[@]}" "$root"
+    references+=(--references "$out/$name.rtm.references")
+  done
+  MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} CLANG=$clang \
+    "$mir_llvm/compile.sh" --verified "$out/verdict" --sha256 "$sha256" "${references[@]}" \
+    --target "$target" --output "$out/$program" 2> "$out/compile.log" \
+    || { cat "$out/compile.log" >&2; exit 1; }
+  if grep -q '^unsupported: ' "$out/compile.log"; then
+    cat "$out/compile.log" >&2
+    echo "cargo-verdict: mir-llvm stubbed out proved functions it can't compile" >&2
+    exit 1
+  fi
+  echo "  verified MIR:     sha256 ${sha256:0:16} (compiled by mir-llvm --verified)" >&2
+  mv -- "$out/$program" "$output"
+  exit 0
+fi
+
+# Boundary verdict: root crate (and listed deps) proved safe modulo trusted_boundary.
+boundary_list=$(IFS=', '; echo "${trusted_boundary[*]}")
+echo "danger verdict (boundary): $program proved in $proved s with kit $(basename "$kit")" >&2
+echo "  proved crates:    $proved_list" >&2
+echo "  trusted boundary: $boundary_list (unproved third-party crates; not covered by verdict)" >&2
+if [ -n "$check" ]; then
+  echo compiled > "$output"
+  exit 0
+fi
+
+# Build executable from the same prepared crates using the kit compiler / mir-llvm.
+case $backend in
+  rattle|rattle-o3)
+    named=() inputs=() optimize=()
+    for crate in "${crates[@]}"; do named+=("$crate=$kit/library/$crate/$crate.rti"); done
+    for i in "${!names[@]}"; do
+      deps=core,std
+      [ "${below[$i]}" = - ] || deps+=",${below[$i]}"
+      inputs+=("${names[$i]}=${roots[$i]},$deps")
+    done
+    [ "$backend" = rattle-o3 ] && optimize=(-O3)
+    in_kit build --unproved "${optimize[@]}" "${options[@]}" --crate-name "$program" --output "$output" \
+      --library-crates "$crate_list" "${named[@]}" "${inputs[@]}" 2> >(grep -v '^note: this build checks no proof' >&2 || true)
+    exit 0 ;;
+  llvm)
+    mir_llvm=${MIR_LLVM:-$fork_root/mir-llvm}
+    clang=${CLANG:-clang-19}
+    command -v "$clang" > /dev/null || { echo "the llvm back end needs $clang on PATH" >&2; exit 1; }
+    build_mode=debug
+    [ -n "$release" ] && build_mode=release
+    kit_mir=${MIR_CACHE:-$fork_root/mir}/kit-$(basename "$kit")/$build_mode
+    if [ ! -s "$kit_mir/std.rtm" ]; then
+      mkdir -p "$kit_mir"
+      declare -A below_lib=([core]="" [os]="core" [access]="core os" [heap]="core access os" [global]="core" [alloc]="core global" [std]="core access alloc global heap os")
+      for c in "${crates[@]}"; do
+        lib_ifaces=()
+        for b in ${below_lib[$c]}; do
+          lib_ifaces+=(--interface "$kit/library/$b/$b.rti" --codegen-interface "$kit/library/$b/$b.rtc")
+        done
+        lib_flags=()
+        [ -z "$release" ] || lib_flags=(--no-debug-assertions "$c")
+        in_kit mir --library-crates "$crate_list" --crate-name "$c" "${lib_flags[@]}" "${lib_ifaces[@]}" \
+          --output "$kit_mir/$c.rtm" "$kit/src/library/$c/src/lib.rt"
+      done
+    fi
+    library_mir=()
+    for crate in "${crates[@]}"; do library_mir+=("$kit_mir/$crate.rtm"); done
+    mirs=()
+    for i in "${!names[@]}"; do
+      name=${names[$i]} root=${roots[$i]}
+      all_ifaces=("${all_base_interfaces[@]}")
+      if [ "${below[$i]}" != - ]; then
+        IFS=, read -r -a deps <<< "${below[$i]}"
+        for dep in "${deps[@]}"; do all_ifaces+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc"); done
+      fi
+      in_kit mir --crate-name "$name" "${options[@]}" --library-crates "$crate_list" \
+        --output "$out/$name.rtm" "${all_ifaces[@]}" "$root"
+      mirs+=("$out/$name.rtm")
+    done
+    MIR_LLVM=$mir_llvm/target/release/mir-llvm CPU=${target_cpu:-${CPU:-}} CLANG=$clang \
+      "$mir_llvm/compile.sh" --crate "$program" --target "$target" \
+      --output "$output" "${library_mir[@]}" "${mirs[@]}" ;;
+esac

@@ -67,9 +67,11 @@ impl Target {
     }
 }
 
-/// One native build of a single-file program.
+/// One native build of a single-file program (or a Rattle crate directory with sibling modules and proofs/).
 pub struct Build<'a> {
     pub source: &'a Path,
+    /// Optional crate directory holding sibling `.rt`/`.rs`/`.dg` modules and optional `proofs/`/`specs/`.
+    pub project_root: Option<&'a Path>,
     pub crate_name: &'a str,
     pub variants: &'a [String],
     pub backend: Backend,
@@ -103,6 +105,9 @@ impl Build<'_> {
         }
         if self.verdict && self.backend == Backend::Rustc {
             return Err("rustc gives no verdict: a verdict's executable is compiled from the MIR it proved, so --verdict needs rattle, rattle-o3 or llvm".to_string());
+        }
+        if self.backend == Backend::Rustc && self.source.extension().is_some_and(|e| e == "rt") {
+            return Err("rustc cannot compile Rattle (.rt) programs; use --backend rattle, --backend rattle-o3, or --backend llvm".to_string());
         }
         if let Some(dir) = self.output.parent() {
             std::fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
@@ -145,13 +150,9 @@ impl Build<'_> {
         Ok(())
     }
 
-    /// Sends the program and `scripts/rattle-build.sh` to the build host's shell, which builds it
-    /// there and writes the executable to standard output.
+    /// Sends the program (or crate directory) and `scripts/rattle-build.sh` to the build host's
+    /// shell, which builds it there and writes the executable to standard output.
     fn on_build_host(&self) -> Result<(), String> {
-        let program = std::fs::read_to_string(self.source).map_err(|e| format!("cannot read {}: {e}", self.source.display()))?;
-        if program.contains(END_OF_TEXT) {
-            return Err(format!("{} contains {END_OF_TEXT}, which ends the text sent to the build host", self.source.display()));
-        }
         let features: String = self.variants.iter().map(|v| format!(" --feature {v}")).collect();
         let release = if self.release { " --release" } else { "" };
         let cpu = match self.target_cpu {
@@ -166,19 +167,38 @@ impl Build<'_> {
             "set -euo pipefail\nbuilds=${{DANGER_BUILD_DIR:-$HOME/.cache/danger/build}}\nmkdir -p \"$builds\"\ndir=$(mktemp -d \"{build_dir}\")\n\
              trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
              cat > \"$dir/rattle-build.sh\" <<'{END_OF_TEXT}'\n{BUILD_SCRIPT}{END_OF_TEXT}\n\
-             cat > \"$dir/rattle-verdict.sh\" <<'{END_OF_TEXT}'\n{VERDICT_SCRIPT}{END_OF_TEXT}\n\
-             cat > \"$dir/{name}.rs\" <<'{END_OF_TEXT}'\n{program}{END_OF_TEXT}\n"
+             cat > \"$dir/rattle-verdict.sh\" <<'{END_OF_TEXT}'\n{VERDICT_SCRIPT}{END_OF_TEXT}\n"
         );
+        let (remote_source, crate_dir_flag) = if let Some(root) = self.project_root {
+            let rel = self.source.strip_prefix(root).map_err(|_| {
+                format!("{} is not inside crate directory {}", self.source.display(), root.display())
+            })?;
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let encoded = pack_rattle_dir(root)?;
+            script += &format!(
+                "mkdir -p \"$dir/crate\"\nbase64 -d > \"$dir/crate.tar.gz\" <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n\
+                 tar -C \"$dir/crate\" -xzf \"$dir/crate.tar.gz\"\n"
+            );
+            (format!("$dir/crate/{rel_str}"), " --crate-dir \"$dir/crate\"".to_string())
+        } else {
+            let program = std::fs::read_to_string(self.source).map_err(|e| format!("cannot read {}: {e}", self.source.display()))?;
+            if program.contains(END_OF_TEXT) {
+                return Err(format!("{} contains {END_OF_TEXT}, which ends the text sent to the build host", self.source.display()));
+            }
+            let ext = self.source.extension().and_then(|e| e.to_str()).unwrap_or("rs");
+            script += &format!("cat > \"$dir/{name}.{ext}\" <<'{END_OF_TEXT}'\n{program}{END_OF_TEXT}\n");
+            (format!("$dir/{name}.{ext}"), String::new())
+        };
         let level = match self.backend {
             Backend::RattleO3 => " -O3".to_string(),
             Backend::Llvm => format!(" --llvm --target {}{cpu}", self.target.name()),
             _ => String::new(),
         };
         script += &if self.verdict {
-            format!("bash \"$dir/rattle-verdict.sh\"{level}{release}{features} \"$dir/{name}.rs\" \"$dir/{name}\" >&2\n")
+            format!("bash \"$dir/rattle-verdict.sh\" --crate-name {name}{crate_dir_flag}{level}{release}{features} \"{remote_source}\" \"$dir/{name}\" >&2\n")
         } else {
             format!(
-                "bash \"$dir/rattle-build.sh\" --backend {backend} --target {target}{release}{cpu}{features} \"$dir/{name}.rs\" \"$dir/{name}\" >&2\n",
+                "bash \"$dir/rattle-build.sh\" --backend {backend} --crate-name {name} --target {target}{release}{cpu}{features} \"{remote_source}\" \"$dir/{name}\" >&2\n",
                 backend = self.backend.name(),
                 target = self.target.name(),
             )
@@ -265,4 +285,80 @@ pub fn write_executable(path: &Path, bytes: &[u8]) -> Result<(), String> {
     #[cfg(unix)]
     std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o755)).map_err(|e| e.to_string())?;
     std::fs::rename(&partial, path).map_err(|e| format!("cannot write {}: {e}", path.display()))
+}
+
+/// Packs `.rt`, `.rs`, `.dg`, and `.antt` files from a Rattle crate directory into a base64-encoded
+/// gzip tarball for the build host, skipping build outputs and VCS directories.
+fn pack_rattle_dir(root: &Path) -> Result<String, String> {
+    let mut files = Vec::new();
+    collect_rattle_files(root, root, &mut files)?;
+    if files.is_empty() {
+        return Err(format!("{} contains no .rt, .rs, .dg or .antt files", root.display()));
+    }
+    files.sort();
+    let mut tar = Command::new("tar");
+    tar.arg("-C").arg(root).arg("-czf").arg("-");
+    #[cfg(target_os = "macos")]
+    tar.env("COPYFILE_DISABLE", "1");
+    for rel in &files {
+        tar.arg(rel);
+    }
+    let output = tar.output().map_err(|e| format!("cannot run tar to pack {}: {e}", root.display()))?;
+    if !output.status.success() {
+        return Err(format!(
+            "tar failed while packing {}: {}",
+            root.display(),
+            String::from_utf8_lossy(&output.stderr)
+        ));
+    }
+    Ok(base64_encode(&output.stdout))
+}
+
+fn collect_rattle_files(root: &Path, dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let path = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?.path();
+        let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if path.is_dir() {
+            if matches!(name, ".git" | "target" | "build") || name.starts_with("bazel-") {
+                continue;
+            }
+            collect_rattle_files(root, &path, out)?;
+        } else if path.extension().and_then(|e| e.to_str()).is_some_and(|e| matches!(e, "rt" | "rs" | "dg" | "antt")) {
+            if let Ok(rel) = path.strip_prefix(root) {
+                out.push(rel.to_path_buf());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity((bytes.len() + 2) / 3 * 4 + bytes.len() / 57 + 2);
+    let mut column = 0;
+    for chunk in bytes.chunks(3) {
+        let a = chunk[0] as u32;
+        let b = chunk.get(1).copied().unwrap_or(0) as u32;
+        let c = chunk.get(2).copied().unwrap_or(0) as u32;
+        let n = (a << 16) | (b << 8) | c;
+        let quad = [
+            TABLE[((n >> 18) & 0x3f) as usize],
+            TABLE[((n >> 12) & 0x3f) as usize],
+            if chunk.len() > 1 { TABLE[((n >> 6) & 0x3f) as usize] } else { b'=' },
+            if chunk.len() > 2 { TABLE[(n & 0x3f) as usize] } else { b'=' },
+        ];
+        for ch in quad {
+            out.push(ch as char);
+            column += 1;
+            if column == 76 {
+                out.push('\n');
+                column = 0;
+            }
+        }
+    }
+    if column != 0 {
+        out.push('\n');
+    }
+    out
 }

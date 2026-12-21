@@ -23,6 +23,7 @@ pub use metadata::Selection;
 use rewrite::{Rewriter, Scope, OUT_COPY};
 
 const BUILD_SCRIPT: &str = include_str!("../../../../scripts/cargo-build.sh");
+const VERDICT_SCRIPT: &str = include_str!("../../../../scripts/cargo-verdict.sh");
 const CHECK_SCRIPT: &str = include_str!("../../../../scripts/cargo-check.sh");
 const END_OF_TEXT: &str = "__DANGER_END_OF_TEXT__";
 
@@ -35,6 +36,11 @@ pub struct Request {
     pub backend: Backend,
     pub target: backend::Target,
     pub release: bool,
+    /// Prove the package with Rattle's antt theorem/verdict pipeline before linking.
+    pub verdict: bool,
+    /// Allow unproved third-party dependency crates as explicit trusted boundaries while
+    /// still requiring the root crate itself to pass its antt proof.
+    pub trust_deps: bool,
     pub target_cpu: Option<String>,
     pub output: Option<PathBuf>,
     pub selection: Selection,
@@ -552,6 +558,9 @@ fn on_build_host(prepared: &Prepared, request: &Request, work: &Path) -> Result<
     if request.lib {
         flags.push_str(" --check");
     }
+    if request.verdict && request.trust_deps {
+        flags.push_str(" --trust-deps");
+    }
     if let Some(cpu) = &request.target_cpu {
         if !cpu.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')) {
             return Err(format!("no target CPU {cpu}"));
@@ -559,13 +568,18 @@ fn on_build_host(prepared: &Prepared, request: &Request, work: &Path) -> Result<
         flags.push_str(&format!(" --target-cpu {cpu}"));
     }
     let program = &prepared.program;
+    let (runner_name, runner_body) = if request.verdict {
+        ("cargo-verdict.sh", VERDICT_SCRIPT)
+    } else {
+        ("cargo-build.sh", BUILD_SCRIPT)
+    };
     let script = format!(
         "set -euo pipefail\nbuilds=${{DANGER_BUILD_DIR:-$HOME/.cache/danger/build}}\nmkdir -p \"$builds\"\ndir=$(mktemp -d \"$builds/cargo-{program}.XXXXXX\")\n\
          trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
          base64 -d > \"$dir/crates.tar.gz\" <<'{END_OF_TEXT}'\n{}{END_OF_TEXT}\n\
          tar -C \"$dir\" -xzf \"$dir/crates.tar.gz\"\n\
-         cat > \"$dir/cargo-build.sh\" <<'{END_OF_TEXT}'\n{BUILD_SCRIPT}{END_OF_TEXT}\n\
-         bash \"$dir/cargo-build.sh\"{flags} \"$dir\" \"$dir/{program}.out\" >&2\n\
+         cat > \"$dir/{runner_name}\" <<'{END_OF_TEXT}'\n{runner_body}{END_OF_TEXT}\n\
+         bash \"$dir/{runner_name}\"{flags} \"$dir\" \"$dir/{program}.out\" >&2\n\
          cat \"$dir/{program}.out\"\n",
         base64(&bytes)
     );
@@ -775,6 +789,8 @@ pub fn check(request: &CheckRequest) -> Result<CheckOutput, String> {
         backend: Backend::Llvm,
         target: backend::Target::X86_64,
         release: false,
+        verdict: false,
+        trust_deps: false,
         target_cpu: None,
         output: None,
         selection: request.selection.clone(),

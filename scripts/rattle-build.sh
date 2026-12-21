@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--no-alias-attributes] [--panic-unwind] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
+usage="usage: rattle-build.sh --backend rattle|rattle-o3|llvm [--crate-name NAME] [--target x86_64|aarch64] [--release] [--target-cpu NAME] [--no-alias-attributes] [--panic-unwind] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
 
 Builds a single-file Danger native program with the Rattle fork, on the build host. With --release,
 the program and its standard library are built without debug assertions, so integer overflow wraps
@@ -22,10 +22,11 @@ section 7 measures an unwind crate against rustc -O.
   CLANG           the clang that compiles an llvm build (default clang-19)
 install.sh's toolchain sets each of these when \`danger build\` runs it on this machine."
 
-backend= target=x86_64 release= target_cpu= unwinds= features=() emit_options=() positional=()
+backend= crate_name= target=x86_64 release= target_cpu= unwinds= features=() emit_options=() positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     --backend) backend=$2; shift 2 ;;
+    --crate-name) crate_name=$2; shift 2 ;;
     --target) target=$2; shift 2 ;;
     --feature) features+=("$2"); shift 2 ;;
     --release) release=1; shift ;;
@@ -39,7 +40,8 @@ done
 [ ${#positional[@]} -eq 2 ] && [ -n "$backend" ] || { echo "$usage" >&2; exit 2; }
 source_file=${positional[0]} output=${positional[1]}
 [ -z "$unwinds" ] || [ "$backend" = llvm ] || { echo "--panic-unwind is for the LLVM back end only" >&2; exit 2; }
-name=$(basename "$source_file"); name=${name%.*}
+name=${crate_name:-$(basename "$source_file")}
+name=${name%.*}
 build_mode=debug
 [ -n "$release" ] && build_mode=release
 
@@ -72,7 +74,10 @@ fi
 "$mir_llvm/library.sh" --rattle "$rattle" --sources "$sources" --library "$bazel_library" --mode "$build_mode" \
   "${panic_options[@]}" --output "$library"
 
-options=(--edition "$name/2021")
+options=()
+case "$source_file" in
+  *.rs) options+=(--edition "$name/2021") ;;
+esac
 for feature in "${features[@]}"; do options+=(--feature "$name/$feature"); done
 if [ -n "$release" ]; then options+=(--no-debug-assertions "$name"); fi
 

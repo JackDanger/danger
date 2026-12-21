@@ -383,3 +383,29 @@ FOREVER`.
   waiting snapshot 3 MB.
 - Spurious futex wakes and weak compare-exchange failures are not explored, and a use of a freed
   heap object is not a fault; every verdict says so.
+
+## Explorer speedups and readable counterexamples
+
+Recent explorer work in the Rattle fork (`compiler/interpreter/src/{explore,machine}.rt`,
+`machine/{atomics,world}.rt`) adds four improvements without changing semantics:
+
+1. **Stateless spin-waits as `Kind::Local`:** `std::danger::spin_wait` folds into its `load ... until`
+   step instead of splitting a second state PC per spin iteration. On `gzippy/src/infra/reorder_window.dg`
+   (unbounded weak-memory `@acquire`/`@release`, TLA+ `refines`, and P-monitor liveness), this cuts the
+   explored state space from **48,059 states / 49.13 s** to **26,434 states / 22.87 s** (**1.82× fewer
+   states, 2.15× faster**), and cuts `examples/mixed_cargo` from **579 → 507 states**.
+2. **Refinement transition memoization (`refines_cache`):** `Explorer::refines` caches accepted
+   `(refinement_idx, from_bytes, to_bytes)` pairs so repeated transitions between the same abstract
+   images skip re-interpreting the TLA+ `next` predicate.
+3. **Sleep-set partial-order reduction (Godefroid):** When exploring safety/invariants without
+   liveness, refinements, `--fine`, or `--preemptions`, each step records its read/write memory
+   footprint (atomics, non-atomic shared accesses, and a virtual fence address for weak-memory
+   `SeqCst` operations so Dekker/Peterson fence ordering is preserved). Independent transitions
+   already explored from a state are carried into children's sleep sets (with sleep-set intersection
+   revisiting on state revisit), pruning redundant interleavings while preserving every reachable
+   state and asymmetric invariant violation (`por_bench.dg` `--sequential`: 308 transitions pruned,
+   3,874 → 3,515 states; `por_bench.dg` weak-memory: 166 transitions pruned).
+4. **User-frame counterexamples:** `Machine::place_of` walks past `std::danger::`,
+   `std::danger_aux::`, `core::`, `std::`, and `os::` wrapper frames to report the user function,
+   MIR path, and Danger operation name (e.g. `mixed_cargo::work_queue::complete at [4, 1, 2, 3] (operation)`
+   instead of `std::danger::model::operation at [0]`).

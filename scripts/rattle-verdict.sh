@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: rattle-verdict.sh [-O3 | --llvm [--target x86_64|aarch64] [--target-cpu NAME]] [--release] [--feature NAME]... SOURCE.rs OUTPUT
+usage="usage: rattle-verdict.sh [-O3 | --llvm [--target x86_64|aarch64] [--target-cpu NAME]] [--crate-name NAME] [--crate-dir DIR] [--release] [--feature NAME]... SOURCE.rs|SOURCE.rt OUTPUT
 
 Proves a single-file Danger native program safe with the Rattle fork, on the build host, and
 writes the executable that the verdict compiles. A failed proof fails the script. The steps are
@@ -42,11 +42,13 @@ its own. The script reruns itself as \`DANGER_LIMIT 10m bash ...\`: each example
   DANGER_LIMIT    a command that runs the rest of its arguments within the time limit its first
                   gives, and within whatever memory limit the host sets (default timeout)"
 
-arguments=("$@") level=() llvm= target=x86_64 target_cpu= options_in=() positional=()
+arguments=("$@") level=() llvm= crate_name= crate_dir= target=x86_64 target_cpu= options_in=() positional=()
 while [ $# -gt 0 ]; do
   case $1 in
     -O3) level=(-O3); shift ;;
     --llvm) llvm=1; shift ;;
+    --crate-name) crate_name=$2; shift 2 ;;
+    --crate-dir) crate_dir=$2; shift 2 ;;
     --target-cpu) target_cpu=$2; shift 2 ;;
     --target) target=$2; shift 2 ;;
     --release) options_in+=(release); shift ;;
@@ -69,7 +71,8 @@ if [ -z "${RATTLE_VERDICT_SCOPED:-}" ]; then
 fi
 
 source_file=$(realpath "${positional[0]}") output=$(realpath "${positional[1]}")
-name=$(basename "$source_file" .rs)
+name=${crate_name:-$(basename "$source_file")}
+name=${name%.*}
 default_kit=current
 [[ " ${options_in[*]} " == *" release "* ]] && default_kit=current-release
 fork_root=${DANGER_FORK_ROOT:-$HOME/danger-fork}
@@ -79,7 +82,10 @@ kit=$(realpath "$kit")
 rattle=$kit/rattle
 crates=(core os access global alloc heap std)
 
-options=(--edition "$name/2021")
+options=()
+case "$source_file" in
+  *.rs) options+=(--edition "$name/2021") ;;
+esac
 for option in "${options_in[@]}"; do
   case $option in
     release) options+=(--no-debug-assertions "$name") ;;
@@ -94,6 +100,29 @@ work=$(mktemp -d "$output.proof.XXXXXX")
 trap 'find "$work" -type f -delete; find "$work" -depth -type d -empty -delete' EXIT
 mkdir "$work/theorem.cache" "$work/verdict.cache"
 printf '%s\n' "pub from Rattle.core.specs.Lemmas.Auto use auto as default_tactic" > "$work/Lib.antt"
+antt_args=()
+has_lib_antt=0
+if [ -n "$crate_dir" ] && [ -d "$crate_dir" ]; then
+  crate_dir=$(realpath "$crate_dir")
+  if [ -d "$crate_dir/proofs" ]; then
+    while IFS= read -r -d '' f; do
+      rel=${f#"$crate_dir/proofs/"}
+      [ "$rel" = "Lib.antt" ] && has_lib_antt=1
+      antt_args+=(--antt "$rel=$f")
+    done < <(find "$crate_dir/proofs" -type f -name '*.antt' -print0 | sort -z)
+  fi
+  for spec_sub in specs lemmas; do
+    if [ -d "$crate_dir/$spec_sub" ]; then
+      while IFS= read -r -d '' f; do
+        rel=${f#"$crate_dir/$spec_sub/"}
+        antt_args+=(--spec "$rel=$f")
+      done < <(find "$crate_dir/$spec_sub" -type f -name '*.antt' -print0 | sort -z)
+    fi
+  done
+fi
+if [ "$has_lib_antt" -eq 0 ]; then
+  antt_args+=(--antt "Lib.antt=$work/Lib.antt")
+fi
 interfaces=() contracts=() bodies=() theorems=() all_interfaces=()
 for crate in core std; do
   interfaces+=(--interface "$kit/library/$crate/$crate.rti" --codegen-interface "$kit/library/$crate/$crate.rtc")
@@ -112,7 +141,7 @@ in_kit bodies --crate-name "$name" "${options[@]}" --threads 1 --output "$work/$
   --export-output "$work/$name.rtg" "${interfaces[@]}" "$source_file"
 in_kit theorem --crate-name "$name" "${options[@]}" --output "$work/theorem" --threads 12 \
   --logic-hashes "$kit/bazel/logic.hashes" "${theorem_logic[@]}" --checked-logic "$kit/bazel/checked_logic" \
-  "${interfaces[@]}" "${contracts[@]}" --antt "Lib.antt=$work/Lib.antt" --untracked "$source_file"
+  "${interfaces[@]}" "${contracts[@]}" "${antt_args[@]}" --untracked "$source_file"
 in_kit verdict --crate-name "$name" "${options[@]}" --output "$work/verdict" --threads 12 \
   --logic-hashes "$kit/bazel/linux_logic.hashes" "${verdict_logic[@]}" --checked-logic "$kit/bazel/checked_linux_logic" \
   "${level[@]}" ${llvm:+--mir} --no-fallback "${bodies[@]}" --bodies "$work/$name.rtb" "${theorems[@]}" "$work/theorem"
