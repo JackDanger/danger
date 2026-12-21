@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: scripts/bench-quiet.sh [--rounds N] [--quiet-deadline SECONDS] [--report-only] [BENCH.rs]...
+usage="usage: scripts/bench-quiet.sh --compare-dir HOST_DIR [--rounds N] [TASK...]
+       scripts/bench-quiet.sh [--rounds N] [--quiet-deadline SECONDS] [--report-only] [BENCH.rs]...
        scripts/bench-quiet.sh [--rounds N] [--quiet-deadline SECONDS] [--report-only]
            --bin NAME=PATH... --case NAME='ARGS <INPUT'...
 
@@ -13,6 +14,9 @@ more than 5% of a CPU over 5 s. If that takes longer than the deadline (default 
 it fails and reports nothing, since only quiet numbers are kept. It prints each build's median,
 minimum and maximum time and the spread, (max - min) / median. --report-only prints the report
 of the last run again, from target/bench-quiet, without running anything.
+
+With --compare-dir, run the binaries staged by bench/compare.py on the host. Each
+round checks every output and records fresh-process times in target/bench-quiet/compare.csv.
 
 With BENCH.rs files, each benchmark is built seven ways: Rattle O3 release, LLVM release, LLVM
 release without noalias, LLVM release with #![panic(unwind)] and --panic unwind, LLVM with checks
@@ -30,9 +34,10 @@ each binary's median with the first --bin's.
 
 DANGER_BUILD_HOST is the build host's shell, as in \`danger build\`."
 root="$(dirname "$(dirname "$(realpath "${BASH_SOURCE[0]}")")")"
-rounds=11 quiet_deadline=1800 report_only=false benches=() bins=() cases=()
+compare_dir= rounds=11 quiet_deadline=1800 report_only=false benches=() bins=() cases=()
 while [ $# -gt 0 ]; do
   case $1 in
+    --compare-dir) compare_dir=$2; shift 2 ;;
     --rounds) rounds=$2; shift 2 ;;
     --quiet-deadline) quiet_deadline=$2; shift 2 ;;
     --report-only) report_only=true; shift ;;
@@ -45,7 +50,11 @@ done
 source "$root/scripts/build-host.sh"
 work="$root/target/bench-quiet"
 
-if [ ${#bins[@]} -gt 0 ] || [ ${#cases[@]} -gt 0 ]; then
+if [ -n "$compare_dir" ]; then
+  mode=compare
+  [[ "$rounds" =~ ^[1-9][0-9]*$ && "$quiet_deadline" =~ ^[0-9]+$ ]] || exit 2
+  [ ${#bins[@]} -eq 0 ] && [ ${#cases[@]} -eq 0 ] && [ "$report_only" = false ] || exit 2
+elif [ ${#bins[@]} -gt 0 ] || [ ${#cases[@]} -gt 0 ]; then
   mode=bin
   [ ${#bins[@]} -gt 0 ] && [ ${#cases[@]} -gt 0 ] || { echo "--bin and --case go together" >&2; exit 2; }
   [ ${#benches[@]} -eq 0 ] || { echo "--bin measures prebuilt binaries, not BENCH.rs files" >&2; exit 2; }
@@ -98,6 +107,48 @@ wait_until_quiet() {
 export -f performance_threads thread_ticks busiest_performance_thread wait_until_quiet
 EOF
 )
+
+if [ "$mode" = compare ]; then
+  mkdir -p "$work"
+  tasks=
+  if [ ${#benches[@]} -gt 0 ]; then
+    tasks="--tasks $(printf '%q ' "${benches[@]}")"
+  fi
+  # Keep this run isolated from the other two modes and only replace a
+  # previous CSV once all programs have produced the expected output.
+  temp=$(mktemp "$work/compare.XXXXXX")
+  trap 'rm -f "$temp"' EXIT
+  cat <<EOF | timeout 1h sh -c "$host" > "$temp"
+set -eu
+cd $(printf %q "$compare_dir")
+export quiet_deadline=$quiet_deadline
+$quiet_functions
+compare_all() {
+  set -eu
+  mkdir -p out
+  cores=\$(performance_threads)
+  warmups=3
+  for round in \$(seq 1 $rounds); do
+    wait_until_quiet
+    taskset -c "\$cores" python3 compare.py measure . --seed "\$((42 + round))" --rounds 1 --warmups "\$warmups" --csv out/round.csv $tasks >&2
+    if [ "\$round" = 1 ]; then head -1 out/round.csv; fi
+    tail -1 out/round.csv
+    warmups=0
+  done
+}
+export -f compare_all
+\${DANGER_QUIET_LANE:-timeout} 55m bash -c compare_all
+EOF
+  awk -F, -v rounds="$rounds" '
+    NR == 1 { cols = NF; if (!cols || cols % 3) exit 1 }
+    NF != cols { exit 1 }
+    NR > 1 { for (i = 1; i <= NF; i++) if ($i !~ /^[0-9]+([.][0-9]+)?$/) exit 1 }
+    END { if (NR != rounds + 1) exit 1 }
+  ' "$temp" || { echo "incomplete comparison data" >&2; exit 1; }
+  mv "$temp" "$work/compare.csv"
+  echo "Wrote $work/compare.csv"
+  exit
+fi
 
 fetch_results() {
   mkdir -p "$work"
