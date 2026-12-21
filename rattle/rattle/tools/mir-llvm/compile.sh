@@ -113,7 +113,7 @@ lto_flags=()
 if [ "$lto" = true ] && [ "$hosted" = false ] && [ "$opt" != 0 ] && [ "$opt" != 1 ]; then
   lto_flags=(-flto)
 fi
-"$clang" --target=$triple "${program_machine[@]}" -O"$opt" ${lto_flags[@]+"${lto_flags[@]}"} -c "$output.ll" -o "$output.o"
+codegen=(--target=$triple "${program_machine[@]}" -O"$opt" ${lto_flags[@]+"${lto_flags[@]}"})
 runtime_flags=(--target=$triple -march=$cpu ${target_flags[@]+"${target_flags[@]}"} -O2 -ffreestanding -fno-builtin -fno-stack-protector -fno-pic)
 unwinder=() link_flags=() atomics=()
 if [ "$target" = aarch64 ]; then
@@ -140,5 +140,56 @@ for source in "$here"/runtime/musl/*.c; do
   "$clang" "${runtime_flags[@]}" -I"$here/runtime/musl/include" -c "$source" -o "$object"
   builtins+=("$object")
 done
-"$clang" --target=$triple "${program_machine[@]}" -O"$opt" ${lto_flags[@]+"${lto_flags[@]}"} -static -nostdlib -fuse-ld=lld ${link_flags[@]+"${link_flags[@]}"} "$output.o" "$output.runtime.o" ${builtins[@]+"${builtins[@]}"} \
-  ${unwinder[@]+"${unwinder[@]}"} ${atomics[@]+"${atomics[@]}"} -o "$output"
+link=(-static -nostdlib -fuse-ld=lld ${link_flags[@]+"${link_flags[@]}"})
+objects=("$output.runtime.o" ${builtins[@]+"${builtins[@]}"} ${unwinder[@]+"${unwinder[@]}"} ${atomics[@]+"${atomics[@]}"})
+
+# The Cargo driver can request just the executable. Fingerprint the exact
+# program and runtime inputs in link order without the staging paths. The
+# driver traces resolve target-cpu=native and any Clang configuration files.
+# Skip reuse if we cannot identify the tools (e.g. a wrapper script).
+link_inputs() {
+  local driver linker
+  driver=$(command -v "$clang") || return 1
+  linker=$("$clang" --target="$triple" -print-prog-name=ld.lld) || return 1
+  linker=$(command -v "$linker") || return 1
+  [[ -x $driver && -x $linker ]] || return 1
+  sha256sum "$0" "$driver" "$linker" || return 1
+  ldd "$driver" "$linker" | awk '$2 == "=>" && $3 ~ /^\// {print $3}' |
+    LC_ALL=C sort -u | xargs -r -d '\n' stat -Lc '%n %d %i %s %y %z' || return 1
+  "$clang" "${codegen[@]}" -### -x ir -c - -o /dev/null </dev/null 2>&1 || return 1
+  "$clang" "${codegen[@]}" -### "${link[@]}" /dev/null -o /dev/null 2>&1 || return 1
+  sha256sum "$output.ll" "${objects[@]}" | cut -c1-64
+}
+
+# The two digests and the executable share one file so simultaneous writers
+# cannot pair one build's key with another build's bytes. Check the copy too.
+restore_link() {
+  local key digest
+  read -r -n 130 key digest || return 1
+  [[ $key == "$input_key" && $digest =~ ^[0-9a-f]{64}$ ]] || return 1
+  cat > "$output" && [[ $(sha256sum < "$output") == "$digest  -" ]] && chmod +x "$output"
+}
+save_link() (
+  umask 077
+  mkdir -p "${entry%/*}" || exit 1
+  tmp=$(mktemp "$entry.XXXXXX") || exit 1
+  trap 'rm -f "$tmp"' EXIT
+  digest=$(sha256sum < "$output") || exit 1
+  { printf '%s %s\n' "$input_key" "${digest%% *}" && cat "$output"; } > "$tmp" &&
+    mv -fT "$tmp" "$entry"
+)
+
+entry=${MIR_LLVM_CACHE_FILE:-}
+input_key=
+if [[ $entry == */* && -z $verdict && $unwind == false && ! -e $output && ! -L $output ]] &&
+    input_key=$(link_inputs 2>/dev/null | sha256sum | cut -c1-64); then
+  if [[ -f $entry ]] && restore_link < "$entry"; then
+    if [[ ${DANGER_LLVM_CACHE:-} == verbose ]]; then echo "danger: reused LLVM executable for $crate" >&2; fi
+    exit 0
+  fi
+else
+  input_key=
+fi
+"$clang" "${codegen[@]}" -c "$output.ll" -o "$output.o"
+"$clang" "${codegen[@]}" "${link[@]}" "$output.o" "${objects[@]}" -o "$output"
+if [[ -n $input_key ]]; then save_link 2>/dev/null || :; fi

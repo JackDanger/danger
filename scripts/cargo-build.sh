@@ -122,5 +122,12 @@ if [ -n "$check" ]; then
   echo compiled > "$output"
   exit 0
 fi
-MIR_LLVM=$mir_llvm/target/release/mir-llvm CLANG=$clang CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --crate "$program" --target "$target" \
+# Cargo needs only the executable from this unproved, disposable build.
+# Keep the last link per program, mode and target. The compiler validates
+# the actual link inputs, including the freshly emitted IR, before reuse.
+entry=
+if [[ ${DANGER_LLVM_CACHE:-on} != off && $program =~ ^[A-Za-z0-9_]+$ ]]; then
+  entry=${DANGER_BUILD_DIR:-$HOME/.cache/danger/build}/llvm/$program-$build_mode-$target
+fi
+MIR_LLVM_CACHE_FILE=$entry MIR_LLVM=$mir_llvm/target/release/mir-llvm CLANG=$clang CPU=${target_cpu:-${CPU:-}} "$mir_llvm/compile.sh" --crate "$program" --target "$target" \
   --output "$output" "${library_mir[@]}" "${mirs[@]}"

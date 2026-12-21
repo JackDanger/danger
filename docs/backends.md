@@ -127,6 +127,21 @@ The CLI prints a summary of the port when it applies it.
 
 [gzippy](gzippy-port.md#run-the-current-port) uses this to build on Linux.
 
+### Repeat LLVM builds
+
+On Linux, `danger build --backend llvm` can reuse the last unproved Cargo
+executable for each program, build mode and architecture. Danger still
+prepares the crates, emits LLVM IR and builds the runtime objects. It skips
+optimization and linking only if the inputs, compiler and linker match
+and the cached executable passes a SHA-256 check. A failed check or an
+unrecognized toolchain falls back to a full build. Verdict builds always
+follow the verification path.
+
+Set `DANGER_LLVM_CACHE=verbose` on the build host to see reuse, or
+`DANGER_LLVM_CACHE=off` to force a rebuild. To reclaim space, remove
+the `llvm` subdirectory under `DANGER_BUILD_DIR`. The usual Linux location
+is `~/.cache/danger/build/llvm`.
+
 ## Proof selection
 
 For standalone x86-64 Linux programs, `--release` on a Rattle or LLVM backend requests a memory-safety verdict. Cargo builds, ARM64 builds and development builds require an explicit `--verdict`. A missing proof kit stops the build. Use `--unproved` only to opt out deliberately. The default Rust backend uses the standard Rust toolchain and does not issue a Rattle verdict.
