@@ -23,7 +23,7 @@ use std::process::{Command, ExitCode};
 use std::time::Instant;
 
 use ast::{Program, Verdict};
-use backend::{Backend, Target};
+use backend::{Backend, Explorer, Target};
 use home::Home;
 
 const USAGE: &str = "usage:
@@ -31,15 +31,23 @@ const USAGE: &str = "usage:
       Check a shared counter and its broken variant in both atomicity modes.
   danger --version
       Print the installed release and host architecture.
-  danger check <file.dg> [--variant NAME]... [--model NAME] [--spec NAME] [--fine] [-- checker options]
-      Model-check the program: explore every interleaving of its step semantics. --variant selects
-      a `variant`; --model picks a named `model` block of params; --spec explores one of the
-      file's specs on its own, as TLC would. --fine gives every send and unlock its own transition
-      instead of folding it into the step before it; verdicts must not change, which checks the
-      reduction the default relies on. Checker options: --max-states N, --no-liveness.
-  danger test <file.dg> [--quick] [-- checker options]
-      Check every `expect` in the file in both atomicity modes, and each spec that states
-      properties of its own. --quick skips expectations marked #[slow].
+  danger check <file.dg> [--explorer prototype|mir] [--variant NAME]... [--model NAME]
+               [--spec NAME] [--fine] [-- checker options]
+      Model-check the program: explore every interleaving of its step semantics. --explorer picks
+      `prototype` (default: local Rust checker built with Cargo) or `mir` (the Rattle fork's MIR
+      explorer via DANGER_TOOLCHAIN or DANGER_BUILD_HOST). --variant selects a `variant`; --model
+      picks a named `model` block of params; --spec explores one of the file's specs on its own,
+      as TLC would. --fine gives every send and unlock its own transition in the prototype (or
+      switches at plain memory accesses in `mir`). Checker options after `--`: --max-states N,
+      --no-liveness, and for `mir` also --sequential, --preemptions N, --depth-first.
+  danger check <file.rt | rattle-crate-dir> [--fine] [-- explorer options]
+      Model-check a concurrent Rattle program (`.rt` file or a directory with `src/main.rt`,
+      including sibling `.rt` modules) by compiling it to MIR with `rattle mir` and running
+      `rattle interpret --explore` via DANGER_TOOLCHAIN or DANGER_BUILD_HOST.
+  danger test <file.dg> [--explorer prototype|mir] [--quick] [--fine] [-- checker options]
+      Check every `expect` in the file (in both atomicity modes with `prototype`, or with the
+      Rattle fork's MIR explorer with `--explorer mir`), and each spec that states properties of
+      its own. --quick skips expectations marked #[slow].
   danger run <file.dg> [--variant NAME]... [--backend NAME] [--target NAME] [--release]
              [--verdict | --unproved]
       Build the native program (real threads, real atomics, aux code erased) and run it. An
@@ -115,6 +123,7 @@ fn usage() -> String {
 struct Invocation {
     command: String,
     file: PathBuf,
+    explorer: Option<Explorer>,
     variants: Vec<String>,
     model: Option<String>,
     spec: Option<String>,
@@ -152,25 +161,39 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
     let file = PathBuf::from(args.next().ok_or_else(|| {
         if matches!(command.as_str(), "build" | "run") {
             format!("`danger {command}` needs a .dg, .rt, .rs file, Rattle crate dir, or Cargo package, as in `danger {command} examples/peterson.dg` or `danger {command} src/main.rt`")
-        } else if matches!(command.as_str(), "check" | "test") {
-            format!("`danger {command}` needs a .dg file or a Cargo package, as in `danger {command} examples/peterson.dg` or `danger {command} Cargo.toml`")
+        } else if command == "check" {
+            "`danger check` needs a .dg file, .rt file, Rattle crate dir, or Cargo package, as in `danger check examples/peterson.dg` or `danger check src/main.rt`".to_string()
+        } else if command == "test" {
+            "`danger test` needs a .dg file or a Cargo package, as in `danger test examples/peterson.dg` or `danger test Cargo.toml`".to_string()
         } else {
             format!("`danger {command}` needs a .dg file, as in `danger {command} examples/peterson.dg`")
         }
     })?);
     let is_cargo = cargo::manifest_of(&file).is_some();
-    let is_direct_source = direct_source_of(&file).is_some();
+    let direct = direct_source_of(&file);
+    let is_direct_source = direct.is_some();
+    let is_rattle_source = direct.as_ref().is_some_and(|d| d.is_rattle);
     let is_dg = file.extension().is_some_and(|e| e == "dg");
-    if !is_cargo && !is_dg && !(matches!(command.as_str(), "build" | "run") && is_direct_source) {
+    if !is_cargo
+        && !is_dg
+        && !(matches!(command.as_str(), "build" | "run") && is_direct_source)
+        && !(command == "check" && is_rattle_source)
+    {
         if matches!(command.as_str(), "build" | "run") {
             return Err(format!(
                 "`danger {command}` takes a .dg, .rt, or .rs file, a Rattle crate folder (with src/main.rt), a Cargo.toml, or a folder with one, and {} is none of those (options go after the path, as in `danger {command} FILE.rt --backend llvm`)",
                 file.display()
             ));
         }
-        if matches!(command.as_str(), "check" | "test") {
+        if command == "check" {
             return Err(format!(
-                "`danger {command}` takes a .dg file, a Cargo.toml, or a folder with one, and {} is none of those (options go after the path, as in `danger {command} FILE.dg --variant NAME`)",
+                "`danger check` takes a .dg file, a .rt file, a Rattle crate folder (with src/main.rt), a Cargo.toml, or a folder with one, and {} is none of those (options go after the path, as in `danger check FILE.dg --variant NAME`)",
+                file.display()
+            ));
+        }
+        if command == "test" {
+            return Err(format!(
+                "`danger test` takes a .dg file, a Cargo.toml, or a folder with one, and {} is none of those (options go after the path, as in `danger test FILE.dg --explorer mir`)",
                 file.display()
             ));
         }
@@ -182,6 +205,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
     let mut invocation = Invocation {
         command,
         file,
+        explorer: None,
         variants: Vec::new(),
         model: None,
         spec: None,
@@ -202,6 +226,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--explorer" => invocation.explorer = Some(Explorer::parse(&args.next().ok_or("--explorer takes prototype or mir")?)?),
             "--variant" => invocation.variants.push(args.next().ok_or("--variant takes a name")?),
             "--model" => invocation.model = Some(args.next().ok_or("--model takes a name")?),
             "--spec" => invocation.spec = Some(args.next().ok_or("--spec takes a name")?),
@@ -229,6 +254,9 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
                 ))
             }
         }
+    }
+    if invocation.explorer.is_some() && !matches!(invocation.command.as_str(), "check" | "test") {
+        return Err("--explorer applies only to `danger check` and `danger test`".to_string());
     }
     Ok(invocation)
 }
@@ -407,6 +435,9 @@ impl Source {
 fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, String> {
     match invocation.command.as_str() {
         "check" => {
+            if invocation.explorer == Some(Explorer::Prototype) {
+                return Err("Cargo packages use the MIR explorer; omit --explorer or pass --explorer mir".to_string());
+            }
             let output = cargo::check(&cargo::CheckRequest {
                 manifest,
                 module: invocation.module.clone(),
@@ -421,7 +452,12 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
             })?;
             return Ok(ExitCode::from(output.exit_code as u8));
         }
-        "test" => return test_cargo(invocation, manifest),
+        "test" => {
+            if invocation.explorer == Some(Explorer::Prototype) {
+                return Err("Cargo packages use the MIR explorer; omit --explorer or pass --explorer mir".to_string());
+            }
+            return test_cargo(invocation, manifest);
+        }
         "build" | "run" => {}
         other => return Err(format!("danger {other} reads a .dg file; a Cargo package takes build, run, check or test")),
     }
@@ -669,6 +705,33 @@ fn direct_source_of(path: &Path) -> Option<DirectSource> {
 }
 
 fn drive_direct_source(invocation: &Invocation, direct: DirectSource) -> Result<ExitCode, String> {
+    if invocation.command == "check" {
+        if !direct.is_rattle {
+            return Err("`danger check` does not accept standalone .rs files; pass a .dg file, .rt file, Rattle crate dir, or Cargo package".to_string());
+        }
+        if invocation.explorer == Some(Explorer::Prototype) {
+            return Err("the prototype explorer checks .dg files only; Rattle (.rt) programs use --explorer mir".to_string());
+        }
+        if invocation.model.is_some() || invocation.spec.is_some() {
+            return Err("--model and --spec apply only to .dg files".to_string());
+        }
+        let started = Instant::now();
+        let output = backend::Explore {
+            source: &direct.source,
+            project_root: direct.project_root.as_deref(),
+            crate_name: &direct.crate_name,
+            danger_model: false,
+            variants: &invocation.variants,
+            model: None,
+            spec: None,
+            fine: invocation.fine,
+            passthrough: &invocation.passthrough,
+            stream: true,
+        }
+        .run()?;
+        eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64());
+        return Ok(ExitCode::from(output.exit_code as u8));
+    }
     if invocation.trust_deps {
         return Err("--trust-deps applies only to Cargo packages".to_string());
     }
@@ -770,8 +833,41 @@ fn drive() -> Result<ExitCode, String> {
         return drive_direct_source(&invocation, direct);
     }
     let source = Source::load(&invocation.file)?;
+    let explorer = invocation.explorer.unwrap_or(Explorer::Prototype);
     if invocation.command == "test" {
-        return test(&source, &invocation);
+        return match explorer {
+            Explorer::Prototype => test(&source, &invocation),
+            Explorer::Mir => test_mir(&source, &invocation),
+        };
+    }
+    if invocation.command == "check" && explorer == Explorer::Mir {
+        source.known_variants(&invocation.variants)?;
+        if let Some(m) = &invocation.model {
+            if !source.program.models.iter().any(|mc| mc.name.as_deref() == Some(m.as_str())) {
+                return Err(format!("{}: no `model {m} {{ .. }}` block", source.display));
+            }
+        }
+        if let Some(s) = &invocation.spec {
+            if !source.program.specs.iter().any(|sp| sp.name == *s) {
+                return Err(format!("{}: no `spec {s}`", source.display));
+            }
+        }
+        let started = Instant::now();
+        let output = backend::Explore {
+            source: &invocation.file,
+            project_root: None,
+            crate_name: &source.stem,
+            danger_model: true,
+            variants: &invocation.variants,
+            model: invocation.model.as_deref(),
+            spec: invocation.spec.as_deref(),
+            fine: invocation.fine,
+            passthrough: &invocation.passthrough,
+            stream: true,
+        }
+        .run()?;
+        eprintln!("danger: mir explorer {:.2} s", started.elapsed().as_secs_f64());
+        return Ok(ExitCode::from(output.exit_code as u8));
     }
     source.generate(invocation.model.as_deref())?;
     if invocation.command == "emit" {
@@ -928,6 +1024,94 @@ fn test(source: &Source, invocation: &Invocation) -> Result<ExitCode, String> {
     Ok(ExitCode::SUCCESS)
 }
 
+/// `danger test --explorer mir`: checks every `expect` (including unwind expectations) and each
+/// `spec` with properties through the Rattle fork's MIR explorer.
+fn test_mir(source: &Source, invocation: &Invocation) -> Result<ExitCode, String> {
+    if source.program.expectations.is_empty() {
+        return Err(format!(
+            "{} states no `expect` line, so `danger test` has nothing to compare. Add one per variant at the end of the file, such as `expect [] => pass;`, or run `danger check`",
+            source.display
+        ));
+    }
+    let mut runs = Vec::new();
+    let mode = if invocation.fine { "fine" } else { "mir" };
+    for e in &source.program.expectations {
+        if e.slow && invocation.quick {
+            continue;
+        }
+        runs.push(Run {
+            mode,
+            variants: e.variants.clone(),
+            model: e.model.clone(),
+            spec: None,
+            expected: e.verdict.clone(),
+        });
+    }
+    for spec in &source.program.specs {
+        if !spec.invariants.is_empty() || !spec.properties.is_empty() {
+            runs.push(Run {
+                mode: "spec",
+                variants: Vec::new(),
+                model: None,
+                spec: Some(spec.name.clone()),
+                expected: Verdict::Pass,
+            });
+        }
+    }
+    let mut failures = 0;
+    for run in &runs {
+        source.known_variants(&run.variants)?;
+        let started = Instant::now();
+        let output = backend::Explore {
+            source: &invocation.file,
+            project_root: None,
+            crate_name: &source.stem,
+            danger_model: true,
+            variants: &run.variants,
+            model: run.model.as_deref(),
+            spec: run.spec.as_deref(),
+            fine: invocation.fine,
+            passthrough: &invocation.passthrough,
+            stream: false,
+        }
+        .run()?;
+        let combined = format!("{}\n{}", output.stdout, output.stderr);
+        let found = verdict_of(&combined);
+        let ok = found.as_ref() == Some(&run.expected);
+        if !ok {
+            failures += 1;
+        }
+        let states = combined
+            .lines()
+            .find_map(|l| l.strip_prefix("RESULT: ").and_then(|r| r.split(", ").nth(1)))
+            .unwrap_or_default();
+        println!(
+            "{:<8} {:<34} {:<6} expected {:<24} got {:<24} {:>6.1}s  {states}",
+            if ok { "ok" } else { "MISMATCH" },
+            run.describe(),
+            run.mode,
+            run.expected.to_string(),
+            found.map_or_else(
+                || if combined.contains("RESULT: INCOMPLETE") { "incomplete".to_string() } else { "no verdict".to_string() },
+                |v| v.to_string(),
+            ),
+            started.elapsed().as_secs_f64()
+        );
+        if !ok {
+            let tail: Vec<&str> = combined.lines().rev().take(12).collect();
+            for line in tail.into_iter().rev() {
+                println!("    | {line}");
+            }
+        }
+    }
+    if failures > 0 {
+        println!("{}: {failures} mismatches", source.display);
+        return Ok(ExitCode::from(1));
+    }
+    println!("{}: every expectation holds in the MIR explorer", source.display);
+    Ok(ExitCode::SUCCESS)
+}
+
 /// What the prototype prints in place of the `panics` line of an unwind verdict
 /// (`docs/unwinding.md`, section 8): it runs a step under `catch_unwind` and calls every panic a
 /// failure, so it cannot hold a thread partway through a tail.
@@ -961,29 +1145,35 @@ fn verdict_of(output: &str) -> Option<Verdict> {
                 let name = name.split(' ').next().unwrap_or_default();
                 let name = name.split(',').next().unwrap_or_default();
                 let name = name.rsplit("::").next().unwrap_or(name);
-                let name = name
+                let stripped = name
                     .strip_prefix("__dg_invariant__")
                     .or_else(|| name.strip_prefix("__dg_from__"))
                     .or_else(|| name.strip_prefix("__dg_to__"))
-                    .or_else(|| name.strip_prefix("__dg_refines_map__"))
-                    .unwrap_or(name);
+                    .or_else(|| name.strip_prefix("__dg_refines_map__"));
+                let name = match stripped {
+                    Some(s) => match s.rsplit_once("__") {
+                        Some((base, suffix)) if !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()) => base,
+                        _ => s,
+                    },
+                    None => name,
+                };
                 return Some(Verdict::Violates(name.to_string()));
             }
         }
-        if line.starts_with("ASSERTION FAILED") || line.contains("panicked at") {
-            return Some(Verdict::Assertion);
+        if line.starts_with("BARRIER ABORT") {
+            return Some(Verdict::Barrier);
         }
-        if line.starts_with("OVERFLOW") || line.contains("with overflow") {
+        if line.starts_with("OVERFLOW") || line.contains("with overflow") || line.contains("Overflow") || line.contains("overflowed") {
             return Some(Verdict::Overflow);
         }
-        if line.starts_with("DEADLOCK") || line.starts_with("BLOCKED FOREVER") {
+        if line.starts_with("ASSERTION FAILED") || line.contains("panicked at") || line.starts_with("Panic") {
+            return Some(Verdict::Assertion);
+        }
+        if line.starts_with("DEADLOCK") || line.starts_with("BLOCKED FOREVER") || line.contains("deadlocked") {
             return Some(Verdict::Deadlock);
         }
         if line.starts_with("LEAK") {
             return Some(Verdict::Leak);
-        }
-        if line.starts_with("BARRIER ABORT") {
-            return Some(Verdict::Barrier);
         }
         if line.starts_with("RESULT: PASS") {
             return Some(Verdict::Pass);

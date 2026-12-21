@@ -409,3 +409,27 @@ Recent explorer work in the Rattle fork (`compiler/interpreter/src/{explore,mach
    `std::danger_aux::`, `core::`, `std::`, and `os::` wrapper frames to report the user function,
    MIR path, and Danger operation name (e.g. `mixed_cargo::work_queue::complete at [4, 1, 2, 3] (operation)`
    instead of `std::danger::model::operation at [0]`).
+
+## Driving the explorer from `danger`
+
+The `danger` CLI drives the MIR explorer directly (either locally via `DANGER_TOOLCHAIN` or remotely
+via `DANGER_BUILD_HOST`) for both Danger (`.dg`) and native Rattle (`.rt`) programs:
+
+```sh
+# Explore a .dg file with the MIR explorer instead of the prototype interpreter
+danger check examples/peterson.dg --explorer mir -- --preemptions 2 --sequential
+danger test  examples/peterson.dg --explorer mir -- --preemptions 2 --sequential
+
+# Explore a native Rattle .rt file or Rattle crate directory (with src/main.rt)
+danger check path/to/program.rt
+danger check path/to/rattle_crate/ -- --preemptions 2 --max-states 20000
+```
+
+- For `.dg` files, `danger check --explorer mir` / `danger test --explorer mir` compiles the model
+  build with `rattle mir --danger-model` (forwarding `--variant`, `--model`, `--spec`, and `--fine`),
+  reads the emitted `danger: explore ...` metadata flags (`--opaque`, `--invariant`, `--leads-to`,
+  `--eventually-always`, `--refines`, `--daemon`, `--fair`, `--strong`), and invokes
+  `rattle interpret --explore` with any extra flags passed after `--`.
+- For `.rt` files and Rattle crate directories, `danger check` compiles the Rattle crate to MIR and
+  runs `rattle interpret --explore`, reporting the explorer's `PASS` / `FAIL` / `INCOMPLETE` verdict
+  directly.

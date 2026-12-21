@@ -37,6 +37,22 @@ impl Backend {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Explorer {
+    Prototype,
+    Mir,
+}
+
+impl Explorer {
+    pub fn parse(name: &str) -> Result<Explorer, String> {
+        match name {
+            "prototype" => Ok(Explorer::Prototype),
+            "mir" => Ok(Explorer::Mir),
+            other => Err(format!("no explorer {other}: use prototype or mir")),
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Target {
     X86_64,
     Aarch64,
@@ -361,4 +377,219 @@ fn base64_encode(bytes: &[u8]) -> String {
         out.push('\n');
     }
     out
+}
+
+/// One model-checking run through the Rattle fork's MIR explorer (`rattle mir` +
+/// `rattle interpret --explore`), via local `DANGER_TOOLCHAIN` or `DANGER_BUILD_HOST`.
+pub struct Explore<'a> {
+    pub source: &'a Path,
+    /// Optional crate directory holding sibling `.rt`/`.rs`/`.dg` modules and optional `proofs/`/`specs/`.
+    pub project_root: Option<&'a Path>,
+    pub crate_name: &'a str,
+    /// True for `.dg` files (`rattle mir --danger-model` + `danger: explore` option probe),
+    /// false for `.rt` files/crates (`rattle mir` + direct `rattle interpret --explore`).
+    pub danger_model: bool,
+    pub variants: &'a [String],
+    pub model: Option<&'a str>,
+    pub spec: Option<&'a str>,
+    pub fine: bool,
+    pub passthrough: &'a [String],
+    /// When true, stream the explorer's output directly to stdout/stderr.
+    pub stream: bool,
+}
+
+pub struct ExploreOutput {
+    pub exit_code: i32,
+    pub stdout: String,
+    pub stderr: String,
+}
+
+fn shell_quote(word: &str) -> String {
+    format!("'{}'", word.replace('\'', "'\"'\"'"))
+}
+
+fn validate_feature_name(kind: &str, name: &str) -> Result<(), String> {
+    if !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-')) {
+        Ok(())
+    } else {
+        Err(format!("invalid {kind} name `{name}`"))
+    }
+}
+
+impl Explore<'_> {
+    pub fn run(&self) -> Result<ExploreOutput, String> {
+        let script = self.build_script()?;
+        let host = BuildHost::choose()?;
+        let mut command = Command::new("sh");
+        command.arg("-c").arg(&host.shell).envs(host.environment.clone()).stdin(Stdio::piped());
+        if !self.stream {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+        let mut shell = command.spawn().map_err(|e| format!("cannot start the build shell `{}`: {e}", host.shell))?;
+        let mut input = shell.stdin.take().ok_or("the build shell has no standard input")?;
+        let writer = std::thread::spawn(move || input.write_all(script.as_bytes()));
+        let output = shell.wait_with_output().map_err(|e| format!("the build shell `{}` failed: {e}", host.shell))?;
+        writer
+            .join()
+            .map_err(|_| "sending the model check failed".to_string())?
+            .map_err(|e| format!("cannot send the model check to `{}`: {e}", host.shell))?;
+        Ok(ExploreOutput {
+            exit_code: output.status.code().unwrap_or(1),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        })
+    }
+
+    pub(crate) fn build_script(&self) -> Result<String, String> {
+        let name = self.crate_name;
+        validate_feature_name("crate", name)?;
+        let mut mir_flags = Vec::new();
+        if self.danger_model {
+            mir_flags.push("--danger-model".to_string());
+            mir_flags.push("--edition".to_string());
+            mir_flags.push(format!("{name}/2021"));
+        }
+        for v in self.variants {
+            validate_feature_name("variant", v)?;
+            mir_flags.push("--feature".to_string());
+            mir_flags.push(format!("{name}/{v}"));
+        }
+        if let Some(m) = self.model {
+            validate_feature_name("model", m)?;
+            mir_flags.push("--feature".to_string());
+            mir_flags.push(format!("{name}/{m}"));
+        }
+        if let Some(s) = self.spec {
+            validate_feature_name("spec", s)?;
+            mir_flags.push("--feature".to_string());
+            mir_flags.push(format!("{name}/danger_spec_{s}"));
+        }
+
+        let mut no_liveness = false;
+        let mut has_max_states = false;
+        let mut has_no_model_heap = false;
+        let mut has_fine = false;
+        let mut extra = Vec::new();
+        for arg in self.passthrough {
+            if arg == "--no-liveness" {
+                no_liveness = true;
+                continue;
+            }
+            if arg == "--max-states" || arg.starts_with("--max-states=") {
+                has_max_states = true;
+            }
+            if arg == "--no-model-heap" {
+                has_no_model_heap = true;
+            }
+            if arg == "--fine" {
+                has_fine = true;
+            }
+            extra.push(shell_quote(arg));
+        }
+
+        let mut defaults = Vec::new();
+        if !has_no_model_heap {
+            defaults.push("--model-heap".to_string());
+        }
+        if !has_max_states {
+            defaults.push("--max-states".to_string());
+            defaults.push("200000".to_string());
+        }
+        if self.fine && !has_fine {
+            defaults.push("--fine".to_string());
+        }
+
+        let mut script = format!(
+            "set -euo pipefail\n\
+             builds=${{DANGER_BUILD_DIR:-$HOME/.cache/danger/build}}\n\
+             mkdir -p \"$builds\"\n\
+             dir=$(mktemp -d \"$builds/explore-{name}.XXXXXX\")\n\
+             trap 'find \"$dir\" -type f -delete; find \"$dir\" -depth -type d -empty -delete' EXIT\n\
+             fork_root=${{DANGER_FORK_ROOT:-$HOME/danger-fork}}\n\
+             rattle=${{RATTLE:-$fork_root/rattle/rattle/build/rattle}}\n\
+             sources=${{RATTLE_SOURCES:-$fork_root/rattle/rattle}}\n\
+             bazel_library=${{RATTLE_LIBRARY:-$sources/bazel-bin/library}}\n\
+             mir_llvm=${{MIR_LLVM:-$fork_root/mir-llvm}}\n\
+             [ -x \"$rattle\" ] || {{ echo \"no Rattle compiler at $rattle: install the toolchain with install.sh, or set RATTLE\" >&2; exit 1; }}\n\
+             crates=(core os access heap global alloc std)\n\
+             crate_list=$(IFS=,; echo \"${{crates[*]}}\")\n\
+             toolchain_inputs=(\"$rattle\")\n\
+             [ ! -e \"$bazel_library/std/std.rti\" ] || toolchain_inputs+=(\"$bazel_library/std/std.rti\")\n\
+             toolchain=$(cat \"${{toolchain_inputs[@]}}\" | sha256sum | cut -c1-16)\n\
+             library=${{MIR_CACHE:-$fork_root/mir}}/$toolchain/debug\n\
+             if [ -x \"$mir_llvm/library.sh\" ] && [ -e \"$bazel_library/std/std.rti\" ]; then\n\
+               \"$mir_llvm/library.sh\" --rattle \"$rattle\" --sources \"$sources\" --library \"$bazel_library\" --mode debug --output \"$library\" 2>/dev/null || rm -rf \"$library\"\n\
+             fi\n\
+             if [ ! -s \"$library/std/std.rtm\" ]; then\n\
+               mkdir -p \"$library\"\n\
+               declare -A below_lib=([core]=\"\" [os]=\"core\" [access]=\"core os\" [heap]=\"core access os\" [global]=\"core\" [alloc]=\"core global\" [std]=\"core access alloc global heap os\")\n\
+               for c in \"${{crates[@]}}\"; do\n\
+                 mkdir -p \"$library/$c\"\n\
+                 lib_ifaces=()\n\
+                 for b in ${{below_lib[$c]}}; do\n\
+                   lib_ifaces+=(--interface \"$library/$b/$b.rti\" --codegen-interface \"$library/$b/$b.rtc\")\n\
+                 done\n\
+                 lib_root=\"$sources/library/$c/src/lib.rt\"\n\
+                 \"$rattle\" interface --library-crates \"$crate_list\" --crate-name \"$c\" \"${{lib_ifaces[@]}}\" --output \"$library/$c/$c.rti\" --codegen-output \"$library/$c/$c.rtc\" \"$lib_root\"\n\
+                 \"$rattle\" mir --library-crates \"$crate_list\" --crate-name \"$c\" \"${{lib_ifaces[@]}}\" --output \"$library/$c/$c.rtm\" \"$lib_root\"\n\
+               done\n\
+             fi\n"
+        );
+
+        let remote_source = if let Some(root) = self.project_root {
+            let rel = self.source.strip_prefix(root).map_err(|_| {
+                format!("{} is not inside crate directory {}", self.source.display(), root.display())
+            })?;
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let encoded = pack_rattle_dir(root)?;
+            script += &format!(
+                "mkdir -p \"$dir/crate\"\nbase64 -d > \"$dir/crate.tar.gz\" <<'{END_OF_TEXT}'\n{encoded}{END_OF_TEXT}\n\
+                 tar -C \"$dir/crate\" -xzf \"$dir/crate.tar.gz\"\n"
+            );
+            format!("$dir/crate/{rel_str}")
+        } else {
+            let program = std::fs::read_to_string(self.source).map_err(|e| format!("cannot read {}: {e}", self.source.display()))?;
+            if program.contains(END_OF_TEXT) {
+                return Err(format!("{} contains {END_OF_TEXT}, which ends the text sent to the build host", self.source.display()));
+            }
+            let ext = self.source.extension().and_then(|e| e.to_str()).unwrap_or(if self.danger_model { "dg" } else { "rt" });
+            script += &format!("cat > \"$dir/{name}.{ext}\" <<'{END_OF_TEXT}'\n{program}\n{END_OF_TEXT}\n");
+            format!("$dir/{name}.{ext}")
+        };
+
+        let mir_flags_str = mir_flags.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+        let defaults_str = defaults.iter().map(|a| shell_quote(a)).collect::<Vec<_>>().join(" ");
+        let extra_str = extra.join(" ");
+
+        script += &format!(
+            "out=\"$dir/out\"\nmkdir -p \"$out\"\n\
+             library_interfaces=() library_mir=()\n\
+             for crate in \"${{crates[@]}}\"; do\n\
+               library_interfaces+=(--interface \"$library/$crate/$crate.rti\" --codegen-interface \"$library/$crate/$crate.rtc\")\n\
+               library_mir+=(\"$library/$crate/$crate.rtm\")\n\
+             done\n\
+             \"$rattle\" mir {mir_flags_str} --library-crates \"$crate_list\" --crate-name {name} \"${{library_interfaces[@]}}\" --output \"$out/{name}.rtm\" \"{remote_source}\"\n"
+        );
+
+        if self.danger_model {
+            script += &format!(
+                "\"$rattle\" interpret --explore --depth-first --max-states 64 --model-heap --crate-name {name} --output \"$out/{name}.start\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" > \"$out/{name}.run\" 2> \"$out/{name}.err\" < /dev/null || true\n\
+                 explore_opts=$(sed -n 's/^danger: explore //p' \"$out/{name}.run\" \"$out/{name}.err\" | head -1)\n\
+                 if ! \"$rattle\" --help 2>&1 | grep -q -- --daemon; then\n\
+                   explore_opts=$(printf '%s\\n' \"$explore_opts\" | sed -E 's/--daemon [^ ]+//g')\n\
+                 fi\n"
+            );
+            if no_liveness {
+                script += "explore_opts=$(printf '%s\\n' \"$explore_opts\" | sed -E 's/--leads-to [^ ]+//g; s/--eventually-always [^ ]+//g')\n";
+            }
+            script += "read -r -a parsed_opts <<< \"$explore_opts\"\n";
+        } else {
+            script += "parsed_opts=()\n";
+        }
+
+        script += &format!(
+            "exec \"$rattle\" interpret --explore {defaults_str} ${{parsed_opts[@]+\"${{parsed_opts[@]}}\"}} {extra_str} --crate-name {name} --output \"$out/{name}.end\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" < /dev/null\n"
+        );
+        Ok(script)
+    }
 }

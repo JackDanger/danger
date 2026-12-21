@@ -1,5 +1,5 @@
-use crate::ast::Only;
-use crate::backend::{verdict_by_default, Backend, Build, Target};
+use crate::ast::{Only, Verdict};
+use crate::backend::{verdict_by_default, Backend, Build, Explore, Explorer, Target};
 use crate::{lexer, model, native, parser, sema};
 
 fn compile(source: &str) -> Result<(String, String), String> {
@@ -702,6 +702,252 @@ fn bulk_send_only_for_pure_fifo_producers() {
                    source.replace("proc producer {", "proc producer { let extra: u64 = 1;")] {
         assert!(!compiles(&change).0.contains("__mailboxes.send_batch("));
     }
+}
+
+#[test]
+fn explorer_flag_parses_and_validates_for_check_and_test() {
+    assert_eq!(Explorer::parse("prototype"), Ok(Explorer::Prototype));
+    assert_eq!(Explorer::parse("mir"), Ok(Explorer::Mir));
+    assert!(Explorer::parse("bogus").unwrap_err().contains("use prototype or mir"));
+
+    let inv_default = crate::parse_args_from(["check", "examples/peterson.dg"].into_iter().map(String::from)).unwrap();
+    assert_eq!(inv_default.explorer, None);
+
+    let inv_proto = crate::parse_args_from(
+        ["check", "examples/peterson.dg", "--explorer", "prototype"].into_iter().map(String::from),
+    )
+    .unwrap();
+    assert_eq!(inv_proto.explorer, Some(Explorer::Prototype));
+
+    let inv_mir = crate::parse_args_from(
+        [
+            "check",
+            "examples/peterson.dg",
+            "--explorer",
+            "mir",
+            "--variant",
+            "bug",
+            "--model",
+            "small",
+            "--spec",
+            "S",
+            "--fine",
+            "--",
+            "--max-states",
+            "5000",
+            "--sequential",
+            "--no-liveness",
+        ]
+        .into_iter()
+        .map(String::from),
+    )
+    .unwrap();
+    assert_eq!(inv_mir.explorer, Some(Explorer::Mir));
+    assert_eq!(inv_mir.variants, vec!["bug"]);
+    assert_eq!(inv_mir.model.as_deref(), Some("small"));
+    assert_eq!(inv_mir.spec.as_deref(), Some("S"));
+    assert!(inv_mir.fine);
+    assert_eq!(inv_mir.passthrough, vec!["--max-states", "5000", "--sequential", "--no-liveness"]);
+
+    let inv_test = crate::parse_args_from(
+        ["test", "examples/peterson.dg", "--explorer", "mir", "--quick", "--", "--sequential"]
+            .into_iter()
+            .map(String::from),
+    )
+    .unwrap();
+    assert_eq!(inv_test.explorer, Some(Explorer::Mir));
+    assert!(inv_test.quick);
+    assert_eq!(inv_test.passthrough, vec!["--sequential"]);
+
+    let err_build = crate::parse_args_from(
+        ["build", "examples/peterson.dg", "--explorer", "mir"].into_iter().map(String::from),
+    )
+    .err()
+    .unwrap();
+    assert!(err_build.contains("--explorer applies only to"), "got: {err_build}");
+
+    let err_bad = crate::parse_args_from(
+        ["check", "examples/peterson.dg", "--explorer", "bogus"].into_iter().map(String::from),
+    )
+    .err()
+    .unwrap();
+    assert!(err_bad.contains("no explorer bogus"), "got: {err_bad}");
+}
+
+#[test]
+fn check_accepts_rattle_files_and_crate_dirs_and_validates_options() {
+    let dir = tempfile_dir("rattle-check-cli");
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    let main_rt = dir.join("src").join("main.rt");
+    std::fs::write(&main_rt, "fn main() {}\n").unwrap();
+    let standalone_rt = dir.join("solo.rt");
+    std::fs::write(&standalone_rt, "fn main() {}\n").unwrap();
+    let standalone_rs = dir.join("solo.rs");
+    std::fs::write(&standalone_rs, "fn main() {}\n").unwrap();
+
+    // Directory with src/main.rt is accepted by `danger check`.
+    let inv_dir = crate::parse_args_from(
+        ["check", &dir.display().to_string(), "--", "--max-states", "1000", "--sequential"]
+            .into_iter()
+            .map(String::from),
+    )
+    .unwrap();
+    let direct_dir = crate::direct_source_of(&inv_dir.file).unwrap();
+    assert!(direct_dir.is_rattle);
+    assert!(direct_dir.project_root.is_some());
+    assert_eq!(inv_dir.passthrough, vec!["--max-states", "1000", "--sequential"]);
+
+    // Direct .rt file is accepted by `danger check`.
+    let inv_rt = crate::parse_args_from(
+        ["check", &standalone_rt.display().to_string(), "--fine"].into_iter().map(String::from),
+    )
+    .unwrap();
+    assert!(inv_rt.fine);
+    assert!(crate::direct_source_of(&inv_rt.file).unwrap().is_rattle);
+
+    // Passing `--explorer prototype` on a .rt file is rejected cleanly.
+    let inv_rt_proto = crate::parse_args_from(
+        ["check", &main_rt.display().to_string(), "--explorer", "prototype"]
+            .into_iter()
+            .map(String::from),
+    )
+    .unwrap();
+    let direct_rt = crate::direct_source_of(&inv_rt_proto.file).unwrap();
+    let err = crate::drive_direct_source(&inv_rt_proto, direct_rt).unwrap_err();
+    assert!(err.contains("prototype explorer checks .dg files only"), "got: {err}");
+
+    // Passing `--model` on a .rt file is rejected cleanly.
+    let inv_rt_model = crate::parse_args_from(
+        ["check", &main_rt.display().to_string(), "--model", "small"].into_iter().map(String::from),
+    )
+    .unwrap();
+    let direct_rt = crate::direct_source_of(&inv_rt_model.file).unwrap();
+    let err = crate::drive_direct_source(&inv_rt_model, direct_rt).unwrap_err();
+    assert!(err.contains("--model and --spec apply only to .dg files"), "got: {err}");
+
+    // Standalone .rs file is rejected by `danger check`.
+    let err_rs = crate::parse_args_from(["check", &standalone_rs.display().to_string()].into_iter().map(String::from))
+        .err()
+        .unwrap();
+    assert!(err_rs.contains("a .rt file"), "got: {err_rs}");
+
+    // .rt file is rejected by `danger test`.
+    let err_test_rt = crate::parse_args_from(["test", &main_rt.display().to_string()].into_iter().map(String::from))
+        .err()
+        .unwrap();
+    assert!(err_test_rt.contains("`danger test` takes a .dg file"), "got: {err_test_rt}");
+
+    // Cargo package rejects `--explorer prototype`.
+    let cargo_dir = tempfile_dir("cargo-check-explorer");
+    let manifest = cargo_dir.join("Cargo.toml");
+    std::fs::write(&manifest, "[package]\nname = \"dummy\"\nversion = \"0.1.0\"\nedition = \"2021\"\n").unwrap();
+    let inv_cargo = crate::parse_args_from(
+        ["check", &manifest.display().to_string(), "--explorer", "prototype"]
+            .into_iter()
+            .map(String::from),
+    )
+    .unwrap();
+    let err_cargo = crate::drive_cargo(&inv_cargo, manifest).unwrap_err();
+    assert!(err_cargo.contains("Cargo packages use the MIR explorer"), "got: {err_cargo}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&cargo_dir);
+}
+
+#[test]
+fn explore_script_wires_flags_for_dg_and_rattle() {
+    let dir = tempfile_dir("explore-script");
+    let dg = dir.join("peterson.dg");
+    std::fs::write(&dg, "proc p {}\n").unwrap();
+    let rt = dir.join("hello.rt");
+    std::fs::write(&rt, "fn main() {}\n").unwrap();
+
+    let dg_script = Explore {
+        source: &dg,
+        project_root: None,
+        crate_name: "peterson",
+        danger_model: true,
+        variants: &["bug".to_string()],
+        model: Some("small"),
+        spec: Some("Spec"),
+        fine: true,
+        passthrough: &[
+            "--max-states".to_string(),
+            "1234".to_string(),
+            "--sequential".to_string(),
+            "--no-liveness".to_string(),
+        ],
+        stream: true,
+    }
+    .build_script()
+    .unwrap();
+    assert!(dg_script.contains("'--danger-model'"), "{dg_script}");
+    assert!(dg_script.contains("'peterson/2021'"), "{dg_script}");
+    assert!(dg_script.contains("'peterson/bug'"), "{dg_script}");
+    assert!(dg_script.contains("'peterson/small'"), "{dg_script}");
+    assert!(dg_script.contains("'peterson/danger_spec_Spec'"), "{dg_script}");
+    assert!(dg_script.contains("'--fine'"), "{dg_script}");
+    assert!(dg_script.contains("'--max-states' '1234'"), "{dg_script}");
+    assert!(dg_script.contains("'--sequential'"), "{dg_script}");
+    assert!(!dg_script.contains("'--no-liveness'"), "--no-liveness must be translated, not passed raw:\n{dg_script}");
+    assert!(dg_script.contains("s/--leads-to"), "{dg_script}");
+    assert!(!dg_script.contains("'200000'"), "explicit --max-states must suppress default:\n{dg_script}");
+
+    let rt_script = Explore {
+        source: &rt,
+        project_root: None,
+        crate_name: "hello",
+        danger_model: false,
+        variants: &[],
+        model: None,
+        spec: None,
+        fine: false,
+        passthrough: &[],
+        stream: true,
+    }
+    .build_script()
+    .unwrap();
+    assert!(!rt_script.contains("--danger-model"), "{rt_script}");
+    assert!(!rt_script.contains("danger: explore"), "{rt_script}");
+    assert!(rt_script.contains("'--model-heap'"), "{rt_script}");
+    assert!(rt_script.contains("'--max-states' '200000'"), "{rt_script}");
+
+    let rt_no_heap = Explore {
+        source: &rt,
+        project_root: None,
+        crate_name: "hello",
+        danger_model: false,
+        variants: &[],
+        model: None,
+        spec: None,
+        fine: false,
+        passthrough: &["--no-model-heap".to_string()],
+        stream: true,
+    }
+    .build_script()
+    .unwrap();
+    assert!(!rt_no_heap.contains("'--model-heap'"), "{rt_no_heap}");
+    assert!(rt_no_heap.contains("'--no-model-heap'"), "{rt_no_heap}");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn verdict_of_handles_mir_explorer_outputs() {
+    assert_eq!(
+        crate::verdict_of("INVARIANT VIOLATED: `peterson::__dg_invariant__mutual_exclusion`"),
+        Some(Verdict::Violates("mutual_exclusion".to_string()))
+    );
+    assert_eq!(
+        crate::verdict_of("LIVENESS VIOLATED: `peterson::__dg_from__no_starvation__0,peterson::__dg_to__no_starvation__0`"),
+        Some(Verdict::Violates("no_starvation".to_string()))
+    );
+    assert_eq!(crate::verdict_of("BARRIER ABORT: linear value live"), Some(Verdict::Barrier));
+    assert_eq!(
+        crate::verdict_of("thread 'main' panicked at 'attempt to add with overflow'"),
+        Some(Verdict::Overflow)
+    );
+    assert_eq!(crate::verdict_of("RESULT: PASS, 42 states, 80 transitions"), Some(Verdict::Pass));
 }
 
 #[test]
