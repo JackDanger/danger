@@ -475,7 +475,7 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
     }
     // Keep Cargo's native protocol for flags, quiet output, machine
     // formats and --cargo. A first bare check deserves an explicit scope.
-    if cmd == "check"
+    if forwarded[0] == "check"
         && !force_cargo
         && (args.len() == 1 || (args.len() == 2 && positional.is_some()))
     {
