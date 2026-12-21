@@ -39,7 +39,10 @@ def formula(tag, manifest):
 
   test do
     assert_match version.to_s, shell_output("#{bin}/danger --version")
+    assert_match "Usage: danger build", shell_output("#{bin}/danger build --help")
+    assert_match "nothing_lost", shell_output("#{bin}/danger demo --source")
     assert_match "The atomic counter passed", shell_output("#{bin}/danger demo")
+    assert_match "counter", shell_output("#{bin}/danger example")
   end
 end
 '''

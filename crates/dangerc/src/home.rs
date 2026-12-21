@@ -95,6 +95,22 @@ impl Home {
         })
     }
 
+    /// Only execute prebuilt checkers delivered beside this CLI. A user
+    /// setting DANGER_HOME to a checkout never opts into running its binaries.
+    pub fn demo_checkers(&self, source: &str) -> Option<[PathBuf; 2]> {
+        if source != include_str!("../../../bench/agent/counter/counter.dg")
+            || self.root != installed_root()?
+        {
+            return None;
+        }
+        let paths = ["atomic", "racy"].map(|name| {
+            self.root
+                .join("demo")
+                .join(format!("{name}{}", std::env::consts::EXE_SUFFIX))
+        });
+        paths.iter().all(|p| p.is_file()).then_some(paths)
+    }
+
     pub fn runtime(&self) -> PathBuf {
         self.root.join("crates").join("danger-rt")
     }

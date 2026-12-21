@@ -41,7 +41,7 @@ pub fn run(full: bool) -> Result<ExitCode, String> {
     let file = crate::cli::examples::find("counter")?;
     let mut source = Source::load(&file)?;
     source.show_timings = false;
-    let _lock = crate::home::lock(&source.crate_dir)?;
+    let packaged = source.home.demo_checkers(&source.text);
     let color = std::io::stdout().is_terminal()
         && std::env::var_os("NO_COLOR").is_none()
         && std::env::var("TERM").as_deref() != Ok("dumb");
@@ -68,11 +68,25 @@ pub fn run(full: bool) -> Result<ExitCode, String> {
         .unwrap_or_else(|| source.display.clone());
     println!("\n  {bold}Danger  /  The lost update{reset}");
     println!("  Source  {accent}{path}{reset}\n");
-    println!("  Danger compiles a model checker from this file for each variant.");
+    if packaged.is_some() {
+        println!("  Running both model checkers compiled from this file for this release.");
+    } else {
+        println!("  Danger compiles a model checker from this file for each variant.");
+    }
     println!("  Each checker explores schedules for 2 workers × 2 increments.");
     println!("  Rule  {bold}nothing_lost{reset}  →  the final count must be 4.\n");
-    source.generate(None)?;
-    let safe = check(&source, &[], Verdict::Pass)?;
+    let _lock = if packaged.is_none() {
+        let lock = crate::home::lock(&source.crate_dir)?;
+        source.generate(None)?;
+        Some(lock)
+    } else {
+        None
+    };
+    let build = |index: usize, variants: &[String]| match &packaged {
+        Some(paths) => Ok(paths[index].clone()),
+        None => source.build_checker(variants),
+    };
+    let safe = check(&build(0, &[])?, Verdict::Pass)?;
     let states = safe.lines().find_map(|line| {
         line.strip_prefix("explored ")?
             .split_whitespace()
@@ -84,8 +98,7 @@ pub fn run(full: bool) -> Result<ExitCode, String> {
     println!("  {good}✓ PASS{reset}  default   {good}4 of 4{reset}{detail}");
     excerpt(&source.text, atomic, accent, reset);
     let trace = check(
-        &source,
-        &["racy".to_string()],
+        &build(1, &["racy".to_string()])?,
         Verdict::Violates("nothing_lost".to_string()),
     )?;
     if let Some(race) = Race::from_trace(&trace) {
@@ -127,17 +140,19 @@ pub fn run(full: bool) -> Result<ExitCode, String> {
     if full {
         println!("\n{trace}");
     } else {
-        println!("\n  Full trace  {accent}danger demo --trace{reset}\n");
+        println!("\n  Full trace   {accent}danger demo --trace{reset}");
+        println!("  Edit a copy  {accent}danger example counter -o counter.dg{reset}\n");
     }
     Ok(ExitCode::SUCCESS)
 }
 
 // A checker executable includes both step modes. Build each variant once.
-fn check(source: &Source, variants: &[String], expected: Verdict) -> Result<String, String> {
-    let binary = source.build_checker(variants)?;
+fn check(binary: &std::path::Path, expected: Verdict) -> Result<String, String> {
     let mut trace = String::new();
     for fine in [false, true] {
-        let mut cmd = Command::new(&binary);
+        let mut cmd = Command::new(binary);
+        cmd.env_remove("DANGER_SPEC")
+            .env_remove("DANGER_CHECK_PROGRESS");
         if fine {
             cmd.arg("--fine");
         }

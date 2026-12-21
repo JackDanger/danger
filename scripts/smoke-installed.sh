@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Exercise a clean installation away from both the checkout and its cache.
+set -euo pipefail
+prefix=$(cd "${1:?supply a Danger install prefix}" && pwd -P)
+cli="$prefix/bin/danger"
+work=$(mktemp -d "${TMPDIR:-/tmp}/danger-installed.XXXXXXXX")
+trap 'cd /; find "$work" -depth -delete' EXIT
+cd "$work"
+unset DANGER_HOME DANGER_BUILD_HOST RATTLE RATTLE_SOURCES DANGER_TOOLCHAIN
+export CARGO_NET_OFFLINE=true DANGER_TARGET_DIR="$work/cache" CARGO_TARGET_DIR="$work/target"
+"$cli" --version
+"$cli" build --help | grep -F "Usage: danger build"
+"$cli" doctor --json | grep -F '"ok":true'
+"$cli" demo --source > counter-source
+"$cli" example counter -o "my counter.dg"
+cmp counter-source "my counter.dg"
+"$cli" test "my counter.dg" --json | grep -F '"passed":4,"failed":0'
+if "$cli" check "my counter.dg" --variant racy --json > result.json; then
+  echo "expected the racy counter to fail" >&2
+  exit 1
+fi
+grep -F '"verdict":"violates nothing_lost"' result.json >/dev/null
+"$cli" demo --trace | grep -F 'The atomic counter passed'
+mkdir -p app/src
+cat > app/src/main.rs <<'RS'
+fn main() { println!("arg={}", std::env::args().nth(1).unwrap()); }
+#[test] fn two_plus_two() { assert_eq!(2 + 2, 4); }
+RS
+printf '%s\n' '[package]' 'name="example-app"' 'version="0.1.0"' 'edition="2021"' > app/Cargo.toml
+"$cli" check app/src/main.rs
+"$cli" test app/src/main.rs -- --exact two_plus_two | grep -F '1 passed'
+"$cli" run app/src/main.rs -- --help | grep -F 'arg=--help'
+cd app
+"$cli" check --offline
+"$cli" build --backend=rustc --locked
+"$cli" run --quiet -- 'hello world' | grep -F 'arg=hello world'
+"$cli" test two_plus_two -- --exact | grep -F '1 passed'
