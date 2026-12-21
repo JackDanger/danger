@@ -16,9 +16,9 @@ for cmd in [["go", "version"], ["rustc", "-V"], ["git", "rev-parse", "--short", 
 
 with tempfile.TemporaryDirectory() as tmp:
     programs = {}
-    for task in ("counter", "peterson"):
+    for task in ("counter", "peterson", "handoff", "checksum"):
         src = Path("bench/agent") / task / task
-        dg = src.with_suffix(".dg") if task == "counter" else Path("examples/peterson.dg")
+        dg = src.with_suffix(".dg") if task != "peterson" else Path("examples/peterson.dg")
         subprocess.run(["./danger", "test", dg], check=True)
         for lang, build in {
             "Go": ["go", "build", "-o", None, src.with_suffix(".go")],
@@ -33,7 +33,7 @@ with tempfile.TemporaryDirectory() as tmp:
     samples = {key: [] for key in programs}
     order = list(programs)
     rng = random.Random(42)
-    for round_id in range(18):
+    for round_id in range(33):
         rng.shuffle(order)
         for key in order:
             start = time.perf_counter_ns()
@@ -43,6 +43,14 @@ with tempfile.TemporaryDirectory() as tmp:
             if key[0] == "counter":
                 counts = [int(line.split()[-1]) for line in lines if " observed " in line]
                 ok = len(counts) == 2 and max(counts) == 4_000_000
+            elif key[0] == "handoff":
+                ok = "sum 20000100000" in lines
+            elif key[0] == "checksum":
+                results = [line.split() for line in lines if " digest " in line]
+                ok = (sorted(row[:4] for row in results) == [
+                    ["worker", "0", "digest", "484845585"],
+                    ["worker", "1", "digest", "963061703"],
+                ] and max(int(row[-1]) for row in results) == 1_447_907_288)
             else:
                 ok = all(f"worker {i} entered the critical section 200000 times" in lines
                          for i in range(2))
