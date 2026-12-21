@@ -1,0 +1,605 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Proofs that a callee keeps its default guarantees.
+
+use crate::builder::Builder;
+use crate::callees::bounds::Called;
+use crate::callees::bounds::lemmas::{Guarantee, Lemmas, any_call};
+use crate::callees::bounds::unpromised::Stop;
+use crate::terms::expr::{Binder, Expr, Exprs};
+use crate::terms::instances::Type;
+use crate::walks::{Fold, Visit};
+use types::{FunctionRef, ParameterRef};
+
+/// What has to keep its default guarantees.
+#[derive(Drop)]
+pub(super) enum Kept<'a> {
+    Witness(Type<'a>),
+    Method(Called<'a>),
+}
+
+/// What makes a `total_if` from the proofs about witnesses or methods.
+#[derive(Drop)]
+struct Ending<'a> {
+    law: Option<Expr<'a>>,
+    /// For a bound's generic method.
+    lemma: Option<Expr<'a>>,
+    /// Whether the law gives `total_if` as it is written.
+    is_raised: bool,
+    arguments: Vec<Binder<'a>>,
+    /// Whether it ends the proof about an impl.
+    is_of_impl: bool,
+}
+
+/// What says that one of a node's children may panic.
+#[derive(Clone, Copy)]
+struct Cause<'a> {
+    proof: Expr<'a>,
+    /// Whether the node is an impl.
+    is_of_impl: bool,
+}
+
+/// A walk from a callee through its bounds. `W` is what a node keeps while it waits.
+#[derive(Drop)]
+pub(super) struct Walk<'a, W> {
+    pub(super) fold: Fold<Kept<'a>, W, Expr<'a>>,
+    pub(super) lemmas: Lemmas<'a>,
+    /// Whether it has met a written guarantee, which may need less than the defaults do.
+    has_law: bool,
+}
+
+pub(super) type Next<'a, W> = Visit<Kept<'a>, W, Expr<'a>>;
+
+impl<'a> Builder<'a> {
+    /// Its `total_if`, from the caller's, which is `total`.
+    pub(crate) fn always_ends(
+        &mut self,
+        called: &Called<'a>,
+        values: &[Expr<'a>],
+    ) -> Option<Expr<'a>> {
+        self.calling.stop = None;
+        let mut walk = Walk::new(Guarantee::Ends, self.decoded_call());
+        let first = self.callee_ends(&mut walk, called, values, Vec::new())?;
+        self.all_end(walk, first)
+    }
+
+    pub(crate) fn ends_by_default(&mut self, called: &Called<'a>) -> Option<Expr<'a>> {
+        if !self.is_total_by_default(called.function) {
+            return None;
+        }
+        self.bounds_end_at(self.own_decoded_call(), called)
+    }
+
+    /// That all of the callee's bounds' methods end.
+    pub(crate) fn bounds_end(&mut self, called: &Called<'a>) -> Option<Expr<'a>> {
+        self.bounds_end_at(self.decoded_call(), called)
+    }
+
+    fn bounds_end_at(&mut self, call: Expr<'a>, called: &Called<'a>) -> Option<Expr<'a>> {
+        let mut walk = Walk::new(Guarantee::Ends, call);
+        let first = walk
+            .fold
+            .after(self.witnesses_kept(called)?, Ending::at(Vec::new()));
+        self.all_end(walk, first)
+    }
+
+    pub(super) fn witnesses_kept(&mut self, called: &Called<'a>) -> Option<Vec<Kept<'a>>> {
+        let mut kept = Vec::new();
+        for witness in self.witnesses_of(called)? {
+            kept.push(Kept::Witness(witness));
+        }
+        Some(kept)
+    }
+
+    /// Those that `AlwaysEnds` and `MayPanic` list, in order.
+    pub(super) fn counted_methods(&mut self, witness: &Type<'a>) -> Option<Vec<Called<'a>>> {
+        let mut methods = self.methods_of(witness)?;
+        methods.append(&mut self.marked_methods(witness)?);
+        Some(methods)
+    }
+
+    /// How many arguments those two quantify over.
+    pub(super) fn counted_arity(&self, method: &Called<'a>) -> usize {
+        if method.lacks_own_arguments() {
+            0
+        } else {
+            self.arity(method.function)
+        }
+    }
+
+    /// Whether a generic method's guarantees depend on those of one that its own bound has, like `or` in
+    /// `fn or<P: Parser>`. That bound has no marks, so a call through a bound can't rely on them.
+    pub(crate) fn counts_generic_method(&self, method: FunctionRef<'a>) -> bool {
+        let inherited = method.item().generics().inherited() as usize;
+        for parameter in method.item().parameters().into_iter().skip(inherited) {
+            if let ParameterRef::Witness(bound) = parameter
+                && !statements::counted_methods(self.plan.summaries(), bound.of).is_empty()
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// For a call of a bound's generic method, what its members say, and then its own bounds.
+    pub(super) fn generic_kept(
+        &mut self,
+        called: &Called<'a>,
+        witness: &Type<'a>,
+    ) -> Option<Vec<Kept<'a>>> {
+        for member in self.marked_methods(witness)? {
+            if member.function.id() == called.function.id() {
+                let inherited = self.witnesses_of(&member)?.len();
+                let mut kept = vec![Kept::Method(member)];
+                for own in self.witnesses_of(called)?.into_iter().skip(inherited) {
+                    kept.push(Kept::Witness(own));
+                }
+                return Some(kept);
+            }
+        }
+        None
+    }
+
+    fn by_own_bounds(&self, called: &Called<'a>, lemma: &str) -> Expr<'a> {
+        let cited = self.cite_at(called.function, lemma, &called.arguments);
+        self.exprs.apply(
+            self.import(&statements::logic("at_this_call"), &[]),
+            &[cited],
+        )
+    }
+
+    pub(super) fn methods_kept(&mut self, witness: &Type<'a>) -> Option<Vec<Kept<'a>>> {
+        let mut kept = Vec::new();
+        for method in self.counted_methods(witness)? {
+            kept.push(Kept::Method(method));
+        }
+        Some(kept)
+    }
+
+    fn all_end(
+        &mut self,
+        mut walk: Walk<'a, Ending<'a>>,
+        mut visit: Next<'a, Ending<'a>>,
+    ) -> Option<Expr<'a>> {
+        let x = self.exprs;
+        loop {
+            visit = match visit {
+                Visit::Enter(Kept::Witness(witness)) => self.witness_ends(&mut walk, &witness)?,
+                Visit::Enter(Kept::Method(method)) => self.method_ends(&mut walk, &method)?,
+                Visit::Leave(ending, each) => {
+                    let mut all = x.nested(&each, x.unit());
+                    if ending.is_of_impl {
+                        all = walk.lemmas.end(x, all);
+                    } else if walk.fold.is_at_root() {
+                        all = self.with_lemmas(&walk.lemmas, all);
+                    }
+                    walk.fold.value(ending.of(x, all))
+                }
+                Visit::Done(proof) => return Some(proof),
+            };
+        }
+    }
+
+    fn witness_ends(
+        &mut self,
+        walk: &mut Walk<'a, Ending<'a>>,
+        witness: &Type<'a>,
+    ) -> Option<Next<'a, Ending<'a>>> {
+        if self.is_own_bound(witness) {
+            let own = self.own_witness_ends(&mut walk.lemmas, witness)?;
+            return Some(walk.fold.value(own));
+        }
+        if let Some(cited) = self.cite_lemma(&mut walk.lemmas, witness) {
+            return Some(walk.fold.value(cited));
+        }
+        let mut ending = Ending::at(Vec::new());
+        ending.is_of_impl = true;
+        walk.lemmas.begin(witness);
+        Some(walk.fold.after(self.methods_kept(witness)?, ending))
+    }
+
+    /// A returned `impl Trait`'s method has its real type's `total_if`, and not the default.
+    fn own_witness_ends(
+        &mut self,
+        lemmas: &mut Lemmas<'a>,
+        witness: &Type<'a>,
+    ) -> Option<Expr<'a>> {
+        let has_default = self.is_total_by_default(self.own) || self.keeps_marks_too();
+        if !has_default && !self.calling.is_at_named_bounds || self.must_end() {
+            return None;
+        }
+        lemmas.note_own_bound();
+        let position = self.position_of_witness(witness)?;
+        Some(self.nth_part(self.exprs.the("total"), position))
+    }
+
+    /// The proof binds the method's arguments.
+    fn method_ends(
+        &mut self,
+        walk: &mut Walk<'a, Ending<'a>>,
+        method: &Called<'a>,
+    ) -> Option<Next<'a, Ending<'a>>> {
+        if self.is_in_cycle(method) {
+            return None;
+        }
+        walk.lemmas.note_method();
+        let (x, mut binders, mut values) = (self.exprs, Vec::new(), Vec::new());
+        for _ in 0..self.counted_arity(method) {
+            let binder = x.fresh("argument");
+            binders.push(binder);
+            values.push(x.bound(binder));
+        }
+        self.callee_ends(walk, method, &values, binders)
+    }
+
+    fn callee_ends(
+        &mut self,
+        walk: &mut Walk<'a, Ending<'a>>,
+        called: &Called<'a>,
+        values: &[Expr<'a>],
+        arguments: Vec<Binder<'a>>,
+    ) -> Option<Next<'a, Ending<'a>>> {
+        match &self.behind_path(called, values) {
+            Some((inner, fields)) => self.function_ends(walk, inner, fields, arguments),
+            None => self.function_ends(walk, called, values, arguments),
+        }
+    }
+
+    fn function_ends(
+        &mut self,
+        walk: &mut Walk<'a, Ending<'a>>,
+        called: &Called<'a>,
+        values: &[Expr<'a>],
+        arguments: Vec<Binder<'a>>,
+    ) -> Option<Next<'a, Ending<'a>>> {
+        let (x, mut ending) = (self.exprs, Ending::at(arguments));
+        if self.is_promised_to_return(called) {
+            walk.lemmas.note_promise();
+            return Some(walk.fold.value(ending.of(x, x.unit())));
+        }
+        if let Some((witness, _)) = &called.bound {
+            if called.function.summary().has_guarantees && !called.function.summary().may_be_total {
+                return None;
+            }
+            if called.has_own_arguments() {
+                ending.lemma = Some(self.by_own_bounds(called, "ends_with_own"));
+                return Some(walk.fold.after(self.generic_kept(called, witness)?, ending));
+            }
+            let all = self.own_witness_ends(&mut walk.lemmas, witness)?;
+            let position = self.position_of_method(witness, called.function)?;
+            let proof = x.apply(self.nth_part(all, position), values);
+            return Some(walk.fold.value(ending.of(x, proof)));
+        }
+        if called.function.signature().is_async() {
+            return Some(walk.fold.value(ending.of(x, x.unit())));
+        }
+        ending.law = self.defaults_law(called, walk.call(x), values);
+        ending.is_raised = self.is_raised(called.function, "total_if");
+        if ending.law.is_none()
+            && (self.is_hidden_method(called.function)
+                || !self.is_total_by_default(called.function))
+        {
+            self.calling.stop = walk.stop_at(called);
+            return None;
+        }
+        walk.has_law |= ending.law.is_some();
+        Some(walk.fold.after(self.witnesses_kept(called)?, ending))
+    }
+
+    /// That the defaults imply its written guarantees, at these arguments.
+    fn defaults_law(
+        &self,
+        called: &Called<'a>,
+        call: Expr<'a>,
+        values: &[Expr<'a>],
+    ) -> Option<Expr<'a>> {
+        if !called.function.summary().keeps_defaults
+            || !called.function.summary().ghosts.is_empty()
+        {
+            return None;
+        }
+        let law = self.exprs.apply(
+            self.cite_at(called.function, "defaults", &called.arguments),
+            &[call],
+        );
+        Some(self.exprs.apply(law, values))
+    }
+
+    /// The caller's `panics_only_if`, from a proof of the callee's.
+    pub(crate) fn passes_panic(
+        &mut self,
+        called: &Called<'a>,
+        values: &[Expr<'a>],
+        cause: Expr<'a>,
+    ) -> Option<Expr<'a>> {
+        self.calling.stop = None;
+        let mut walk = Walk::new(Guarantee::NeverPanics, self.decoded_call());
+        let first = self.callee_panics(&mut walk, called, values, cause)?;
+        self.all_panic(walk, first)
+    }
+
+    pub(crate) fn panics_by_default(
+        &mut self,
+        called: &Called<'a>,
+        cause: Expr<'a>,
+    ) -> Option<Expr<'a>> {
+        if !self.panics_only_by_bounds(called.function) {
+            return None;
+        }
+        self.bounds_panic_at(self.own_decoded_call(), called, cause)
+    }
+
+    /// The same, from a proof that one of the callee's bounds' methods may panic.
+    pub(crate) fn bounds_panic(
+        &mut self,
+        called: &Called<'a>,
+        cause: Expr<'a>,
+    ) -> Option<Expr<'a>> {
+        self.bounds_panic_at(self.decoded_call(), called, cause)
+    }
+
+    fn bounds_panic_at(
+        &mut self,
+        call: Expr<'a>,
+        called: &Called<'a>,
+        cause: Expr<'a>,
+    ) -> Option<Expr<'a>> {
+        let mut walk = Walk::new(Guarantee::NeverPanics, call);
+        let first = walk
+            .fold
+            .after(self.witnesses_kept(called)?, Cause::by(cause));
+        self.all_panic(walk, first)
+    }
+
+    fn all_panic(
+        &mut self,
+        mut walk: Walk<'a, Cause<'a>>,
+        mut visit: Next<'a, Cause<'a>>,
+    ) -> Option<Expr<'a>> {
+        let x = self.exprs;
+        loop {
+            visit = match visit {
+                Visit::Enter(Kept::Witness(witness)) => self.witness_panics(&mut walk, &witness)?,
+                Visit::Enter(Kept::Method(method)) => self.method_panics(&mut walk, &method)?,
+                Visit::Leave(cause, cases) => {
+                    let mut proof = by_cases(x, cause.proof, &cases);
+                    if cause.is_of_impl {
+                        proof = walk.lemmas.end(x, proof);
+                    } else if walk.fold.is_at_root() {
+                        proof = self.with_lemmas(&walk.lemmas, proof);
+                    }
+                    walk.fold.value(proof)
+                }
+                Visit::Done(proof) => return Some(proof),
+            };
+        }
+    }
+
+    fn witness_panics(
+        &mut self,
+        walk: &mut Walk<'a, Cause<'a>>,
+        witness: &Type<'a>,
+    ) -> Option<Next<'a, Cause<'a>>> {
+        let x = self.exprs;
+        if self.is_own_bound(witness) {
+            let own = self.own_witness_panics(&mut walk.lemmas, witness, x.the("cause"))?;
+            return Some(walk.fold.value(own));
+        }
+        if let Some(cited) = self.cite_lemma(&mut walk.lemmas, witness) {
+            return Some(walk.fold.value(cited));
+        }
+        let cause = Cause {
+            proof: x.the("cause"),
+            is_of_impl: true,
+        };
+        walk.lemmas.begin(witness);
+        Some(walk.fold.after(self.methods_kept(witness)?, cause))
+    }
+
+    fn own_witness_panics(
+        &mut self,
+        lemmas: &mut Lemmas<'a>,
+        witness: &Type<'a>,
+        cause: Expr<'a>,
+    ) -> Option<Expr<'a>> {
+        lemmas.note_own_bound();
+        let position = self.position_of_witness(witness)?;
+        Some(as_any(self.exprs, cause, position))
+    }
+
+    fn method_panics(
+        &mut self,
+        walk: &mut Walk<'a, Cause<'a>>,
+        method: &Called<'a>,
+    ) -> Option<Next<'a, Cause<'a>>> {
+        walk.lemmas.note_method();
+        let x = self.exprs;
+        let (mut cause, mut values) = (x.the("cause"), Vec::new());
+        for _ in 0..self.counted_arity(method) {
+            values.push(x.field(cause, "0"));
+            cause = x.field(cause, "1");
+        }
+        self.callee_panics(walk, method, &values, cause)
+    }
+
+    fn callee_panics(
+        &mut self,
+        walk: &mut Walk<'a, Cause<'a>>,
+        called: &Called<'a>,
+        values: &[Expr<'a>],
+        cause: Expr<'a>,
+    ) -> Option<Next<'a, Cause<'a>>> {
+        match &self.behind_path(called, values) {
+            Some((inner, fields)) => self.function_panics(walk, inner, fields, cause),
+            None => self.function_panics(walk, called, values, cause),
+        }
+    }
+
+    fn is_own_bound(&self, witness: &Type<'a>) -> bool {
+        self.is_assumed(witness) && !self.is_relied_on(witness)
+    }
+
+    fn is_promised_to_return(&self, called: &Called<'a>) -> bool {
+        matches!(&called.bound, Some((witness, _)) if self.is_relied_on(witness))
+            && !called.is_generic_method()
+    }
+
+    fn function_panics(
+        &mut self,
+        walk: &mut Walk<'a, Cause<'a>>,
+        called: &Called<'a>,
+        values: &[Expr<'a>],
+        cause: Expr<'a>,
+    ) -> Option<Next<'a, Cause<'a>>> {
+        let x = self.exprs;
+        if self.is_promised_to_return(called) {
+            walk.lemmas.note_promise();
+            return Some(walk.fold.value(x.call("from_never", &[cause])));
+        }
+        if let Some((witness, _)) = &called.bound {
+            if called.function.summary().has_guarantees {
+                return None;
+            }
+            if called.has_own_arguments() {
+                let cause = x.apply(self.by_own_bounds(called, "panics_with_own"), &[cause]);
+                let kept = self.generic_kept(called, witness)?;
+                return Some(walk.fold.after(kept, Cause::by(cause)));
+            }
+            let position = self.position_of_method(witness, called.function)?;
+            let in_method = as_any(x, x.nested(values, cause), position);
+            let own = self.own_witness_panics(&mut walk.lemmas, witness, in_method)?;
+            return Some(walk.fold.value(own));
+        }
+        if called.function.signature().is_async() {
+            return Some(walk.fold.value(x.call("from_never", &[cause])));
+        }
+        if let Some(law) = self.defaults_law(called, walk.call(x), values) {
+            let written = if self.is_raised(called.function, "panics_only_if") {
+                x.lowered(cause)
+            } else {
+                cause
+            };
+            let cause = x.apply(x.field(law, "panics"), &[written]);
+            walk.has_law = true;
+            let kept = self.witnesses_kept(called)?;
+            return Some(walk.fold.after(kept, Cause::by(cause)));
+        }
+        if self.is_hidden_method(called.function) || !self.panics_only_by_bounds(called.function) {
+            self.calling.stop = walk.stop_at(called);
+            return None;
+        }
+        let kept = self.witnesses_kept(called)?;
+        Some(walk.fold.after(kept, Cause::by(cause)))
+    }
+}
+
+impl<'a, W: Drop> Walk<'a, W> {
+    pub(super) fn new(guarantee: Guarantee, call: Expr<'a>) -> Self {
+        Walk {
+            fold: Fold::new(),
+            lemmas: Lemmas::new(guarantee, call),
+            has_law: false,
+        }
+    }
+
+    fn stop_at(&self, called: &Called<'a>) -> Option<Stop<'a>> {
+        (!self.has_law).then_some(Stop {
+            function: called.function,
+            is_callee: self.fold.is_at_root(),
+        })
+    }
+
+    /// The `this-call` that the current node's guarantee is about.
+    fn call(&self, x: &'a Exprs) -> Expr<'a> {
+        if self.fold.is_at_root() {
+            self.lemmas.call
+        } else {
+            any_call(x)
+        }
+    }
+}
+
+impl<'a> Cause<'a> {
+    fn by(proof: Expr<'a>) -> Self {
+        Cause {
+            proof,
+            is_of_impl: false,
+        }
+    }
+}
+
+impl Called<'_> {
+    pub(super) fn lacks_own_arguments(&self) -> bool {
+        self.is_generic_method()
+            && self.arguments.len() < self.function.item().generics().parameters().len()
+    }
+
+    pub(super) fn has_own_arguments(&self) -> bool {
+        self.is_generic_method() && !self.lacks_own_arguments()
+    }
+
+    fn is_generic_method(&self) -> bool {
+        statements::is_generic_method(self.function.declared)
+    }
+}
+
+impl<'a> Ending<'a> {
+    fn at(arguments: Vec<Binder<'a>>) -> Self {
+        Ending {
+            law: None,
+            lemma: None,
+            is_raised: false,
+            arguments,
+            is_of_impl: false,
+        }
+    }
+
+    fn of(&self, x: &'a Exprs, mut proof: Expr<'a>) -> Expr<'a> {
+        if let Some(lemma) = self.lemma {
+            proof = x.apply(lemma, &[proof]);
+        }
+        if let Some(law) = self.law {
+            proof = x.apply(x.field(law, "ends"), &[proof]);
+            if self.is_raised {
+                proof = x.lifted(proof);
+            }
+        }
+        for binder in self.arguments.iter().rev() {
+            proof = x.lambda(*binder, proof);
+        }
+        proof
+    }
+}
+
+/// Of an `AnyOf`. Each case has its own `cause`.
+pub(super) fn by_cases<'a>(x: &'a Exprs, any: Expr<'a>, cases: &[Expr<'a>]) -> Expr<'a> {
+    let [first, others @ ..] = cases else {
+        return x.call("from_never", &[any]);
+    };
+    let mut later = x.call("from_never", &[x.the("cause")]);
+    for case in others.iter().rev() {
+        later = either_way(x, x.the("cause"), *case, later);
+    }
+    either_way(x, any, *first, later)
+}
+
+fn either_way<'a>(x: &'a Exprs, any: Expr<'a>, first: Expr<'a>, later: Expr<'a>) -> Expr<'a> {
+    x.call(
+        "either_way",
+        &[
+            any,
+            x.function(&["cause"], first),
+            x.function(&["cause"], later),
+        ],
+    )
+}
+
+/// To a proof of an `AnyOf`. It uses the constructors, since for a lemma antt would infer each side's type.
+pub(crate) fn as_any<'a>(x: &'a Exprs, one: Expr<'a>, position: usize) -> Expr<'a> {
+    let mut any = x.call("inl", &[one]);
+    for _ in 0..position {
+        any = x.call("inr", &[any]);
+    }
+    any
+}

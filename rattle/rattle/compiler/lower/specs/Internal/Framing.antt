@@ -1,0 +1,125 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What an emitter writes for a coroutine.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌
+use Rattle.body.specs.Coroutines as plan
+use Rattle.body.specs.Lowering as Lower
+from Rattle.body.specs.Lowering use in_order, single, ◌+++◌
+from Rattle.body.specs.Meaning use numbers
+from Rattle.body.specs.Storage use awaits_in
+use Rattle.body.specs.Syntax
+from Rattle.body.specs.Types.FunctionCoroutine use Coroutine
+from Rattle.body.types use
+    handle-Body as Body, handle-Variable as Variable, statement-Await as Await
+from Rattle.lower.specs.Internal.Scene use Fits, Scene, lang, tables, typed
+from Rattle.lower.specs.Lowers use typed_coroutine_with
+from Rattle.lower.specs.Order use coroutine_uses
+from Rattle.lower.types use emitter-Emitter as Emitter, emitter-frame-Frame as Frame
+from Rattle.mir.specs.Meaning use place_of, project, ty_of
+from Rattle.mir.specs.Types.Items.ItemEntry use Entry
+from Rattle.mir.types use
+    item-Entry as Entry-variants, rvalue-Projection as Projection, ty-Ty as mir-Ty
+from RattleLanguage.Options use bind, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Quantifiers use All, Contains
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub typed_coroutine : Scene → Coroutine → Syntax.Coroutine
+typed_coroutine s c = typed_coroutine_with s.known c s.spare
+
+-- The emitter's coroutine. With no frame, any will do.
+unfoldable pub planned : Scene → Emitter → Syntax.Coroutine
+planned s it = elim it.frame [
+  | Some frame ↦ typed_coroutine s frame.coroutine.now
+  | None ↦ record {
+    function = typed s;
+    frame = 0;
+    poll = 0;
+    fields = [];
+    shared = [];
+    is_linear = false;
+    on_cancel = Syntax.skip;
+  }
+]
+
+abbrev pub AreDeclared : Emitter → List Variable → Type 0
+AreDeclared it xs =
+    (s : Scene) → Fits s it → All (λ (x : Variable). x.field-0 < length (tables s).declarations) xs
+
+-- Each is a variable or a flag.
+abbrev pub HaveLocals : Scene → List Variable → Type 0
+HaveLocals s =
+    All λ (x : Variable). x.field-0 < length (tables s).declarations + length (tables s).flagged
+
+abbrev pub lives_in_frame : Syntax.Function → Syntax.Variable → Bool
+lives_in_frame f x = elim (Syntax.home_of f x) [ some Syntax.in_frame ↦ true | _ ↦ false ]
+
+abbrev pub IsAwaited : Emitter → Await → Type 0
+IsAwaited it its =
+    (on_cancel : Body) × Contains (awaits_in it.function.function.now.tables.nodes) (its, on_cancel)
+
+mod _ (s : Scene) (c : Syntax.Coroutine) where
+  abbrev pub frame_place : List Projection → Mir.Place
+  frame_place = project (Mir.deref (Mir.copy 0) (plan.mir_ty (lang s) c c.frame))
+
+  -- `plan.save`, without looking for the field of a variable that lives in it.
+  abbrev pub save_one : Syntax.Variable → Option Mir.Body
+  save_one x = cond (lives_in_frame c.function x) (some Mir.skip) (plan.save (lang s) c x)
+
+  abbrev pub save_all : (kept : List Syntax.Variable) → Option Mir.Body
+  save_all kept = in_order (map save_one (plan.with_flags (lang s) c kept))
+
+  abbrev pub poll_body : Option Mir.Body
+  poll_body =
+      bind
+        (in_order [ plan.restore_all (lang s) c (plan.parameters (lang s) c),
+          Lower.lower_body (lang s) c.function (plan.convention (lang s) c) c.function.body ])
+        λ body. some (single (Mir.label 0) +++ body)
+
+  abbrev pub cancel_body : (kept : List Syntax.Variable) → Syntax.Body → Option Mir.Body
+  cancel_body kept on_cancel =
+      bind
+        (in_order [ plan.restore_all (lang s) c kept,
+          Lower.lower_body (lang s) c.function (plan.convention (lang s) c) on_cancel ])
+        λ body. some (body +++ plan.return_unit)
+
+  -- The types of the fields after the state.
+  abbrev pub field_types : Option (List Mir.Ty)
+  field_types =
+      bind (traverse (plan.field_type (lang s) c) (plan.unshared (lang s) c))
+        λ own. some (own ++ map (λ it. Mir.maybe_uninit (plan.mir_ty (lang s) c it.0)) c.shared)
+
+-- A field that isn't a parameter's starts out blank.
+abbrev pub as_written : (parameter_count : ℕ) (contents : List Mir.Ty) → List Mir.Ty
+as_written count contents = take count contents ++ map Mir.maybe_uninit (drop count contents)
+
+abbrev pub UsesFrame : (old new : Emitter) → Coroutine → (contents : List mir-Ty) → Type 0
+UsesFrame old new c contents =
+    (s : Scene)
+    → let count = c.function.parameter_count in
+      let typed_c = typed_coroutine s c in
+      c.function ≡ s.function
+      → s.uses ≡ coroutine_uses s.known c
+      → Fits (record s { convention = plan.shifted (lang s) typed_c }) old
+      → Fits (record s { convention = plan.convention (lang s) typed_c }) new
+        × (planned s new ≡ typed_c)
+        × (field_types s typed_c ≡ some (as_written count (map ty_of contents)))
+
+abbrev pub Resumes :
+    Coroutine → (frame : mir-Ty) (first_variable : ℕ) (state : List Projection) → Entry → Type 0
+Resumes c frame first state (Entry-variants.Resume tag tag_local label_count) =
+    let it = c.function.tables in
+    (place_of tag ≡ project (Mir.deref (Mir.copy 0) (ty_of frame)) state)
+    × (tag_local ≡ first + (length it.declarations + length it.flagged) + 3)
+    × (label_count ≡ length c.awaits + 1)
+Resumes _ _ _ _ Entry-variants.Start = ⊥
+
+abbrev pub slots_of : Frame → List (List ℕ)
+slots_of it =
+    map (λ y. [ y ]) (numbers it.fields) ++ map (λ slot. numbers slot.1) it.coroutine.now.shared

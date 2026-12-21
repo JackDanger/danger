@@ -1,0 +1,147 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Statics: one of a random type, and one of pointers.
+
+use crate::generator::{Generator, WORD};
+use crate::program::Fixed;
+use crate::types::{Type, TypeId};
+use crate::values::place;
+use mir::{
+    BinaryOp, Constant, ConstantBuf, Declaration, FunctionRef, Intrinsic, List, Operand,
+    PackedDeclaration, Projection, Rvalue, Static, Term, Ty,
+};
+
+/// The elements of the static of pointers.
+#[derive(Clone, Copy)]
+pub enum Link {
+    Counter = 0,
+    Function,
+    Value,
+    /// Points at the element before it.
+    Indirect,
+    SameFunction,
+}
+
+impl Generator {
+    pub fn statics(&mut self) {
+        self.begin_item(0, 0);
+        loop {
+            self.static_type = self.any_type();
+            if self.has_constants(self.static_type) {
+                break;
+            }
+        }
+
+        let (ty, mut initial) = (self.ty(self.static_type), ConstantBuf::new());
+        self.push_constant(&mut initial, self.static_type);
+        self.define_static(
+            Fixed::Value,
+            ty,
+            initial.as_constants().next().expect("one was pushed"),
+        );
+
+        self.begin_item(0, 0);
+        let mut links = ConstantBuf::new();
+        links.push(&Constant::Static(Fixed::Counter.id(), 0));
+        links.push(&Constant::Function(Fixed::Print.id(), List::empty()));
+        links.push(&Constant::Static(Fixed::Value.id(), 0));
+        links.push(&Constant::Static(Fixed::Links.id(), 16));
+        links.push(&Constant::Function(Fixed::Print.id(), List::empty()));
+
+        let ty = self.links_type();
+        self.define_static(
+            Fixed::Links,
+            ty,
+            Constant::Aggregate(ty, 0, links.as_constants()),
+        );
+    }
+
+    fn links_type(&mut self) -> Ty {
+        Ty::Term(self.add_term(Term::FixedArray(Ty::NonNull, 5)))
+    }
+
+    fn define_static(&mut self, item: Fixed, ty: Ty, initial: Constant<'_>) {
+        let writable = self.random.one_in(2);
+        let declaration = PackedDeclaration::new(&Declaration::Static(Static {
+            id: item.id(),
+            terms: self.terms.as_list(),
+            ty,
+            initial,
+            writable,
+        }));
+        self.program.declarations.push((item.id(), declaration));
+    }
+
+    /// A constant `maybe_uninit` is uninitialized, and a constant `non_null` has no fixed address.
+    fn has_constants(&mut self, ty: TypeId) -> bool {
+        if matches!(self.view(ty), Type::Uninit(_) | Type::Scalar(Ty::NonNull)) {
+            return false;
+        }
+
+        for variant in self.used_variants(ty) {
+            for field in self.fields(ty, variant) {
+                if !self.has_constants(field) {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+
+    fn push_constant(&mut self, constants: &mut ConstantBuf, ty: TypeId) {
+        if let Type::Scalar(scalar) = self.view(ty) {
+            return constants.push(&Constant::Scalar(scalar, self.bits(scalar) as u128));
+        }
+
+        let used = self.used_variants(ty);
+        let variant = self.random.pick(&used);
+
+        let mut fields = ConstantBuf::new();
+        for field in self.fields(ty, variant) {
+            self.push_constant(&mut fields, field);
+        }
+        constants.push(&Constant::Aggregate(
+            self.ty(ty),
+            variant,
+            fields.as_constants(),
+        ));
+    }
+
+    pub fn link(&mut self, link: Link) -> Operand {
+        let (links, ty) = (
+            self.compute(Ty::NonNull, Rvalue::StaticPointer(Fixed::Links.id())),
+            self.links_type(),
+        );
+        self.compute(
+            Ty::NonNull,
+            Rvalue::Load(place(links, ty, &[Projection::Field(0, link as u32)])),
+        )
+    }
+
+    pub fn use_statics(&mut self) {
+        let ty = self.ty(self.static_type);
+        let indirect = self.link(Link::Indirect);
+        let pointer = if self.random.one_in(2) {
+            self.link(Link::Value)
+        } else {
+            self.load(indirect, Ty::NonNull)
+        };
+
+        let (function, again) = (self.link(Link::Function), self.link(Link::SameFunction));
+        let (address, other) = (
+            self.intrinsic(Ty::Usize, Intrinsic::Addr, &[function]),
+            self.intrinsic(Ty::Usize, Intrinsic::Addr, &[again]),
+        );
+        let is_same = self.binary(BinaryOp::Eq, Ty::Usize, address, other);
+        self.print_scalar(is_same, Ty::Bool);
+
+        let value = self.load(pointer, ty);
+        self.call(
+            Ty::Unit,
+            FunctionRef::Indirect(function),
+            &[Operand::Constant(WORD, 0), Operand::Constant(WORD, 1)],
+        );
+        self.show(value, self.static_type);
+    }
+}

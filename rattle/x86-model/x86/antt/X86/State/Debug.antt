@@ -1,0 +1,160 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Debug registers: four breakpoints on linear addresses or ports, and the reasons for the last
+-- debug exception. SDM 3B 20.2 and 20.4.1, APM 2 13.1.1 and 13.1.7.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Table
+use X86.Base.Table.{Table}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, [], addNat, eqBits, false, mulNat, ofDiscrete, true, if◌then◌else◌,
+  ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌*◌, ◌+++◌, ◌+◌, ◌==◌, ◌|||◌, ◌∷◌,
+}
+use X86.Std.BitVec
+use X86.Std.List
+
+pub record Dr6 : Type 0 where
+  pub hits : Bits 4
+  -- Cleared when a bus lock traps.
+  pub noBusLock : Bool
+  -- A guarded debug register was accessed.
+  pub bd : Bool
+  -- A single step ended.
+  pub bs : Bool
+  -- A task whose TSS has the T bit set was entered.
+  pub bt : Bool
+  -- Cleared when the exception came inside a transaction.
+  pub noTransaction : Bool
+
+-- Most unused bits read as one.
+unfoldable pub Dr6-toBits : (d : Dr6) → Bits 64
+Dr6-toBits d =
+    0xFFFE07F0 # 64
+    ||| Bits.zext 64 d.hits
+    ||| Bits.ofFlags 64
+        [ (11, d.noBusLock), (13, d.bd), (14, d.bs), (15, d.bt), (16, d.noTransaction) ]
+
+unfoldable pub Dr6-ofBits : (x : Bits 64) → Dr6
+Dr6-ofBits x = record {
+  hits = Bits.slice x 0 4;
+  noBusLock = Bits.bit x 11;
+  bd = Bits.bit x 13;
+  bs = Bits.bit x 14;
+  bt = Bits.bit x 15;
+  noTransaction = Bits.bit x 16;
+}
+
+pub record Dr7 : Type 0 where
+  -- Two bits for each breakpoint.
+  pub enables : Bits 8
+  -- A fifth pair, which has no effect.
+  pub exact : Bits 2
+  -- Breakpoints inside transactions are reported.
+  pub rtm : Bool
+  -- Any access to a debug register faults.
+  pub gd : Bool
+  -- A kind and a length for each breakpoint.
+  pub conditions : Bits 16
+
+unfoldable pub Dr7-toBits : (d : Dr7) → Bits 64
+Dr7-toBits d =
+    let middle = Bits.ofFlags 6 [ (0, true), (1, d.rtm), (3, d.gd) ] in
+    Bits.zext 64 (d.conditions +++ middle +++ d.exact +++ d.enables)
+
+unfoldable pub Dr7-ofBits : (x : Bits 64) → Dr7
+Dr7-ofBits x = record {
+  enables = Bits.slice x 0 8;
+  exact = Bits.slice x 8 2;
+  rtm = Bits.bit x 11;
+  gd = Bits.bit x 13;
+  conditions = Bits.slice x 16 16;
+}
+
+-- The low bit of each pair holds for one task. Clear it in the first `pairs`.
+unfoldable pub Dr7-clearLocal : (d : Dr7) (pairs : Nat) → Dr7
+Dr7-clearLocal d pairs =
+    Dr7-ofBits
+      (Dr7-toBits d &&& ~~~ Bits.ofFlags 64 (List.map (λ x. (2 * x, true)) (List.range pairs)))
+
+pub data BreakpointKind : Type 0 where
+  off code memory port : BreakpointKind
+
+instance abbrev pub eqBreakpointKind : DecidableEq BreakpointKind
+eqBreakpointKind = ofDiscrete hlevel
+
+unfoldable pub Dr7-kind : (d : Dr7) (i : Nat) → BreakpointKind
+Dr7-kind d i =
+    let condition = Bits.lane d.conditions 4 i in
+    if Bits.lane d.enables 2 i == 0 # 2 then off
+    else if Bits.bit condition 0 then memory
+    else if Bits.bit condition 1 then port
+    else code
+
+unfoldable pub Dr7-enabled : (d : Dr7) → Bits 4
+Dr7-enabled d = Bits.ofFlags 4 (List.map (λ i. (i, Dr7-kind d i != off)) (List.range 4))
+
+-- The watched bytes, by the two length bits.
+unfoldable pub Dr7-length : (d : Dr7) (i : Nat) → Nat
+Dr7-length d i = List.getD [ 1, 2, 8, 4 ] (Bits.field d.conditions (4 * i + 2) 2) 1
+
+unfoldable pub Dr7-watchesReads : (d : Dr7) (i : Nat) → Bool
+Dr7-watchesReads d i = Bits.bit d.conditions (4 * i + 1)
+
+-- Whether a trap for memory or port breakpoints is due.
+pub data PendingBreakpoint : Type 0 where
+  no perhaps : PendingBreakpoint
+  -- Due, but the hits are forgotten.
+  unnamed : PendingBreakpoint
+  matched : (hits : Bits 4) → PendingBreakpoint
+
+instance abbrev pub eqPendingBreakpoint : DecidableEq PendingBreakpoint
+eqPendingBreakpoint = ofDiscrete (hlevel BitVec.discreteBits)
+
+unfoldable pub PendingBreakpoint-hits : PendingBreakpoint → Bits 4
+PendingBreakpoint-hits (matched hits) = hits
+PendingBreakpoint-hits _ = 0 # 4
+
+-- The debug-control MSR.
+pub record DebugCtl : Type 0 where
+  -- The last branches are recorded.
+  pub lbr : Bool
+  -- The trap flag steps to the next branch, not the next instruction.
+  pub btf : Bool
+  -- Locking the bus outside the kernel traps.
+  pub bld : Bool
+  -- Bits 3 to 63, which are kept but have no effect here.
+  pub stored : Bits 61
+
+unfoldable pub DebugCtl-toBits : (c : DebugCtl) → Bits 64
+DebugCtl-toBits c = c.stored +++ Bits.ofFlags 3 [ (0, c.lbr), (1, c.btf), (2, c.bld) ]
+
+unfoldable pub DebugCtl-ofBits : (x : Bits 64) → DebugCtl
+DebugCtl-ofBits x = record {
+  lbr = Bits.bit x 0;
+  btf = Bits.bit x 1;
+  bld = Bits.bit x 2;
+  stored = Bits.slice x 3 61;
+}
+
+unfoldable pub DebugCtl-afterDebugException : (c : DebugCtl) → DebugCtl
+DebugCtl-afterDebugException c = record c { lbr = false; btf = false }
+
+pub record Debug : Type 0 where
+  pub address : Table (Bits 2) (Bits 64)
+  pub dr6 : Dr6
+  pub dr7 : Dr7
+  -- Address bits that AMD leaves out of the comparison.
+  pub mask : Table (Bits 2) (Bits 32)
+  pub debugCtl : DebugCtl
+
+unfoldable pub initial : Debug
+initial = record {
+  address = Table.const (0 # 64);
+  dr7 = Dr7-ofBits (0 # 64);
+  mask = Table.const (0 # 32);
+  debugCtl = DebugCtl-ofBits (0 # 64);
+  dr6 = record (Dr6-ofBits (0 # 64)) { noBusLock = true; noTransaction = true };
+}
+
+unfoldable pub watching : (d : Debug) (w : BreakpointKind) → List Nat
+watching d w = List.filter (λ i. Dr7-kind d.dr7 i == w) (List.range 4)

@@ -1,0 +1,217 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How each of MIR's operations is matched with code.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌^◌
+from Prim.Native.String use String
+from RattleDenotation.Intrinsics use null
+from RattleDenotation.Operations use
+    AtomicAnswer, AtomicOp, Builtin, BuiltinAnswer, abort, atomic, atomic_load, atomic_store, call,
+    fence, find_thread_local, on_memory, on_world, plain, remap_pages, spawn, system_call, wait,
+    wake
+from RattleFunction.Agreement use block_is, has_byte, is_private, is_real, is_visible, lies_on
+from RattleFunction.Processor use
+    Access, Routine, Setting, map_pages, reads, remap_pages, spawn, system_call, unmap_pages,
+    updates, wait, wake, writes
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, Range, in_range, range, read_number
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack, load,
+    map_pages, store, unmap_pages
+from RattleLanguage.Options use any, is_some, repeat
+from RattleLanguage.Syntax use
+    IntTy, Ordering, StaticId, Ty, acquire_release, i64, u32, u64, user_abort
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use
+    BlockId, Callee, Pointer, Value, bool, int, ptr, to_function, uninit, unit
+use RattleMachine.History
+from RattleMachine.Thread use Caller, Computation, Thread, at_node
+from RattleMachine.World use atomic_answer, may_write, needs_a_number, written
+from RattleMemory.Memory use
+    Block, Memory, MemoryChoice, block_id, load_bytes, new_block, pages, perform_memory, store_bytes
+from RattleMemory.Result use Result, done, impossible, require, ◌>>=◌, ◌>>◌
+from RattleTrees.Node use fault, op
+from RattleTrees.Tree use root
+from native.List use take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pattern abbrev pub at_builtin :
+    (o : Builtin) → (BuiltinAnswer o → Computation) → List Caller → Thread
+at_builtin o next callers = at_node (op (inl o) next) callers
+
+abbrev pub resumed : Computation → List Caller → Thread
+resumed rest callers = at_node (root rest) callers
+
+abbrev pub HasFaulted : Thread → Type 0
+HasFaulted (at_node fault _) = Unit
+HasFaulted _ = ⊥
+
+abbrev pub IsPanicking : Thread → Type 0
+IsPanicking (at_builtin (abort user_abort) _ _) = Unit
+IsPanicking _ = ⊥
+
+-- Any other abort is an overflow of some kind.
+abbrev pub IsOverflowing : Thread → Type 0
+IsOverflowing (at_builtin (abort user_abort) _ _) = ⊥
+IsOverflowing (at_builtin (abort _) _ _) = Unit
+IsOverflowing _ = ⊥
+
+abbrev pub IsShared : Memory → Pointer → Type 0
+IsShared memory pointer =
+    (id : BlockId) → block_id pointer ≡ some id → block_is is_real memory id ≡ true
+
+-- ## Plain memory operations
+
+mod _ (setting : Setting) (memory : Memory) where
+  mod _ (touched : List History.Access) where
+    abbrev pub is_writable : (address : ℕ) → Bool
+    is_writable address =
+        is_private setting memory address
+        || any (has_byte address) memory
+          && any (λ (it : History.Access). it.writes && in_range it.location.addresses address)
+              touched
+
+    abbrev pub is_readable : (address : ℕ) → Bool
+    is_readable address =
+        is_private setting memory address
+        || any (has_byte address) memory
+          && any (λ (it : History.Access). in_range it.location.addresses address) touched
+        || any (λ (block : Block). has_byte address block && not block.writable) memory
+        || is_some (setting.image.bytes address)
+
+  abbrev pub MayFollow : Pointer → Type 0
+  MayFollow pointer =
+      (id : BlockId) → block_id pointer ≡ some id → block_is (is_visible setting) memory id ≡ true
+
+  -- The operations that don't depend on other threads. The proof picks a stack block's address.
+  abbrev pub IsLocal : (o : MemoryOp) → MemoryChoice o → Type 0
+  IsLocal (load pointer _ _) _ = MayFollow pointer
+  IsLocal (store pointer _ _ _) _ = MayFollow pointer
+  IsLocal (allocate_stack size _) address = lies_on setting.stack (range address size) ≡ true
+  IsLocal (free_stack pointer size) _ =
+      MayFollow pointer × (lies_on setting.stack (range pointer.address size) ≡ true)
+  IsLocal (expose pointer) _ = IsShared memory pointer
+  IsLocal (find_static _) _ = Unit
+  IsLocal _ _ = ⊥
+
+-- A new block's id comes after those of the blocks that other threads have made meanwhile.
+abbrev pub perform_local :
+    Memory → (o : MemoryOp) → MemoryChoice o → (skipped : ℕ) → Result (MemoryAnswer o × Memory)
+perform_local memory (allocate_stack size align) address skipped =
+    let unknown = record (new_block pages (range 0 0) λ _. uninit) { live = false } in
+    perform_memory x86_64 (allocate_stack size align) address (memory ++ repeat skipped unknown)
+perform_local memory o choice _ = perform_memory x86_64 o choice memory
+
+abbrev pub touched_after : Option History.Access → List History.Access → List History.Access
+touched_after (some new) touched = new ∷ touched
+touched_after none touched = touched
+
+-- ## Operations that synchronize
+
+mod _ (setting : Setting) where
+  -- MIR asks for a pointer, and the code already knows its address.
+  pub data Finds : Thread → (address : ℕ) (next : Pointer → Thread) → Type 0 where
+    finds_exposed : {address : ℕ} {next : Pointer → Computation} {callers : List Caller}
+        → Finds
+            (at_builtin (on_memory (find_exposed address)) next callers)
+            address
+            λ it. resumed (next it) callers
+    finds_thread_local :
+        {id : StaticId} {size align offset : ℕ} {next : Pointer → Computation}
+        {callers : List Caller}
+        → setting.image.thread_local_offset id size align ≡ some offset
+        → Finds
+            (at_builtin (on_world (find_thread_local id size align)) next callers)
+            ((setting.thread_pointer + offset) % 2 ^ 64)
+            λ it. resumed (next it) callers
+
+  -- A release store needn't be locked.
+  abbrev pub atomic_access : Ordering → AtomicOp → (is_locked : Bool) → Range → Access
+  atomic_access _ atomic_load _ = reads
+  atomic_access acquire_release (atomic_store _) false = writes
+  atomic_access _ _ _ = updates
+
+  -- An atomic operation or a fence is one instruction, which makes just this access.
+  pub data IsAtomic (memory : Memory) : Thread → Access → Type 0 where
+    is_atomic :
+        {order : Ordering} {o : AtomicOp} {pointer : Pointer} {size : ℕ}
+        {next : AtomicAnswer o → Computation} {callers : List Caller}
+        → IsShared memory pointer
+        → 8 % size ≡ 0
+        → (is_locked : Bool)
+        → IsAtomic memory
+            (at_builtin (on_world (atomic order o pointer size)) next callers)
+            (atomic_access order o is_locked (range pointer.address size))
+    is_fence : {address : ℕ} {next : Unit {0} → Computation} {callers : List Caller}
+        → is_private setting memory address ≡ true
+        → IsAtomic memory (at_builtin (on_world fence) next callers) (updates (range address 1))
+
+abbrev pub number : IntTy → ℕ → Value
+number ty n = int ty (pos n)
+
+-- Linux never has this many threads, so the largest count wakes them all.
+abbrev pub wake_count : Option ℕ → ℕ
+wake_count (some count) = count
+wake_count none = 2 ^ 32 - 1
+
+-- The code leaves these operations to the linker's routines.
+pub data IsRoutine : Builtin → Routine → (arguments : List Value) → Type 0 where
+  maps : {size : ℕ} → IsRoutine (on_memory (map_pages size)) map_pages [ number u64 size ]
+  unmaps : {pointer : Pointer} {size : ℕ}
+      → IsRoutine
+          (on_memory (unmap_pages pointer size))
+          unmap_pages
+          [ ptr pointer, number u64 size ]
+  remaps : {pointer : Pointer} {size new_size : ℕ}
+      → IsRoutine
+          (on_world (remap_pages pointer size new_size))
+          remap_pages
+          [ ptr pointer, number u64 size, number u64 new_size ]
+  spawns : {callee : Callee} {origin : ℕ} {argument : Pointer} {asked : ℕ}
+      → IsRoutine
+          (spawn (call callee [ ptr argument ] (scalar Ty.unit)) asked)
+          spawn
+          [ ptr (record { address = origin; provenance = to_function origin callee }), ptr argument,
+            number u64 asked ]
+  waits : {pointer : Pointer} {expected : ℕ} {has_timeout : Bool} {nanoseconds : ℕ}
+      → IsRoutine
+          (on_world (wait pointer expected has_timeout))
+          wait
+          [ ptr pointer, number u32 expected, bool has_timeout, number u64 nanoseconds ]
+  wakes : {address : ℕ} {count : Option ℕ}
+      → IsRoutine
+          (on_world (wake address count))
+          wake
+          [ number u64 address, number u32 (wake_count count) ]
+  calls_system : {name : String} {operands : List Value}
+      → IsRoutine (system_call name operands) (system_call name) operands
+  -- Linux takes six arguments, so a backend may leave out later operands.
+  calls_system_with_six : {name : String} {operands : List Value}
+      → IsRoutine (system_call name operands) (system_call name) (take 6 operands)
+
+abbrev pub routine_result : (o : Builtin) → BuiltinAnswer o → Value
+routine_result (on_world (plain (map_pages _))) (some pointer) = ptr pointer
+routine_result (on_world (plain (map_pages _))) none = ptr null
+routine_result (on_world (remap_pages _ _ _)) (some pointer) = ptr pointer
+routine_result (on_world (remap_pages _ _ _)) none = ptr null
+routine_result (spawn _ _) started = bool started
+routine_result (system_call _ _) result = int i64 result
+routine_result _ _ = unit
+
+-- MIR's side of an atomic instruction. Memory already holds the value that it is going to read.
+abbrev pub perform_atomic : Thread → Memory → Result (Thread × Memory)
+perform_atomic (at_builtin (on_world (atomic _ o pointer size)) next callers) memory = do
+  old ← load_bytes memory pointer size size
+  require (not (needs_a_number o) || is_some (read_number little_endian size old))
+  let new : Bytes = elim (written little_endian o size old) [ some bytes ↦ bytes | none ↦ old ]
+  after ← cond (may_write o) (store_bytes memory pointer size size new) (done memory)
+  done (resumed (next (atomic_answer o old)) callers, after)
+perform_atomic (at_builtin (on_world fence) next callers) memory =
+    done (resumed (next tt) callers, memory)
+perform_atomic _ _ = impossible

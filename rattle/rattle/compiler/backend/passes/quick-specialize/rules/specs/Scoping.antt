@@ -1,0 +1,175 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which earlier rows a row may read.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_rules.specs.Alike use has_place
+from Rattle.specializer_rules.specs.Building use State, Variable, is_lasting
+from Rattle.specializer_rules.specs.Finished use operands_in
+from Rattle.specializer_rules.specs.Open use row
+from Rattle.specializer_rules.specs.Source use closes, opens
+from RattleSpecializer.Code use Instruction, Listing, Op, Store, is_address, reached, reads_b
+from RattleTables.Table use IsIn
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, ◌++◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+abbrev pub is_control : Op → Bool
+is_control Op.call = true
+is_control Op.return = true
+is_control Op.exit = true
+is_control (Op.abort _) = true
+is_control Op.unreachable = true
+is_control op = opens op
+
+abbrev pub IsStraight : Op → Type 0
+IsStraight op = (is_control op ≡ false) × (closes op ≡ false)
+
+-- ## A finished listing
+
+mod _ (out : Listing) where
+  abbrev pub AreStraight : (from to : ℕ) → Type 0
+  AreStraight from to =
+      (position : ℕ) → from ≤ position × position < to → IsStraight (row out position).op
+
+  -- Control goes straight from an address that folds to each place that starts from it.
+  abbrev pub IsNear : Type 0
+  IsNear =
+      (here : ℕ)
+      → has_place (row out here).op ≡ true
+      → ((row out here).a < 2 ^ 31) × ((row out (row out here).a).folds ≡ true)
+      → AreStraight (row out here).a here
+
+  -- Only a place that starts from an address that folds leaves the type there unnamed.
+  abbrev pub IsBased : Type 0
+  IsBased =
+      (here : ℕ)
+      → (has_place (row out here).op ≡ true) × ((row out here).c ≡ reached)
+      → ((row out here).a < 2 ^ 31) × ((row out (row out here).a).folds ≡ true)
+
+  abbrev pub EndsBlock : (block end : ℕ) → Type 0
+  EndsBlock block end = ((row out end).op ≡ Op.end_block) × ((row out end).c ≡ block)
+
+-- No row after a block reads a row inside it.
+abbrev pub IsScopedIn : Store → Listing → Type 0
+IsScopedIn all out =
+    (block end value : ℕ)
+    → EndsBlock out block end
+    → (block ≤ value) × (value ≤ end) × (value < 2 ^ 31)
+    → ¬ (
+        (position : ℕ) × (suc end ≤ position)
+        × (position < length out)
+        × IsIn value (operands_in all (row out position)))
+
+-- ## The values that the builder hands on
+
+mod _ (V : (position : ℕ) → Type 0) where
+  abbrev pub IfRow : (value : ℕ) → Type 0
+  IfRow value = value < 2 ^ 31 → V value
+
+  abbrev pub ReadsOnly : Store → Instruction → Type 0
+  ReadsOnly all it = (value : ℕ) → IsIn value (operands_in all it) → IfRow value
+
+  -- All but the address that a place starts from.
+  abbrev pub ReadsValues : Store → Instruction → Type 0
+  ReadsValues all it =
+      (has_place it.op ≡ false → ReadsOnly all it) × (reads_b it.op ≡ true → IfRow it.b)
+
+  pub record Recalls (state : State) : Type 0 where
+    pub variables : (number : ℕ) (entry : Variable)
+        → get_elem? state.variables number ≡ some entry
+        → IfRow entry.value
+    pub held : IfRow state.held.value
+
+abbrev pub is_inner : Op → Bool
+is_inner Op.get = true
+is_inner Op.set = true
+is_inner Op.extract = true
+is_inner Op.variant_of = true
+is_inner Op.further = true
+is_inner _ = false
+
+abbrev pub OrBetween : (V : ℕ → Type 0) (from to position : ℕ) → Type 0
+OrBetween V from to position = V position ⊎ ((from ≤ position) × (position < to))
+
+-- Rows are only added. Each value that is used or given comes from those at hand, or is new.
+pub record Appends (old new : State) (passed : Option Instruction) (given results : List ℕ)
+    : Type 1 where
+  pub added : Listing
+  pub out : new.out ≡ old.out ++ added
+  pub rows : (it : Instruction)
+      → IsIn it added
+      → (passed ≡ some it) ⊎ ((is_inner it.op ≡ true) × (it.folds ≡ false))
+  pub draws : (V : (position : ℕ) → Type 0)
+      → ((position : ℕ) → V position → ReadsValues V old.store (row old.out position))
+      → Recalls V old
+      → ((it : Instruction) → passed ≡ some it → ReadsValues V old.store it)
+      → ((value : ℕ) → IsIn value given → IfRow V value)
+      → ((position : ℕ)
+          → (length old.out ≤ position) × (position < length new.out)
+          → (passed ≡ some (row new.out position))
+            ⊎ ReadsOnly (OrBetween V (length old.out) position) old.store (row new.out position))
+        × Recalls (OrBetween V (length old.out) (length new.out)) new
+        × ((value : ℕ)
+            → IsIn value results
+            → IfRow (OrBetween V (length old.out) (length new.out)) value)
+
+abbrev pub is_moved : Op → Bool
+is_moved Op.nothing = true
+is_moved Op.block = true
+is_moved Op.end_block = true
+is_moved Op.loop = true
+is_moved Op.exit = true
+is_moved _ = false
+
+-- Only blocks and exits change, and no block ends but `ended`, in the last row.
+pub record Rearranges (old new : Listing) (ended : Option ℕ) : Type 0 where
+  pub rows : (position : ℕ)
+      → (row new position ≡ row old position)
+        ⊎ ((is_moved (row new position).op ≡ true) × ((row new position).folds ≡ false))
+  pub ends : (block end : ℕ)
+      → EndsBlock new block end
+      → EndsBlock old block end ⊎ ((ended ≡ some block) × (suc end ≡ length new))
+
+-- ## A listing that is being decoded
+
+mod _ (out : Listing) where
+  abbrev pub IsValue : (position : ℕ) → Type 0
+  IsValue position =
+      (position < length out)
+      × (is_lasting (row out position).op ≡ true)
+      × ((row out position).folds ≡ false)
+
+  abbrev pub IsFoldedRow : (position : ℕ) → Type 0
+  IsFoldedRow position =
+      (position < length out)
+      × (is_address (row out position).op ≡ true)
+      × ((row out position).folds ≡ true)
+
+  -- The next row may read it.
+  abbrev pub IsFree : (position : ℕ) → Type 0
+  IsFree position =
+      IsValue position
+      × ((block end : ℕ) → EndsBlock out block end → ¬ ((block ≤ position) × (position ≤ end)))
+
+  -- The next row may start a place from it.
+  abbrev pub IsBase : (position : ℕ) → Type 0
+  IsBase position =
+      IsFree position ⊎ ((position < length out) × AreStraight out position (length out))
+
+pub record IsScoping (state : State) : Type 0 where
+  pub earlier : (here : ℕ)
+      → ReadsValues
+          (λ value. (value < here) × IsValue state.out value)
+          state.store
+          (row state.out here)
+  pub bases : (here : ℕ)
+      → has_place (row state.out here).op ≡ true
+      → IfRow (λ value. value < here) (row state.out here).a
+  pub near : IsNear state.out
+  pub scoped : IsScopedIn state.store state.out
+  pub recalls : Recalls (IsFree state.out) state

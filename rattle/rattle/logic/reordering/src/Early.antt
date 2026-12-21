@@ -1,0 +1,88 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A trace's calls, with some of them counted at their requests and not at their replies.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleDenotation.Platform use
+    Event, Exchange, Footprint, SystemCall, SystemRequest, replied, requested
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use negsuc, ℤ
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Target use signed_word
+from RattleLanguage.Value use Value, fits
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- The result, if the thread's next event is a reply.
+abbrev pub next_reply : List Event → (thread : ℕ) → Option ℤ
+next_reply [] _ = none
+next_reply (requested own _ ∷ rest) thread = cond (eqb thread own) none (next_reply rest thread)
+next_reply (replied own call ∷ rest) thread =
+    cond (eqb thread own) (some call.result) (next_reply rest thread)
+next_reply (_ ∷ rest) thread = next_reply rest thread
+
+abbrev pub RepliesOnce : List Event → Type 0
+RepliesOnce [] = Unit {0}
+RepliesOnce (replied thread _ ∷ rest) = (next_reply rest thread ≡ none) × RepliesOnce rest
+RepliesOnce (_ ∷ rest) = RepliesOnce rest
+
+-- Each reply follows a request by its thread.
+abbrev pub IsPaired : List Event → Type 0
+IsPaired trace = ((thread : ℕ) → next_reply trace thread ≡ none) × RepliesOnce trace
+
+mod _ (is_early : (name : String) → Bool) (result_of : SystemRequest → Option ℤ → ℤ) where
+  abbrev pub early_calls : List Event → List Exchange
+  early_calls [] = []
+  early_calls (requested thread it ∷ rest) =
+      let call : Exchange = record {
+        request = it;
+        received = [];
+        result = result_of it (next_reply rest thread);
+      } in
+      cond (is_early it.name) (call ∷ early_calls rest) (early_calls rest)
+  early_calls (replied _ call ∷ rest) =
+      cond (is_early call.request.name) (early_calls rest) (call ∷ early_calls rest)
+  early_calls (_ ∷ rest) = early_calls rest
+
+-- ---- When a run can be reordered to match
+
+abbrev pub bare : SystemRequest → ℤ → Exchange
+bare request result = record { request = request; received = []; result = result }
+
+pub record MayBeEarly (row : SystemCall) : Type 0 where
+  pub goes_on : row.exits ≡ false
+  pub fills_nothing : (header list : Bytes) (operands : List Value) (it : Footprint)
+      → row.footprint header list operands ≡ some it
+      → it.filled ≡ []
+  pub may_fail : (request : SystemRequest) → row.allows [] (bare request (negsuc 0)) ≡ true
+
+pub record CanReorder (program : Program) (is_early : String → Bool) : Type 0 where
+  pub ignores_the_trace : (name : String) (row : SystemCall)
+      → program.system_calls name ≡ some row
+      → (trace : List Event) (call : Exchange) → row.allows trace call ≡ row.allows [] call
+  pub early_rows : (name : String) (row : SystemCall)
+      → program.system_calls name ≡ some row
+      → is_early name ≡ true
+      → MayBeEarly row
+  pub an_error_fits : fits (signed_word program.declarations.target) (negsuc 0) ≡ true
+
+mod _ (program : Program) where
+  abbrev pub allowed_by : Option SystemCall → SystemRequest → ℤ → Bool
+  allowed_by (some row) request result =
+      fits (signed_word program.declarations.target) result && row.allows [] (bare request result)
+  allowed_by none _ _ = false
+
+  -- A call that never replies counts as failing.
+  abbrev pub result_of : SystemRequest → Option ℤ → ℤ
+  result_of request (some result) =
+      cond (allowed_by (program.system_calls request.name) request result) result (negsuc 0)
+  result_of _ none = negsuc 0
+
+abbrev pub closing_early : Program → List Event → List Exchange
+closing_early program = early_calls (is_named "close") (result_of program)

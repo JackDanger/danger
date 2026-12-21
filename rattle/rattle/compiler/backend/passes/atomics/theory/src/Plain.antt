@@ -1,0 +1,170 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When one whole program is another with some atomic updates made plain.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌≤◌
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use all
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use
+    Arms, BinaryOp, Body, Function, FunctionId, IntTy, Local, Operand, Ordering, Statement, Term,
+    TraitId, Ty, assign, copy, deref, intrinsic, local_types, skip, store, ◌⨾◌
+from RattleLanguage.Target use Target, int_align
+from RattleLanguage.Value use width
+from RattleMirOptimizer.Foreign use IsTame
+from RattleMirOptimizer.Inlined use Functions, with_functions
+from RattleMirOptimizer.Operands use with_body
+from RattlePruning.Pruned use MayReplace
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub is_integer : Ty → Bool
+is_integer (Ty.int _) = true
+is_integer Ty.usize = true
+is_integer Ty.isize = true
+is_integer _ = false
+
+abbrev pub is_bool : Ty → Bool
+is_bool Ty.bool = true
+is_bool _ = false
+
+-- It has no body, and doesn't start a thread.
+abbrev pub may_stay : Statement → Bool
+may_stay (assign _ (intrinsic Mir.spawn _)) = false
+may_stay (Mir.with_storage _ _ _) = false
+may_stay (Mir.with_witness _ _ _ _ _) = false
+may_stay (Statement.cond _ _ _) = false
+may_stay (Mir.switch _ _) = false
+may_stay (Mir.block _) = false
+may_stay (Mir.loop _) = false
+may_stay _ = true
+
+-- The old function has the first `count` of the new one's locals.
+mod _ (count : ℕ) (types : List Ty) where
+  abbrev pub IsNew : Local → Ty → Type 0
+  IsNew local ty = count ≤ local × (get_elem? types local ≡ some ty)
+
+  abbrev pub around : (result old : Local) → Ty → (pointer : Operand) (update : Body) → Body
+  around result old ty pointer update =
+      assign old (Mir.load (deref pointer ty))
+      ⨾ append update (assign result (Mir.operand (copy old)) ⨾ skip)
+
+  pub data MakesPlain : Statement → Body → Type 0 where
+    plain_swap : (result old : Local) (order : Ordering) (ty : Ty) (pointer given : Operand)
+        → is_integer ty ≡ true
+        → IsNew old ty
+        → MakesPlain
+            (assign result (intrinsic (Mir.swap order ty) [ pointer, given ]))
+            (around result old ty pointer (store (deref pointer ty) given ⨾ skip))
+    plain_fetch :
+        (result old new : Local) (operator : BinaryOp) (order : Ordering) (ty : Ty)
+        (pointer given : Operand)
+        → is_integer ty ≡ true
+        → IsNew old ty
+        → IsNew new ty
+        → ¬ (old ≡ new)
+        → MakesPlain (assign result (intrinsic (Mir.fetch operator order ty) [ pointer, given ])) (
+            around result old ty pointer (
+              assign new (Mir.binary operator ty (copy old) given)
+              ⨾ store (deref pointer ty) (copy new)
+              ⨾ skip))
+    plain_compare_exchange :
+        (result old test : Local) (order : Ordering) (ty : Ty) (pointer expected given : Operand)
+        → is_integer ty ≡ true
+        → IsNew old ty
+        → IsNew test Ty.bool
+        → MakesPlain
+            (assign result (intrinsic (Mir.compare_exchange order ty) [ pointer, expected, given ]))
+            (around result old ty pointer (
+              assign test (Mir.binary Mir.eq ty (copy old) expected)
+              ⨾ Statement.cond (copy test) (store (deref pointer ty) given ⨾ skip) skip
+              ⨾ skip))
+
+-- In each relation the old code comes first.
+mutual
+  pub data PlainBody : (count : ℕ) (types : List Ty) → Body → Body → Type 0 where
+    no_statements : {count : ℕ} {types : List Ty} → PlainBody count types skip skip
+    keeping : {count : ℕ} {types : List Ty} {a b : Statement} {old new : Body}
+        → PlainStatement count types a b
+        → PlainBody count types old new
+        → PlainBody count types (a ⨾ old) (b ⨾ new)
+    replacing : {count : ℕ} {types : List Ty} {a : Statement} {piece old new : Body}
+        → MakesPlain count types a piece
+        → PlainBody count types old new
+        → PlainBody count types (a ⨾ old) (append piece new)
+
+  pub data PlainStatement : (count : ℕ) (types : List Ty) → Statement → Statement → Type 0 where
+    staying : {count : ℕ} {types : List Ty} {a : Statement}
+        → may_stay a ≡ true
+        → PlainStatement count types a a
+    in_storage : {count : ℕ} {types : List Ty} {pointer : Local} {ty : Ty} {old new : Body}
+        → PlainBody count types old new
+        → PlainStatement count types
+            (Mir.with_storage pointer ty old)
+            (Mir.with_storage pointer ty new)
+    -- Its variables are numbered on from the function's, so the function can't have new ones.
+    in_witness :
+        {count : ℕ} {types : List Ty} {table : Operand} {trait : TraitId} {terms : List Term}
+        {variables : List Ty} {old new : Body}
+        → count ≡ length types
+        → PlainBody (count + length variables) (types ++ variables) old new
+        → PlainStatement count types
+            (Mir.with_witness table trait terms variables old)
+            (Mir.with_witness table trait terms variables new)
+    in_cond : {count : ℕ} {types : List Ty} {test : Operand} {a b c d : Body}
+        → PlainBody count types a b
+        → PlainBody count types c d
+        → PlainStatement count types (Statement.cond test a c) (Statement.cond test b d)
+    in_switch : {count : ℕ} {types : List Ty} {test : Operand} {old new : Arms}
+        → PlainArms count types old new
+        → PlainStatement count types (Mir.switch test old) (Mir.switch test new)
+    in_block : {count : ℕ} {types : List Ty} {old new : Body}
+        → PlainBody count types old new
+        → PlainStatement count types (Mir.block old) (Mir.block new)
+    in_loop : {count : ℕ} {types : List Ty} {old new : Body}
+        → PlainBody count types old new
+        → PlainStatement count types (Mir.loop old) (Mir.loop new)
+
+  pub data PlainArms : (count : ℕ) (types : List Ty) → Arms → Arms → Type 0 where
+    in_arm : {count : ℕ} {types : List Ty} {keys : List ℕ} {a b : Body} {old new : Arms}
+        → PlainBody count types a b
+        → PlainArms count types old new
+        → PlainArms count types (Mir.arm keys a old) (Mir.arm keys b new)
+    in_otherwise : {count : ℕ} {types : List Ty} {old new : Body}
+        → PlainBody count types old new
+        → PlainArms count types (Mir.otherwise old) (Mir.otherwise new)
+
+pub data PlainFunction : (old new : Option Function) → Type 0 where
+  both_missing : PlainFunction none none
+  made_plain : (f : Function) (more : List Ty) (body : Body)
+      → all (λ ty. is_integer ty || is_bool ty) more ≡ true
+      → PlainBody (length (local_types f)) (local_types f ++ more) f.body body
+      → PlainFunction (some f) (some (with_body f more body))
+
+-- An address that suits an atomic suits a plain access.
+abbrev pub AlignsIntegers : Target → Type 0
+AlignsIntegers target =
+    (ty : IntTy) (address : ℕ)
+    → address % (width ty / 8) ≡ 0
+    → address % int_align target (width ty / 8) ≡ 0
+
+-- No function starts a thread, so a pass that drops unreachable ones should come first.
+pub record IsMadePlain (source : Program) (functions : Functions) : Type 0 where
+  pub is_tame : IsTame source.foreign
+  pub aligns : AlignsIntegers source.declarations.target
+  pub each : (id : FunctionId) → PlainFunction (source.functions id) (functions id)
+
+abbrev pub MakingPlainComposes : Type 0
+MakingPlainComposes =
+    (config : RuntimeConfig) (source : Program) (functions : Functions) (main : Invocation)
+    → IsMadePlain source functions
+    → MayReplace
+        (record { program = with_functions source functions; main = main; config = config })
+        (record { program = source; main = main; config = config })

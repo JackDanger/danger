@@ -1,0 +1,1 @@
+(pos (suc zero), pos (suc (suc zero)), negsuc zero, negsuc zero, negsuc (suc zero), pos (suc (suc (suc (suc (suc zero))))), negsuc (suc (suc (suc zero))), pos zero, pos (suc (suc zero)), negsuc (suc zero))

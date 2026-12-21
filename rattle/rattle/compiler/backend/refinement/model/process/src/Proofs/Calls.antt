@@ -1,0 +1,616 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each entry to the kernel is answerable. A definition has a lemma here only if it is recursive,
+-- splits on a type of its own, narrows a reply, or is used in too many places to unfold.
+
+from Prim.Native.Nat use ℕ
+from RattleLemmas.Proofs.Tests use Passes_of_true, true_of_Passes
+from RattleLemmas.Tests use Passes
+from RattleX86Process.Proofs.Arguments use marshalArg_may_stay_empty
+from RattleX86Process.Proofs.External use Proceeds-external, descriptor_code
+from RattleX86Process.Proofs.Handlers use handlers
+from RattleX86Process.Proofs.Loops use loop_rules
+from RattleX86Process.Proofs.Rules use
+    Proceeds-bind, Proceeds-get, Proceeds-if, Proceeds-interpret, Proceeds-request, Proceeds_then,
+    Proceeds_weaken, kernel_operations, structure_rules
+from RattleX86Process.Proofs.Waits use
+    IsRefusal-refusal, LetsThrough-admitIf, Proceeds-askUninterruptibly, Proceeds-atRequest,
+    Proceeds-onReply, Proceeds-sendAndReceive, Proceeds_wrapped, effect_rules,
+    wellFormedReply-refusal, wellFormedReply_of_allowed
+from RattleX86Process.Refusals use
+    IsChosen, IsRefusal, LetsThrough, may_stay_empty, narrowed_calls, refusal
+from RattleX86Process.Replies use Anything, HasReply, IsAnswerable, IsExpected, IsLoose, Proceeds
+from X86.Base.Bits use Bits, Byte
+from X86.Base.Prelude use compareNat, ◌≤ᵇ◌
+from X86.Init use
+    Bool, List, Option, [], addNat, eqBits, eqList, eqNat, eqOption, false, inl, inr, none, refl,
+    some, suc, true, zero, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌==◌, ◌||◌, ◌∷◌, ◌≡◌
+from X86.Machine.Memory use eqAgent
+from X86.Proofs.Basics use beq_false_of_ne, by_option, eq_of_beq
+from X86.State.Interrupt use DebugCause, ErrorIndex, Exception
+from X86.State.Regs use UserRegs
+use X86.Std.List
+use X86.Std.Option
+from X86User.Abi.Errno use EINTR, EINVAL, EPERM, Errno
+from X86User.Abi.Flags use CLONE_INTO_CGROUP, isTaskId
+use X86User.Abi.Sysno
+from X86User.Abi.Sysno use Sysno, eqSysno, number
+from X86User.Linux.Children use findingChild, forgetChildren, onChildren
+from X86User.Linux.Descriptors use onReply
+from X86User.Linux.Execve.Call use askExec
+from X86User.Linux.Exit use exitThread
+from X86User.Linux.External.Marshal use
+    Marshalled, Marshalled-plain, Marshalled-value, Param-marshal, Result-allows, TimeLimit,
+    askUninterruptibly, askWhile, drainFirst, external, sendAndReceive, wellFormedReply
+from X86User.Linux.External.Rows use signals
+use X86User.Linux.External.Signature
+from X86User.Linux.External.Signature use Param, Param-truncate, Result
+from X86User.Linux.External.Sockets use receiveEach, sendEach
+from X86User.Linux.External.Special use State-isParentId
+from X86User.Linux.Fork use CloneArgs, CloneArgs-has, askClone, cloneProcess
+from X86User.Linux.Futex use
+    FutexOp, FutexWait, externalFutex, internalFutex, joinWhileEqual, retryEarly, retryWait,
+    sleepUntil, tryLock, tryWaitv
+from X86User.Linux.Interface use
+    AllocVerdict, Arg, Executable, ExitStatus, Request, SyscallReply, eqArg, interface
+use X86User.Linux.Kernel
+from X86User.Linux.Kernel use dispatch, kernel, restartSyscall
+from X86User.Linux.Mm.Allocator use AllocResult, Allocator, allocate, settle
+from X86User.Linux.Mm.Mmap use readFile
+from X86User.Linux.Mm.Msync use narrowed
+from X86User.Linux.Mm.PageRange use address
+from X86User.Linux.Mm.Remapping use changingSpace, checkedRequest
+from X86User.Linux.Mm.Stack use growingStack, unreachedBuffers
+from X86User.Linux.Mm.Touch use faultInPeeked, faultingIn, touchingBuffers
+from X86User.Linux.Monad use M, callNumber, isErrno, isFailure, negErrno
+from X86User.Linux.Return use
+    Resume, deliver, deliverLoop, exitToUser, restoreMaskAndReturn, syscallReturn
+from X86User.Linux.Seccomp use addFilter, refuseSyscall
+from X86User.Linux.Signal.Calls use takeLive
+from X86User.Linux.Signal.Frame use Overlay
+from X86User.Linux.Signal.Pending use Disposition
+use X86User.Linux.State
+from X86User.Linux.State use
+    AllocRequest, FutexKey, MmState, PageRange, ProcessState, Restart, Scope, SeccompAction,
+    SeccompFilter, State, ThreadGroup-dying, processes
+from X86User.Linux.Syscalls use doSyscall
+from X86User.Linux.Vdso use drawRandom, enterVdso, interruptVdso, vdsoBody, vdsoSnapshot
+from X86User.Linux.Wait use endWait, onWaiters, waitFor
+from X86User.Machine.AddressSpace use Buffer
+from X86User.Machine.Interface use OrError, U64
+from X86User.Machine.Kernel use KernelEntry
+from X86User.Machine.KernelProg use KernelProg, KernelReq, interpret, pure
+from X86User.Proofs.Basics use all_of_forall, forall_mem_map
+use X86User.Proofs.Unfold
+from std.Path use ap
+
+by_value : {A Goal : Type 0} (term : A) → ((value : A) → term ≡ value → Goal) → Goal
+by_value term cases = cases term refl
+
+-- ## Calls outside the table
+
+refusable : {allowed : U64 → Bool} {arguments : List Marshalled}
+    → allowed (negErrno EPERM) ≡ true
+    → List.all arguments may_stay_empty ≡ true
+    → wellFormedReply allowed arguments (refusal arguments) ≡ true
+refusable {allowed} {arguments} is_allowed empty =
+    wellFormedReply_of_allowed allowed arguments (refusal arguments) is_allowed
+      (wellFormedReply-refusal arguments empty)
+
+refused_ask : (call : Sysno) (allowed : U64 → Bool) (arguments : List Marshalled)
+    → allowed (negErrno EPERM) ≡ true
+    → List.all arguments may_stay_empty ≡ true
+    → Proceeds IsRefusal Anything (askUninterruptibly call allowed arguments)
+refused_ask call allowed arguments is_allowed empty =
+    Proceeds-askUninterruptibly allowed arguments (refusal arguments) (IsRefusal-refusal arguments)
+      refl (refusable is_allowed empty) call
+
+forget : {Good : SyscallReply → Type 0} {A : Type 0} {code : M A}
+    → Proceeds Good Anything code
+    → IsAnswerable code
+forget = Proceeds_weaken (λ _ _. tt) λ _ _. tt
+
+Proceeds-askWhile :
+    (thread : ℕ) (call : Sysno) (result : Result) (kept : State → Bool) (sent : List Arg)
+    → Result-allows [] (negErrno EPERM) result ≡ true
+    → IsAnswerable (askWhile thread call result kept sent)
+unfolding kernel_operations askWhile drainFirst
+Proceeds-askWhile thread call result _ sent may_fail =
+    let arguments = List.map Marshalled-plain sent in
+    let asked : IsAnswerable (
+        sendAndReceive thread (Signature.lockless call result []) (λ it. Result-allows [] it result)
+          arguments) =
+      Proceeds-sendAndReceive _ arguments (refusal arguments) tt refl
+        (refusable may_fail (
+          all_of_forall may_stay_empty arguments
+            (forall_mem_map (λ it. may_stay_empty it ≡ true) Marshalled-plain sent λ _ _. refl)))
+        thread _ in
+    Proceeds_then
+      (Proceeds-interpret {code = drainFirst _}
+        (λ it replies.
+          Proceeds-get
+            λ _ _. Proceeds_then (hlevel structure_rules) λ _. Proceeds-request it replies)
+        (Proceeds_then (hlevel structure_rules) λ _. asked))
+      (hlevel structure_rules)
+
+Proceeds-drawRandom : (address size flags : U64) → IsAnswerable (drawRandom address size flags)
+unfolding handlers drawRandom Param-marshal
+Proceeds-drawRandom address size flags = forget {Good = IsRefusal} (
+    Proceeds-bind {Middle = λ room. may_stay_empty room ≡ true} (Proceeds.returns refl)
+      λ room empty.
+        let asked =
+          refused_ask Sysno.getrandom
+            (λ it.
+              Result-allows [ address, size ] it (Result.cutWith [ EINTR ] (Result.sameOrPages 1)))
+            [ room, Marshalled-value size, Marshalled-value (Param-truncate flags Param.int) ]
+            (unfold Unfold.all in refl) (rw empty) in
+        unfold Signature.lockless in hlevel (asked, loop_rules))
+
+-- ## Calls whose replies are narrowed
+
+IsAnswerable-external : (thread : ℕ) (call : Sysno) (registers : List U64)
+    → IsAnswerable (external thread call registers)
+IsAnswerable-external thread call registers = forget (Proceeds-external thread call registers)
+
+-- This is a record, so that `hlevel` takes it for a fact about the code alone.
+record IsRefused (code : M U64) : Type 0 where
+  out : Proceeds IsRefusal Anything code
+
+IsRefused-external : (thread : ℕ) (call : Sysno) (registers : List U64)
+    → Passes (call != Sysno.getppid && List.contains narrowed_calls call)
+    → IsRefused (external thread call registers)
+IsRefused-external thread call registers listed = record {
+  out =
+      Proceeds_weaken (λ reply. only_refused reply) (λ _ _. tt)
+        (Proceeds-external thread call registers);
+}
+  where
+    only_refused : (reply : SyscallReply) → IsChosen call reply → IsRefusal reply
+    only_refused _ (inl refused) = refused
+    only_refused _ (inr passes) = absurd (
+        grind_qf only (passes,
+          true_of_Passes (call != Sysno.getppid && List.contains narrowed_calls call) listed))
+
+mod _ {world : M U64} (refused : IsRefused world) where
+  narrowing : (effect : SyscallReply → State → Option State)
+      → ((reply : SyscallReply) (state : State)
+          → IsRefusal reply
+          → IsLoose state
+          → LetsThrough reply (effect reply state))
+      → IsAnswerable (interpret (onReply effect) world)
+  narrowing effect through = forget (Proceeds_wrapped effect refused.out through)
+
+  Proceeds-narrowed : (fits : State → U64 → Bool) → IsAnswerable (narrowed fits world)
+  unfolding kernel_operations narrowed
+  Proceeds-narrowed _ = hlevel (narrowing, effect_rules, structure_rules)
+
+  Proceeds-findingChild : (thread : ℕ) (id : U64) → IsAnswerable (findingChild thread id world)
+  unfolding kernel_operations findingChild
+  Proceeds-findingChild _ _ = hlevel (narrowing, effect_rules, structure_rules)
+
+  Proceeds-addFilter : (thread : ℕ) (filter : SeccompFilter) (is_shared : Bool)
+      → IsAnswerable (addFilter thread filter is_shared world)
+  unfolding kernel_operations addFilter
+  Proceeds-addFilter _ _ _ = hlevel (narrowing, effect_rules, structure_rules)
+
+  Proceeds-waitFor : (thread : ℕ) (is_far : Bool) (outputs : List U64)
+      → IsAnswerable (waitFor thread is_far outputs world)
+  unfolding kernel_operations waitFor endWait onWaiters forgetChildren onChildren
+  Proceeds-waitFor _ _ _ = Proceeds_then (hlevel structure_rules) λ _.
+      forget
+        (Proceeds-interpret (λ asked. Proceeds-onReply _ (hlevel effect_rules) asked) refused.out)
+
+-- `getppid` can't be refused, but a process with no parent in the model may be told 0.
+Proceeds-getppid : (thread : ℕ) (registers : List U64)
+    → IsAnswerable (narrowed State-isParentId (external thread Sysno.getppid registers))
+unfolding narrowed
+Proceeds-getppid thread registers = forget (
+    Proceeds-get λ before loose.
+      Proceeds_wrapped _ (Proceeds-external thread Sysno.getppid registers) λ _ _ chosen still.
+        LetsThrough-admitIf still (elim chosen [
+          | inl refused ↦ inl refused
+          | inr is_zero ↦ inr (rw (eq_of_beq _ (0 # 64) is_zero, may_be_zero before loose))
+        ]))
+  where
+    finds_none : (parent : Option ℕ)
+        → parent ≡ none
+        → (lives : ProcessState → Bool) (processes : List ProcessState)
+        → List.find? (λ it. some it.firstThread == parent && lives it) processes ≡ none
+    finds_none _ _ _ [] = refl
+    finds_none parent is_none lives (first ∷ rest) =
+        rw (beq_false_of_ne (some first.firstThread) parent λ same. cc)
+          (finds_none parent is_none lives rest)
+
+    may_be_zero : (state : State) → IsLoose state → State-isParentId state (0 # 64) ≡ true
+    may_be_zero state loose =
+        let differs =
+          beq_false_of_ne (0 # 64) state.pid
+            λ same. unfold Unfold.all in cc (ap isTaskId same, loose.has_valid_pid) in
+        unfold Unfold.all in
+        rw
+          (finds_none state.parent loose.has_no_parent
+              (λ it. ! ThreadGroup-dying it.group && ! List.isEmpty it.tasks)
+              (State.processes state),
+            differs)
+
+Proceeds-askClone : (thread count : ℕ) (arguments : List Marshalled)
+    → List.all arguments may_stay_empty ≡ true
+    → IsAnswerable (askClone thread count arguments)
+unfolding askClone descriptor_code
+Proceeds-askClone _ _ arguments empty = forget (
+    Proceeds-atRequest _ (
+      Proceeds_wrapped _
+        (refused_ask Sysno.clone (λ id. isErrno id || isTaskId id) arguments
+          (unfold Unfold.all in refl) empty)
+        (hlevel effect_rules)))
+
+-- ## Waits whose test `hlevel` can't compute
+
+Proceeds_any_reply : (call : Sysno) (sent : List Arg) (is_cut : Bool) (is_ready : State → Bool)
+    → IsAnswerable (
+        KernelProg.ask
+          (KernelReq.receive (Request.syscall call sent is_cut) (λ _ state. some state) is_ready)
+          KernelProg.ret)
+Proceeds_any_reply _ _ _ _ =
+    Proceeds.asks (λ state loose _. (refusal [], state, refl, (refl, tt, loose)))
+      λ _ _. Proceeds.returns tt
+
+takes_no_bytes :
+    (size : ℕ) (state : State) → Passes (Option.isSome (if 0 ≤ᵇ size then some state else none))
+takes_no_bytes _ _ = Passes_of_true _ grind_qf
+
+takes_either_way : (test : Bool) (state : State)
+    → Passes (Option.isSome (if (if test then true else true) then some state else none))
+takes_either_way true _ = tt
+takes_either_way false _ = tt
+
+-- ## Returning to user code
+
+Proceeds-exitThread : {A : Type 0} (thread : ℕ) (status : ExitStatus)
+    → IsAnswerable {A = A} (exitThread thread status)
+unfolding handlers exitThread
+Proceeds-exitThread _ _ = hlevel (Proceeds_any_reply, loop_rules)
+
+Proceeds-exitToUser : (thread : ℕ) (context : UserRegs) → IsAnswerable (exitToUser thread context)
+unfolding handlers exitToUser
+Proceeds-exitToUser _ _ = hlevel (Proceeds-exitThread, loop_rules)
+
+Proceeds-Disposition : (disposition : Disposition) (ignored stopped killed handled : M UserRegs)
+    → IsAnswerable ignored
+    → IsAnswerable stopped
+    → IsAnswerable killed
+    → IsAnswerable handled
+    → IsAnswerable {A = UserRegs} (elim disposition [
+      | Disposition.ignore ↦ ignored
+      | Disposition.stop ↦ stopped
+      | Disposition.kill ↦ killed
+      | Disposition.handle ↦ handled
+    ])
+Proceeds-Disposition Disposition.ignore _ _ _ _ first _ _ _ = first
+Proceeds-Disposition _ _ _ _ _ _ second third fourth = assumption
+
+Proceeds-deliverLoop :
+    (thread : ℕ) (trap : Overlay) (takes_all : Bool) (after : Resume → M UserRegs)
+    → ((context : Resume) → IsAnswerable (after context))
+    → (left : ℕ) (context : Resume)
+    → IsAnswerable (deliverLoop thread trap takes_all after context left)
+unfolding handlers deliverLoop
+Proceeds-deliverLoop _ _ _ _ last zero context = last context
+Proceeds-deliverLoop thread trap takes_all after last (suc left) _ =
+    hlevel (Proceeds-deliverLoop thread trap takes_all after last left, Proceeds_any_reply,
+      Proceeds-Disposition, Proceeds-exitThread, Proceeds-exitToUser, loop_rules)
+
+Proceeds-deliver :
+    (thread : ℕ) (trap : Overlay) (context : Resume) → IsAnswerable (deliver thread trap context)
+unfolding handlers deliver
+Proceeds-deliver thread trap _ = Proceeds-get λ _ _. Proceeds_then (hlevel structure_rules) λ _.
+    Proceeds-deliverLoop thread trap true _
+      (λ _. Proceeds-get λ _ _.
+        Proceeds-deliverLoop thread trap false (λ it. restoreMaskAndReturn thread (it none))
+          (hlevel (Proceeds-exitThread, Proceeds-exitToUser, loop_rules)) _ _)
+      _ _
+
+Proceeds-syscallReturn : (thread : ℕ) (context : UserRegs) (result : U64)
+    → IsAnswerable (syscallReturn thread context result)
+unfolding handlers syscallReturn
+Proceeds-syscallReturn _ _ _ =
+    hlevel (Proceeds-deliver, Proceeds-exitThread, Proceeds-exitToUser, loop_rules)
+
+Proceeds-AllocResult :
+    {A : Type 0} (result : AllocResult) (given : MmState → PageRange → M A)
+    (denied : MmState → Option Errno → M A)
+    → ((old : MmState) (pages : PageRange) → IsAnswerable (given old pages))
+    → ((old : MmState) (number : Option Errno) → IsAnswerable (denied old number))
+    → IsAnswerable {A = A} (elim result [
+      | AllocResult.granted old pages ↦ given old pages
+      | AllocResult.refused old number ↦ denied old number
+    ])
+Proceeds-AllocResult (AllocResult.granted old pages) _ _ first _ = first old pages
+Proceeds-AllocResult (AllocResult.refused old number) _ _ _ second = second old number
+
+Proceeds-allocate :
+    (allocator : Allocator) (hint : PageRange) (limit : Option ℕ) (wanted : MmState → AllocRequest)
+    (give : PageRange → MmState → MmState)
+    → IsAnswerable (allocate allocator hint limit wanted give)
+unfolding handlers allocate
+Proceeds-allocate allocator _ _ wanted _ = Proceeds_then (hlevel structure_rules) λ choice.
+    Proceeds_then (hlevel structure_rules) λ state.
+      by_value (settle allocator wanted choice state).verdict (elim [
+        | AllocVerdict.allow _ ↦ λ same. rw same (hlevel structure_rules)
+        | AllocVerdict.refuse _ ↦ λ same. rw same (hlevel structure_rules)
+      ])
+
+Proceeds-sleepUntil : (thread : ℕ) (limit : Option TimeLimit) (is_ready : State → Bool)
+    → IsAnswerable (sleepUntil thread limit is_ready)
+unfolding handlers sleepUntil
+Proceeds-sleepUntil _ _ _ = hlevel structure_rules
+
+ruleset common_rules = (Proceeds-sleepUntil, Proceeds-allocate, Proceeds-AllocResult,
+    Proceeds_any_reply, takes_no_bytes, takes_either_way, IsAnswerable-external,
+    Proceeds-syscallReturn, Proceeds-deliver, Proceeds-exitThread, Proceeds-exitToUser, loop_rules)
+
+-- ## Futexes
+
+Proceeds-retryWait :
+    (thread : ℕ) (key : FutexKey) (expected : Bits 32) (may_end : M Unit) (times : ℕ)
+    → IsAnswerable may_end
+    → IsAnswerable (retryWait thread key expected may_end times)
+unfolding handlers retryWait
+Proceeds-retryWait _ _ _ _ zero _ = Proceeds.returns tt
+Proceeds-retryWait thread key expected may_end (suc times) ends =
+    hlevel (Proceeds-retryWait thread key expected may_end times ends, common_rules)
+
+Proceeds-retryEarly : {A : Type 0} (try : Bool → (Bool → M A) → M A) (may_end : M Unit) (times : ℕ)
+    → IsAnswerable may_end
+    → ((may_retry : Bool) (retry : Bool → M A)
+        → ((waited : Bool) → IsAnswerable (retry waited))
+        → IsAnswerable (try may_retry retry))
+    → IsAnswerable (retryEarly try may_end times)
+unfolding kernel_operations retryEarly
+Proceeds-retryEarly _ _ zero _ tries = tries _ _ λ _. Proceeds.exits
+Proceeds-retryEarly try may_end (suc times) ends tries =
+    Proceeds_then (hlevel structure_rules)
+      λ _. tries _ _ (hlevel (Proceeds-retryEarly try may_end times ends tries, structure_rules))
+
+Proceeds-joinWhileEqual :
+    (thread : ℕ) (waits : List FutexWait) → IsAnswerable (joinWhileEqual thread waits)
+unfolding handlers joinWhileEqual
+Proceeds-joinWhileEqual _ [] = Proceeds.returns tt
+Proceeds-joinWhileEqual thread (_ ∷ rest) =
+    hlevel (Proceeds-joinWhileEqual thread rest, common_rules)
+
+mod _ (thread : ℕ) (limit : Option TimeLimit) (may_end : M Unit) (times : ℕ)
+    (ends : IsAnswerable may_end) where
+  unfolding handlers tryLock tryWaitv
+
+  Proceeds_locking : (key : FutexKey) (waits : Bool)
+      → IsAnswerable (retryEarly (tryLock thread key waits (sleepUntil thread limit)) may_end times)
+  Proceeds_locking _ _ = Proceeds-retryEarly _ may_end times ends (hlevel common_rules)
+
+  Proceeds_waiting : (waits : List FutexWait)
+      → IsAnswerable (retryEarly (tryWaitv thread waits (sleepUntil thread limit)) may_end times)
+  Proceeds_waiting _ =
+      Proceeds-retryEarly _ may_end times ends (hlevel (Proceeds-joinWhileEqual, common_rules))
+
+Proceeds_trying : (thread : ℕ) (key : FutexKey) (times : ℕ)
+    → IsAnswerable (retryEarly (tryLock thread key false λ _. pure false) (pure tt) times)
+unfolding handlers tryLock
+Proceeds_trying _ _ times =
+    Proceeds-retryEarly _ _ times (Proceeds.returns tt) (hlevel common_rules)
+
+Proceeds-askWhile_small : (thread : ℕ) (call : Sysno) (kept : State → Bool) (sent : List Arg)
+    → IsAnswerable (askWhile thread call Result.small kept sent)
+Proceeds-askWhile_small thread call kept sent =
+    Proceeds-askWhile thread call Result.small kept sent unfold Unfold.all in refl
+
+Proceeds-askWhile_zero : (thread : ℕ) (call : Sysno) (kept : State → Bool) (sent : List Arg)
+    → IsAnswerable (askWhile thread call Result.zero kept sent)
+Proceeds-askWhile_zero thread call kept sent =
+    Proceeds-askWhile thread call Result.zero kept sent unfold Unfold.all in refl
+
+Proceeds-internalFutex :
+    (thread : ℕ) (key : FutexKey) (word limit target last : U64) (operation : FutexOp)
+    → IsAnswerable (internalFutex thread key word limit target last operation)
+unfolding handlers internalFutex
+Proceeds-internalFutex _ _ _ _ _ _ (FutexOp.wait _ _) =
+    hlevel (Proceeds-retryWait, Proceeds-retryEarly, common_rules)
+Proceeds-internalFutex _ _ _ _ _ _ _ = hlevel (Proceeds_locking, Proceeds_trying, common_rules)
+
+IsAnswerable-externalFutex :
+    (thread : ℕ) (state : State) (key : FutexKey) (command : ℕ) (word limit target last : U64)
+    (operation : FutexOp)
+    → IsAnswerable (externalFutex thread state key command word limit target last operation)
+unfolding handlers externalFutex
+IsAnswerable-externalFutex _ _ _ _ _ _ _ _ FutexOp.wake = Proceeds-askWhile_small _ _ _ _
+IsAnswerable-externalFutex _ _ _ _ _ _ _ _ _ = hlevel (Proceeds-askWhile_small, common_rules)
+
+-- ## Other calls
+
+Proceeds-receiveEach :
+    (thread : ℕ) (descriptor limit later : U64) (left : ℕ) (flags address count : U64)
+    → IsAnswerable (receiveEach thread descriptor limit later flags address count left)
+unfolding handlers receiveEach
+Proceeds-receiveEach _ _ _ _ zero _ _ _ = Proceeds.returns tt
+Proceeds-receiveEach thread descriptor limit later (suc left) _ _ _ =
+    hlevel (Proceeds-receiveEach thread descriptor limit later left, common_rules)
+
+Proceeds-sendEach : (thread : ℕ) (descriptor flags : U64) (left : ℕ) (address count : U64)
+    → IsAnswerable (sendEach thread descriptor flags address count left)
+unfolding handlers sendEach
+Proceeds-sendEach _ _ _ zero _ _ = Proceeds.returns tt
+Proceeds-sendEach thread descriptor flags (suc left) _ _ =
+    hlevel (Proceeds-sendEach thread descriptor flags left, common_rules)
+
+Proceeds-takeLive : (thread : ℕ) (signals awaited : U64) (left : ℕ)
+    → IsAnswerable (takeLive thread signals awaited left)
+unfolding handlers takeLive
+Proceeds-takeLive _ _ _ zero = hlevel common_rules
+Proceeds-takeLive thread signals awaited (suc left) =
+    hlevel (Proceeds-takeLive thread signals awaited left, common_rules)
+
+Proceeds-readFile : (file : U64) (chunks : ℕ) (offset address : U64) (size : ℕ)
+    → IsAnswerable (readFile file offset address size chunks)
+unfolding handlers readFile
+Proceeds-readFile _ zero _ _ _ = Proceeds.returns tt
+Proceeds-readFile file (suc chunks) _ _ _ = hlevel (Proceeds-readFile file chunks, common_rules)
+
+Proceeds-cloneProcess : (scope : Scope) (thread : ℕ) (context : UserRegs) (asked : CloneArgs)
+    → IsAnswerable (cloneProcess scope thread context asked)
+unfolding handlers cloneProcess
+Proceeds-cloneProcess _ thread _ asked = Proceeds_then (hlevel structure_rules) λ _.
+    Proceeds_then (hlevel structure_rules) λ _. Proceeds_then (hlevel structure_rules) λ _.
+      Proceeds_then (hlevel structure_rules) λ _.
+        Proceeds-bind (marshalArg_may_stay_empty [] _) λ room empty.
+          let group : List Marshalled =
+            if CloneArgs-has asked CLONE_INTO_CGROUP
+            then [ Marshalled-value asked.cgroup ]
+            else [] in
+          let cloned = λ (count : ℕ).
+            Proceeds-askClone thread count (Marshalled-value asked.flags ∷ room ∷ group)
+              (grind_qf only (true_of_Passes (may_stay_empty room) empty)) in
+          hlevel (cloned, common_rules)
+
+Proceeds-askExec :
+    (thread : ℕ) (path : List Byte) (arguments variables : List (List Byte)) (more : List U64)
+    (is_file : Bool) (fits : OrError Executable → Bool)
+    → Passes (fits (OrError.error EINVAL))
+    → IsAnswerable
+        (askExec thread path arguments variables more (if is_file then fits else isFailure))
+unfolding handlers askExec isFailure
+Proceeds-askExec _ _ _ _ _ false _ _ = hlevel structure_rules
+Proceeds-askExec _ _ _ _ _ true fits passes =
+    let takes : (state : State)
+        → Passes (Option.isSome
+            (if fits (OrError.error EINVAL) && true && true then some state else none)) =
+      λ _. rw (true_of_Passes (fits (OrError.error EINVAL)) passes) tt in
+    hlevel (takes, structure_rules)
+
+Proceeds-changingSpace : {code : M U64} → IsAnswerable code → IsAnswerable (changingSpace code)
+unfolding kernel_operations changingSpace checkedRequest
+Proceeds-changingSpace = Proceeds-interpret λ asked replies.
+    Proceeds-bind (Proceeds-request asked replies) λ _ expected.
+      Proceeds-get λ _ _. Proceeds_then (hlevel structure_rules) λ _. Proceeds.returns expected
+
+ruleset call_rules = (common_rules, IsRefused-external, Proceeds-narrowed, Proceeds-findingChild,
+    Proceeds-addFilter, Proceeds-waitFor, Proceeds-askWhile_small, Proceeds-askWhile_zero,
+    Proceeds_waiting, Proceeds-internalFutex, IsAnswerable-externalFutex, Proceeds-receiveEach,
+    Proceeds-sendEach, Proceeds-takeLive, Proceeds-readFile, Proceeds-cloneProcess,
+    Proceeds-changingSpace)
+
+Proceeds-doSyscall :
+    (allocator : Allocator) (scope : Scope) (thread : ℕ) (context : UserRegs) (call : Sysno)
+    → IsAnswerable (doSyscall allocator scope thread context call)
+unfolding handlers doSyscall
+Proceeds-doSyscall _ _ _ _ Sysno.getppid = Proceeds-getppid _ _
+Proceeds-doSyscall _ _ _ _ _ = hlevel call_rules
+
+-- ## The vDSO
+
+Proceeds-vdsoSnapshot : (caller context : UserRegs) (room : ℕ) (spared : List ℕ) (state : State)
+    → IsAnswerable (vdsoSnapshot caller context room spared state)
+unfolding handlers vdsoSnapshot
+Proceeds-vdsoSnapshot _ _ _ _ _ = hlevel common_rules
+
+Proceeds-interruptVdso :
+    (context : UserRegs) (call : Sysno) (outputs : List Buffer) (room : ℕ) (spared : List ℕ)
+    (state : State) (interrupt : UserRegs → M UserRegs)
+    → ((inside : UserRegs) → IsAnswerable (interrupt inside))
+    → IsAnswerable (interruptVdso context call outputs room spared state interrupt)
+unfolding handlers interruptVdso
+Proceeds-interruptVdso _ _ _ _ _ _ _ interrupts = hlevel (Proceeds-vdsoSnapshot, common_rules)
+
+-- ## Entries
+
+Proceeds-refuseSyscall : (thread : ℕ) (context : UserRegs) (action : SeccompAction)
+    → IsAnswerable (refuseSyscall thread context action)
+unfolding handlers refuseSyscall
+Proceeds-refuseSyscall _ _ SeccompAction.other = Proceeds.exits
+Proceeds-refuseSyscall _ _ _ = hlevel common_rules
+
+mod _ (allocator : Allocator) (scope : Scope) (thread : ℕ) where
+  Proceeds-dispatch : (context : UserRegs) → IsAnswerable (dispatch allocator scope thread context)
+  unfolding handlers dispatch
+  Proceeds-dispatch context =
+      by_option (Sysno.decode (callNumber context))
+        (λ is_unknown. rw is_unknown (hlevel common_rules))
+        (elim [
+          | Sysno.rt_sigreturn ↦ λ decoded. rw decoded (hlevel common_rules)
+          | _ ↦ λ decoded. rw decoded (hlevel (Proceeds-doSyscall, Proceeds-askExec, common_rules))
+        ])
+
+  Proceeds-restartSyscall :
+      (context : UserRegs) → IsAnswerable (restartSyscall allocator scope thread context)
+  unfolding handlers restartSyscall
+  Proceeds-restartSyscall _ = Proceeds_then (hlevel structure_rules) λ state.
+      by_value (State.task state thread).restartBlock (elim [
+        | Restart.unknown ↦ λ same. rw same Proceeds.exits
+        | _ ↦ λ same. rw same (hlevel (Proceeds-dispatch, common_rules))
+      ])
+
+  Proceeds-vdsoBody : (context : UserRegs) (call : Sysno) (taken : List ℕ)
+      → IsAnswerable (vdsoBody thread context call taken)
+  unfolding handlers vdsoBody
+  Proceeds-vdsoBody _ Sysno.getrandom _ = hlevel (Proceeds-drawRandom, common_rules)
+  Proceeds-vdsoBody _ _ _ = hlevel common_rules
+
+  Proceeds-enterVdso :
+      (context : UserRegs) (state : State) → IsAnswerable (enterVdso thread context state)
+  unfolding handlers enterVdso
+  Proceeds-enterVdso _ _ = hlevel (Proceeds-vdsoBody, Proceeds-interruptVdso, common_rules)
+
+  Proceeds-fault : (context : UserRegs) (exception : Exception)
+      → IsAnswerable (Kernel.fault allocator thread context exception)
+  unfolding handlers Kernel.fault
+  Proceeds-fault _ (Exception.debug DebugCause.singleStep) = hlevel common_rules
+  Proceeds-fault _ (Exception.generalProtection record { index = ErrorIndex.none; .. }) =
+      hlevel common_rules
+  Proceeds-fault _ _ = hlevel (Proceeds-enterVdso, Proceeds-vdsoSnapshot, common_rules)
+
+  Proceeds-enter : (context : UserRegs) (entry : KernelEntry)
+      → IsAnswerable (Kernel.enter allocator scope thread context entry)
+  unfolding handlers Kernel.enter Kernel.syscall
+  Proceeds-enter context (KernelEntry.fault exception) = Proceeds-fault context exception
+  Proceeds-enter _ _ =
+      hlevel (Proceeds-refuseSyscall, Proceeds-restartSyscall, Proceeds-dispatch, common_rules)
+
+-- ## Touching a request's buffers first
+
+Proceeds-faultingIn : (allocator : Allocator) (asked : KernelReq interface State)
+    → HasReply Anything asked
+    → Proceeds Anything (IsExpected asked) (faultingIn allocator asked)
+unfolding handlers faultingIn
+Proceeds-faultingIn allocator asked replies =
+    Proceeds_then (peeking asked)
+      λ _. Proceeds_then (hlevel common_rules) λ _. Proceeds-request asked replies
+  where
+    peeking : (it : KernelReq interface State) → IsAnswerable (faultInPeeked allocator it)
+    peeking (KernelReq.peek _) = unfold faultInPeeked in hlevel common_rules
+    peeking _ = unfold faultInPeeked in Proceeds.returns tt
+
+Proceeds-unreachedBuffers :
+    (asked : KernelReq interface State) → IsAnswerable (unreachedBuffers asked)
+unfolding kernel_operations unreachedBuffers
+Proceeds-unreachedBuffers (KernelReq.peek _) = hlevel structure_rules
+Proceeds-unreachedBuffers _ = hlevel structure_rules
+
+Proceeds-growingStack : {code : M UserRegs}
+    → IsAnswerable code
+    → (held : List Buffer) → IsAnswerable (growingStack held code)
+unfolding handlers growingStack
+Proceeds-growingStack (Proceeds.returns post) _ = Proceeds.returns post
+Proceeds-growingStack Proceeds.exits _ = Proceeds.exits
+Proceeds-growingStack (Proceeds.asks {request = asked} now later) _ =
+    Proceeds_then (Proceeds-unreachedBuffers asked) λ _. Proceeds_then (hlevel common_rules) λ _.
+      Proceeds_then (hlevel common_rules) λ _.
+        Proceeds-bind (Proceeds-request asked now)
+          λ answer expected. Proceeds-growingStack (later answer expected) _
+
+pub entries_are_answerable :
+    (allocator : Allocator) (scope : Scope) (thread : ℕ) (context : UserRegs) (entry : KernelEntry)
+    → IsAnswerable ((kernel allocator scope).enter thread context entry)
+unfolding touchingBuffers
+entries_are_answerable allocator scope thread context entry =
+    let inside = Proceeds-enter allocator scope thread context entry in
+    Proceeds-if allocator.demandPaged (Proceeds-interpret (Proceeds-faultingIn allocator) inside)
+      (Proceeds-growingStack inside [])

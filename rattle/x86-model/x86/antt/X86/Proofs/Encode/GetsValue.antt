@@ -1,0 +1,634 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- What the basic readers return.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Prelude.{compareNat}
+use X86.Base.Size.{Size, Size16To32, Size16Up, eqSize16Up}
+use X86.Base.Size.Size.{b8}
+use X86.Base.Size.Size16Up.{b16, b32, b64}
+use X86.Config.Choice.{Choice}
+use X86.Config.Config
+use X86.Config.Feature.{Feature, apxNciNddNf}
+use X86.Config.Quirk
+use X86.Config.Quirk.{Quirk}
+use X86.Decode.DecodeM
+use X86.Decode.DecodeM.{DecodeM, DecodeState, ModrmAddress, PrefixField, usualSeg}
+use X86.Decode.Field as DecField
+use X86.Decode.Head as DecHead
+use X86.Decode.Head.{Dialect, Head}
+use X86.Decode.Line.{When}
+use X86.Decode.Parser
+use X86.Decode.Parser.{Parser}
+use X86.Encode.Address as EncAddress
+use X86.Encode.Address.{RmBytes}
+use X86.Encode.Field as EncField
+use X86.Encode.GeneralField.{wide}
+use X86.Encode.Operands
+use X86.Encode.Operands.{Need, RegField}
+use X86.Encode.Operands.RmField.{mem, vsib}
+use X86.Encode.Prefixes
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, divNat, eqBits, eqBool, eqNat, eqOption, false, inl, modNat,
+  mulNat, none, refl, some, subNat, true, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌==◌,
+  ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌,
+}
+use X86.Proofs.Basics.{and_left, and_right, beq_false_of_ne, by_cases, by_option, eq_of_beq}
+use X86.Proofs.Encode.Address.{
+  Within, Written, addressParser, addressSizeOf, address_complete, length_toBytes, monad,
+  number_ofNumber, originOf, run, run_addressSize, run_change, run_mayReject, run_parse, run_state,
+  short_of_b16, signed_complete, unsigned_complete, vsib_complete,
+}
+use X86.Proofs.Encode.Feed.{Parser-feed, bits, none_ne, some_inj}
+use X86.Proofs.Encode.GetsParts.{
+  Gives-bytes, Gives-maskBits, Gives-ndBit, Gives-needing, Gives-size, OnRegister, Rounds,
+  VvvvOk-index, VvvvOk-read, joined, slots, the,
+}
+use X86.Proofs.Encode.Head.{Tidy}
+use X86.Proofs.Encode.Select.{lengthOf, test}
+use X86.Proofs.Encode.Slots.{Slot, immSlots, sizeSlots}
+use X86.Proofs.Encode.Yields.{
+  At, At-read, Gives, RmOk, Seen, Spot, Spot-hasModrm, Spot-sawImm, Spot-sawModrm, Spot-sawRm,
+  VvvvOk, Yields, Yields-At-take, Yields-Early, Yields-Early-open, Yields-bind, Yields-consume,
+  Yields-dialect, Yields-head, Yields-invalid, Yields-ite, Yields-long, Yields-map, Yields-modrm,
+  Yields-mono, Yields-narrow, Yields-none, Yields-of, Yields-pure, Yields-require, both, eqStage,
+  lasting, rmBytes,
+}
+use X86.Proofs.Encode.Yields.Stage.{address, bare, modrm}
+use X86.State.Mode
+use X86.State.Mxcsr.{RoundMode}
+use X86.State.Regs.{Gpr, Gpr-number, Gpr-ofNumber, Seg, eqGpr}
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.Operand.{AddrOrigin, Address, Reg, Rounding, Writemask, eqEncoding}
+use X86.Syntax.Operand.HighByte.{ah, bh, ch, dh}
+use X86.Syntax.Operand.Reg.{high, low}
+use std.Path.{ap, subst, sym, ◌∙◌}
+
+pub Yields-amd :
+    {w : Seen} {p : Spot} {Q : Bool → Spot → Type 0}
+    (k : Q (Quirk.CpuModel-hasQuirk w.d.cpu Quirk.amdEncodings) p)
+    → Yields w DecodeM.amd p Q
+unfolding DecodeM.amd
+Yields-amd k = Yields-map _ (Yields-dialect k)
+
+pub Yields-has :
+    {w : Seen} {p : Spot} (f : Feature) {Q : Bool → Spot → Type 0}
+    (k : Q (Config.CpuModel-has w.d.cpu f) p)
+    → Yields w (DecodeM.has f) p Q
+unfolding DecodeM.has
+Yields-has f k = Yields-map _ (Yields-dialect k)
+
+pub Yields-mayReject : {w : Seen} {p : Spot} (d : Choice) {Q : Unit → Spot → Type 0}
+    → Yields w (DecodeM.mayReject d) p Q
+Yields-mayReject d = Yields-none λ s bs. run_mayReject s bs d
+
+pub Yields-mayRejectUnless :
+    {w : Seen} {p : Spot} (d : Choice) {b : Bool} {Q : Unit → Spot → Type 0} (k : b ≡ true → Q tt p)
+    → Yields w (DecodeM.mayRejectUnless d b) p Q
+unfolding DecodeM.mayRejectUnless
+Yields-mayRejectUnless d k = Yields-ite (λ e. Yields-pure tt (k e)) λ _. Yields-mayReject d
+
+pub Yields-reservedIf :
+    {w : Seen} {p : Spot} (d : Choice) (b : Bool) {Q : Unit → Spot → Type 0} (k : Q tt p)
+    → Yields w (DecodeM.reservedIf d b) p Q
+unfolding DecodeM.reservedIf monad
+Yields-reservedIf _ true k = Yields-none λ _ _. refl
+Yields-reservedIf _ false k = Yields-pure tt k
+
+pub Yields-amdMayIgnore :
+    {w : Seen} {p : Spot} (d : Choice) (f : PrefixField) {Q : Unit → Spot → Type 0}
+    → Yields w (DecodeM.amdMayIgnore d f) p Q
+unfolding DecodeM.amdMayIgnore
+Yields-amdMayIgnore d f =
+    Yields-bind _
+      (Yields-amd (Yields-bind _ (Yields-require λ _. Yields-bind _ (Yields-mayReject d))))
+
+pub Yields-orInvalid :
+    {α : Type 0} {w : Seen} {p : Spot} {Q : α → Spot → Type 0} {o : Option α}
+    (a : (a1 : α) → o ≡ some a1 → Q a1 p)
+    → Yields w (DecodeM.orInvalid o) p Q
+unfolding DecodeM.orInvalid
+Yields-orInvalid {o = none} _ = Yields-invalid
+Yields-orInvalid {o = some val} a = Yields-pure val (a val refl)
+
+-- Reading ModRM may leave the spot as it was.
+pub Yields-peek :
+    {w : Seen} {p : Spot} {Q : Byte → Spot → Type 0} (n : p.stage ≢ bare) (k : Q w.m p)
+    → Yields w DecodeM.modrm p Q
+unfolding Spot-sawModrm Spot-hasModrm
+Yields-peek {p} {Q} n k = record {
+  out = λ _ _ _ _ _ t e.
+      let (a, u) = At-read t n e in
+      (p,
+        (record {
+          dialect = u.dialect;
+          head = u.head;
+          tuple = u.tuple;
+          fresh = λ c. u.fresh grind_qf;
+          modrm = inl (grind_qf u.modrm);
+          room = u.room;
+        },
+        rw a k));
+}
+
+pub Yields-hasEmbeddedRounding :
+    {w : Seen} {p : Spot} {Q : Bool → Spot → Type 0} (n : w.h.evexB ≡ true → p.stage ≢ bare)
+    (k : Q (w.h.evexB && Bits.field w.m 6 2 == 3) p)
+    → Yields w DecodeM.hasEmbeddedRounding p Q
+unfolding DecodeM.hasEmbeddedRounding DecodeM.isRegister
+Yields-hasEmbeddedRounding n k = Yields-bind _ (
+    Yields-head λ _.
+      Yields-ite (λ b. Yields-map _ (Yields-peek (n b) (rw b at k)))
+        λ b. Yields-pure false (rw b at k))
+
+pub Yields-lengthCode :
+    {w : Seen} {p : Spot} {Q : Nat → Spot → Type 0} (n : w.h.evexB ≡ true → p.stage ≢ bare)
+    (k : Q (lengthOf w.h w.m) p)
+    → Yields w DecodeM.lengthCode p Q
+unfolding DecodeM.lengthCode lengthOf
+Yields-lengthCode {w} n k = Yields-bind _ (
+    Yields-hasEmbeddedRounding n (
+      Yields-ite {b = w.h.evexB && Bits.field w.m 6 2 == 3} (λ e. Yields-pure 2 (rw e at k))
+        λ e. Yields-map _ (Yields-head λ _. rw e at k)))
+
+pub Yields-embedded :
+    {w : Seen} {p : Spot} (meaning : RoundMode → Rounding) {Q : Rounding → Spot → Type 0}
+    (n : p.stage ≢ bare) (yes' : Rounds w → (x : RoundMode) → Q (meaning x) p)
+    (no' : Q Rounding.mxcsr p)
+    → Yields w (DecField.embedded meaning) p Q
+unfolding DecField.embedded
+Yields-embedded {w} meaning n yes' no' = Yields-bind _ (
+    Yields-hasEmbeddedRounding (λ _. n)
+      (Yields-ite {b = w.h.evexB && Bits.field w.m 6 2 == 3}
+        (λ e. Yields-bind _ (Yields-consume _ (Yields-map _ (Yields-head λ _. yes' grind_qf _))))
+        λ _. Yields-pure _ no'))
+
+pub Yields-operand64 :
+    {w : Seen} {p : Spot} {Q : Bool → Spot → Type 0}
+    (k : Q (DecHead.Dialect-is64Bit w.d && w.h.w) p)
+    → Yields w DecodeM.operand64 p Q
+unfolding DecodeM.operand64
+Yields-operand64 k = Yields-bind _ (Yields-long (Yields-map _ (Yields-head λ _. k)))
+
+pub Yields-opSize :
+    {w : Seen} {p : Spot} {Q : Size16Up → Spot → Type 0}
+    (a : Gives w sizeSlots (EncField.opSize b16) 0 → Q b16 p)
+    (b : Gives w sizeSlots (EncField.opSize b32) 0 → Q b32 p)
+    (c : DecHead.Dialect-is64Bit w.d ≡ true → w.h.w ≡ true → Q b64 p)
+    → Yields w DecodeM.opSize p Q
+unfolding DecodeM.opSize EncField.opSize
+Yields-opSize {w} a b c = Yields-bind _ (
+    Yields-dialect (
+      Yields-bind _ (
+        Yields-head λ _. Yields-map _ (
+          Yields-operand64 (
+            by_cases (DecHead.Dialect-is64Bit w.d && w.h.w)
+              (λ e. rw e (c (and_left _ _ e) (and_right _ _ e)))
+              λ e.
+                by_cases ((Mode.codeSize w.d.mode == b16) != w.h.prefix66)
+                  (λ n. rw (e, n) (a (Gives-size Size16To32.b16 grind_qf)))
+                  λ n. rw (e, n) (b (Gives-size Size16To32.b32 grind_qf)))))))
+
+pub Yields-addressSize :
+    {w : Seen} {p : Spot} {Q : Size16Up → Spot → Type 0} (k : Q (addressSizeOf w.d w.h.prefix67) p)
+    → Yields w DecodeM.addressSize p Q
+Yields-addressSize k =
+    Yields-of _ run_addressSize λ s _ t. (t, rw (t.dialect, ap (λ h. h.prefix67) t.head) k)
+
+pub Yields-segFor :
+    {w : Seen} {p : Spot} (base : Option Gpr) {Q : Seg → Spot → Type 0}
+    (k : Q (Option.getD w.h.seg (usualSeg base)) p)
+    → Yields w (DecodeM.segFor base) p Q
+unfolding DecodeM.segFor
+Yields-segFor base k = Yields-map _ (Yields-head λ _. k)
+
+pub Yields-regNumber :
+    {w : Seen} {p : Spot} {Q : Nat → Spot → Type 0} (n : p.stage ≢ bare)
+    (k : (x : Nat) → Within x w.h.r → Q x p)
+    → Yields w DecField.regNumber p Q
+unfolding DecField.regNumber
+Yields-regNumber {w} n k =
+    Yields-bind _
+      (Yields-peek n (Yields-map _ (Yields-head λ _. k _ (joined w.m 3 w.h.r w.parsed.tidy.r))))
+
+pub Yields-rmNumber :
+    {w : Seen} {p : Spot} {Q : Nat → Spot → Type 0} (n : p.stage ≢ bare)
+    (k : Q (Bits.field w.m 0 3 + w.h.b) (Spot-sawModrm p))
+    → Yields w DecField.rmNumber p Q
+unfolding DecField.rmNumber
+Yields-rmNumber n k = Yields-bind _ (Yields-modrm n (Yields-map _ (Yields-head λ _. k)))
+
+pub Yields-opcodeNumber :
+    {w : Seen} {p : Spot} {Q : Nat → Spot → Type 0} (k : Q (Bits.field w.h.opcode 0 3 + w.h.b) p)
+    → Yields w DecField.opcodeNumber p Q
+unfolding DecField.opcodeNumber
+Yields-opcodeNumber k = Yields-bind _ (Yields-head λ _. Yields-map _ (Yields-head λ _. k))
+
+pub Yields-vvvvNumber :
+    {w : Seen} {p : Spot} {Q : Nat → Spot → Type 0}
+    (k : (n : Nat) → n < 32 → VvvvOk w (RegField.vec n) → Q n p)
+    → Yields w DecField.vvvvNumber p Q
+unfolding DecField.vvvvNumber DecField.reachable
+Yields-vvvvNumber {w} k = Yields-bind _ (
+    Yields-consume _ (
+      Yields-bind _ (
+        Yields-consume _ (
+          Yields-bind _ (
+            Yields-head λ _. Yields-bind _ (
+              Yields-head
+                λ _. Yields-map _ (Yields-long (k _ (VvvvOk-read w).0 (VvvvOk-read w).1))))))))
+
+pub Yields-registerOnly :
+    {w : Seen} {p : Spot} {m : DecodeM Nat} {Q : Nat → Spot → Type 0} (n : p.stage ≢ bare)
+    (k : OnRegister w → Yields w m p Q)
+    → Yields w (DecField.registerOnly m) p Q
+unfolding DecField.registerOnly DecodeM.isRegister
+Yields-registerOnly n k =
+    Yields-bind _
+      (Yields-map _ (Yields-peek n (Yields-bind _ (Yields-require λ e. k (eq_of_beq _ _ e)))))
+
+pub Yields-gpr :
+    {w : Seen} {p : Spot} {m : DecodeM Nat} {Q : Gpr → Spot → Type 0}
+    (x : Yields w m p λ n q.
+      n < 32
+      × ((g : Gpr)
+          → Gpr-number g ≡ n
+          → Operands.RegField-fits w.d w.h (EncField.gpr g) ≡ true
+          → Q g q))
+    → Yields w (DecField.gpr m) p Q
+unfolding Operands.RegField-fits DecField.gpr EncField.gpr
+Yields-gpr x = Yields-bind _ (
+    Yields-mono x λ n _ (lt, k). Yields-bind _ (
+      Yields-dialect (
+        Yields-bind _ (
+          Yields-require
+            λ e. Yields-pure _ (k _ (number_ofNumber n lt) (rw (number_ofNumber n lt) e))))))
+
+pub Yields-byteRegs : (d : Dialect) (h : Head) (n : Nat) (a : n < 32)
+    → Operands.RegField-number (
+          EncField.register {sz = b8} (
+            Option.getD
+              (Option.map high
+                (if h.rex then none else List.lookup n [ (4, ah), (5, ch), (6, dh), (7, bh) ]))
+              (low (Gpr-ofNumber n))))
+        ≡ n
+      × Operands.RegField-fits d h (
+          EncField.register {sz = b8} (
+            Option.getD
+              (Option.map high
+                (if h.rex then none else List.lookup n [ (4, ah), (5, ch), (6, dh), (7, bh) ]))
+              (low (Gpr-ofNumber n))))
+        ≡ true
+unfolding EncField.register EncField.highNumber Operands.RegField-number Operands.RegField-fits
+Yields-byteRegs d h n a = grind_qf (number_ofNumber n a)
+
+pub Yields-register :
+    {sz : Size} {w : Seen} {p : Spot} {m : DecodeM Nat} {Q : Reg sz → Spot → Type 0}
+    (x : Yields w m p λ n q.
+      n < 32
+      × ((g : Reg sz)
+          → Operands.RegField-number (EncField.register {sz = sz} g) ≡ n
+          → Operands.RegField-fits w.d w.h (EncField.register {sz = sz} g) ≡ true
+          → Q g q))
+    → Yields w (DecField.register sz m) p Q
+unfolding DecField.register EncField.register EncField.gpr Operands.RegField-number
+Yields-register {sz = b8} {w} x = Yields-bind _ (
+    Yields-mono x λ n _ (lt, k).
+      Yields-bind _
+        (Yields-head λ _. let y = Yields-byteRegs w.d w.h n lt in Yields-pure _ (k _ y.0 y.1)))
+Yields-register {sz = _} x =
+    Yields-map low (Yields-gpr (Yields-mono x λ _ _ (lt, k). (lt, λ g. k (low g))))
+
+pub Yields-belowEight :
+    {w : Seen} {p : Spot} {m : DecodeM Nat} {Q : Bits 3 → Spot → Type 0}
+    (x : Yields w m p λ n. Q (Bits.ofNat 3 n))
+    → Yields w (DecField.belowEight m) p Q
+unfolding DecField.belowEight
+Yields-belowEight x = Yields-bind _ (
+    Yields-mono x λ _ _ k. Yields-bind _ (
+      Yields-head λ _. Yields-bind _ (
+        Yields-amd (
+          Yields-bind _
+            (Yields-require λ _. Yields-bind _ (Yields-mayRejectUnless _ λ _. Yields-pure _ k))))))
+
+pub Yields-maskOrTileReg :
+    {w : Seen} {p : Spot} {Q : Bits 3 → Spot → Type 0} (n : p.stage ≢ bare)
+    (k : (x : Bits 3) → Q x p)
+    → Yields w DecField.maskOrTileReg p Q
+unfolding DecField.maskOrTileReg
+Yields-maskOrTileReg n k = Yields-bind _ (
+    Yields-regNumber n λ _ _. Yields-bind _ (
+      Yields-dialect (
+        Yields-bind _ (
+          Yields-belowEight
+            (Yields-pure _ (Yields-bind _ (Yields-mayRejectUnless _ λ _. Yields-pure _ (k _))))))))
+
+mask : {w : Seen} (x : Option Writemask)
+    → (Bits.toNat w.h.aaa ≡ 0 → x ≡ none)
+    → Gives w [ Slot.mask ] (EncField.mergeMask x) 0
+unfolding EncField.mergeMask BitVec.toNat BitVec.ofNat
+mask none k = Gives-maskBits λ e _. e refl
+mask (some _) k = Gives-maskBits λ _ c. none_ne (sym (k (ap Bits.toNat c)))
+
+pub Yields-maskField :
+    {w : Seen} {p : Spot} {Q : Option Writemask → Spot → Type 0}
+    (k : (x : Option Writemask) → Gives w [ Slot.mask ] (EncField.mergeMask x) 0 → Q x p)
+    → Yields w DecField.maskField p Q
+unfolding DecField.maskField
+Yields-maskField k =
+    Yields-bind _ (Yields-consume _ (Yields-map _ (Yields-head λ _. k _ (mask _ λ c. rw c))))
+
+pub Yields-apxBit :
+    {w : Seen} {p : Spot} (g : PrefixField) {on : Bool} {Q : Bool → Spot → Type 0}
+    (yes' : on ≡ true → Config.CpuModel-has w.d.cpu apxNciNddNf ≡ true → Q true p) (no' : Q false p)
+    → Yields w (DecField.apxBit g on) p Q
+unfolding DecField.apxBit
+Yields-apxBit g yes' no' =
+    Yields-ite
+      (λ e. Yields-bind _ (
+        Yields-has _ (
+          Yields-bind _
+            (Yields-require λ a. Yields-bind _ (Yields-consume g (Yields-pure true (yes' e a)))))))
+      λ _. Yields-pure false no'
+
+pub Yields-nd :
+    {w : Seen} {p : Spot} {Q : Bool → Spot → Type 0}
+    (yes' : Gives w [ Slot.nd ] EncField.nd 0 → Q true p) (no' : Q false p)
+    → Yields w DecField.nd p Q
+unfolding EncField.nd DecField.nd EncField.needing Operands.merge Operands.blank slots lasting test
+Yields-nd yes' no' = Yields-bind _ (
+    Yields-head λ _.
+      Yields-apxBit _
+        (λ e a.
+          yes' (Gives-needing (Need.holds (When.has apxNciNddNf)) (Gives-ndBit e) (refl, a) refl))
+        no')
+
+pub Yields-nf :
+    {w : Seen} {p : Spot} {Q : Bool → Spot → Type 0}
+    (yes' : Gives w [ Slot.mask ] EncField.nf 0 → Q true p) (no' : Q false p)
+    → Yields w DecField.nf p Q
+unfolding EncField.nf DecField.nf EncField.needing Operands.merge Operands.blank slots lasting test
+Yields-nf {w} yes' no' = Yields-bind _ (
+    Yields-head λ _.
+      Yields-apxBit _
+        (λ e a. yes' (
+          Gives-needing (Need.holds (When.has apxNciNddNf))
+            (Gives-maskBits {x = some (4 # 3)} λ n c. n (sym (eq_of_beq w.h.aaa _ e) ∙ c)) (refl, a)
+            refl))
+        no')
+
+constant : {α : Type 0} {w : Seen} {p : Spot} {Q : α → Spot → Type 0} (m : Parser α)
+    → ((bs : List Byte) (x : α × List Byte)
+        → Parser-feed m bs ≡ some x
+        → (n : Nat) × (List.length bs ≡ n + List.length x.1) × Q x.0 (Spot-sawImm p n))
+    → Yields w (DecodeM.parse m) p Q
+constant {α} {w} {p} {Q} m k = record {
+  out = λ s bs a s' bs' t e.
+      by_option (Parser-feed m bs) (λ c. none_ne (sym (rw c at (run_parse s bs m)) ∙ e))
+        λ x c.
+          let (n, l, y) = k bs x c in
+          (_,
+            subst {A = (α × DecodeState) × List Byte}
+              (λ z.
+                At w.d w.h w.m w.v.tuple (Spot-sawImm p n) z.0.1 z.1 × Q z.0.0 (Spot-sawImm p n))
+              (some_inj (sym (rw c at (run_parse s bs m)) ∙ e)) (Yields-At-take n t l, y));
+}
+
+pub Yields-unsigned :
+    {w : Seen} {p : Spot} (n : Nat) {Q : Bits 64 → Spot → Type 0}
+    (k : (v : Bits 64) → Bits.zext 64 (Bits.zext n v) ≡ v → Q v (Spot-sawImm p (n / 8)))
+    → Yields w (DecodeM.parse (Parser.unsigned n)) p Q
+Yields-unsigned n k =
+    constant _ λ bs x e.
+      let (a, l) = unsigned_complete bs n x e in (n / 8, rw (length_toBytes n) at l, k _ a)
+
+pub Yields-signed :
+    {w : Seen} {p : Spot} (n bits : Nat) {Q : Bits 64 → Spot → Type 0} (le : bits ≤ n)
+    (le' : n ≤ 64)
+    (k : (v : Bits 64) (j : Nat)
+      → Gives w immSlots (EncField.signed bits (Bits.zext n v)) j
+      → Q v (Spot-sawImm p j))
+    → Yields w (DecodeM.parse (Parser.signed bits)) p Q
+unfolding EncField.signed
+Yields-signed n bits le le' k = constant _ λ bs x e.
+    let (xs, (a, l)) = signed_complete bs n bits x le le' e in
+    (_, l, k x.0 (List.length xs) (rw a (Gives-bytes omega)))
+
+pub Yields-imm8 :
+    {w : Seen} {p : Spot} {Q : Bits 8 → Spot → Type 0} (k : (b : Bits 8) → Q b (Spot-sawImm p 1))
+    → Yields w DecField.imm8 p Q
+unfolding DecField.imm8 DecField.unsigned
+Yields-imm8 k = Yields-map _ (Yields-unsigned 8 λ _ _. k _)
+
+pub Yields-controlByte :
+    {w : Seen} {p : Spot} (d : Choice) (n : Nat) {Q : Byte → Spot → Type 0}
+    (k : (b : Byte) → Q b (Spot-sawImm p 1))
+    → Yields w (DecField.controlByte d n) p Q
+unfolding DecField.controlByte
+Yields-controlByte d n k =
+    Yields-bind _ (Yields-imm8 λ x. Yields-bind _ (Yields-reservedIf d _ (Yields-pure x (k x))))
+
+abbrev pub Seen-size : (w : Seen) → Size16Up
+Seen-size w = addressSizeOf w.d w.h.prefix67
+
+abbrev pub Seen-state : (w : Seen) (a : List PrefixField) → DecodeState
+Seen-state w a = record {
+  dialect = w.d;
+  head = record w.h { modrm = some w.m };
+  tuple = w.v.tuple;
+  address = none;
+  unused = a;
+}
+
+pub Seen-tidy : (w : Seen) (u : List PrefixField) → Tidy (Seen-state w u).head
+Seen-tidy w _ = assumption w.parsed.tidy
+
+-- The address was read from `n` bytes.
+abbrev pub Found : (w : Seen) (A : ModrmAddress) (n : Nat) → Type 0
+Found w A n =
+    ¬ (OnRegister w)
+    × ((u : List PrefixField) × ((s : DecodeState) × ((bs : List Byte) × ((rest : List Byte) × (run
+                    (addressParser (Seen-size w)) (Seen-state w u) bs
+                  ≡ some ((A, s), rest)
+                × n ≡ List.length bs - List.length rest)))))
+
+pub Written-short :
+    {o : Option RmBytes} (bs rest : List Byte) {e : Type 0} {a b : Nat}
+    (x : Written o bs rest e a b)
+    → (rb : RmBytes) × (o ≡ some rb × List.length rb.rest ≤ List.length bs - List.length rest)
+Written-short bs rest (rb, (e, (l, _))) = (rb, (e, omega))
+
+pub Written-exact :
+    {o : Option RmBytes} (bs rest : List Byte) {e : Type 0} {a b : Nat}
+    (x : Written o bs rest e a b) (k : e)
+    → (rb : RmBytes) × (o ≡ some rb
+        × (List.length rb.rest ≤ List.length bs - List.length rest × (rb.modBits ≡ a × rb.rm ≡ b)))
+Written-exact bs rest (rb, (e, (l, y))) k = (rb, (e, (omega, y k)))
+
+pub Found-mem :
+    {w : Seen} {A : ModrmAddress} {n : Nat} {sib : Bool} (f : Found w A n)
+    (k : sib ≡ true → Bits.field w.m 0 3 ≡ 4)
+    → EncAddress.baseOf (originOf w.h.x4 A) ≡ A.base
+      × RmOk w false (Seen-size w) (mem (originOf w.h.x4 A) A.disp sib) n
+unfolding rmBytes Operands.RmField-register Operands.RegField-fits Operands.RmField-vectorIndex
+    Operands.RmField-isRegister
+Found-mem {w} {A} {sib} (r, (u, (s, (bs, (rest, (e, l)))))) k =
+    let (_, (a, (b, (c, x)))) =
+      address_complete _ bs w.m s rest A refl r w.scale _ (Seen-tidy w u)
+        (λ c. Yields-narrow w (short_of_b16 _ _ c)) e sib in
+    (a,
+      rw l (record {
+        fits = refl;
+        base = b;
+        index = c;
+        vector = λ _. none_ne;
+        short = Written-short bs rest (x _ (record { scale = refl; form = omega; sib = k }));
+        kind = λ _ _. beq_false_of_ne _ _ r;
+        exact = λ _ _.
+            Written-exact bs rest
+              (x _ (record { scale = refl; form = omega; sib = both k (eq_of_beq _ _) }))
+              (refl, grind_qf);
+      }))
+
+pub Found-vsib :
+    {w : Seen} {A : ModrmAddress} {n : Nat} (f : Found w A n) (wide : Seen-size w ≢ b16)
+    (k : Bits.field w.m 0 3 ≡ 4)
+    → RmOk w false
+        (Seen-size w)
+        (vsib A.base (Bits.toNat (Bits.ofNat 5 (Option.getD A.index 0 + w.h.v4))) A.scale A.disp)
+        n
+unfolding rmBytes Operands.RmField-register Operands.RegField-fits Operands.RmField-vectorIndex
+    Operands.RmField-isRegister Operands.RmField-indexNumber Prefixes.bit3 Prefixes.bit4
+    BitVec.toNat BitVec.ofNat
+Found-vsib {w} {A} (r, (u, (s, (bs, (rest, (e, l)))))) wide k =
+    let (_, (a, (b, (c, x)))) =
+      vsib_complete _ bs w.m s rest A refl r w.scale _ (Seen-tidy w u) wide k e A.scale
+        (Bits.toNat (Bits.ofNat 5 (Option.getD A.index 0 + w.h.v4))) in
+    let t = w.parsed.tidy in
+    rw l (record {
+      fits = refl;
+      base = a;
+      index = omega (b, c, t.x, t.x4, t.v4);
+      vector = the (VvvvOk w) (VvvvOk-index w _ b);
+      short = Written-short bs rest (x _ (record { scale = refl; form = omega; sib = λ _. k }));
+      kind = λ _ _. beq_false_of_ne _ _ r;
+      exact = λ _ _.
+          Written-exact bs rest (x _ (record { scale = refl; form = omega; sib = λ _. k })) refl;
+    })
+
+pub Yields-parseAddress :
+    {w : Seen} {n : Nat} {Q : ModrmAddress → Spot → Type 0} (r : ¬ (OnRegister w))
+    (k : (A : ModrmAddress) (j : Nat) → Found w A j → Q A (record { stage = modrm; spent = n + j }))
+    → Yields w (addressParser (Seen-size w)) (record { stage = modrm; spent = n }) Q
+unfolding Spot-hasModrm
+Yields-parseAddress {w} {n} r k = record {
+  out = λ z bs A s rest t e'.
+      let u = z.unused in
+      let m : z.head.modrm ≡ some w.m = grind_qf t.modrm in
+      let h : z.head ≡ (record w.h { modrm = some w.m }) =
+        t.head ∙ λ i. record w.h { modrm = m i } in
+      let same : z ≡ Seen-state w u = λ i. record z {
+        dialect = t.dialect i;
+        head = h i;
+        tuple = t.tuple i;
+        address = t.fresh (λ c. cc) i;
+      } in
+      let e = subst (λ y. run (addressParser (Seen-size w)) y bs ≡ some ((A, s), rest)) same e' in
+      let (q, (_, (_, (_, x)))) =
+        address_complete _ bs w.m s rest A refl r w.scale _ (Seen-tidy w u)
+          (λ c. Yields-narrow w (short_of_b16 _ _ c)) e false in
+      let le =
+        (x (record { dispUnit = _; least = 0; sib = false })
+          (record { scale = refl; form = omega; sib = λ c. cc })).1.1.0 in
+      (record { stage = modrm; spent = n + (List.length bs - List.length rest) },
+        (rw q (record {
+          dialect = refl;
+          head = refl;
+          tuple = refl;
+          fresh = λ _. refl;
+          modrm = inl refl;
+          room = omega (le, rw m at t.room);
+        }),
+        k A _ (r, (u, (s, (bs, (rest, (e, refl))))))));
+}
+
+pub Yields-keepAddress :
+    {w : Seen} (A : ModrmAddress) {n : Nat} {Q : Unit → Spot → Type 0}
+    (k : Q tt (record { stage = address; spent = n }))
+    → Yields w
+        (DecodeM.change λ d. record d { address = some A })
+        (record { stage = modrm; spent = n })
+        Q
+unfolding Spot-hasModrm
+Yields-keepAddress {w} A {n} {Q} k = record {
+  out = λ s bs a s' bs' t e.
+      let q : Spot = record { stage = address; spent = n } in
+      (q,
+        (subst {A = (Unit × DecodeState) × List Byte} (λ z. At w.d w.h w.m w.v.tuple q z.0.1 z.1)
+          (some_inj (sym (run_change s bs _) ∙ e))
+          (record {
+            dialect = t.dialect;
+            head = t.head;
+            tuple = t.tuple;
+            fresh = λ c. absurd (c refl);
+            modrm = inl (grind_qf t.modrm);
+            room = t.room;
+          }),
+        k));
+}
+
+pub Yields-fresh :
+    {w : Seen} {p : Spot} {Q : DecodeState → Spot → Type 0} (c : p.stage ≢ address)
+    (k : (s : DecodeState) → s.address ≡ none → Q s p)
+    → Yields w DecodeM.state p Q
+Yields-fresh c k = Yields-of (λ s. (s, s)) run_state λ s _ t. (t, k s (t.fresh c))
+
+pub Yields-modrmAddress :
+    {w : Seen} {p : Spot} {Q : ModrmAddress → Spot → Type 0} (f : Yields-Early p)
+    (k : (A : ModrmAddress) (n : Nat) → Found w A n → Q A (Spot-sawRm p n))
+    → Yields w DecodeM.modrmAddress p Q
+unfolding DecodeM.modrmAddress DecodeM.isRegister addressParser Spot-sawModrm Spot-sawRm
+Yields-modrmAddress {p} f k =
+    let c : p.stage == address ≡ false = grind_qf in
+    Yields-bind _ (
+      Yields-fresh grind_qf λ s e. rw e (
+        Yields-bind _ (
+          Yields-map _ (
+            Yields-modrm (Yields-Early-open p f) (
+              rw c (
+                Yields-bind _ (
+                  Yields-require λ r. Yields-bind _ (
+                    Yields-consume _ (
+                      Yields-bind _ (
+                        Yields-addressSize (
+                          Yields-bind _ (
+                            Yields-parseAddress grind_qf λ A j x.
+                              Yields-bind _
+                                (Yields-keepAddress A (Yields-pure A (k A j x)))))))))))))))
+
+pub Yields-mem :
+    {w : Seen} {p : Spot} {Q : Address → Spot → Type 0} (f : Yields-Early p)
+    (k : (x : AddrOrigin) (d : Bits 64) (n : Nat)
+      → ((sib : Bool)
+          → (sib ≡ true → Bits.field w.m 0 3 ≡ 4)
+          → RmOk w false (Seen-size w) (mem x d sib) n)
+      → Q
+          (record {
+            seg = Option.getD w.h.seg (usualSeg (EncAddress.baseOf x));
+            origin = x;
+            disp = d;
+            addressSize = Seen-size w;
+          })
+          (Spot-sawRm p n))
+    → Yields w DecodeM.mem p Q
+unfolding DecodeM.mem originOf
+Yields-mem {w} f k = Yields-bind _ (
+    Yields-modrmAddress f λ A n x. Yields-bind _ (
+      Yields-head λ _. Yields-bind _ (
+        Yields-segFor A.base (
+          Yields-map _ (
+            Yields-addressSize (
+              rw (Found-mem {w = w} {sib = false} x λ c. cc).0 at
+                (k _ _ n λ _ c. (Found-mem x c).1)))))))

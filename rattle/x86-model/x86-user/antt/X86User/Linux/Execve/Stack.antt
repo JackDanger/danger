@@ -1,0 +1,102 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The stack on which Linux starts a program (x86-64 psABI, 3.4).
+use X86.Base.Address.{pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Init.{
+  List, Nat, Option, [], addNat, eqBits, false, modNat, ◌#◌, ◌%◌, ◌++◌, ◌+◌, ◌<◌, ◌==◌, ◌^◌, ◌∈◌,
+  ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌,
+}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Elf
+use X86User.Abi.Elf.{Image, Image-entry}
+use X86User.Abi.ElfNumbers.{
+  AT_BASE, AT_ENTRY, AT_EXECFN, AT_NULL, AT_PAGESZ, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PLATFORM,
+  AT_RANDOM, AT_SYSINFO_EHDR,
+}
+use X86User.Linux.Interface.{Auxv}
+use X86User.Machine.Interface.{U64}
+
+-- The readable bytes of an address space.
+abbrev pub ByteView : Type 0
+ByteView = U64 → Option Byte
+
+abbrev pub ByteView-Contains : (read : ByteView) (a : Nat) (bytes : List Byte) → Type 0
+ByteView-Contains read a bytes =
+    (a + List.length bytes ≤ 2 ^ 64)
+    × ((i : Nat) → i < List.length bytes → read (Bits.ofNat 64 (a + i)) ≡ List.get? bytes i)
+
+-- `key` occurs once, with this value.
+abbrev pub Auxv-Maps : (auxv : Auxv) (key : U64) (value : Nat) → Type 0
+Auxv-Maps auxv key value = List.filter (λ x. x.0 == key) auxv ≡ [ (key, Bits.ofNat 64 value) ]
+
+-- What a process is told about its program and interpreter.
+pub record Auxv-Describes (auxv : Auxv) (program : Image) (interpreter : Option Image)
+    : Type 0 where
+  pub phdr : Auxv-Maps auxv AT_PHDR (program.base + program.elf.phdr)
+  pub phent : Auxv-Maps auxv AT_PHENT Elf.phentsize
+  pub phnum : Auxv-Maps auxv AT_PHNUM program.elf.phnum
+  pub pagesz : Auxv-Maps auxv AT_PAGESZ pageBytes
+  pub base : Auxv-Maps auxv AT_BASE (Option.getD (Option.map (λ i. i.base) interpreter) 0)
+  pub entry : Auxv-Maps auxv AT_ENTRY (Image-entry program)
+
+-- The end mark, and the keys for the file, the stack and the vDSO.
+unfoldable pub loaderAuxKeys : List U64
+loaderAuxKeys = [ AT_NULL, AT_PHDR, AT_PHENT, AT_PHNUM, AT_PAGESZ, AT_BASE, AT_ENTRY, AT_PLATFORM,
+    AT_RANDOM, AT_EXECFN, AT_SYSINFO_EHDR ]
+
+-- Strings one after the other, each ended by a zero.
+unfoldable pub cStrings : (strings : List (List Byte)) → List Byte
+cStrings strings = List.flatMap (◌++ [ 0 # 8 ]) strings
+
+-- The addresses of strings packed from `a`, then a null pointer.
+unfoldable pub pointers : (a : Nat) → List (List Byte) → List U64
+pointers a [] = [ 0 # 64 ]
+pointers a (s ∷ rest) = Bits.ofNat 64 a ∷ pointers (a + List.length s + 1) rest
+
+unfoldable pub auxWords : (auxv : Auxv) → List U64
+auxWords auxv = List.flatMap (λ x. [ x.0, x.1 ]) auxv ++ [ AT_NULL, 0 # 64 ]
+
+-- What the stack pointer points at, if `args` and then `env` are packed from `a`.
+unfoldable pub argBlock : (a : Nat) (args env : List (List Byte)) (auxv : Auxv) → List Byte
+argBlock a args env auxv =
+    let words =
+      (pointers a args ++ pointers (a + List.length (cStrings args)) env) ++ auxWords auxv in
+    List.flatMap Bits.toBytes (Bits.ofNat 64 (List.length args) ∷ words)
+
+-- "x86_64"
+unfoldable pub platformName : List Byte
+platformName = [ 0x78 # 8, 0x38 # 8, 0x36 # 8, 0x5F # 8, 0x36 # 8, 0x34 # 8 ]
+
+-- What the kernel chooses.
+pub record Layout : Type 0 where
+  pub random : Bits 128
+  -- The address of the random bytes, which the platform name follows.
+  pub randomAddr : Nat
+  -- The address of the arguments, which the environment and the path follow.
+  pub stringsAddr : Nat
+
+unfoldable pub Layout-randomAndPlatform : (l : Layout) → List Byte
+Layout-randomAndPlatform l = Bits.toBytes l.random ++ cStrings [ platformName ]
+
+pub record LaidOut (read : ByteView) (rsp : U64) (path : List Byte) (args env : List (List Byte))
+    (auxv : Auxv) (l : Layout) : Type 0 where
+  pub aligned : Bits.toNat rsp % 16 ≡ 0
+  pub holdsArgBlock : ByteView-Contains read (Bits.toNat rsp) (argBlock l.stringsAddr args env auxv)
+  pub holdsExtras : ByteView-Contains read l.randomAddr (Layout-randomAndPlatform l)
+  pub holdsStrings : ByteView-Contains read l.stringsAddr (cStrings ((args ++ env) ++ [ path ]))
+  pub argBlockFirst :
+      Bits.toNat rsp + List.length (argBlock l.stringsAddr args env auxv) ≤ l.randomAddr
+  pub stringsLast : l.randomAddr + List.length (Layout-randomAndPlatform l) ≤ l.stringsAddr
+  pub noZeroByte : (s : List Byte) → s ∈ (args ++ env) ++ [ path ] → List.contains s (0 # 8) ≡ false
+  pub noZeroKey : (x : U64 × U64) → x ∈ auxv → x.0 ≢ AT_NULL
+  pub platform : Auxv-Maps auxv AT_PLATFORM (l.randomAddr + 16)
+  pub random : Auxv-Maps auxv AT_RANDOM l.randomAddr
+  pub execfn : Auxv-Maps auxv AT_EXECFN (l.stringsAddr + List.length (cStrings (args ++ env)))
+
+abbrev pub Initial :
+    (read : ByteView) (rsp : U64) (path : List Byte) (args env : List (List Byte)) (auxv : Auxv)
+    → Type 0
+Initial read rsp path args env auxv = (l : Layout) × LaidOut read rsp path args env auxv l

@@ -1,0 +1,1024 @@
+-- Copyright 2026 Jack Danger
+-- SPDX-License-Identifier: Apache-2.0
+
+mod WeakAtomic where
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use
+    AtomicOp, Request, RequestAnswer, advise_file, atomic, atomic_load, atomic_store, await_reply,
+    compare_exchange, fence, find_thread_local, map_file, plain, remap_pages, swap, update,
+    update_if, wait, wake
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes, read_number
+from RattleLanguage.MemoryOp use MemoryOp
+from RattleLanguage.Options use all, bind, is_some
+from RattleLanguage.Syntax use StaticId, acquire_release, seq_cst
+from RattleLanguage.Target use Endianness, Target
+from RattleLanguage.Value use Pointer
+from RattleMachine.History use
+    Access, AccessId, History, Location, Message, View, join, learn, message_at_age, messages_at,
+    publish, same_location, set_messages, view_if
+from RattleMachine.Weak use
+    Extra, always_writes, coherence_of, is_real, message_read, passed_over, set_coherence, unobserved
+from RattleMachine.WeakBasics use
+    Alike, CoherenceBelow, ExtraBelow, HistoryBelow, Moved, Performed, Recorded, ResultBelow,
+    and_true, assume_below, both_done, both_true, eqb_apart, eqb_self, equal_within,
+    extra_after_request, learn_both, learned_view, moved_itself, moved_twice, never_today,
+    nothing_inside, record_access_below, require_below, tag, then_below, then_equal, then_same,
+    view_if_within, weak_faults, weak_faults_when, within_left, within_right, within_trans,
+    done_injective
+from RattleMachine.WeakGrowth use by_option, learn_grows
+from RattleMachine.WeakPlain use
+    advise_file_request_below, fence_request_below, local_request_below, map_file_request_below,
+    plain_request_below, remap_request_below, reply_request_below, wake_request_below
+from RattleMachine.WeakSimulation use
+    ListBelow, MessageBelow, Within, both_cons, both_empty, join_within, within_itself
+from RattleMachine.World use
+    RequestChoice, World, access_at, after_seq_cst, atomic_answer, before_seq_cst, latest_writes,
+    may_write, needs_a_number, perform, perform_atomic, reads, skips_nothing_fenced, written
+from RattleMemory.Memory use MemoryChoice, ThreadId, load_bytes, store_bytes
+from RattleMemory.Proofs.Memory use IfDone, if_done-bind
+from RattleMemory.Result use
+    Result, assume, assumed, done, impossible, require, required, undefined, ◌>>=◌
+from native.Bool use eqb, eqb-eq-false_iff
+from native.List use drop, get_elem?, length, take
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Fit : (AccessId → View) → ℕ → Message → Type 0
+Fit coherence count message =
+    (is_real message ≡ true → Within (coherence message.access) message.view) × (message.access < count)
+
+abbrev pub EachIn : (Message → Type 0) → List Message → Type 0
+EachIn P list = (age : ℕ) (message : Message) → get_elem? list age ≡ some message → P message
+
+abbrev pub FoundBelow : List Message → ℕ → Message → Message → Type 0
+FoundBelow todays age weak today = MessageBelow weak today × (get_elem? todays age ≡ some today)
+
+pub each_nil : {P : Message → Type 0} → EachIn P []
+each_nil _ message found = absurd (none-ne-some message found)
+
+pub each_cons : {P : Message → Type 0} {first : Message} {rest : List Message}
+    → P first → EachIn P rest → EachIn P (first ∷ rest)
+each_cons {P} {first} fits _ zero message found = subst P (some-injective first message found) fits
+each_cons _ others (suc age) message found = others age message found
+
+pub each_tail : {P : Message → Type 0} {first : Message} {rest : List Message}
+    → EachIn P (first ∷ rest) → EachIn P rest
+each_tail each age message found = each (suc age) message found
+
+pub each_cond : {P : Message → Type 0} (b : Bool) {xs ys : List Message}
+    → EachIn P xs → EachIn P ys → EachIn P (cond b xs ys)
+each_cond true first _ = first
+each_cond false _ second = second
+
+pub each_splice : {P : Message → Type 0} {new : Message} (n : ℕ) (list : List Message)
+    → EachIn P list → P new → EachIn P (take n list ++ new ∷ drop n list)
+each_splice zero _ each fits = each_cons fits each
+each_splice (suc _) [] _ fits = each_cons {rest = []} fits each_nil
+each_splice (suc n) (first ∷ rest) each fits =
+    each_cons (each 0 first refl) (each_splice n rest (each_tail each) fits)
+
+pub splice_below : {nw nt : Message} (n : ℕ) {ws ts : List Message}
+    → MessageBelow nw nt → ListBelow ws ts
+    → ListBelow (take n ws ++ nw ∷ drop n ws) (take n ts ++ nt ∷ drop n ts)
+splice_below zero new lists = both_cons new lists
+splice_below (suc _) new both_empty = both_cons new both_empty
+splice_below (suc n) new (both_cons first rest) = both_cons first (splice_below n new rest)
+
+pub each_moved : {P : Message → Type 0} {before after : History}
+    → Moved before after
+    → ((location : Location) → EachIn P (before.messages location))
+    → (location : Location) → EachIn P (after.messages location)
+each_moved {P} moved each location =
+    elim (moved.kept location) [
+      | inl same ↦ λ age message found.
+          each location age message (subst (λ list. get_elem? list age ≡ some message) same found)
+      | inr cleared ↦ λ age message found.
+          absurd (none-ne-some message (subst (λ list. get_elem? list age ≡ some message) cleared found))
+    ]
+
+pub cond_some_is : (b : Bool) (k n : ℕ) → cond b (some k) none ≡ some n → n ≡ k
+cond_some_is true k n is = sym (some-injective k n is)
+cond_some_is false _ n is = absurd (none-ne-some n is)
+
+pub eqb_above : (a n : ℕ) → n < a → eqb a n ≡ false
+eqb_above a n more = (eqb-eq-false_iff a n).1 λ same. omega only (same, more)
+
+pub set_below : (opt : Option ℕ) (view : View) (coherence : AccessId → View) (a count : ℕ)
+    → ((n : ℕ) → opt ≡ some n → n ≡ count)
+    → a < count
+    → set_coherence opt view coherence a ≡ coherence a
+set_below none _ _ _ _ _ _ = refl
+set_below (some n) view coherence a count is less =
+    rw (eqb_apart a n (subst (λ k. a < k) (sym (is n refl)) less)) refl
+
+pub set_above : (opt : Option ℕ) (view : View) (coherence : AccessId → View) (a count : ℕ)
+    → ((n : ℕ) → opt ≡ some n → n ≡ count)
+    → count < a
+    → set_coherence opt view coherence a ≡ coherence a
+set_above none _ _ _ _ _ _ = refl
+set_above (some n) view coherence a count is more =
+    rw (eqb_above a n (subst (λ k. k < a) (sym (is n refl)) more)) refl
+
+pub each_from_coherent : {coherence : AccessId → View} {h : History}
+    → CoherenceBelow coherence h
+    → (fresh : AccessId → View) (count : ℕ)
+    → ((a : AccessId) → a < length h.accesses → fresh a ≡ coherence a)
+    → length h.accesses ≤ count
+    → (location : Location) → EachIn (Fit fresh count) (h.messages location)
+each_from_coherent coherent fresh count agree enough location age message found =
+    let numbered = coherent.numbered location age message found in
+    (λ real.
+        subst (λ (view : View). Within view message.view) (sym (agree message.access numbered))
+          (coherent.coherence_below location age message found real),
+      omega only (numbered, enough))
+
+pub coherent_of_each : (coherence : AccessId → View) (h : History)
+    → ((location : Location) → EachIn (Fit coherence (length h.accesses)) (h.messages location))
+    → ((number : AccessId) → length h.accesses ≤ number → (access : AccessId) → coherence number access ≡ false)
+    → CoherenceBelow coherence h
+coherent_of_each _ _ each fresh = record {
+  coherence_below = λ location age message found real. (each location age message found).0 real;
+  numbered = λ location age message found. (each location age message found).1;
+  fresh_coherence = fresh;
+}
+
+pub fresh_after : (opt : Option ℕ) (view : View) {coherence : AccessId → View} {h : History}
+    → CoherenceBelow coherence h
+    → ((n : ℕ) → opt ≡ some n → n ≡ length h.accesses)
+    → (number : AccessId) → suc (length h.accesses) ≤ number
+    → (access : AccessId) → set_coherence opt view coherence number access ≡ false
+fresh_after opt view {coherence} {h} coherent is number late access =
+    ap (λ (v : View). v access) (set_above opt view coherence number (length h.accesses) is (omega only late))
+    ∙ coherent.fresh_coherence number (omega only late) access
+
+pub new_fit : (n : ℕ) (b : Bool) (observed : View) (coherence : AccessId → View) (big : View)
+    → b ≡ true → Within observed big → Within (set_coherence (cond b (some n) none) observed coherence n) big
+new_fit n true _ _ _ _ inside = rw (eqb_self n) inside
+new_fit _ false _ _ _ never _ = absurd (false≢true never)
+
+pub writes_may : (order : Endianness) (o : AtomicOp) (size : ℕ) (old bytes : Bytes)
+    → written order o size old ≡ some bytes → may_write o ≡ true
+writes_may _ atomic_load _ _ bytes wrote = absurd (none-ne-some bytes wrote)
+writes_may _ (atomic_store _) _ _ _ _ = refl
+writes_may _ (swap _) _ _ _ _ = refl
+writes_may _ (compare_exchange _ _) _ _ _ _ = refl
+writes_may _ (update _) _ _ _ _ = refl
+writes_may _ (update_if _ _) _ _ _ _ = refl
+
+pub always_written : (o : AtomicOp) (order : Endianness) (size : ℕ) (old : Bytes)
+    → always_writes o ≡ true → is_some (written order o size old) ≡ true
+always_written atomic_load _ _ _ never = absurd (false≢true never)
+always_written (atomic_store _) _ _ _ _ = refl
+always_written (swap _) _ _ _ _ = refl
+always_written (compare_exchange _ _) _ _ _ never = absurd (false≢true never)
+always_written (update _) _ _ _ _ = refl
+always_written (update_if _ _) _ _ _ never = absurd (false≢true never)
+
+pub view_if_both : (b : Bool) (small big : View) → Within small big → Within (view_if b small) (view_if b big)
+view_if_both true _ _ inside access is = inside access is
+view_if_both false _ _ _ _ never = absurd (false≢true never)
+
+pub cond_both : (b : Bool) {a c x y : List Message} → ListBelow a c → ListBelow x y
+    → ListBelow (cond b a x) (cond b c y)
+cond_both true first _ = first
+cond_both false _ second = second
+
+pub not_less : (x y : Bool) → (x ≡ true → y ≡ true) → not y ≡ true → not x ≡ true
+not_less true y implied free = absurd (false≢true (subst (λ b. not b ≡ true) (implied refl) free))
+not_less false _ _ _ = refl
+
+pub unseen_less : (vw vt : View) → Within vw vt → {ws ts : List Message} → ListBelow ws ts → (n : ℕ)
+    → all (λ (m : Message). not (vt m.access)) (take n ts) ≡ true
+    → all (λ (m : Message). not (vw m.access)) (take n ws) ≡ true
+unseen_less _ _ _ _ zero _ = refl
+unseen_less _ _ _ both_empty (suc _) _ = refl
+unseen_less vw vt inside (both_cons {weak = w} {today = t} first rest) (suc n) unseen =
+    let parts = both_true _ _ unseen in
+    and_true _ _
+      (not_less (vw w.access) (vt t.access)
+        (λ seen. subst (λ a. vt a ≡ true) first.same_access (inside w.access seen)) parts.0)
+      (unseen_less vw vt inside rest n parts.1)
+
+pub take_nil : (f : Message → Bool) (n : ℕ) → all f (take n []) ≡ true
+take_nil _ zero = refl
+take_nil _ (suc _) = refl
+
+pub found_at : {ws ts : List Message} → ListBelow ws ts → (age : ℕ)
+    → ResultBelow (FoundBelow ts age) (assumed (get_elem? ws age)) (assumed (get_elem? ts age))
+found_at both_empty _ = never_today
+found_at (both_cons first _) zero = both_done (first, refl)
+found_at (both_cons _ rest) (suc age) = found_at rest age
+
+pub message_at_age_below : (vw vt : View) → Within vw vt → {ws ts : List Message} → ListBelow ws ts
+    → (age : ℕ)
+    → ResultBelow (FoundBelow ts age) (message_at_age vw age ws) (message_at_age vt age ts)
+message_at_age_below vw vt inside {ws} {ts} lists age =
+    assume_below
+      (all (λ (newer : Message). not (vw newer.access)) (take age ws))
+      (all (λ (newer : Message). not (vt newer.access)) (take age ts)) _ _
+      (unseen_less vw vt inside lists age)
+      (found_at lists age)
+
+pub elem_below : {ws ts : List Message} → ListBelow ws ts → (age : ℕ) (w : Message)
+    → get_elem? ws age ≡ some w
+    → (t : Message) × (get_elem? ts age ≡ some t) × MessageBelow w t
+elem_below both_empty _ w got = absurd (none-ne-some w got)
+elem_below (both_cons {weak = first_w} {today = first_t} first _) zero w got =
+    (first_t, refl, subst (λ m. MessageBelow m first_t) (some-injective first_w w got) first)
+elem_below (both_cons _ rest) (suc age) w got = elem_below rest age w got
+
+pub insert_below : (P : Message → Type 0) (nw nt : Message) → MessageBelow nw nt
+    → (age : ℕ) {ws ts : List Message} → ListBelow ws ts → EachIn P ts → P nt
+    → ResultBelow (λ (lw lt : List Message). ListBelow lw lt × EachIn P lt)
+        (RattleMachine.History.insert_message nw age ws) (RattleMachine.History.insert_message nt age ts)
+insert_below P nw nt new zero lists each fits = both_done (both_cons new lists, each_cons fits each)
+insert_below P nw nt new (suc younger) {ws} {ts} lists each fits =
+    then_below _ _ (found_at lists younger) λ following_w following_t following.
+      assume_below (not following_w.is_update) (not following_t.is_update) _ _
+        (λ free. subst (λ u. not u ≡ true) (sym following.0.same_update) free)
+        (both_done (splice_below (suc younger) new lists, each_splice (suc younger) ts each fits))
+
+mod _ (location : Location) (current : Bytes) where
+  abbrev pub oldest : Message
+  oldest = record { access = 0; bytes = current; view = λ _. false; is_update = false }
+
+  abbrev pub at_list : List Message → List Message
+  at_list list = elim list [
+    | [] ↦ [ record { access = 0; bytes = current; view = λ _. false; is_update = false } ]
+    | first ∷ rest ↦ first ∷ rest
+  ]
+
+  pub at_is : (h : History) → messages_at location current h ≡ at_list (h.messages location)
+  at_is _ = refl
+
+  pub at_list_below : (xs ys : List Message) → ListBelow xs ys → ListBelow (at_list xs) (at_list ys)
+  at_list_below _ _ both_empty =
+      both_cons
+        (record {
+          same_access = refl;
+          same_bytes = refl;
+          same_update = refl;
+          smaller_view = within_itself (λ _. false);
+        })
+        both_empty
+  at_list_below _ _ (both_cons first rest) = both_cons first rest
+
+  pub messages_at_below : (hw ht : History)
+      → ListBelow (hw.messages location) (ht.messages location)
+      → ListBelow (messages_at location current hw) (messages_at location current ht)
+  messages_at_below hw ht lists =
+      rw (at_is hw, at_is ht) (at_list_below (hw.messages location) (ht.messages location) lists)
+
+  pub each_at_list : (P : Message → Type 0) (xs : List Message) → EachIn P xs → P oldest → EachIn P (at_list xs)
+  each_at_list P [] _ fits = each_cons {rest = []} fits each_nil
+  each_at_list P (_ ∷ _) others _ = others
+
+  pub each_at : (P : Message → Type 0) (h : History)
+      → EachIn P (h.messages location) → P oldest → EachIn P (messages_at location current h)
+  each_at P h each fits = rw (at_is h) (each_at_list P (h.messages location) each fits)
+
+  pub found_in_list : (xs : List Message) (age : ℕ) (t f : Message)
+      → get_elem? xs age ≡ some t → get_elem? (at_list xs) age ≡ some f → f ≡ t
+  found_in_list [] _ t _ here _ = absurd (none-ne-some t here)
+  found_in_list (_ ∷ _) _ t f here there = some-injective f t (sym there ∙ here)
+
+  pub found_is : (h : History) (age : ℕ) (t f : Message)
+      → get_elem? (h.messages location) age ≡ some t
+      → get_elem? (messages_at location current h) age ≡ some f
+      → f ≡ t
+  found_is h age t f got found = found_in_list (h.messages location) age t f got (rw (at_is h) at found)
+
+  pub unobserved_in_list : (vw vt : View) → Within vw vt → (age : ℕ) (xs ys : List Message) → ListBelow xs ys
+      → all (λ (m : Message). not (vt m.access)) (take age (at_list ys)) ≡ true
+      → all (λ (m : Message). not (vw m.access)) (take age xs) ≡ true
+  unobserved_in_list vw _ _ age _ _ both_empty _ = take_nil (λ (m : Message). not (vw m.access)) age
+  unobserved_in_list vw vt inside age _ _ (both_cons first rest) unseen =
+      unseen_less vw vt inside (both_cons first rest) age unseen
+
+  pub unobserved_from_at : (vw vt : View) → Within vw vt → (hw ht : History)
+      → ListBelow (hw.messages location) (ht.messages location) → (age : ℕ)
+      → all (λ (m : Message). not (vt m.access)) (take age (messages_at location current ht)) ≡ true
+      → all (λ (m : Message). not (vw m.access)) (take age (hw.messages location)) ≡ true
+  unobserved_from_at vw vt inside hw ht lists age unseen =
+      unobserved_in_list vw vt inside age (hw.messages location) (ht.messages location) lists
+        (rw (at_is ht) at unseen)
+
+pub record AtomicFacts (me : ThreadId) (extra : Extra) (o : AtomicOp) (read : Option Message)
+    (before after : History) : Type 0 where
+  pub grows : (id : ThreadId) → Within (before.views id) (after.views id)
+  pub same_fenced : after.fenced ≡ before.fenced
+  pub read_learned : Within (coherence_of extra read) (after.views me)
+  pub coherent : CoherenceBelow
+      (set_coherence (cond (may_write o) (some (length before.accesses)) none) (extra.observed me)
+        extra.coherence)
+      after
+
+abbrev pub AtomicDone : (me : ThreadId) (extra : Extra) (o : AtomicOp) (read : Option Message) (before : History)
+    → Bytes × World → Bytes × World → Type 0
+AtomicDone me extra o read before w t = (w.0 ≡ t.0) × Alike w.1 t.1 × AtomicFacts me extra o read before t.1.history
+
+pub then_known : {A C D : Type 0} {S : C → D → Type 0} (x : Option A) (next_w : A → Result C)
+    (next_t : A → Result D)
+    → ((a : A) → x ≡ some a → ResultBelow S (next_w a) (next_t a))
+    → ResultBelow S (required x >>= next_w) (required x >>= next_t)
+then_known none _ _ _ = weak_faults
+then_known (some a) _ _ rest = rest a refl
+
+pub required_some : {A : Type 0} (x : Option A) (a : A) → required x ≡ done a → x ≡ some a
+required_some none _ is = absurd (omega only (ap tag is))
+required_some (some b) _ is = ap some (done_injective is)
+
+pub passed_of : (b : Bool) (y : Option Message) (f : Message)
+    → (assume b >>= λ _. assumed y) ≡ done f → b ≡ true
+passed_of true _ _ _ = refl
+passed_of false _ _ is = absurd (omega only (ap tag is))
+
+pub if_done_const : {A : Type 0} {Q : Type 0} (r : Result A) → Q → IfDone r (λ _. Q)
+if_done_const (done _) holds = holds
+if_done_const undefined _ = tt
+if_done_const impossible _ = tt
+
+pub result_cases : {A G : Type 0} (r : Result A)
+    → ((a : A) → r ≡ done a → G) → (r ≡ undefined → G) → (r ≡ impossible → G) → G
+result_cases (done a) when_done _ _ = when_done a refl
+result_cases undefined _ when_undefined _ = when_undefined refl
+result_cases impossible _ _ when_impossible = when_impossible refl
+
+pub bool_cases : {G : Type 0} (b : Bool) → (b ≡ true → G) → (b ≡ false → G) → G
+bool_cases true is_true _ = is_true refl
+bool_cases false _ is_false = is_false refl
+
+mod _ (target : Target) (me : ThreadId) where
+  pub learn_below : (vw vt : View) (hw ht : History) → Within vw vt → HistoryBelow hw ht
+      → HistoryBelow (learn me vw hw) (learn me vt ht)
+  learn_below vw vt hw ht inside below = record {
+    same_accesses = below.same_accesses;
+    messages_below = below.messages_below;
+    views_below = learn_both me vw vt hw.views ht.views inside below.views_below;
+    fenced_below = below.fenced_below;
+    woken_below = below.woken_below;
+  }
+
+  pub acquired_below : (b : Bool) (vw vt : View) (hw ht : History) → Within vw vt → HistoryBelow hw ht
+      → HistoryBelow (cond b (learn me vw hw) hw) (cond b (learn me vt ht) ht)
+  acquired_below true vw vt hw ht inside below = learn_below vw vt hw ht inside below
+  acquired_below false _ _ _ _ _ below = below
+
+  pub acquired_moved : (b : Bool) (view : View) (h : History) → Moved h (cond b (learn me view h) h)
+  acquired_moved true view h = record {
+    grows = λ id. learn_grows me id view h.views;
+    fenced_grows = within_itself h.fenced;
+    counted = omega;
+    kept = λ _. inl refl;
+  }
+  acquired_moved false _ h = moved_itself h
+
+  pub acquired_accesses : (b : Bool) (view : View) (h : History)
+      → (cond b (learn me view h) h).accesses ≡ h.accesses
+  acquired_accesses true _ _ = refl
+  acquired_accesses false _ _ = refl
+
+  pub acquired_fenced : (b : Bool) (view : View) (h : History) → (cond b (learn me view h) h).fenced ≡ h.fenced
+  acquired_fenced true _ _ = refl
+  acquired_fenced false _ _ = refl
+
+  pub set_messages_below : (location : Location) {iw it : List Message} {hw ht : History}
+      → ListBelow iw it → HistoryBelow hw ht
+      → HistoryBelow (set_messages location iw hw) (set_messages location it ht)
+  set_messages_below location inserted below = record {
+    same_accesses = below.same_accesses;
+    messages_below = λ other.
+        cond_both (same_location other location) inserted (below.messages_below other);
+    views_below = below.views_below;
+    fenced_below = below.fenced_below;
+    woken_below = below.woken_below;
+  }
+
+  pub read_learned_by : (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (weak : World) (today : History)
+      (extra : Extra) (as_read : Access) (current : Bytes) (found : Message)
+      → HistoryBelow weak.history today
+      → CoherenceBelow extra.coherence today
+      → access_at pointer size false true ≡ some as_read
+      → get_elem? (messages_at as_read.location current today) age ≡ some found
+      → Within (coherence_of extra (cond (reads o) (message_read weak pointer size age) none))
+          ((cond (reads o) (learn me found.view today) today).views me)
+  read_learned_by o pointer size age weak today extra as_read current found below coherent located at_age =
+      by_reads (reads o)
+    where
+      big : View
+      big = (learn me found.view today).views me
+
+      read_of : (x : Option Message) → get_elem? (weak.history.messages as_read.location) age ≡ x
+          → Within (coherence_of extra x) big
+      read_of none _ = nothing_inside big
+      read_of (some w) got =
+          view_if_within (is_real w) (extra.coherence w.access) big λ real.
+            let pair = elem_below (below.messages_below as_read.location) age w got in
+            let real_t : is_real pair.0 ≡ true =
+              subst (λ a. pair.0.view a ≡ true) pair.2.same_access (pair.2.smaller_view w.access real) in
+            let same : found ≡ pair.0 = found_is as_read.location current today age pair.0 found pair.1 at_age in
+            let inside : Within (extra.coherence pair.0.access) pair.0.view =
+              coherent.coherence_below as_read.location age pair.0 pair.1 real_t in
+            subst (λ a. Within (extra.coherence a) big) (sym pair.2.same_access)
+              (within_trans inside
+                (subst (λ (m : Message). Within m.view big) same (learned_view me found.view today.views)))
+
+      by_reads : (b : Bool)
+          → Within (coherence_of extra (cond b (message_read weak pointer size age) none))
+              ((cond b (learn me found.view today) today).views me)
+      by_reads false = nothing_inside _
+      by_reads true =
+          rw located (read_of (get_elem? (weak.history.messages as_read.location) age) refl)
+
+  pub atomic_below : (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (weak today : World) (extra : Extra)
+      → Alike weak today
+      → CoherenceBelow extra.coherence today.history
+      → Within (extra.observed me) (today.history.views me)
+      → ResultBelow
+          (AtomicDone me extra o (cond (reads o) (message_read weak pointer size age) none) today.history)
+          (perform_atomic target me o pointer size age weak)
+          (perform_atomic target me o pointer size age today)
+  atomic_below o pointer size age weak today extra alike coherent observed =
+      let hb = alike.history_below in
+      let count = length today.history.accesses in
+      let fresh : AccessId → View =
+        set_coherence (cond (may_write o) (some count) none) (extra.observed me) extra.coherence in
+      let is_count : (n : ℕ) → cond (may_write o) (some count) none ≡ some n → n ≡ count =
+        cond_some_is (may_write o) count in
+      let agree : (a : AccessId) → a < count → fresh a ≡ extra.coherence a =
+        λ a less. set_below (cond (may_write o) (some count) none) (extra.observed me) extra.coherence a count
+          is_count less in
+      then_equal (load_bytes weak.memory pointer size size) (load_bytes today.memory pointer size size) _ _
+        (ap (λ m. load_bytes m pointer size size) alike.same_memory) λ current.
+        then_known (access_at pointer size false true) _ _ λ as_read located.
+          let msgs_w = messages_at as_read.location current weak.history in
+          let msgs_t = messages_at as_read.location current today.history in
+          let lists = messages_at_below as_read.location current weak.history today.history
+            (hb.messages_below as_read.location) in
+          then_below _ _
+            (message_at_age_below (weak.history.views me) (today.history.views me) (hb.views_below me)
+              lists age)
+            λ fw ft found.
+              require_below
+                (not (needs_a_number o) || is_some (read_number target.endianness size fw.bytes))
+                (not (needs_a_number o) || is_some (read_number target.endianness size ft.bytes)) _ _
+                (λ needs.
+                  subst (λ (b : Bytes). not (needs_a_number o) || is_some (read_number target.endianness size b) ≡ true)
+                    found.0.same_bytes needs)
+                (then_equal
+                  (cond (may_write o) (store_bytes weak.memory pointer size size current) (done weak.memory))
+                  (cond (may_write o) (store_bytes today.memory pointer size size current) (done today.memory))
+                  _ _
+                  (ap (λ m. cond (may_write o) (store_bytes m pointer size size current) (done m)) alike.same_memory)
+                  λ _.
+                    let acquired_w = cond (reads o) (learn me fw.view weak.history) weak.history in
+                    let acquired_t = cond (reads o) (learn me ft.view today.history) today.history in
+                    let acquired_hb = acquired_below (reads o) fw.view ft.view weak.history today.history
+                      found.0.smaller_view hb in
+                    let moved_t = acquired_moved (reads o) ft.view today.history in
+                    let read = read_learned_by o pointer size age weak today.history extra as_read current ft hb
+                      coherent located found.1 in
+                    rw found.0.same_bytes (
+                      by_option (written target.endianness o size ft.bytes)
+                        (λ reads_only. rw reads_only (
+                          then_below _ _ (record_access_below me as_read acquired_w acquired_t acquired_hb)
+                            λ hw ht recorded.
+                              let rec = recorded.1 in
+                              let moved = moved_twice moved_t rec.moved in
+                              let more : length ht.accesses ≡ suc count =
+                                rec.one_more ∙ ap (λ accesses. suc (length accesses))
+                                  (acquired_accesses (reads o) ft.view today.history) in
+                              both_done (
+                                refl,
+                                record {
+                                  same_memory = alike.same_memory;
+                                  same_sleepers = alike.same_sleepers;
+                                  same_trace = alike.same_trace;
+                                  history_below = recorded.0;
+                                },
+                                record {
+                                  grows = λ id. within_trans (moved_t.grows id) (rec.moved.grows id);
+                                  same_fenced = rec.same_fenced ∙ acquired_fenced (reads o) ft.view today.history;
+                                  read_learned = within_trans read (rec.moved.grows me);
+                                  coherent =
+                                    coherent_of_each fresh ht
+                                      (λ location.
+                                        subst (λ k. EachIn (Fit fresh k) (ht.messages location)) (sym more)
+                                          (each_moved moved
+                                            (each_from_coherent coherent fresh (suc count) agree (omega))
+                                            location))
+                                      (λ number late access.
+                                        fresh_after (cond (may_write o) (some count) none) (extra.observed me)
+                                          coherent is_count number (omega only (late, more)) access);
+                                })))
+                        λ bytes writes. rw writes (
+                          then_below _ _
+                            (insert_below (λ _. Unit {0}) (record fw { bytes = ft.bytes }) ft
+                              (record {
+                                same_access = found.0.same_access;
+                                same_bytes = refl;
+                                same_update = found.0.same_update;
+                                smaller_view = found.0.smaller_view;
+                              })
+                              age lists (λ _ _ _. tt) tt)
+                            λ _ _ _.
+                              then_below _ _
+                                (record_access_below me (record as_read { writes = true }) acquired_w acquired_t
+                                  acquired_hb)
+                                λ hw ht recorded.
+                                  let rec = recorded.1 in
+                                  let moved = moved_twice moved_t rec.moved in
+                                  let more : length ht.accesses ≡ suc count =
+                                    rec.one_more ∙ ap (λ accesses. suc (length accesses))
+                                      (acquired_accesses (reads o) ft.view today.history) in
+                                  let may = writes_may target.endianness o size ft.bytes bytes writes in
+                                  let P = Fit fresh (suc count) in
+                                  let new_w : Message = record {
+                                    access = length weak.history.accesses;
+                                    bytes = RattleLanguage.Bytes.overwrite (RattleLanguage.Bytes.range 0 size) bytes
+                                      λ _. RattleLanguage.Value.uninit;
+                                    view = hw.views me;
+                                    is_update = reads o;
+                                  } in
+                                  let new_t : Message = record {
+                                    access = count;
+                                    bytes = RattleLanguage.Bytes.overwrite (RattleLanguage.Bytes.range 0 size) bytes
+                                      λ _. RattleLanguage.Value.uninit;
+                                    view = ht.views me;
+                                    is_update = reads o;
+                                  } in
+                                  let new_below : MessageBelow new_w new_t = record {
+                                    same_access = ap length hb.same_accesses;
+                                    same_bytes = refl;
+                                    same_update = refl;
+                                    smaller_view = recorded.0.views_below me;
+                                  } in
+                                  let old_each : (location : Location) → EachIn P (today.history.messages location) =
+                                    each_from_coherent coherent fresh (suc count) agree (omega) in
+                                  let oldest_fits : P (oldest as_read.location current) =
+                                    (λ never. absurd (false≢true never), omega) in
+                                  let new_fits : P new_t =
+                                    (λ _. new_fit count (may_write o) (extra.observed me) extra.coherence (ht.views me)
+                                        may
+                                        (within_trans observed (within_trans (moved_t.grows me) (rec.moved.grows me))),
+                                      omega) in
+                                  then_below _ _
+                                    (insert_below P new_w new_t new_below age lists
+                                      (each_at as_read.location current P today.history (old_each as_read.location)
+                                        oldest_fits)
+                                      new_fits)
+                                    λ iw it inserted.
+                                      then_equal
+                                        (store_bytes weak.memory pointer size size (cond (eqb age 0) bytes current))
+                                        (store_bytes today.memory pointer size size (cond (eqb age 0) bytes current))
+                                        _ _
+                                        (ap (λ m. store_bytes m pointer size size (cond (eqb age 0) bytes current))
+                                          alike.same_memory)
+                                        λ memory.
+                                          both_done (
+                                            refl,
+                                            record {
+                                              same_memory = refl;
+                                              same_sleepers = alike.same_sleepers;
+                                              same_trace = alike.same_trace;
+                                              history_below = set_messages_below as_read.location inserted.0 recorded.0;
+                                            },
+                                            record {
+                                              grows = λ id. within_trans (moved_t.grows id) (rec.moved.grows id);
+                                              same_fenced = rec.same_fenced ∙ acquired_fenced (reads o) ft.view today.history;
+                                              read_learned = within_trans read (rec.moved.grows me);
+                                              coherent =
+                                                coherent_of_each fresh (set_messages as_read.location it ht)
+                                                  (λ location.
+                                                    subst (λ k. EachIn (Fit fresh k)
+                                                        ((set_messages as_read.location it ht).messages location))
+                                                      (sym more)
+                                                      (each_cond (same_location location as_read.location) inserted.1
+                                                        (each_moved moved old_each location)))
+                                                  (λ number late access.
+                                                    fresh_after (cond (may_write o) (some count) none)
+                                                      (extra.observed me) coherent is_count number
+                                                      (omega only (late, more)) access);
+                                            }))))
+
+  pub ordered_request_below : (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (weak today : World)
+      (extra : Extra)
+      → Alike weak today → ExtraBelow extra today.history
+      → ResultBelow (Performed me (atomic acquire_release o pointer size) age weak extra)
+          (perform target me (atomic acquire_release o pointer size) age weak)
+          (perform target me (atomic acquire_release o pointer size) age today)
+  ordered_request_below o pointer size age weak today extra alike below =
+      then_below _ _
+        (atomic_below o pointer size age weak today extra alike below.coherent (below.observed_below me))
+        λ wr tr done_it.
+          both_done (
+            ap (atomic_answer o) done_it.0,
+            done_it.1,
+            extra_after_request me (atomic acquire_release o pointer size) age weak extra today.history
+              tr.1.history below done_it.2.grows
+              (equal_within _ _ (sym done_it.2.same_fenced))
+              done_it.2.read_learned
+              (λ never. absurd (false≢true never))
+              (λ never. absurd (false≢true never))
+              (subst
+                (λ accesses. CoherenceBelow
+                  (set_coherence (cond (may_write o) (some (length accesses)) none) (extra.observed me)
+                    extra.coherence)
+                  tr.1.history)
+                (sym alike.history_below.same_accesses) done_it.2.coherent))
+
+  pub publish_alike : (b : Bool) (weak today : World) → Alike weak today
+      → Alike (after_seq_cst target me b weak) (after_seq_cst target me b today)
+  publish_alike b weak today alike = record {
+    same_memory = alike.same_memory;
+    same_sleepers = alike.same_sleepers;
+    same_trace = alike.same_trace;
+    history_below = record {
+      same_accesses = alike.history_below.same_accesses;
+      messages_below = alike.history_below.messages_below;
+      views_below = alike.history_below.views_below;
+      fenced_below =
+          join_within _ _ _ _ (view_if_both b _ _ (alike.history_below.views_below me))
+            alike.history_below.fenced_below;
+      woken_below = alike.history_below.woken_below;
+    };
+  }
+
+  pub unseen_latest : (vw vt : View) → Within vw vt → (weak today : World)
+      → HistoryBelow weak.history today.history → (pointer : Pointer) (size count : ℕ)
+      → all (λ (m : Message). not (vt m.access)) (latest_writes today pointer size count) ≡ true
+      → all (λ (m : Message). not (vw m.access)) (latest_writes weak pointer size count) ≡ true
+  unseen_latest vw vt inside weak today below pointer size count =
+      by_option (access_at pointer size false true)
+        (λ missing. rw missing λ _. refl)
+        λ it found. rw found (unseen_less vw vt inside (below.messages_below it.location) count)
+
+  pub seq_cst_request_below : (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (weak today : World)
+      (extra : Extra)
+      → Alike weak today → ExtraBelow extra today.history
+      → ResultBelow (Performed me (atomic seq_cst o pointer size) age weak extra)
+          (perform target me (atomic seq_cst o pointer size) age weak)
+          (perform target me (atomic seq_cst o pointer size) age today)
+  seq_cst_request_below o pointer size age weak today extra alike below =
+      let hb = alike.history_below in
+      let gained = view_if (reads o) today.history.fenced in
+      let alike_seq : Alike (before_seq_cst target me o weak) (before_seq_cst target me o today) = record {
+        same_memory = alike.same_memory;
+        same_sleepers = alike.same_sleepers;
+        same_trace = alike.same_trace;
+        history_below =
+            learn_below (view_if (reads o) weak.history.fenced) gained weak.history today.history
+              (view_if_both (reads o) _ _ hb.fenced_below) hb;
+      } in
+      let coherent_seq : CoherenceBelow extra.coherence (before_seq_cst target me o today).history = record {
+        coherence_below = below.coherent.coherence_below;
+        numbered = below.coherent.numbered;
+        fresh_coherence = below.coherent.fresh_coherence;
+      } in
+      let learned_grows : (id : ThreadId)
+          → Within (today.history.views id) ((before_seq_cst target me o today).history.views id) =
+        λ id. learn_grows me id gained today.history.views in
+      assume_below
+        (skips_nothing_fenced weak pointer size age) (skips_nothing_fenced today pointer size age) _ _
+        (unseen_latest weak.history.fenced today.history.fenced hb.fenced_below weak today hb pointer size age)
+        (then_below _ _
+          (atomic_below o pointer size age (before_seq_cst target me o weak) (before_seq_cst target me o today)
+            extra alike_seq coherent_seq (within_trans (below.observed_below me) (learned_grows me)))
+          λ wr tr done_it.
+            let wrote = is_some (written target.endianness o size tr.0) in
+            let final = (after_seq_cst target me wrote tr.1).history in
+            both_done (
+              ap (atomic_answer o) done_it.0,
+              subst
+                (λ (b : Bytes). Alike (after_seq_cst target me (is_some (written target.endianness o size b)) wr.1)
+                  (after_seq_cst target me wrote tr.1))
+                (sym done_it.0)
+                (publish_alike wrote wr.1 tr.1 done_it.1),
+              extra_after_request me (atomic seq_cst o pointer size) age weak extra today.history final below
+                (λ id. within_trans (learned_grows id) (done_it.2.grows id))
+                (within_trans (equal_within _ _ (sym done_it.2.same_fenced))
+                  (within_right (view_if wrote (tr.1.history.views me)) tr.1.history.fenced))
+                done_it.2.read_learned
+                (λ reading access is.
+                  done_it.2.grows me access
+                    (learned_view me gained today.history.views access
+                      (and_true (reads o) (today.history.fenced access) reading is)))
+                (λ always access is.
+                  within_left (view_if wrote (tr.1.history.views me)) tr.1.history.fenced access
+                    (and_true wrote (tr.1.history.views me access)
+                      (always_written o target.endianness size tr.0 always)
+                      (done_it.2.grows me access (learned_grows me access is))))
+                (subst
+                  (λ accesses. CoherenceBelow
+                    (set_coherence (cond (may_write o) (some (length accesses)) none) (extra.observed me)
+                      extra.coherence)
+                    final)
+                  (sym hb.same_accesses)
+                  (record {
+                    coherence_below = done_it.2.coherent.coherence_below;
+                    numbered = done_it.2.coherent.numbered;
+                    fresh_coherence = done_it.2.coherent.fresh_coherence;
+                  }))))
+
+  pub wait_request_below : (pointer : Pointer) (expected : ℕ) (has_timeout : Bool) (age : ℕ)
+      (weak today : World) (extra : Extra)
+      → Alike weak today → ExtraBelow extra today.history
+      → ResultBelow (Performed me (wait pointer expected has_timeout) age weak extra)
+          (perform target me (wait pointer expected has_timeout) age weak)
+          (perform target me (wait pointer expected has_timeout) age today)
+  wait_request_below pointer expected has_timeout age weak today extra alike below =
+      let hb = alike.history_below in
+      assume_below
+        (skips_nothing_fenced weak pointer 4 age) (skips_nothing_fenced today pointer 4 age) _ _
+        (unseen_latest weak.history.fenced today.history.fenced hb.fenced_below weak today hb pointer 4 age)
+        (then_equal (load_bytes weak.memory pointer 4 4) (load_bytes today.memory pointer 4 4) _ _
+          (ap (λ m. load_bytes m pointer 4 4) alike.same_memory) λ current.
+          then_same (required (access_at pointer 4 false true)) _ _ λ new.
+            then_below _ _
+              (message_at_age_below
+                (join (weak.history.views me) (weak.history.woken pointer.address))
+                (join (today.history.views me) (today.history.woken pointer.address))
+                (join_within _ _ _ _ (hb.views_below me) (hb.woken_below pointer.address))
+                (messages_at_below new.location current weak.history today.history
+                  (hb.messages_below new.location))
+                age)
+              λ fw ft found.
+                then_equal
+                  (required (read_number target.endianness 4 fw.bytes))
+                  (required (read_number target.endianness 4 ft.bytes)) _ _
+                  (ap (λ (b : Bytes). required (read_number target.endianness 4 b)) found.0.same_bytes)
+                  λ held.
+                    then_below _ _ (record_access_below me new weak.history today.history hb)
+                      λ hw ht recorded.
+                        both_done (
+                          refl,
+                          record {
+                            same_memory = alike.same_memory;
+                            same_sleepers =
+                                ap (λ sleepers. cond (eqb held expected)
+                                    (record { thread = me; address = pointer.address; has_timeout = has_timeout }
+                                      ∷ sleepers)
+                                    sleepers)
+                                  alike.same_sleepers;
+                            same_trace = alike.same_trace;
+                            history_below = recorded.0;
+                          },
+                          extra_after_request me (wait pointer expected has_timeout) age weak extra today.history
+                            ht below recorded.1.moved.grows recorded.1.moved.fenced_grows
+                            (nothing_inside _)
+                            (λ never. absurd (false≢true never))
+                            (λ never. absurd (false≢true never))
+                            (RattleMachine.WeakBasics.coherence_unset (extra.observed me)
+                              (RattleMachine.WeakBasics.coherence_moved recorded.1.moved below.coherent))))
+
+  pub perform_below : (request : Request) (choice : RequestChoice request) (weak today : World) (extra : Extra)
+      → Alike weak today → ExtraBelow extra today.history
+      → ResultBelow (Performed me request choice weak extra)
+          (perform target me request choice weak) (perform target me request choice today)
+  perform_below (plain o) choice = plain_request_below target me o choice
+  perform_below (remap_pages pointer size new_size) choice =
+      remap_request_below target me pointer size new_size choice
+  perform_below (map_file descriptor offset size) choice =
+      map_file_request_below target me descriptor offset size choice
+  perform_below (advise_file pointer size advice) choice =
+      advise_file_request_below target me pointer size advice choice
+  perform_below (find_thread_local id size align) address = local_request_below target me id size align address
+  perform_below (atomic acquire_release o pointer size) age = ordered_request_below o pointer size age
+  perform_below (atomic seq_cst o pointer size) age = seq_cst_request_below o pointer size age
+  perform_below fence choice = fence_request_below target me choice
+  perform_below (wait pointer expected has_timeout) age = wait_request_below pointer expected has_timeout age
+  perform_below (wake address count) pick = wake_request_below target me address count pick
+  perform_below (await_reply call) choice = reply_request_below target me call choice
+
+  pub atomic_passes : (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (w weak : World) (extra : Extra)
+      → ((location : Location) → ListBelow (weak.history.messages location) (w.history.messages location))
+      → Within (extra.observed me) (w.history.views me)
+      → IfDone (perform_atomic target me o pointer size age w)
+          (λ _. unobserved extra me (latest_writes weak pointer size age) ≡ true)
+  atomic_passes o pointer size age w weak extra lists inside =
+      let Q = unobserved extra me (latest_writes weak pointer size age) ≡ true in
+      if_done-bind (λ _. Q) (load_bytes w.memory pointer size size) _ λ current _.
+        if_done-bind (λ _. Q) (required (access_at pointer size false true)) _ λ as_read located.
+          if_done-bind (λ _. Q)
+            (message_at_age (w.history.views me) age (messages_at as_read.location current w.history)) _
+            λ found at_age.
+              if_done_const {Q = Q} _ (
+                rw (required_some (access_at pointer size false true) as_read located)
+                  (unobserved_from_at as_read.location current (extra.observed me) (w.history.views me) inside
+                    weak.history w.history (lists as_read.location) age
+                    (passed_of _ _ found at_age)))
+
+  pub unobserved_if_done : (request : Request) (choice : RequestChoice request) (weak today : World)
+      (extra : Extra)
+      → Alike weak today → ExtraBelow extra today.history
+      → (answer : RequestAnswer request) (after : World)
+      → perform target me request choice today ≡ done (answer, after)
+      → unobserved extra me (passed_over request choice weak) ≡ true
+  unobserved_if_done (atomic acquire_release o pointer size) age weak today extra alike below answer after
+      done_it =
+      let Q = unobserved extra me (latest_writes weak pointer size age) ≡ true in
+      subst (λ r. IfDone r (λ _. Q)) done_it
+        (if_done-bind (λ _. Q) (perform_atomic target me o pointer size age today) _ λ result performed.
+          subst (λ r. IfDone r (λ _. Q))
+            performed
+            (atomic_passes o pointer size age today weak extra alike.history_below.messages_below
+              (below.observed_below me)))
+  unobserved_if_done (atomic seq_cst o pointer size) age weak today extra alike below answer after done_it =
+      let Q = unobserved extra me (latest_writes weak pointer size age) ≡ true in
+      subst (λ r. IfDone r (λ _. Q)) done_it
+        (if_done-bind (λ _. Q) (assume (skips_nothing_fenced today pointer size age)) _ λ _ _.
+          if_done-bind (λ _. Q)
+            (perform_atomic target me o pointer size age (before_seq_cst target me o today)) _
+            λ result performed.
+              subst (λ r. IfDone r (λ _. Q))
+                performed
+                (atomic_passes o pointer size age (before_seq_cst target me o today) weak extra
+                  alike.history_below.messages_below
+                  (within_trans (below.observed_below me)
+                    (learn_grows me me (view_if (reads o) today.history.fenced) today.history.views))))
+  unobserved_if_done (wait pointer expected has_timeout) age weak today extra alike below answer after done_it =
+      let Q = unobserved extra me (latest_writes weak pointer 4 age) ≡ true in
+      subst (λ r. IfDone r (λ _. Q)) done_it
+        (if_done-bind (λ _. Q) (assume (skips_nothing_fenced today pointer 4 age)) _ λ _ _.
+          if_done-bind (λ _. Q) (load_bytes today.memory pointer 4 4) _ λ current _.
+            if_done-bind (λ _. Q) (required (access_at pointer 4 false true)) _ λ new located.
+              if_done-bind (λ _. Q)
+                (message_at_age (join (today.history.views me) (today.history.woken pointer.address)) age
+                  (messages_at new.location current today.history)) _
+                λ found at_age.
+                  if_done_const {Q = Q} _ (
+                    rw (required_some (access_at pointer 4 false true) new located)
+                      (unobserved_from_at new.location current (extra.observed me)
+                        (join (today.history.views me) (today.history.woken pointer.address))
+                        (within_trans (below.observed_below me)
+                          (λ access is. RattleMachine.WeakSimulation.true_or _ _ is))
+                        weak.history today.history (alike.history_below.messages_below new.location) age
+                        (passed_of _ _ found at_age))))
+  unobserved_if_done (plain _) _ _ _ _ _ _ _ _ _ = refl
+  unobserved_if_done (remap_pages _ _ _) _ _ _ _ _ _ _ _ _ = refl
+  unobserved_if_done (map_file _ _ _) _ _ _ _ _ _ _ _ _ = refl
+  unobserved_if_done (advise_file _ _ _) _ _ _ _ _ _ _ _ _ = refl
+  unobserved_if_done (find_thread_local _ _ _) _ _ _ _ _ _ _ _ _ = refl
+  unobserved_if_done fence _ _ _ _ _ _ _ _ _ = refl
+  unobserved_if_done (wake _ _) _ _ _ _ _ _ _ _ _ = refl
+  unobserved_if_done (await_reply _) _ _ _ _ _ _ _ _ _ = refl
+
+  pub unobserved_at_zero : (extra : Extra) (w : World) (pointer : Pointer) (size : ℕ)
+      → unobserved extra me (latest_writes w pointer size 0) ≡ true
+  unobserved_at_zero extra w pointer size =
+      by_option (access_at pointer size false true) (λ missing. rw missing refl) λ _ found. rw found refl
+
+  pub skips_at_zero : (w : World) (pointer : Pointer) (size : ℕ) → skips_nothing_fenced w pointer size 0 ≡ true
+  skips_at_zero w pointer size =
+      by_option (access_at pointer size false true) (λ missing. rw missing refl) λ _ found. rw found refl
+
+  pub blocked_seen : (extra : Extra) (weak : World) (h : History) (view : View) (pointer : Pointer) (size age : ℕ)
+      (as_read : Access) (current : Bytes)
+      → ((location : Location) → ListBelow (weak.history.messages location) (h.messages location))
+      → Within (extra.observed me) view
+      → access_at pointer size false true ≡ some as_read
+      → unobserved extra me (latest_writes weak pointer size age) ≡ false
+      → all (λ (newer : Message). not (view newer.access)) (take age (messages_at as_read.location current h)) ≡ false
+  blocked_seen extra weak h view pointer size age as_read current lists inside located blocked =
+      bool_cases (all (λ (newer : Message). not (view newer.access)) (take age (messages_at as_read.location current h)))
+        (λ unseen. absurd (false≢true (sym blocked ∙ rw located
+          (unobserved_from_at as_read.location current (extra.observed me) view inside weak.history h
+            (lists as_read.location) age unseen))))
+        λ seen. seen
+
+  pub early_atomic : (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (w weak : World) (extra : Extra)
+      → ((location : Location) → ListBelow (weak.history.messages location) (w.history.messages location))
+      → Within (extra.observed me) (w.history.views me)
+      → unobserved extra me (latest_writes weak pointer size age) ≡ false
+      → perform_atomic target me o pointer size age w ≡ undefined
+      → perform_atomic target me o pointer size 0 w ≡ undefined
+  early_atomic o pointer size age w weak extra lists inside blocked faulted =
+      result_cases (load_bytes w.memory pointer size size)
+        (λ current loaded.
+          by_option (access_at pointer size false true)
+            (λ missing. rw (loaded, missing) refl)
+            λ as_read located.
+              absurd (omega only (ap tag (rw (loaded, located,
+                blocked_seen extra weak w.history (w.history.views me) pointer size age as_read current lists
+                  inside located blocked) at faulted))))
+        (λ failed. rw failed refl)
+        λ never. absurd (omega only (ap tag (rw never at faulted)))
+
+  pub faults_too : (request : Request) (choice : RequestChoice request) (weak today : World) (extra : Extra)
+      → Alike weak today → ExtraBelow extra today.history
+      → perform target me request choice today ≡ undefined
+      → (c : RequestChoice request) × (unobserved extra me (passed_over request c weak) ≡ true)
+          × (perform target me request c weak ≡ undefined)
+  faults_too (atomic acquire_release o pointer size) age weak today extra alike below faulted =
+      bool_cases (unobserved extra me (latest_writes weak pointer size age))
+        (λ seen. (age, seen, weak_faults_when (perform_below (atomic acquire_release o pointer size) age weak today
+          extra alike below) faulted))
+        λ blocked.
+          let zero_today : perform target me (atomic acquire_release o pointer size) 0 today ≡ undefined =
+            rw (early_atomic o pointer size age today weak extra alike.history_below.messages_below
+              (below.observed_below me) blocked
+              (by_atomic (perform_atomic target me o pointer size age today) refl faulted)) refl in
+          (0, unobserved_at_zero extra weak pointer size,
+            weak_faults_when (perform_below (atomic acquire_release o pointer size) 0 weak today extra alike below)
+              zero_today)
+    where
+      by_atomic : (r : Result (Bytes × World)) → perform_atomic target me o pointer size age today ≡ r
+          → ◌>>=◌ {B = RequestAnswer (atomic acquire_release o pointer size) × World} r
+              (λ result. done (atomic_answer o result.0, result.1)) ≡ undefined
+          → r ≡ undefined
+      by_atomic (done _) _ never = absurd (omega only (ap tag never))
+      by_atomic undefined is _ = refl
+      by_atomic impossible _ never = absurd (omega only (ap tag never))
+  faults_too (atomic seq_cst o pointer size) age weak today extra alike below faulted =
+      bool_cases (unobserved extra me (latest_writes weak pointer size age))
+        (λ seen. (age, seen, weak_faults_when (perform_below (atomic seq_cst o pointer size) age weak today
+          extra alike below) faulted))
+        λ blocked.
+          bool_cases (skips_nothing_fenced today pointer size age)
+            (λ skips.
+              let inner : perform_atomic target me o pointer size age (before_seq_cst target me o today) ≡ undefined =
+                by_atomic (perform_atomic target me o pointer size age (before_seq_cst target me o today)) refl
+                  (rw skips at faulted) in
+              let early = early_atomic o pointer size age (before_seq_cst target me o today) weak extra
+                alike.history_below.messages_below
+                (within_trans (below.observed_below me)
+                  (learn_grows me me (view_if (reads o) today.history.fenced) today.history.views))
+                blocked inner in
+              let zero_today : perform target me (atomic seq_cst o pointer size) 0 today ≡ undefined =
+                rw (skips_at_zero today pointer size, early) refl in
+              (0, unobserved_at_zero extra weak pointer size,
+                weak_faults_when (perform_below (atomic seq_cst o pointer size) 0 weak today extra alike below)
+                  zero_today))
+            λ skipped. absurd (omega only (ap tag (rw skipped at faulted)))
+    where
+      by_atomic : (r : Result (Bytes × World))
+          → perform_atomic target me o pointer size age (before_seq_cst target me o today) ≡ r
+          → ◌>>=◌ {B = RequestAnswer (atomic seq_cst o pointer size) × World} r
+              (λ result.
+                done (atomic_answer o result.0,
+                  after_seq_cst target me (is_some (written target.endianness o size result.0)) result.1))
+            ≡ undefined
+          → r ≡ undefined
+      by_atomic (done _) _ never = absurd (omega only (ap tag never))
+      by_atomic undefined _ _ = refl
+      by_atomic impossible _ never = absurd (omega only (ap tag never))
+  faults_too (wait pointer expected has_timeout) age weak today extra alike below faulted =
+      bool_cases (unobserved extra me (latest_writes weak pointer 4 age))
+        (λ seen. (age, seen, weak_faults_when (perform_below (wait pointer expected has_timeout) age weak today
+          extra alike below) faulted))
+        λ blocked.
+          let view = join (today.history.views me) (today.history.woken pointer.address) in
+          let inside : Within (extra.observed me) view =
+            within_trans (below.observed_below me)
+              (λ access is. RattleMachine.WeakSimulation.true_or _ _ is) in
+          bool_cases (skips_nothing_fenced today pointer 4 age)
+            (λ skips.
+              result_cases (load_bytes today.memory pointer 4 4)
+                (λ current loaded.
+                  by_option (access_at pointer 4 false true)
+                    (λ missing.
+                      let zero_today : perform target me (wait pointer expected has_timeout) 0 today ≡ undefined =
+                        rw (skips_at_zero today pointer 4, loaded, missing) refl in
+                      (0, unobserved_at_zero extra weak pointer 4,
+                        weak_faults_when (perform_below (wait pointer expected has_timeout) 0 weak today extra alike
+                          below) zero_today))
+                    λ new located.
+                      absurd (omega only (ap tag (rw (skips, loaded, located,
+                        blocked_seen extra weak today.history view pointer 4 age new current
+                          alike.history_below.messages_below inside located blocked) at faulted))))
+                (λ failed.
+                  let zero_today : perform target me (wait pointer expected has_timeout) 0 today ≡ undefined =
+                    rw (skips_at_zero today pointer 4, failed) refl in
+                  (0, unobserved_at_zero extra weak pointer 4,
+                    weak_faults_when (perform_below (wait pointer expected has_timeout) 0 weak today extra alike below)
+                      zero_today))
+                λ never. absurd (omega only (ap tag (rw (skips, never) at faulted))))
+            λ skipped. absurd (omega only (ap tag (rw skipped at faulted)))
+  faults_too (plain o) choice weak today extra alike below faulted =
+      (choice, refl, weak_faults_when (perform_below (plain o) choice weak today extra alike below) faulted)
+  faults_too (remap_pages pointer size new_size) choice weak today extra alike below faulted =
+      (choice, refl,
+        weak_faults_when (perform_below (remap_pages pointer size new_size) choice weak today extra alike below)
+          faulted)
+  faults_too (map_file descriptor offset size) choice weak today extra alike below faulted =
+      (choice, refl,
+        weak_faults_when (perform_below (map_file descriptor offset size) choice weak today extra alike below)
+          faulted)
+  faults_too (advise_file pointer size advice) choice weak today extra alike below faulted =
+      (choice, refl,
+        weak_faults_when (perform_below (advise_file pointer size advice) choice weak today extra alike below)
+          faulted)
+  faults_too (find_thread_local id size align) choice weak today extra alike below faulted =
+      (choice, refl,
+        weak_faults_when (perform_below (find_thread_local id size align) choice weak today extra alike below)
+          faulted)
+  faults_too fence choice weak today extra alike below faulted =
+      (choice, refl, weak_faults_when (perform_below fence choice weak today extra alike below) faulted)
+  faults_too (wake address count) choice weak today extra alike below faulted =
+      (choice, refl, weak_faults_when (perform_below (wake address count) choice weak today extra alike below) faulted)
+  faults_too (await_reply call) choice weak today extra alike below faulted =
+      (choice, refl, weak_faults_when (perform_below (await_reply call) choice weak today extra alike below) faulted)

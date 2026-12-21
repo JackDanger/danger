@@ -1,0 +1,135 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that makes one call, with what sends its words and what receives its results.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.o3_interface.specs.Lowered use IsFrom, MirState, Points
+from Rattle.o3_interface.specs.Names use Callee, in_register, is_jump
+from Rattle.o3_tracking.specs.Activation use AreInFrame, Ends, Goes, Passed, setting
+from Rattle.o3_tracking.specs.Known use KeepsBlocksIn, KeepsTheirBytes, Known, Scope
+from Rattle.o3_tracking.specs.Reading.Reader use Facts, Reader, Shows, Taken
+from Rattle.o3_tracking.specs.Reading.Within use Finds
+from Rattle.o3_tracking.specs.Words use Sent
+from Rattle.wide_run.specs.Run use AreWords, Bytes, Junk, call
+from Rattle.x64_refinement.specs.Instructions use Rax
+from RattleFunction.Agreement use IsWellFormed
+from RattleFunction.Operations use resumed
+from RattleMachine.Thread use Computation
+from native.List use get_or, length
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub IsReply : Callee → (results : List ℕ) → Type 0
+IsReply callee results =
+    AreWords results × (is_jump callee.action ≡ true → length results ≡ length callee.results)
+
+mod _ (it : Reader) where
+  abbrev pub callee_at : (number : ℕ) → Callee
+  callee_at = it.call.scene.names.callee
+
+  abbrev pub Sending : Type 1
+  Sending = it.Regs → (words : List ℕ) → Type 0
+
+  abbrev pub Receiving : Type 1
+  Receiving = (old : it.Regs) (results : List ℕ) (new : it.Regs) → Type 0
+
+  abbrev pub AreWhole : List it.Word → it.Regs → Type 0
+  AreWhole [] _ = Unit
+  AreWhole (first ∷ operands) regs = it.IsWhole (it.operand regs first) × AreWhole operands regs
+
+  abbrev pub SendsFirst : List it.Word → Sending
+  SendsFirst operands regs words =
+      (rest : List ℕ) × (words ≡ map (it.operand regs) operands ++ rest)
+
+  -- Where there is no operand, any word goes.
+  abbrev pub AreWholeOrNone : List (Option it.Word) → it.Regs → Type 0
+  AreWholeOrNone [] _ = Unit
+  AreWholeOrNone (none ∷ operands) regs = AreWholeOrNone operands regs
+  AreWholeOrNone (some first ∷ operands) regs =
+      it.IsWhole (it.operand regs first) × AreWholeOrNone operands regs
+
+  abbrev pub SendsEach : List (Option it.Word) → Sending
+  SendsEach [] _ words = words ≡ []
+  SendsEach (none ∷ operands) regs words =
+      (word : ℕ) × (more : List ℕ) × (words ≡ word ∷ more) × SendsEach operands regs more
+  SendsEach (some first ∷ operands) regs words =
+      (more : List ℕ) × (words ≡ it.operand regs first ∷ more) × SendsEach operands regs more
+
+  -- A constant.
+  abbrev pub IsNumber : it.Word → ℕ → Type 0
+  IsNumber word n = (regs : it.Regs) → (it.operand regs word ≡ n) × it.IsWhole n
+
+  -- The operand has the word that came back in `rax`.
+  abbrev pub GetsWord : (number : ℕ) (result : it.Word) → Receiving
+  GetsWord number result _ results new =
+      Sent (callee_at number).results results (in_register Rax) λ word. it.operand new result ≡ word
+
+  -- The operand is a word with these low bytes.
+  abbrev pub HasLow : it.Regs → it.Word → (size word : ℕ) → Type 0
+  HasLow regs result size word =
+      (it.operand regs result % 256 ^ size ≡ word % 256 ^ size) × it.operand regs result < 2 ^ 64
+
+  -- The operand has the low bytes of the first result.
+  abbrev pub GetsLow : (size : ℕ) (result : it.Word) → Receiving
+  GetsLow size result _ results new = HasLow new result size (get_or results 0 0)
+
+  abbrev pub GetsAny : (result : it.Word) → Receiving
+  GetsAny result _ _ new = it.operand new result < 2 ^ 64
+
+  -- What is left to show once the call is back.
+  mod _ (known : Known) (now : MirState) {Answer : Type 0} (onward : Answer → Computation)
+      (IsAnswer : Answer → MirState → Type 0) (Gives : Answer → MirState → Facts it) (number : ℕ)
+      (Got : Receiving) (points : Points it.call.mid) (regs : it.Regs) (bytes : Bytes)
+      (next : List ℕ → Junk → it.call.mid.S) where
+    pub record IsResumed : Type 1 where
+      pub resume :
+          (mir : Bool) (may_change : ℕ → Bool) (answer : Answer) (results : List ℕ)
+          (later : MirState) (new : Bytes)
+          → ((address : ℕ) → may_change address ≡ false)
+          → later.thread ≡ resumed (onward answer) it.call.site.callers
+          → Passed it.call known.slots may_change now bytes later new
+          → KeepsBlocksIn it.call known now later × KeepsTheirBytes known now bytes new
+          → IsReply (callee_at number) results
+          → IsAnswer answer later
+          → ((new_regs : it.Regs) → Got regs results new_regs → Gives answer later new_regs new)
+          → Goes it.call points mir true later (IsFrom (next results) new)
+
+  -- What is known as the call is made.
+  pub record IsCalling (taken : Taken) (scope : Scope) (known : Known) (now : MirState)
+      (tree : Computation) (number : ℕ) (regs : it.Regs) (bytes : Bytes) : Type 0 where
+    pub fits : (scope.depth ≤ taken.depth) × (taken.depth ≤ it.limit)
+    pub settled : it.IsSettled scope known now
+    pub any_bytes : Bytes
+    pub valid : IsWellFormed (setting it.call) now.memory any_bytes
+    pub shows : Shows it known now regs bytes
+    pub is_running : now.thread ≡ resumed tree it.call.site.callers
+    -- A callee may use the stack below the frame.
+    pub are_in_frame : is_jump (callee_at number).action ≡ true → AreInFrame it.call known.slots
+
+  pub record IsCall (taken : Taken) (from to : it.Code) (number : ℕ) (Needs : it.Regs → Type 0)
+      (Sends : Sending) (Got : Receiving) : Type 1 where
+    pub finds :
+        (known : Known) (now : MirState) (tree : Computation) (Given : Facts it) (Answer : Type 0)
+        (onward : Answer → Computation) (IsAnswer : Answer → MirState → Type 0)
+        (Gives : Answer → MirState → Facts it)
+        → ((regs : it.Regs) (bytes : Bytes)
+            → Shows it known now regs bytes
+            → Given regs bytes
+            → Needs regs)
+        → ((points : Points it.call.mid) (scope : Scope) (regs : it.Regs) (bytes : Bytes)
+              (words : List ℕ) (next : List ℕ → Junk → it.call.mid.S)
+            → IsCalling taken scope known now tree number regs bytes
+            → Given regs bytes
+            → Sends regs words
+            → IsResumed known now onward IsAnswer Gives number Got points regs bytes next
+            → Ends it.call points false now bytes (call number words next))
+        → Finds it taken from to known now tree Given onward IsAnswer Gives
+
+  -- A call that is written in line, whose words go in order.
+  abbrev pub IsInLine :
+      Taken → (from to : it.Code) (number : ℕ) (operands : List it.Word) → Receiving → Type 1
+  IsInLine taken from to number operands =
+      IsCall taken from to number (AreWhole operands) (SendsFirst operands)

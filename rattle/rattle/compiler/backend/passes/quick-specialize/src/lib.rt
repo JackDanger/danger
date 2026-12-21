@@ -1,0 +1,199 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Specializes generic functions and inlines small ones, at little more than the cost of copying
+//! them.
+//!
+//! Each function is decoded once, into flat code. An instance is one walk over that code, which
+//! also inlines its callees' finished code and simplifies as it goes.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+ghost { from Rattle.layout.specs.Internal.Functions use StandsFor };
+ghost { from Rattle.specializer.specs.Internal.Ready use IsReady };
+ghost { from Rattle.specializer.specs.Internal.Summary use IsTermOf };
+ghost { from Rattle.specializer.specs.Internal.Terms.Offsets use HasOffset };
+ghost { from Rattle.specializer.specs.Internal.Terms.Steps use HasTable };
+ghost {
+  from Rattle.specializer.specs.Internal.View use Keeps, OwesNoOther, is_owed, reading_of, waiting
+};
+ghost { from Rattle.specializer.specs.Session use IsNumberOf };
+ghost { from RattleDenotation.Program use Program };
+ghost { from RattleLanguage.Target use x86_64 };
+ghost { from RattleLanguage.Types use Concrete };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from std.Option use some };
+
+mod builder;
+pub mod code;
+mod decode;
+mod finish;
+mod graph;
+mod instances;
+mod lender;
+mod library;
+mod mapping;
+mod pack;
+mod policy;
+mod session;
+mod summary;
+mod sweep;
+pub mod table;
+mod targets;
+pub mod terms;
+mod walk;
+
+use base::ItemId;
+use builder::Builder;
+pub use graph::reads::Use;
+pub use graph::{Origin, Read};
+pub use instances::{Instance, Origins};
+pub use lender::Lender;
+pub use library::{Declared, Defined, Hint, Library, Loan, Shelf};
+use limits::CompilationConfig;
+pub use policy::exposed::Exposed;
+pub use limits::DEFAULT_FUEL;
+pub use policy::{Policy, Savings};
+pub use session::schedule::{Locks, Queue, Taken, Task, Visitor, take_tasks};
+pub use session::{Idle, Reason, Session, Written, causes};
+use terms::{TermId, fields};
+
+#[derive(Drop)]
+pub(crate) struct Specializer<'a> {
+    b: Builder<'a>,
+    graph: graph::Graph<'a>,
+    ledger: policy::ledger::Ledger,
+    chosen: targets::Choices,
+    /// How much of the store's instructions and lists outlasts the latest function.
+    lasting: Option<(u32, u32)>,
+    decoder: decode::Decoder,
+    walker: walk::Walker,
+    marks: sweep::Marks,
+    packer: pack::Packer,
+}
+
+impl<'a> Specializer<'a> {
+    #[never_panics]
+    pub(crate) fn new<level l>(crate_id: ItemId, policy: Policy, limits: CompilationConfig) -> Self
+    where
+        l >= 1,
+        logic l
+        ensures ready {
+            (program : Program)
+            → program.declarations.target ≡ x86_64
+            → program.declarations.limits ≡ limits
+            → IsReady result program
+        }
+        ensures owes_nothing { (waiting result ≡ []) × ((term : ℕ) → is_owed result term ≡ false) }
+    {
+        Specializer {
+            b: Builder::new(limits),
+            graph: graph::Graph::new(crate_id, policy),
+            ledger: policy::ledger::Ledger::new(),
+            chosen: targets::Choices::new(),
+            lasting: None,
+            decoder: decode::Decoder::new(),
+            walker: walk::Walker::new(),
+            marks: sweep::Marks::new(),
+            packer: pack::Packer::new(),
+        }
+    }
+
+    #[total]
+    pub(crate) fn store(&self) -> &code::Store<'a>
+        ensures { result.now ≡ self.now.b.store }
+    {
+        &self.b.store
+    }
+
+    /// Ask it only about a `ShapeId` itself.
+    #[total]
+    pub(crate) fn layouts(&self) -> &layout::Layouts<'a>
+        ensures { result.now ≡ self.now.b.terms.layouts }
+    {
+        self.b.terms.layouts()
+    }
+
+    #[never_panics]
+    pub(crate) fn number<level l>(&self, term: TermId) -> u64
+    where
+        l >= 1,
+        logic l
+        requires { IsTermOf self.now.b.terms term }
+        ensures { IsNumberOf self.now term result }
+    {
+        self.b.terms.number(term)
+    }
+
+    #[inline(always)]
+    #[never_panics]
+    pub(crate) fn laid_out<level l>(&mut self, ty: TermId) -> Option<layout::ShapeId>
+    where
+        l >= 1,
+        logic l
+        requires table { HasTable self.old.b.terms }
+        requires term { IsTermOf self.old.b.terms ty }
+        ensures keeps {
+            (program : Program)
+            → IsReady self.old program
+            → Keeps self.old self.new × OwesNoOther self.old self.new
+        }
+        ensures ready { (program : Program) → IsReady self.old program → IsReady self.new program }
+        ensures shape {
+            (program : Program)
+            → IsReady self.old program
+            → IfSome result λ id.
+              (own : Concrete) × ((reading_of self.new).value ty ≡ some own)
+              × StandsFor self.new.b.terms.layouts program.declarations id own
+        }
+        ensures same_store { self.new.b.store ≡ self.old.b.store }
+    {
+        fields::laid_out(&mut self.b.terms, ty)
+    }
+
+    #[inline(always)]
+    #[never_panics]
+    pub(crate) fn offset<level l>(&mut self, ty: TermId, variant: u32, index: u32) -> Option<u64>
+    where
+        l >= 1,
+        logic l
+        requires table { HasTable self.old.b.terms }
+        requires term { IsTermOf self.old.b.terms ty }
+        ensures keeps {
+            (program : Program)
+            → IsReady self.old program
+            → Keeps self.old self.new × OwesNoOther self.old self.new
+        }
+        ensures ready { (program : Program) → IsReady self.old program → IsReady self.new program }
+        ensures offset {
+            (program : Program)
+            → IsReady self.old program
+            → IfSome result λ offset.
+              (own : Concrete) × ((reading_of self.new).value ty ≡ some own)
+              × HasOffset program.declarations own variant index offset
+        }
+        ensures same_store { self.new.b.store ≡ self.old.b.store }
+    {
+        fields::offset(&mut self.b.terms, ty, variant, index)
+    }
+
+    #[never_panics]
+    pub(crate) fn add_small_templates(&self, out: &mut Vec<ItemId>)
+        requires { length self.now.graph.templates ≤ length self.now.b.terms.items }
+    {
+        let (templates, items) = (&self.graph.templates, &self.b.terms.items);
+        for item in 0..templates.len() {
+            let template = templates.item(item);
+            if template.is_small & !template.is_copied {
+                out.push(items.item(item));
+            }
+        }
+    }
+
+    /// Adds each struct and enum that has been looked into, and each impl that a layout rests on.
+    #[never_panics]
+    pub(crate) fn add_known_types(&self, out: &mut Vec<ItemId>) {
+        self.b.terms.add_known_types(out);
+    }
+}

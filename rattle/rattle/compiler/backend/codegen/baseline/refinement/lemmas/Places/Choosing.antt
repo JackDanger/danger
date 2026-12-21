@@ -1,0 +1,577 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Which shape a struct, enum, array or vector gets, and how its layout is made from that.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.x64_refinement.specs.Internal.Codegen use is_narrow, small
+from Rattle.x64_refinement.specs.Lemmas.Places.Checks use
+    IsCheck, no_check, only_field, range_is_check
+from Rattle.x64_refinement.specs.Lemmas.Places.Leaves use
+    IsLeaf, from_some, scalar_is_leaf, uninit_leaf
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use
+    Keeps, bind_keeps, keeps_itself, traverse_keeps, traversed_at
+from Rattle.x64_refinement.specs.Lemmas.Places.Plans use IsAmong, same_counts, untagged_is_counted
+from RattleFunction.Agreement use is_own
+from RattleLanguage.Bytes use Bytes, is_inside
+from RattleLanguage.Layout use
+    Layout, can_restrict, composite_layout, extent_of, has_overlaid_fields, if_small, is_overlaid,
+    is_supported, is_vector, layout_within, scalar_layout, shape_by, shape_from, shape_of
+use RattleLanguage.Layout.Rules
+from RattleLanguage.Layout.Scalars use Niche, if_outside, int_layout, no_niche, restricted
+use RattleLanguage.Layout.Shapes as Semantics
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, array_shape, elements, overlaid_layout, tags_differ
+from RattleLanguage.Options use all, bind, only_if, pair_up, repeat, traverse
+from RattleLanguage.Proofs.Layout use GoodShape, both_true, shape_is_good
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds, only_if_found
+from RattleLanguage.Proofs.Usable.Checks use
+    are_apart, are_ascending, field_fits, is_recognized, is_usable, variant_fits
+from RattleLanguage.Proofs.Usable.Layouts use GivesProper, instance_is_usable, is_proper_within
+from RattleLanguage.Proofs.Usable.Lists use split_bool
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use IntTy, TypeDefinition, TypeId
+from RattleLanguage.Target use max_type_size, x86_64
+from RattleLanguage.Types use
+    Concrete, Declarations, GenericArgs, array_of, instance_of, maybe_uninit_of, scalar, simd_of,
+    variants_of
+from RattleLanguage.Value use Value, width
+from RattleLists.Elements use passes_at
+from native.Bool use all_below, eqb, leb, of_all_below
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub has_no_fields : Concrete → Bool
+has_no_fields (scalar _) = true
+has_no_fields (maybe_uninit_of _) = true
+has_no_fields _ = false
+
+abbrev pub type_at : Declarations → Concrete → (variant index : ℕ) → Option Concrete
+type_at declarations ty variant index =
+    bind (variants_of declarations ty)
+      λ variants. bind (get_elem? variants variant) λ types. get_elem? types index
+
+traversed_has :
+    {A B : Type 0} (f : A → Option B) (list : List A) (results : List B) (index : ℕ) (a : A)
+    → traverse f list ≡ some results
+    → get_elem? list index ≡ some a
+    → (b : B) × (f a ≡ some b)
+traversed_has _ [] _ _ _ _ found = absurd (cc only found)
+traversed_has {B} f (first ∷ _) _ zero _ gives found =
+    let (b, is_b, _) = bind_found (f first) _ gives in
+    (b, from_some (λ it. f it ≡ some b) found is_b)
+traversed_has f (first ∷ rest) _ (suc index) a gives found =
+    let (_, _, more) = bind_found (f first) _ gives in
+    let (others, are_others, _) = bind_found (traverse f rest) _ more in
+    traversed_has f rest others index a are_others found
+
+paired_at : {A B C : Type 0} (f : A → B → C) (left : List A) (right : List B) (index : ℕ) (c : C)
+    → get_elem? (pair_up f left right) index ≡ some c
+    → (a : A) × (b : B) × (get_elem? right index ≡ some b) × (f a b ≡ c)
+paired_at _ (a ∷ _) (b ∷ _) zero _ found = (a, b, refl, cc only found)
+paired_at f (_ ∷ left) (_ ∷ right) (suc index) c found = paired_at f left right index c found
+paired_at _ _ _ _ _ found = absurd (cc only found)
+
+pub repeated_at : {A : Type 0} (count index : ℕ) (a b : A)
+    → get_elem? (repeat count a) index ≡ some b
+    → (index < count) × (b ≡ a)
+repeated_at zero _ _ _ found = absurd (cc only found)
+repeated_at (suc _) zero _ _ found = (omega only, cc only found)
+repeated_at (suc count) (suc index) a b found =
+    let (is_early, same) = repeated_at count index a b found in (omega only is_early, same)
+
+is_repeated : {A : Type 0} (count index : ℕ) (a : A)
+    → index < count
+    → get_elem? (repeat count a) index ≡ some a
+is_repeated zero _ _ is_early = absurd (omega only is_early)
+is_repeated (suc _) zero _ _ = refl
+is_repeated (suc count) (suc index) a is_early = is_repeated count index a (omega only is_early)
+
+pub elements_at : (inner : Layout) (start count index : ℕ) (field : Field)
+    → get_elem? (elements inner start count) index ≡ some field
+    → (inner ≡ field.layout)
+      × (index < count)
+      × (field.offset ≡ start + index * inner.size)
+      × (field.offset + inner.size ≤ start + count * inner.size)
+elements_at _ _ zero _ _ found = absurd (cc only found)
+elements_at inner start (suc _) zero field found =
+    let is_first : field.offset ≡ start = cc only found in
+    (cc only found, omega only, omega only is_first, omega only is_first)
+elements_at inner start (suc count) (suc index) field found =
+    let (same, is_early, has_offset, is_inside) =
+      elements_at inner (start + inner.size) count index field found in
+    (same, omega only is_early, omega only has_offset, omega only is_inside)
+
+-- ## Shapes
+
+mod _ (declarations : Declarations) (field_layout : Concrete → Option Layout) where
+  pub record IsChosen (ty : Concrete) (shape : Shape) : Type 0 where
+    pub has_few_tags : length shape.tags ≤ length shape.variants
+    pub has_untagged : IsAmong (length shape.variants) shape.untagged
+    pub has_field : (variant index : ℕ) (fields : List Field) (field : Field)
+        → get_elem? shape.variants variant ≡ some fields
+        → get_elem? fields index ≡ some field
+        → (own : Concrete) × (type_at declarations ty variant index ≡ some own)
+          × (field_layout own ≡ some field.layout)
+          × (field.offset + field.layout.size ≤ shape.size)
+    pub lays_out : (variant index : ℕ) (own : Concrete)
+        → type_at declarations ty variant index ≡ some own
+        → (layout : Layout) × (field_layout own ≡ some layout)
+
+  array_is_chosen : (ty element : Concrete) (inner : Layout) (count align : ℕ)
+      → variants_of declarations ty ≡ some [ repeat count element ]
+      → field_layout element ≡ some inner
+      → IsChosen ty (record (array_shape inner count) { align = align })
+  array_is_chosen ty element inner count _ has_variants is_inner = record {
+    has_few_tags = omega only;
+    has_untagged = omega only;
+    has_field = elim [
+      | zero ↦ λ index _ field has_fields has_field.
+          let (same, is_early, _, is_inside) =
+            elements_at inner 0 count index field
+              (from_some (λ it. get_elem? it index ≡ some field) (sym has_fields) has_field) in
+          (element, types_are 0 index ∙ is_repeated count index element is_early,
+            is_inner ∙ ap some same, omega only (is_inside, ap (λ (it : Layout). it.size) same))
+      | suc _ ↦ λ _ _ _ has_fields. absurd (cc only has_fields)
+    ];
+    lays_out = elim [
+      | zero ↦ λ index own is_own. (inner,
+          ap field_layout (repeated_at count index element own (sym (types_are 0 index) ∙ is_own)).1
+            ∙ is_inner)
+      | suc variant ↦
+          λ index _ is_own. absurd (cc only (sym (types_are (suc variant) index) ∙ is_own))
+    ];
+  }
+    where
+      types_are : (variant index : ℕ)
+          → type_at declarations ty variant index
+            ≡ bind (get_elem? [ repeat count element ] variant) λ types. get_elem? types index
+      types_are _ _ = rw has_variants
+
+  abbrev arranged : Syntax.Repr → List (List Layout) → Shape
+  arranged repr layouts =
+      shape_from (Rules.arrangement_of declarations.target repr (map (map extent_of) layouts))
+        layouts
+
+  record IsArranged (id : TypeId) (arguments : GenericArgs) (shape : Shape) : Type 0 where
+    definition : TypeDefinition
+    types : List (List Concrete)
+    layouts : List (List Layout)
+    is_defined : declarations.types id ≡ some definition
+    has_types : variants_of declarations (instance_of id arguments) ≡ some types
+    has_layouts : traverse (traverse field_layout) types ≡ some layouts
+    is_shape : arranged definition.repr layouts ≡ shape
+    usable : is_usable shape ≡ true
+    is_checked :
+        tags_differ shape.tags && is_supported declarations.target definition.repr types shape
+        ≡ true
+
+  is_arranged :
+      GivesProper field_layout
+      → (id : TypeId) (arguments : GenericArgs) (shape : Shape)
+      → shape_by declarations field_layout (instance_of id arguments) ≡ some shape
+      → IsArranged id arguments shape
+  is_arranged proper id arguments shape found =
+      let (definition, is_defined, more) = bind_found (declarations.types id) _ found in
+      let (types, has_types, rest) =
+        bind_found (variants_of declarations (instance_of id arguments)) _ more in
+      let (layouts, has_layouts, gives) =
+        bind_found (traverse (traverse field_layout) types) _ rest in
+      let checks : Shape → Bool =
+        λ it. tags_differ it.tags && is_supported declarations.target definition.repr types it in
+      let (is_checked, is_shape) =
+        only_if_found (checks (arranged definition.repr layouts)) (arranged definition.repr layouts)
+          gives in
+      record {
+        definition = definition;
+        types = types;
+        layouts = layouts;
+        is_defined = is_defined;
+        has_types = has_types;
+        has_layouts = has_layouts;
+        is_shape = is_shape;
+        usable = instance_is_usable declarations field_layout proper id arguments shape found;
+        is_checked = subst (λ it. checks it ≡ true) is_shape is_checked;
+      }
+
+  usable_has_room : (shape : Shape) (variant index : ℕ) (fields : List Field) (field : Field)
+      → is_usable shape ≡ true
+      → get_elem? shape.variants variant ≡ some fields
+      → get_elem? fields index ≡ some field
+      → field.offset + field.layout.size ≤ shape.size
+  usable_has_room shape variant index fields field usable has_fields has_field =
+      let each =
+        (both_true x86_64 _ (all_below (length shape.variants) (variant_fits shape)) usable).1 in
+      let does_fit =
+        of_all_below (length shape.variants) (variant_fits shape) each variant
+          (index_in_bounds shape.variants variant fields has_fields) in
+      let unfolds : variant_fits shape variant ≡ (
+          all (field_fits shape) fields
+          && (are_ascending 0 fields || are_apart fields)
+          && is_recognized shape variant fields (Semantics.tag_of_variant shape variant)) =
+        rw has_fields in
+      let first_two =
+        (both_true x86_64 _
+          (is_recognized shape variant fields (Semantics.tag_of_variant shape variant))
+          (sym unfolds ∙ does_fit)).0 in
+      let all_fit =
+        (both_true x86_64 (all (field_fits shape) fields)
+          (are_ascending 0 fields || are_apart fields) first_two).0 in
+      grind_qf only (passes_at (field_fits shape) fields index all_fit has_field)
+
+  instance_is_chosen : (id : TypeId) (arguments : GenericArgs) (shape : Shape)
+      → IsArranged id arguments shape
+      → IsChosen (instance_of id arguments) shape
+  instance_is_chosen id arguments shape it =
+      let extents = map (map extent_of) it.layouts in
+      let own = arranged it.definition.repr it.layouts in
+      let counts : (length own.variants ≡ length own.tags) × (length own.tags ≡ length extents) =
+        same_counts it.definition.repr _ _ _ 0 it.layouts in
+      let place : ℕ → Layout → Field = λ start layout. record { offset = start; layout = layout } in
+      record {
+        has_few_tags =
+            subst (λ (other : Shape). length other.tags ≤ length other.variants) it.is_shape
+              (omega only counts.0);
+        has_untagged =
+            subst (λ (other : Shape). IsAmong (length other.variants) other.untagged) it.is_shape
+              (subst⁻¹ (λ count. IsAmong count own.untagged) (counts.0 ∙ counts.1)
+                (untagged_is_counted declarations.target it.definition.repr extents));
+        has_field = λ variant index fields field has_fields has_field.
+            let (offsets, layouts, are_layouts, are_placed) =
+              paired_at (pair_up place)
+                (Rules.arrangement_of declarations.target it.definition.repr extents).offsets
+                it.layouts variant fields
+                (ap (λ (other : Shape). get_elem? other.variants variant) it.is_shape
+                  ∙ has_fields) in
+            let (_, layout, is_listed, is_placed) =
+              paired_at place offsets layouts index field
+                (ap (λ list. get_elem? list index) are_placed ∙ has_field) in
+            let (types, are_types, gives) =
+              traversed_at (traverse field_layout) it.types it.layouts variant layouts
+                it.has_layouts are_layouts in
+            let (type, is_type, has_layout) =
+              traversed_at field_layout types layouts index layout gives is_listed in
+            (type, rw (it.has_types, are_types) is_type,
+              has_layout ∙ ap (λ (other : Field). some other.layout) is_placed,
+              usable_has_room shape variant index fields field it.usable has_fields has_field);
+        lays_out = λ variant index type is_type.
+            let (types, are_types, is_listed) =
+              bind_found (get_elem? it.types variant) (λ list. get_elem? list index) {b = type}
+                (rw it.has_types at is_type) in
+            let (layouts, gives) =
+              traversed_has (traverse field_layout) it.types it.layouts variant types it.has_layouts
+                are_types in
+            traversed_has field_layout types layouts index type gives is_listed;
+      }
+
+  pub is_chosen :
+      GivesProper field_layout
+      → (ty : Concrete) (shape : Shape) → shape_by declarations field_layout ty ≡ some shape
+      → IsChosen ty shape
+  is_chosen _ (array_of element count) _ found =
+      let (inner, is_inner, is_shape) = bind_found (field_layout element) _ found in
+      from_some (IsChosen (array_of element count)) is_shape
+        (array_is_chosen (array_of element count) element inner count inner.align refl is_inner)
+  is_chosen _ (simd_of lane count) _ found =
+      let (inner, is_checked, is_shape) =
+        bind_found (bind (only_if (is_vector lane count) lane) field_layout) _ found in
+      let (_, is_lane, is_inner) =
+        bind_found (only_if (is_vector lane count) lane) field_layout is_checked in
+      from_some (IsChosen (simd_of lane count)) is_shape (
+        array_is_chosen (simd_of lane count) lane inner count (count * inner.size) refl
+          (ap field_layout (only_if_found (is_vector lane count) lane is_lane).1 ∙ is_inner))
+  is_chosen proper (instance_of id arguments) shape found =
+      instance_is_chosen id arguments shape (is_arranged proper id arguments shape found)
+  is_chosen _ _ _ found = absurd (cc only found)
+
+-- ## Layouts
+
+-- A composite's layout is its shape's, with a check on the bytes and perhaps another niche.
+pub record HasShape (declarations : Declarations) (depth : ℕ) (ty : Concrete) (layout : Layout)
+    : Type 0 where
+  pub shape : Shape
+  pub check : Bytes → Option Bytes
+  pub is_chosen : shape_by declarations (layout_within declarations depth) ty ≡ some shape
+  pub is_check : IsCheck shape check
+  pub size : layout.size ≡ shape.size
+  pub encode : (nans : ℕ) (value : Value)
+      → layout.encode nans value ≡ bind ((aggregate_layout x86_64 ty shape).encode nans value) check
+  pub decode : (bytes : Bytes)
+      → layout.decode bytes ≡ bind (check bytes) (aggregate_layout x86_64 ty shape).decode
+  pub is_small : shape.size ≤ max_type_size x86_64
+
+bind-some : {A : Type 0} (option : Option A) → option ≡ bind option some
+bind-some (some _) = refl
+bind-some none = refl
+
+placed_alone : (order : List ℕ) (start : ℕ) (inner : Layout)
+    → let offsets =
+        map
+          (λ (it : Rules.Slot). it.offset)
+          (Rules.place_in_order order start [ extent_of inner ]) in
+      (own : ℕ) × ([ pair_up {C = Field}
+            (λ n layout. record { offset = n; layout = layout })
+            offsets
+            [ inner ] ]
+        ≡ [ [ record { offset = own; layout = inner } ] ])
+placed_alone [] _ _ = (_, refl)
+placed_alone (_ ∷ _) _ _ = (_, refl)
+
+can_restrict_one : (types : List (List Concrete)) (size first last : ℕ)
+    → can_restrict types size (some (first, last)) ≡ true
+    → (ty : IntTy) × (types ≡ [ [ scalar (Syntax.Ty.int ty) ] ]) × (size ≡ width ty / 8)
+can_restrict_one [ [ scalar (Syntax.Ty.int ty) ] ] size first last holds =
+    let same_size : eqb size (width ty / 8) ≡ true = grind_qf only holds in
+    (ty, refl, grind_qf only same_size)
+can_restrict_one _ _ _ _ holds = absurd (cc only holds)
+
+mod _ (declarations : Declarations) where
+  shape_keeps : (f g : Concrete → Option Layout)
+      → ((ty : Concrete) → Keeps (f ty) (g ty))
+      → (ty : Concrete) → Keeps (shape_by declarations f ty) (shape_by declarations g ty)
+  shape_keeps _ _ each (array_of element _) = bind_keeps _ _ (each element) λ _. keeps_itself
+  shape_keeps f g each (simd_of lane count) =
+      bind_keeps _ _ (bind_keeps f g (keeps_itself {it = only_if (is_vector lane count) lane}) each)
+        λ _. keeps_itself
+  shape_keeps f g each (instance_of id arguments) =
+      bind_keeps _ _ (keeps_itself {it = declarations.types id}) λ _.
+        bind_keeps _ _ (keeps_itself {it = variants_of declarations (instance_of id arguments)})
+          λ types.
+            bind_keeps _ _
+              (traverse_keeps (traverse f) (traverse g) (traverse_keeps f g each) types)
+              λ _. keeps_itself
+  shape_keeps _ _ _ _ = keeps_itself
+
+  composite_keeps : (f g : Concrete → Option Layout)
+      → ((ty : Concrete) → Keeps (f ty) (g ty))
+      → (ty : Concrete)
+      → Keeps (composite_layout declarations f ty) (composite_layout declarations g ty)
+  composite_keeps f g each ty =
+      bind_keeps _ _
+        (bind_keeps (if_small declarations) (if_small declarations) (shape_keeps f g each ty)
+          λ _. keeps_itself)
+        λ _. keeps_itself
+
+  pub deeper_keeps : (depth : ℕ) (ty : Concrete)
+      → Keeps (layout_within declarations depth ty) (layout_within declarations (suc depth) ty)
+  deeper_keeps zero _ = record { keeps = λ _ found. absurd (cc only found) }
+  deeper_keeps (suc _) (scalar _) = keeps_itself
+  deeper_keeps (suc depth) (maybe_uninit_of ty) =
+      bind_keeps _ _ (deeper_keeps depth ty) λ _. keeps_itself
+  deeper_keeps (suc depth) (instance_of id arguments) =
+      bind_keeps _ _ (keeps_itself {it = declarations.types id}) λ _.
+        bind_keeps _ _
+          (bind_keeps _ _ (composite_keeps _ _ (deeper_keeps depth) (instance_of id arguments))
+            λ _. keeps_itself)
+          λ _. keeps_itself
+  deeper_keeps (suc depth) ty =
+      composite_keeps (layout_within declarations depth) (layout_within declarations (suc depth))
+        (deeper_keeps depth) ty
+
+-- The codegen lays out no union, whose bytes it reads as no aggregate's.
+abbrev pub NoUnions : Declarations → Type 0
+NoUnions declarations = (id : TypeId) (definition : TypeDefinition)
+    → declarations.types id ≡ some definition
+    → is_overlaid definition.repr ≡ false
+
+mod _ (declarations : Declarations) (is_for_x86 : declarations.target ≡ x86_64) where
+  pub chosen_is_good : (depth : ℕ) (ty : Concrete) (shape : Shape)
+      → shape_by declarations (layout_within declarations depth) ty ≡ some shape
+      → GoodShape x86_64 shape
+  chosen_is_good depth ty shape found =
+      subst (λ target. GoodShape target shape) is_for_x86
+        (shape_is_good (λ _. Unit) declarations (layout_within declarations depth) (λ _ _ _. tt)
+          (λ _ _ _. tt) (is_proper_within declarations depth) ty shape found).0
+
+  int_within : (depth : ℕ) (ty : IntTy) (layouts : List (List Layout))
+      → traverse (traverse (layout_within declarations depth)) [ [ scalar (Syntax.Ty.int ty) ] ]
+        ≡ some layouts
+      → [ [ int_layout declarations.target ty ] ] ≡ layouts
+  int_within zero _ _ found = absurd (cc only found)
+  int_within (suc _) _ _ found = cc only found
+
+  has_one_field :
+      (depth : ℕ) (id : TypeId) (arguments : GenericArgs) (shape : Shape)
+      (it : IsArranged declarations (layout_within declarations depth) id arguments shape)
+      (ty : IntTy)
+      → it.types ≡ [ [ scalar (Syntax.Ty.int ty) ] ]
+      → shape.size ≡ width ty / 8
+      → shape.variants ≡ [ [ only_field ty ] ]
+  has_one_field depth _ _ shape it ty has_types has_size =
+      let inner = int_layout declarations.target ty in
+      let has_layouts = int_within depth ty it.layouts (
+        sym (ap (traverse (traverse (layout_within declarations depth))) has_types)
+        ∙ it.has_layouts) in
+      let placed : (start : ℕ) × ((arranged declarations (layout_within declarations depth)
+              it.definition.repr [ [ inner ] ]).variants
+            ≡ [ [ record { offset = start; layout = inner } ] ]) =
+        placed_alone _ _ inner in
+      at_zero placed.0 (
+        ap (λ (own : Shape). own.variants)
+          (sym (
+            ap (arranged declarations (layout_within declarations depth) it.definition.repr)
+              has_layouts
+            ∙ it.is_shape))
+        ∙ placed.1)
+    where
+      at_zero : (start : ℕ)
+          → shape.variants ≡ [
+            [ record { offset = start; layout = int_layout declarations.target ty } ],
+          ]
+          → shape.variants ≡ [ [ only_field ty ] ]
+      at_zero start has_variants =
+          let field : Field = record {
+            offset = start;
+            layout = int_layout declarations.target ty;
+          } in
+          let has_room =
+            usable_has_room declarations (layout_within declarations depth) shape 0 0 [ field ]
+              field it.usable (ap (λ list. get_elem? list 0) has_variants) refl in
+          let is_zero : start ≡ 0 = omega only (has_room, has_size) in
+          has_variants
+          ∙ ap₂ {C = List (List Field)}
+              (λ own target. [ [ record { offset = own; layout = int_layout target ty } ] ]) is_zero
+              is_for_x86
+
+  -- A union's layout is its aggregate's, but with any bytes a value.
+  abbrev composed : Concrete → Shape → Layout
+  composed ty shape =
+      cond (has_overlaid_fields declarations ty) (overlaid_layout x86_64 ty shape)
+        (aggregate_layout x86_64 ty shape)
+
+  composite_found : (depth : ℕ) (ty : Concrete) (layout : Layout)
+      → composite_layout declarations (layout_within declarations depth) ty ≡ some layout
+      → (shape : Shape) × (shape_by declarations (layout_within declarations depth) ty ≡ some shape)
+        × (shape.size ≤ max_type_size x86_64)
+        × (composed ty shape ≡ layout)
+  composite_found depth ty _ found =
+      let (small, is_small, is_layout) =
+        bind_found
+          (bind (shape_by declarations (layout_within declarations depth) ty)
+            (if_small declarations))
+          _ found in
+      let (shape, is_own, passes) =
+        bind_found (shape_by declarations (layout_within declarations depth) ty)
+          (if_small declarations) is_small in
+      let (does_fit, same) =
+        only_if_found (leb shape.size (max_type_size declarations.target)) shape passes in
+      (shape, is_own,
+        subst (λ target. shape.size ≤ max_type_size target) is_for_x86 (grind_qf only does_fit),
+        from_some (λ own. composed ty shape ≡ own) is_layout
+          (ap₂
+            (λ target own.
+              cond (has_overlaid_fields declarations ty) (overlaid_layout target ty own)
+                (aggregate_layout target ty own))
+            (sym is_for_x86) same))
+
+  unchecked : (depth : ℕ) (ty : Concrete) (shape : Shape) (gap : Niche)
+      → shape_by declarations (layout_within declarations depth) ty ≡ some shape
+      → shape.size ≤ max_type_size x86_64
+      → HasShape declarations depth ty (record (aggregate_layout x86_64 ty shape) { niche = gap })
+  unchecked _ _ shape _ is_own is_small = record {
+    shape = shape;
+    check = some;
+    is_chosen = is_own;
+    is_check = no_check shape;
+    size = refl;
+    encode = λ _ _. bind-some _;
+    decode = λ _. refl;
+    is_small = is_small;
+  }
+
+  checked :
+      (depth : ℕ) (id : TypeId) (arguments : GenericArgs) (shape : Shape) (gap : Niche)
+      (it : IsArranged declarations (layout_within declarations depth) id arguments shape)
+      → shape_by declarations (layout_within declarations depth) (instance_of id arguments)
+        ≡ some shape
+      → shape.size ≤ max_type_size x86_64
+      → (valid : Option (ℕ × ℕ)) → can_restrict it.types shape.size valid ≡ true
+      → HasShape declarations depth
+          (instance_of id arguments)
+          (record (restricted x86_64 valid
+            (aggregate_layout x86_64 (instance_of id arguments) shape)) { niche = gap })
+  checked depth id arguments shape gap _ is_own is_small none _ =
+      unchecked depth (instance_of id arguments) shape gap is_own is_small
+  checked depth id arguments shape _ it is_own is_small (some (first, last)) may_restrict =
+      let (ty, has_types, has_size) =
+        can_restrict_one it.types shape.size first last may_restrict in
+      let own =
+        (restricted x86_64 (some (first, last))
+          (aggregate_layout x86_64 (instance_of id arguments) shape)).niche in
+      record {
+        shape = shape;
+        check = if_outside x86_64 own;
+        is_chosen = is_own;
+        is_check =
+            range_is_check ty shape (chosen_is_good depth (instance_of id arguments) shape is_own)
+              (has_one_field depth id arguments shape it ty has_types has_size) has_size
+              own.numbers;
+        size = refl;
+        encode = λ _ _. refl;
+        decode = λ _. refl;
+        is_small = is_small;
+      }
+
+  pub leaf_or_shape : NoUnions declarations → (depth : ℕ) (ty : Concrete) (layout : Layout)
+      → layout_within declarations (suc depth) ty ≡ some layout
+      → (IsLeaf layout
+          × (variants_of declarations ty ≡ none)
+          × (has_no_fields ty ≡ true)
+          × (shape_of declarations ty ≡ none))
+        ⊎ HasShape declarations depth ty layout
+  leaf_or_shape _ _ (scalar ty) layout found =
+      inl
+        (scalar_is_leaf ty layout
+            (subst (λ target. scalar_layout target ty ≡ some layout) is_for_x86 found),
+          refl, refl, refl)
+  leaf_or_shape _ depth (maybe_uninit_of ty) _ found =
+      let (inner, _, is_layout) = bind_found (layout_within declarations depth ty) _ found in
+      inl (from_some IsLeaf is_layout (uninit_leaf ty inner), refl, refl, refl)
+  leaf_or_shape no_unions depth (instance_of id arguments) _ found =
+      let ty = instance_of id arguments in
+      let (definition, is_defined, more) = bind_found (declarations.types id) _ found in
+      let restrict : Layout → Option Layout =
+        λ it. some (restricted declarations.target definition.repr.valid it) in
+      let (narrow, is_narrow, is_layout) =
+        bind_found
+          (bind (composite_layout declarations (layout_within declarations depth) ty) restrict) _
+          more in
+      let (whole, is_whole, restricts) =
+        bind_found (composite_layout declarations (layout_within declarations depth) ty) restrict
+          is_narrow in
+      let (shape, is_own, is_small, composed_is) = composite_found depth ty whole is_whole in
+      elim (split_bool (is_overlaid definition.repr)) [
+        | inl union ↦ absurd (cc only (sym (no_unions id definition is_defined) ∙ union))
+        | inr plain ↦
+            let same : aggregate_layout x86_64 ty shape ≡ whole =
+              rw (is_defined, plain) at composed_is in
+            let it =
+              is_arranged declarations (layout_within declarations depth)
+                (is_proper_within declarations depth) id arguments shape is_own in
+            let gap = cond definition.hides_niche no_niche narrow.niche in
+            let may_restrict =
+              from_some
+                (λ (own : TypeDefinition). can_restrict it.types shape.size own.repr.valid ≡ true)
+                (sym it.is_defined ∙ is_defined)
+                (both_true x86_64 _ (can_restrict it.types shape.size it.definition.repr.valid)
+                  (both_true x86_64 (tags_differ shape.tags) _ it.is_checked).1).1 in
+            inr (
+              from_some (HasShape declarations depth ty) is_layout (
+                from_some
+                  (λ (own : Layout). HasShape declarations depth ty (record own { niche = gap }))
+                  (ap₂ (λ target own. some (restricted target definition.repr.valid own))
+                      (sym is_for_x86) same
+                    ∙ restricts)
+                  (checked depth id arguments shape gap it is_own is_small definition.repr.valid
+                    may_restrict)))
+      ]
+  leaf_or_shape _ depth ty layout found =
+      let (shape, is_own, is_small, same) = composite_found depth ty layout found in
+      inr (
+        subst (HasShape declarations depth ty) same
+          (unchecked depth ty shape shape.niche is_own is_small))

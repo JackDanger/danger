@@ -1,0 +1,142 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `msgsnd` and `msgrcv` have their signatures.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌
+from Prim.Native.String use String
+from RattleCallTable.Abi.Sysno use Sysno
+from RattleCallTable.Base.Bits use ofNat
+from RattleCallTable.Linux.External.Rows use Signature-find
+from RattleCallTable.Linux.External.Signature use Param, Result
+from RattleDenotation.Platform use Exchange, SystemCall
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Options use bind
+from RattleLanguage.Target use is_report, x86_64
+from RattleLinux.Proofs use call_table
+from RattleLinux.SystemCalls use by_row, command_of, may_take, meaning, with_size
+from RattleSep.Signature use HasCall
+from RattleSpecs.SystemCalls use
+    Argument, CallSignature, HasCallAs, IsAnswer, MayLend, filling_queued, fills_queued,
+    footprint_of, is_defined, operands_of, parameter_of, parameters_of, returns_number,
+    sending_queued, sends_queued, takes_u32, with_u32
+from native.Bool use eqb, ltb
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev HasFootprint : SystemCall → CallSignature → List Argument → Type 0
+HasFootprint row signature arguments =
+    MayLend arguments
+    → is_defined signature (footprint_of arguments) ≡ true
+    → (header list : Bytes)
+    → row.footprint header list (operands_of x86_64 arguments) ≡ some (footprint_of arguments)
+
+record IsMessage (address size : ℕ) : Type 0 where
+  in_bytes : size * 1 ≡ size
+  has_text : ltb 0 size ≡ true
+  is_positive : ltb 0 address ≡ true
+  has_type : eqb address 0 ≡ false
+  text_is_there : eqb (address + 8) 0 ≡ false
+  follows : eqb (address + 8) (address + 8) ≡ true
+
+is_message : (address size : ℕ) → 0 < size × 0 < address → IsMessage address size
+is_message _ _ h = record {
+  in_bytes = omega;
+  has_text = grind_qf only h;
+  is_positive = grind_qf only h;
+  has_type = grind_qf only h;
+  text_is_there = grind_qf only h;
+  follows = grind_qf only h;
+}
+
+mod _ (own : String) where
+  abbrev with_command : Sysno → (command : List ℕ) → Option SystemCall
+  with_command call command =
+      bind (Signature-find call (map (ofNat 64) (0 ∷ command)))
+        λ row. some (by_row (own, call) row.result (map (with_size call) row.params))
+
+  abbrev sender : SystemCall
+  sender =
+      by_row (own, Sysno.msgsnd) Result.zero
+        [ Param.int, Param.inStruct 8, Param.long, Param.int, Param.inSized 2 ]
+
+  abbrev receiver : SystemCall
+  receiver =
+      by_row (own, Sysno.msgrcv) Result.wide
+        [ Param.int, Param.outStruct 8, Param.long, Param.long, Param.int, Param.outCounted 2 1 ]
+
+  in_the_table :
+      (with_command Sysno.msgsnd [] ≡ some sender) × (with_command Sysno.msgrcv [] ≡ some receiver)
+  unfolding call_table
+  in_the_table = (refl, refl)
+
+  abbrev pub sends_message : CallSignature
+  sends_message =
+      returns_number [ takes_u32, sends_queued ]
+        (λ argument. may_take (own, Sysno.msgsnd) (map argument [ 0, 1, 2, 3, 4, 5 ])) (some 1)
+
+  abbrev pub receives_message : CallSignature
+  receives_message =
+      returns_number [ takes_u32, fills_queued ]
+        (λ argument. may_take (own, Sysno.msgrcv) (map argument [ 0, 1, 2, 3, 4, 5 ])) none
+
+  sends_it : (arguments : List Argument)
+      → map parameter_of arguments ≡ parameters_of sends_message
+      → HasFootprint sender sends_message arguments
+  sends_it [ with_u32 _, sending_queued p size _ ] _ = λ sized defined _ _.
+      let it = is_message p.address size sized.0 in
+      simp (it.in_bytes, it.has_text, it.is_positive, it.has_type, it.text_is_there, it.follows,
+        defined)
+  sends_it _ fits = absurd (cc only fits)
+
+  fills_it : (arguments : List Argument)
+      → map parameter_of arguments ≡ parameters_of receives_message
+      → HasFootprint receiver receives_message arguments
+  fills_it [ with_u32 _, filling_queued p size _ _ ] _ = λ sized defined _ _.
+      let it = is_message p.address size sized.0 in
+      simp (it.in_bytes, it.has_text, it.is_positive, it.follows, defined)
+  fills_it _ fits = absurd (cc only fits)
+
+  was_sent : (call : Exchange) (result : ℤ)
+      → sender.allows [] (record call { result = result }) ≡ true
+      → IsAnswer sends_message (record call { result = result }) result
+  was_sent _ (pos _) h = (grind_qf only h, tt)
+  was_sent _ (negsuc _) h = grind_qf only h
+
+  was_received : (call : Exchange) (result : ℤ)
+      → receiver.allows [] (record call { result = result }) ≡ true
+      → IsAnswer receives_message (record call { result = result }) result
+  was_received _ (pos _) h = (grind_qf only h, grind_qf only h, tt)
+  was_received _ (negsuc _) h = grind_qf only h
+
+  mod _ (plain : command_of own ≡ []) {table : String → Option SystemCall} {name : String} where
+    pub has_sender :
+        table name ≡ meaning (own, Sysno.msgsnd)
+        → HasCallAs (is_report name) x86_64 table name sends_message
+    has_sender listed = record {
+      row = sender;
+      listed = listed ∙ ap (with_command Sysno.msgsnd) plain ∙ in_the_table.0;
+      loads = λ _ _. (refl, refl);
+      has_footprint = sends_it;
+      accepts = λ _ _. refl;
+      kind = refl;
+      stops = refl;
+      answers = λ _ call. was_sent call call.result;
+    }
+
+    pub has_receiver :
+        table name ≡ meaning (own, Sysno.msgrcv)
+        → HasCallAs (is_report name) x86_64 table name receives_message
+    has_receiver listed = record {
+      row = receiver;
+      listed = listed ∙ ap (with_command Sysno.msgrcv) plain ∙ in_the_table.1;
+      loads = λ _ _. (refl, refl);
+      has_footprint = fills_it;
+      accepts = λ _ _. refl;
+      kind = refl;
+      stops = refl;
+      answers = λ _ call. was_received call call.result;
+    }

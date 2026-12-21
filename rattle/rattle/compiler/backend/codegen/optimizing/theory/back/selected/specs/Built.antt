@@ -1,0 +1,190 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The pass builds Low a row at a time, from a block's end back to its start, so what it knows at
+-- any moment is about the function as it will be. A finished function is one that the rows so far
+-- grow into. The pass's running state says what holds of every such function, and finishing gives
+-- `Selected`.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Class
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Meaning use assign
+from Rattle.mid.specs.Shape use Successor, end_regs, line_reads, line_writes
+from Rattle.mid.types use Func as MidFunc, Inst as MidInst
+from Rattle.selected.specs.Chip use Chip
+from Rattle.selected.specs.Selected use Becomes, Choice, Joins, Live, Runs, Stands, Walk, lead
+from Rattle.wide_low.specs.Func use Func
+from Rattle.wide_low.specs.Graph use End, Graph, end_of, graph
+from Rattle.wide_low.specs.Meaning use initial
+from Rattle.wide_low.specs.Target use Target
+from Rattle.wide_low.types use Inst, Term
+from Rattle.wide_run.specs.Places use Places
+from Rattle.wide_run.specs.Run use AreBytes, AreWords, Junk, Mem
+from RattleLemmas.Tests use Passes, is_one_of
+from native.List use drop, get_elem?, get_or, length, take
+from std.Bool use Bool, false, not, ◌&&◌, ◌||◌
+from std.List use List, [], reverse, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+mod _ {O C : Type 0} where
+  -- f' is f further on: the blocks below n are closed and the rows below first are theirs, so they
+  -- stay, as does what the function's header says.
+  pub record Grew (n first : ℕ) (f f' : Func O C) : Type 0 where
+    pub id : f'.id ≡ f.id
+    pub whole : f'.full ≡ false → f.full ≡ false
+    pub rows : f.ninsts ≤ f'.ninsts
+    pub count : f'.nblocks ≡ f.nblocks
+    pub outgoing : f'.outgoing ≡ f.outgoing
+    pub area : f'.area ≡ f.area
+    pub closed : take n f'.blocks ≡ take n f.blocks
+    pub written : take first f'.insts ≡ take first f.insts
+    pub cases : take f.ncases f'.cases ≡ take f.ncases f.cases
+    pub tables : f.ncases ≤ f'.ncases
+    pub regs : f.nregs ≤ f'.nregs
+    pub vectors : f.nxmms ≤ f'.nxmms
+
+  -- A function that the pass finished: no table ran out of room, and its table of blocks has a row
+  -- for each block.
+  pub record Whole (g : Func O C) : Type 0 where
+    pub room : g.full ≡ false
+    pub blocks : g.nblocks ≤ length g.blocks
+
+-- The lines of a block from from up to to, the latest first.
+abbrev pub between : List Mid.Line → ℕ → ℕ → List Mid.Line
+between ls from to = reverse (take (to - from) (drop from ls))
+
+-- What is fixed before the first row, which every block's proof may use.
+pub record Frame {O C : Type 0} {τ : Target O C} (χ : Chip τ) : Type 0 where
+  pub regs : ℕ
+  pub fresh : ℕ
+  pub class : ℕ → Class
+  pub kept : ℕ → ℕ
+  pub reached : ℕ → Bool
+  pub start : ℕ → Live
+  pub exit : ℕ → Live
+
+-- What is live before some lines, from what is live after them, by what each reads and writes.
+-- Selection may read fewer of them: it drops lines.
+abbrev pub live_through : Mid.Line → Live → Live
+live_through l after r =
+    is_one_of (line_reads l) r || (after r && not (is_one_of (line_writes l) r))
+
+abbrev pub live_before : List Mid.Line → Live → Live
+live_before [] after = after
+live_before (l ∷ ls) after = live_through l (live_before ls after)
+
+-- What is live before a block's end: what the end reads, and what the block's successors want.
+abbrev pub live_at_end : Mid.End → Live → Live
+live_at_end e exit r = is_one_of (end_regs e) r || exit r
+
+mod _ {O C : Type 0} {τ : Target O C} {χ : Chip τ} where
+  -- What the pass knows of its frame: from the source, the check of its shape and of its live sets,
+  -- and the head of the pass, which sets up out.
+  pub record Framed (G : Mid.Graph) (fr : Frame χ) (source : MidFunc) (out : Func O C)
+      : Type 0 where
+    pub graph_is : G ≡ Mid.graph source
+    pub regs_are : fr.regs ≡ source.nregs
+    pub classes : (q : ℕ) → q < fr.regs → fr.class q ≡ get_or source.classes q Class.Int
+    pub kept_at : (i : ℕ) → fr.kept i ≡ τ.first + fr.regs + i
+    pub fresh_at : fr.fresh ≡ τ.first + fr.regs + length τ.saved
+    pub room : fr.fresh ≤ out.nregs
+    pub vectors : τ.first + fr.regs ≤ out.nxmms
+    pub first : Passes (fr.reached 0)
+    pub start_small : (b r : ℕ) → Passes (fr.start b r) → r < fr.regs
+    pub exit_small : (b r : ℕ) → Passes (fr.exit b r) → r < fr.regs
+    -- every edge out of a reached block goes to a reached block other than block 0, and what is
+    -- live there is live at the exit
+    pub edges : (b l : ℕ) (c : Mid.Code)
+        → Passes (fr.reached b)
+        → get_elem? G.blocks b ≡ some c
+        → Successor c.1 l
+        → Passes (fr.reached l)
+          × (0 < l)
+          × (l < out.nblocks)
+          × ((r : ℕ) → Passes (fr.start l r) → Passes (fr.exit b r))
+    -- what a reached block needs at its entry is live there
+    pub entries : (b : ℕ) (c : Mid.Code)
+        → Passes (fr.reached b)
+        → get_elem? G.blocks b ≡ some c
+        → (r : ℕ) → Passes (live_before c.0 (live_at_end c.1 (fr.exit b)) r)
+        → Passes (fr.start b r)
+    pub blocks : (b : ℕ) (c : Mid.Code) → get_elem? G.blocks b ≡ some c → b < out.nblocks
+    pub area : out.area ≡ G.area
+
+  abbrev pub start_of : Frame χ → Live → ℕ → Live
+  start_of fr live zero = live
+  start_of fr live (suc b) = fr.start (suc b)
+
+  -- The choice of a finished function. What is live at block 0, and the lines of the entry, are
+  -- known last. No edge goes to block 0, so nothing before then needs them.
+  abbrev pub choice_of : Frame χ → Live → List (Inst O) → Choice χ
+  choice_of fr live enter = record {
+    regs = fr.regs;
+    fresh = fr.fresh;
+    class = fr.class;
+    kept = fr.kept;
+    reached = fr.reached;
+    start = λ b. start_of fr live b;
+    enter = enter;
+  }
+
+mod _ {O C : Type 0} {τ : Target O C} {χ : Chip τ} (π : ℕ → Places) (G : Mid.Graph)
+    (fr : Frame χ) where
+  -- A statement about every finished function that f grows into.
+  abbrev pub Finally : ℕ → ℕ → Func O C → ((Graph τ) → Choice χ → Func O C → Type 0) → Type 0
+  Finally n first f P =
+      (live : Live) (enter : List (Inst O)) (g : Func O C)
+      → Grew n first f g
+      → Whole g
+      → P (graph τ g) (choice_of fr live enter) g
+
+  -- a line of Mid at the point after past, selected as code
+  abbrev pub Selects :
+      ℕ → ℕ → Func O C → List Mid.Line → Live → MidInst → List (Inst O) → Live → Type 0
+  Selects n first f past live i code after =
+      Finally n first f λ L κ g. Becomes π G L κ past live i code after
+
+  -- two lines, selected together
+  abbrev pub SelectsBoth :
+      ℕ → ℕ → Func O C → List Mid.Line → Live → MidInst → MidInst → List (Inst O) → Live → Type 0
+  SelectsBoth n first f past live i j code after =
+      Finally n first f λ L κ g. Joins π G L κ past live i j code after
+
+  -- the running state of block b, at the point before line k: its end, and code that the lines from
+  -- k on became
+  abbrev pub Walked : ℕ → ℕ → Func O C → Mid.Code → Term C → ℕ → Live → List (Inst O) → Type 0
+  Walked b first f c term k live code =
+      Finally b first f
+        λ L κ g. Walk π G L κ c.1 (end_of g term) (reverse (take k c.0)) live (drop k c.0) code
+
+  -- the blocks below n are done. Block 0 is the first, so by now what is live there and the entry's
+  -- lines are known.
+  abbrev pub Done : Live → List (Inst O) → ℕ → ℕ → Func O C → Type 0
+  Done live enter n first f =
+      (b : ℕ) (c : Mid.Code)
+      → b < n
+      → Passes (fr.reached b)
+      → get_elem? G.blocks b ≡ some c
+      → (g : Func O C) → Grew n first f g
+      → Whole g
+      → (ls : List (Inst O)) × (e' : End C) × (get_elem? (graph τ g).blocks b
+          ≡ some (lead (choice_of fr live enter) b ++ ls, e'))
+        × Walk π G (graph τ g) (choice_of fr live enter) c.1 e' []
+            ((choice_of fr live enter).start b) c.0 ls
+
+  -- the lines of the entry, for every finished function: they come before the walk of block 0, and
+  -- what they do depends on the function's id and outgoing words alone
+  abbrev pub Entered : Live → List (Inst O) → ℕ → ℕ → Func O C → Type 0
+  Entered live enter n first f =
+      (g : Func O C)
+      → Grew n first f g
+      → Whole g
+      → (base : ℕ) (ws : List ℕ) (m : Mem) (y : Junk) → base < 2 ^ 64
+      → AreWords ws
+      → AreBytes m.at
+      → (z : Junk) × Runs enter (initial π (graph τ g) base ws y) m λ t m'.
+          (m' ≡ m)
+          × Stands π G (graph τ g) (choice_of fr live enter) live
+              (assign (λ r. z r % 2 ^ 64) G.params ws) base m' t
+              (initial π (graph τ g) base ws y).gpr

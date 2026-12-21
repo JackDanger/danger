@@ -1,0 +1,255 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An intrinsic takes its operands in registers, and leaves its answer in `rax`.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Running use From, register_number-injective, set_register-same
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, register_number, set_register
+from Rattle.x64_refinement.specs.Convention use word_bytes, word_register
+from Rattle.x64_refinement.specs.Instructions use Rax, Register
+from Rattle.x64_refinement.specs.Internal.Intrinsic use LoadOperands, Operate
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, HoldsIn, PublicIn, Shared, along, at_address, at_fault,
+    the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Synchronizing use at_root, world_on
+from Rattle.x64_refinement.specs.Lemmas.Invariant use Ready, Scope, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use run_load_scalar
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents, holds_of_represents, holds_unit
+from RattleDenotation.Context use Action, as_number, as_usize, performs
+from RattleDenotation.Denotation use or_fault, run_action
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleDenotation.Operations use Builtin, BuiltinAnswer
+from RattleFunction.Agreement use is_own
+from RattleFunction.Operations use at_builtin
+from RattleFunction.Proofs.Blocks use by_test
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, fits_iff
+from RattleLanguage.Syntax use IntTy, Intrinsic, Operand, u64
+from RattleLanguage.Target use unsigned_word
+from RattleLanguage.Value use Provenance, Value, eqb_IntTy, int, unit
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use ret
+from RattleTrees.Proofs.Tree use fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use eqb, ltb
+from native.List use get_or, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub record InRegister (Public : Provenance → Type 0) (register : Register → ℕ) (index : ℕ)
+    (value : Value) : Type 0 where
+  pub is_register : index < 6
+  pub represents : Represents Public (register (word_register index)) value
+
+abbrev pub InRegisters :
+    (Public : Provenance → Type 0) → (Register → ℕ) → (first : ℕ) → List Value → Type 0
+InRegisters _ _ _ [] = Unit
+InRegisters Public register index (value ∷ rest) =
+    InRegister Public register index value × InRegisters Public register (suc index) rest
+
+mod _ {linked : Linked} {this : Activation linked} where
+  -- The rest of the function goes on from any answer.
+  abbrev pub TakesAnswer :
+      Aim this → Scope this → Locals → (to : ℕ) → (Value → Computation) → Type 0
+  TakesAnswer aim scope locals to next =
+      (value : Value) (after : Heap) (t : Core)
+      → Ready scope scope.bottom locals after.shared (kept t)
+      → HoldsIn this after.shared value (word_bytes (t.register Rax))
+      → At aim (next value) after to t
+
+  -- Where an intrinsic starts, once its operands are loaded.
+  pub record Poised (aim : Aim this) (h : Heap) (s : Core) (to : ℕ) (next : Value → Computation)
+      : Type 0 where
+    pub scope : Scope this
+    pub locals : Locals
+    pub ready : Ready scope scope.bottom locals h.shared (kept s)
+    pub takes_answer : TakesAnswer aim scope locals to next
+
+-- The code does what an intrinsic does to these values.
+abbrev pub Operates : (at : Placement) {this : Activation at.image}
+    → Aim this
+    → Heap
+    → (from to : ℕ) → Core
+    → (next : Value → Computation) → Intrinsic
+    → List Value
+    → Type 0
+Operates at {this} aim h from to s next name values =
+    Operate this.plan name (length values) at from to
+    → InRegisters (PublicIn this h.shared) s.register 0 (take 6 values)
+    → At aim (run_action (intrinsic_action (the_context this) name values) >>= next) h from s
+
+mod _ {linked : Linked} (this : Activation linked) (shared : Shared) where
+  pub in_word_bytes : (word : ℕ) (value : Value)
+      → Represents (PublicIn this shared) word value
+      → HoldsIn this shared value (word_bytes word)
+  in_word_bytes =
+      holds_of_represents (the_declarations this) this.host.is_linked.is_for_x86
+        (DescribedIn this shared.tables) shared.memory
+
+  pub no_answer : (actual : ℕ → ℕ) → HoldsIn this shared unit actual
+  no_answer =
+      holds_unit (the_declarations this) this.host.is_linked.is_for_x86
+        (DescribedIn this shared.tables) shared.memory
+
+mod _ {linked : Linked} {this : Activation linked} {aim : Aim this} {h : Heap} {pc : ℕ} {s : Core}
+    (next : Value → Computation) where
+  pub no_action : At aim (run_action none >>= next) h pc s
+  no_action = along (fault-bind next) at_fault
+
+  -- MIR faults on what the target lacks.
+  pub if_available : (is_available : Bool) (action : Option Action)
+      → At aim (run_action action >>= next) h pc s
+      → At aim (run_action (cond is_available action none) >>= next) h pc s
+  if_available false _ _ = no_action
+  if_available true _ rest = rest
+
+  pub if_found : {A : Type 0} (option : Option A) (f : A → Option Action)
+      → ((a : A) → option ≡ some a → At aim (run_action (f a) >>= next) h pc s)
+      → At aim (run_action (bind option f) >>= next) h pc s
+  if_found none _ _ = no_action
+  if_found (some a) _ rest = rest a refl
+
+  pub giving : (value : Value)
+      → At aim (next value) h pc s
+      → At aim (run_action (some (ret value)) >>= next) h pc s
+  giving value rest = along (pure-bind value next) rest
+
+  pub performing : (o : Builtin) (result : BuiltinAnswer o → Option Value)
+      → From aim.goal
+          (world_on aim
+            (at_builtin o (λ answer. or_fault (result answer) >>= next) this.site.callers)
+            h)
+          pc s
+      → At aim (run_action (performs o result) >>= next) h pc s
+  performing o result rest = along (node-bind _ next) (at_root _ rest)
+
+keeps_length : {A B : Type 0} (f : A → Option B) (items : List A) (results : List B)
+    → traverse f items ≡ some results
+    → length items ≡ length results
+keeps_length _ [] results found = let is_nil : [] ≡ results = cc only found in ap length is_nil
+keeps_length f (first ∷ rest) results found =
+    let (result, _, more) = bind_found (f first) _ found in
+    let (later, has_later, joins) = bind_found (traverse f rest) _ more in
+    let is_cons : result ∷ later ≡ results = cc only joins in
+    ap suc (keeps_length f rest later has_later) ∙ ap length is_cons
+
+keeps_frame :
+    (index word : ℕ) (s : Core) → kept (set_register (word_register index) word s) ≡ kept s
+keeps_frame (suc (suc (suc (suc (suc _))))) _ _ = refl
+keeps_frame _ _ _ = refl
+
+abbrev position : (number : ℕ) → ℕ
+position number = get_or [ 0, 3, 2, 0, 0, 0, 1, 0, 4, 5 ] number 0
+
+has_position : (index : ℕ) → position (register_number (word_register index)) ≡ min index 5
+has_position (suc (suc (suc (suc (suc _))))) = omega
+has_position _ = refl
+
+keeps_earlier : (index earlier word : ℕ) (s : Core)
+    → earlier < index
+    → index < 6
+    → (set_register (word_register index) word s).register (word_register earlier)
+      ≡ s.register (word_register earlier)
+keeps_earlier index earlier word s is_earlier is_register =
+    by_test (eqb (register_number (word_register earlier)) (register_number (word_register index)))
+      (λ same.
+        let equal =
+          sym (has_position earlier)
+          ∙ ap (λ r. position (register_number r)) (register_number-injective _ _ same)
+          ∙ has_position index in
+        absurd (omega only (equal, is_earlier, is_register)))
+      (ap λ b. cond b word (s.register (word_register earlier)))
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {scope : Scope this} {locals : Locals} where
+  pub run_load_operands :
+      (operands : List Operand) (values : List Value) (first left from to : ℕ) (s : Core)
+      → first + left ≡ 6
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → LoadOperands this.plan first operands at from to
+      → traverse (Expressions.read (the_context this) locals) operands ≡ some values
+      → ((t : Core)
+          → (kept t ≡ kept s) × (length operands ≡ length values)
+          → ((earlier : ℕ)
+              → earlier < first
+              → t.register (word_register earlier) ≡ s.register (word_register earlier))
+          → InRegisters (PublicIn this h.shared) t.register first (take left values)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_load_operands [] values first left from to s _ _ is_empty found rest =
+      let is_nil : [] ≡ values = cc only found in
+      let takes_none : take left values ≡ [] =
+        rw (← is_nil)
+          (elim left as (λ n. take {A = Value} n [] ≡ []) [ zero ↦ refl | suc _ ↦ refl ]) in
+      at_address is_empty (
+        rest s (refl, ap length is_nil) (λ _ _. refl)
+          (subst⁻¹ (InRegisters (PublicIn this h.shared) s.register first) takes_none tt))
+  run_load_operands (source ∷ others) values first zero _ _ s is_full _ code found rest =
+      let no_room : ltb first 6 ≡ false = grind_qf only is_full in
+      at_address (rw no_room at code) (
+        rest s (refl,
+            keeps_length (Expressions.read (the_context this) locals) (source ∷ others) values
+              found)
+          (λ _ _. refl) tt)
+  run_load_operands (source ∷ others) values first (suc left) from to s room ready loads found
+        rest =
+      let has_room : ltb first 6 ≡ true = grind_qf only room in
+      let code = rw has_room at loads in
+      let (value, has_value, more) =
+        bind_found (Expressions.read (the_context this) locals source) _ found in
+      let (later, has_later, joins) =
+        bind_found (traverse (Expressions.read (the_context this) locals) others) _ more in
+      let is_cons : value ∷ later ≡ values = cc only joins in
+      run_load_scalar at code.middle ready (word_register first) source value code.first has_value
+        λ word represents.
+          let loaded = set_register (word_register first) word s in
+          let same = keeps_frame first word s in
+          run_load_operands others later (suc first) left code.middle to loaded (omega only room)
+            (subst⁻¹ (Ready scope scope.bottom locals h.shared) same ready) code.rest has_later
+            λ t facts keeps in_registers.
+              let has_word = keeps first omega ∙ set_register-same (word_register first) word s in
+              rest t (facts.0 ∙ same, ap suc facts.1 ∙ ap length is_cons)
+                (λ earlier is_earlier.
+                  keeps earlier (omega only is_earlier)
+                  ∙ keeps_earlier first earlier word s is_earlier (omega only room))
+                (subst
+                  (λ it. InRegisters (PublicIn this h.shared) t.register first (take (suc left) it))
+                  is_cons
+                  (record {
+                    is_register = omega only room;
+                    represents =
+                        subst⁻¹ (λ n. Represents (PublicIn this h.shared) n value) has_word
+                          represents;
+                  },
+                    in_registers))
+
+pub number_found :
+    (ty : IntTy) (value : Value) (n : ℕ) → as_number ty value ≡ some n → value ≡ int ty (pos n)
+number_found ty (int own (pos m)) n found =
+    let (is_own, same) = only_if_found (eqb_IntTy own ty) m found in
+    ap (λ it. int it (pos m)) (eq_of_eqb_IntTy own ty is_own) ∙ ap (λ it. int ty (pos it)) same
+number_found ty _ n found = absurd (cc only found)
+
+pub represents_u64 : (Public : Provenance → Type 0) (word : ℕ)
+    → word < 2 ^ 64
+    → Represents Public word (int u64 (pos word))
+represents_u64 _ word is_word =
+    ((fits_iff u64 (pos word)).1 (omega only is_word), omega only is_word, tt)
+
+mod _ {linked : Linked} (this : Activation linked) where
+  pub usize_is_u64 : unsigned_word (the_declarations this).target ≡ u64
+  usize_is_u64 = ap unsigned_word this.host.is_linked.is_for_x86
+
+  pub usize_found :
+      (value : Value) (n : ℕ) → as_usize (the_context this) value ≡ some n → value ≡ int u64 (pos n)
+  usize_found value n found =
+      number_found u64 value n (subst (λ ty. as_number ty value ≡ some n) usize_is_u64 found)

@@ -1,0 +1,96 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means for an operand of the model's to be one of a backend's.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleLemmas.Instructions use Destination, Source
+from RattleLemmas.Processor use Architecture, Core
+from RattleX86Execution.Accesses use CanAccess, IsLockable
+from RattleX86Execution.Environment use Environment
+from RattleX86Execution.Representation use Represents, View
+from RattleX86Execution.User use IsFlat, with_gpr
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, toNat, zext
+from X86.Base.Size use Size, bytes
+use X86.Base.Table
+from X86.Insn.ReadWrite use AddrOrigin-value, Address-width
+from X86.State.Regs use Gpr, Gpr-ofNumber, Regs
+from X86.State.Translation use AccessKind
+use X86.Std.BitVec
+from X86.Syntax.Operand use Address, Lock, Reg, RegMem
+from std.Path use ◌≡◌
+
+pub record IsRegister (n : ℕ) (register : Gpr) : Type 0 where
+  pub exists : n < 16
+  pub same : register ≡ Gpr-ofNumber n
+
+-- The result of the model's `effectiveAddress`.
+unfoldable pub offset_of : Address → Regs → Bits 64
+offset_of address regs =
+    zext 64 (
+      zext (Address-width address) (BitVec.add (AddrOrigin-value regs address.origin) address.disp))
+
+-- With these registers, the operand starts at `first`.
+pub record StartsAt (regs : Regs) (address : Address) (first : ℕ) : Type 0 where
+  pub is_flat : IsFlat address.seg
+  pub is_at : toNat (offset_of address regs) ≡ first
+
+-- The two name the same byte whenever the general registers agree.
+pub record IsAddress (I : Architecture) (ours : I.Address) (address : Address) : Type 0 where
+  pub is_flat : IsFlat address.seg
+  pub offset : (regs : Regs) (gpr : ℕ → ℕ)
+      → ((n : ℕ) → n < 16 → toNat (Table.get regs.gpr (Gpr-ofNumber n)) ≡ gpr n)
+      → toNat (offset_of address regs) ≡ I.address gpr ours
+
+-- The operand is the `count` bytes from `first`, and the program may access them in this way.
+pub record CanReach (env : Environment) (regs : Regs) (address : Address) (kind : AccessKind)
+    (first count : ℕ) : Type 0 where
+  pub out : CanAccess env regs address.seg (offset_of address regs) kind first count
+
+-- The source and the destination are both this operand.
+pub data IsOperand (I : Architecture) (size : Size)
+    : Source I → Destination I → RegMem size → Type 0 where
+  reg : {n : ℕ} {register : Gpr}
+      → IsRegister n register
+      → IsOperand I size (Source.gpr n) (Destination.to_gpr n) (RegMem.reg (Reg.low register))
+  mem : {ours : I.Address} {address : Address} {count : ℕ}
+      → IsAddress I ours address
+      → bytes size ≡ count
+      → IsOperand I size
+          (Source.mem ours count)
+          (Destination.to_mem ours count)
+          (RegMem.mem address)
+
+abbrev pub IfMemory : {size : Size} → RegMem size → Type 0 → Type 0
+IfMemory (RegMem.mem _) Fact = Fact
+IfMemory _ _ = Unit
+
+-- A write of 8 or 16 bits keeps the rest of a register, and a wider one clears it.
+abbrev pub after_write : Size → (old value : ℕ) → ℕ
+after_write Size.b8 old value = old - old % 2 ^ 8 + value
+after_write Size.b16 old value = old - old % 2 ^ 16 + value
+after_write _ _ value = value
+
+-- An update without a lock only has to fit a page. With one, it has to be an aligned word.
+pub data SuitsLock (first count : ℕ) : Lock → Type 0 where
+  without_lock : 0 < count → count ≤ 4096 → SuitsLock first count Lock.unlocked
+  with_lock : IsLockable count → first % count ≡ 0 → SuitsLock first count Lock.locked
+
+-- ## What is left to prove after a write
+
+mod _ (view : View) (env : Environment) (after : Core view.isa) (pc : ℕ) (regs : Regs) where
+  -- Only this register has changed.
+  abbrev pub AfterSetting : Gpr → Contents → (Then : Regs → Contents → Type 0) → Type 0
+  AfterSetting register memory Then =
+      (whole : Bits 64)
+      → Represents view env after pc (with_gpr regs register whole) memory
+      → Then (with_gpr regs register whole) memory
+
+  -- A register or memory has changed, but the flags haven't.
+  abbrev pub AfterWriting : (Then : Regs → Contents → Type 0) → Type 0
+  AfterWriting Then =
+      (changed : Regs) (new : Contents)
+      → Represents view env after pc changed new
+      → changed.flags ≡ regs.flags
+      → Then changed new

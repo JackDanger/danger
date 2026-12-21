@@ -1,0 +1,64 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- AES, FIPS 197. The state is a 4 by 4 matrix of bytes; each 32-bit lane is a column.
+use X86.Arith.Crypto.Polynomial
+use X86.Arith.Crypto.Words.{rotateRight, xorAll, xorLeftRotations}
+use X86.Arith.Lanes.{mapLanes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Init.{List, Nat, [], addNat, modNat, mulNat, ◌#◌, ◌%◌, ◌*◌, ◌+++◌, ◌+◌, ◌^^^◌, ◌∷◌}
+use X86.Std.List
+use X86.Syntax.Simd.{AesRound}
+use X86.Syntax.Simd.AesRound.{aesdec, aesdeclast, aesenc, aesenclast}
+
+-- Bytes are polynomials modulo `x ^ 8 + x ^ 4 + x ^ 3 + x + 1`.
+unfoldable pub modulus : Byte
+modulus = 0x1B # 8
+
+unfoldable pub mul : (a b : Byte) → Byte
+mul a b = Polynomial.mulReduce modulus a b
+
+unfoldable pub inverse : (a : Byte) → Byte
+inverse a = Polynomial.inverse modulus a
+
+-- The rotations and the constant are the affine map of FIPS 197 5.1.1.
+unfoldable pub subBytes : {n : Nat} (x : Bits n) → Bits n
+subBytes x = mapLanes 8 (λ b. xorLeftRotations [ 0, 1, 2, 3, 4 ] (inverse b) ^^^ 0x63 # 8) x
+
+unfoldable pub invSubBytes : {n : Nat} (x : Bits n) → Bits n
+invSubBytes x = mapLanes 8 (λ b. inverse (xorLeftRotations [ 1, 3, 6 ] (b ^^^ 0x63 # 8))) x
+
+-- Row `r` turns left by `r * step` columns.
+unfoldable pub turnRows : (step : Nat) (x : Bits 128) → Bits 128
+turnRows step x = Bits.ofLanes 128 8 λ i. Bits.lane x 8 ((i + 4 * (i % 4 * step)) % 16)
+
+unfoldable pub shiftRows : (x : Bits 128) → Bits 128
+shiftRows x = turnRows 1 x
+
+unfoldable pub invShiftRows : (x : Bits 128) → Bits 128
+invShiftRows x = turnRows 3 x
+
+-- Multiply by the circulant matrix with the given first row.
+unfoldable pub circulant : (row : List Byte) (column : Bits 32) → Bits 32
+circulant row column =
+    xorAll (List.map (λ c. mapLanes 8 (mul c.0) (rotateRight (8 * c.1) column)) (List.zipIdx row))
+
+unfoldable pub mixColumns : (x : Bits 128) → Bits 128
+mixColumns x = mapLanes 32 (circulant [ 2 # 8, 3 # 8, 1 # 8, 1 # 8 ]) x
+
+unfoldable pub invMixColumns : (x : Bits 128) → Bits 128
+invMixColumns x = mapLanes 32 (circulant [ 14 # 8, 11 # 8, 13 # 8, 9 # 8 ]) x
+
+-- The upper word substituted, and above it that word rotated, xor the round constant.
+unfoldable pub keyWords : (roundConstant : Byte) (x : Bits 64) → Bits 64
+keyWords roundConstant x =
+    let word = subBytes (Bits.lane x 32 1) in
+    (rotateRight 8 word ^^^ Bits.zext 32 roundConstant) +++ word
+
+-- A round before its key is added. Decryption is the equivalent inverse cipher, FIPS 197 5.3.5.
+unfoldable pub AesRound-apply : (state : Bits 128) → AesRound → Bits 128
+AesRound-apply state aesenc = mixColumns (shiftRows (subBytes state))
+AesRound-apply state aesenclast = shiftRows (subBytes state)
+AesRound-apply state aesdec = invMixColumns (invShiftRows (invSubBytes state))
+AesRound-apply state aesdeclast = invShiftRows (invSubBytes state)

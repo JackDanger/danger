@@ -1,0 +1,432 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a core shows after a step to the next position.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Effects use Has, Puts
+from Rattle.flat.specs.Internal.Writing.Emitting use IsHomeOf, factors_of, holding, holding_if
+from Rattle.flat.specs.Internal.Writing.Holding use IsPointer
+from Rattle.flat.types use emit-Place as Places-Place
+from Rattle.flat_emission.specs.Lemmas.Onward use are_earlier
+from Rattle.flat_ir.specs.Meaning use State, pending, stack_words
+from Rattle.flat_ir.specs.Program use is_among, op_at
+from Rattle.flat_ir.specs.Words use Word, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Allocated use Occurs, Outlasts, Spares, is_kept
+from Rattle.flat_machine.specs.Internal.Shows use
+    Fills, HasProduct, IsAtHome, IsNarrow, IsOnItsWay, IsSpelled, Keeps, Place, Setup, Shows,
+    Spells, SpellsAbove, Waiting, in_slot, incoming_place, settled, word_in, word_of
+from Rattle.flat_machine.specs.Live use Item, defines, goes_on, is_float, uses, value, variable
+from Rattle.wide_run.specs.Run use Act, Junk, Mem, go
+from Rattle.x64.specs.State use Core
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Processor use IsWellFormed
+from RattleLemmas.Proofs.Memory use load_bytes_alike
+from RattleTables.Table use IsIn
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+by_test : (test : Bool) → (test ≡ true) ⊎ (test ≡ false)
+by_test true = inl refl
+by_test false = inr refl
+
+mod _ (it : Setup) where
+  pub record Advances (before after : Waiting) (core new : Core) (now later : State) : Type 0 where
+    pub falls :
+        (goes_on (op_at it.program now.position) ≡ true)
+        × ¬ ((op_at it.program now.position).kind ≡ Kind.Loop)
+    pub position : later.position ≡ suc now.position
+    pub fits : IsWellFormed new
+    pub does_not_give_up : later.gives_up ≡ false
+    pub frame : (later.base ≡ now.base) × (later.thread_pointer ≡ now.thread_pointer)
+    pub reserved : (new.gpr 4 ≡ core.gpr 4) × (new.gpr 14 ≡ core.gpr 14)
+    pub values : (index : ℕ)
+        → (later.values index ≡ now.values index)
+          ⊎ (defines it.program now.position (value index) ≡ true)
+    pub variables : (index : ℕ)
+        → (later.variables index ≡ now.variables index)
+          ⊎ (defines it.program now.position (variable index) ≡ true)
+    pub kept : (item : Item) (word : Word)
+        → Outlasts it.program it.homes now.position item
+        → IsAtHome it before core item word
+        → IsAtHome it after new item word
+    pub unset : (index : ℕ) → IsAtHome it after new (variable index) unknown
+    pub defined : (item : Item) (word : Word)
+        → defines it.program now.position item ≡ true
+        → it.homes.is_live (suc now.position) item ≡ true
+        → word_of later item ≡ some word
+        → IsAtHome it after new item word
+    pub incoming : (key n : ℕ)
+        → later.incoming key ≡ some n
+        → (now.incoming key ≡ some n) × (word_in new (incoming_place it key) ≡ n)
+    pub arrivals : (to : ℕ) (from : Place)
+        → IsIn (to, from) after.arrivals
+        → (key : ℕ) × (n : ℕ) × (later.incoming key ≡ some n) × (from ≡ incoming_place it key)
+    pub has_slots : stack_words later.outgoing ≤ it.layout.stack_slots
+    pub outgoing : (key : ℕ)
+        → let word = pending later.outgoing key in
+          (word ≡ unknown)
+          ⊎ ((key < 32) × IsOnItsWay it after new after.departures key λ actual. Spells actual word)
+          ⊎ ((32 ≤ key) × Spells (word_in new (in_slot (8 * (key - 32)))) word)
+    pub product : HasProduct it after.factors new later
+
+  mod _ {before after : Waiting} {core new : Core} {now later : State}
+      (shows : Shows it before core now) (step : Advances before after core new now later) where
+    at_home : (item : Item) (word : Word)
+        → it.homes.is_live (suc now.position) item ≡ true
+        → word_of later item ≡ some word
+        → defines it.program now.position item ≡ false
+        → IsAtHome it after new item word
+    at_home (value index) word live found other =
+        let same = step.values index in
+        let had : now.values index ≡ some word = grind_qf only (same, found, other) in
+        elim (it.is_allocated.are_homes.is_liveness.falls now.position (value index) step.falls.0
+          live) [
+            | inl defined ↦ absurd (cc only (defined, other))
+            | inr (inl earlier) ↦
+                step.kept (value index) word (rw (earlier, live) refl, other)
+                  (shows.are_at_home (value index) word earlier had)
+            | inr (inr not_yet) ↦
+                absurd (cc only (had, are_earlier it shows step.falls.1 index not_yet))
+          ]
+    at_home (variable index) word live found other =
+        let same : later.variables index ≡ now.variables index = elim (step.variables index) [
+          | inl same ↦ same
+          | inr defined ↦ absurd (cc only (defined, other))
+        ] in
+        elim (it.is_allocated.are_homes.is_liveness.falls now.position (variable index) step.falls.0
+          live) [
+            | inl defined ↦ absurd (cc only (defined, other))
+            | inr (inl earlier) ↦
+                step.kept (variable index) word (rw (earlier, live) refl, other)
+                  (shows.are_at_home (variable index) word earlier (rw same at found))
+            | inr (inr not_yet) ↦
+                let blank : unknown ≡ word = cc only (found, same, shows.are_unset index not_yet) in
+                subst (IsAtHome it after new (variable index)) blank (step.unset index)
+          ]
+
+    pub shows_next : Shows it after new later
+    shows_next =
+        let liveness = it.is_allocated.are_homes.is_liveness in
+        record {
+          fits = step.fits;
+          goes_on = step.does_not_give_up;
+          has_base = step.frame.0 ∙ rw step.reserved.0 shows.has_base;
+          has_thread_pointer = step.reserved.1 ∙ shows.has_thread_pointer ∙ sym step.frame.1;
+          are_later = λ index beyond.
+              let moved = step.position in
+              let missing = are_earlier it shows step.falls.1 index (omega only (beyond, moved)) in
+              elim (step.values index) [
+                | inl same ↦ inl (same ∙ missing)
+                | inr defined ↦ absurd (grind_qf only (defined, beyond, moved))
+              ];
+          are_unset = λ index unset.
+              let (earlier, other) =
+                liveness.are_unset.falls now.position index step.falls.0
+                  (rw step.position at unset) in
+              elim (step.variables index) [
+                | inl same ↦ same ∙ shows.are_unset index earlier
+                | inr defined ↦ absurd (cc only (defined, other))
+              ];
+          are_at_home = λ item word live found.
+              let is_live = rw step.position at live in
+              elim (by_test (defines it.program now.position item)) [
+                | inl defined ↦ step.defined item word defined is_live found
+                | inr other ↦ at_home item word is_live found other
+              ];
+          are_values = λ index word found. elim (step.values index) [
+            | inl same ↦ shows.are_values index word (sym same ∙ found)
+            | inr defined ↦
+                let here : now.position ≡ index = grind_qf only defined in
+                rw (← here) (grind_qf only defined)
+          ];
+          has_keys = elim shows.has_keys [
+            | inl within ↦ inl λ key n found. within key n (step.incoming key n found).0
+            | inr within ↦ inr λ key n found. within key n (step.incoming key n found).0
+          ];
+          has_slots = step.has_slots;
+          has_incoming = λ key n found. (step.incoming key n found).1;
+          has_arrivals = step.arrivals;
+          has_outgoing = step.outgoing;
+          has_product = step.product;
+        }
+
+  -- ## Writing a home
+
+  -- The code may change it.
+  abbrev pub IsOwn : (register : ℕ) → Type 0
+  IsOwn register =
+      ¬ (register ≡ 4)
+      × ¬ (register ≡ 14)
+      × ¬ (register ≡ 15)
+      × (is_kept register && not (is_among it.layout.saved register) ≡ false)
+
+  -- The item's slot has room for so many bytes.
+  abbrev pub HasRoom : Item → (size : ℕ) → Type 0
+  HasRoom item size =
+      Occurs it.program it.homes item
+      × ((size ≡ 8) ⊎ (size ≡ 16) × (is_float it.program item ≡ true))
+
+  pub room_is_low : (item : Item) (size offset : ℕ)
+      → HasRoom item size
+      → it.homes.slot (it.homes.life item) ≡ some offset
+      → (offset + size ≤ it.layout.first)
+        × (offset % 8 ≡ 0)
+        × ((size ≡ 8) ⊎ (size ≡ 16) × ((other : ℕ) → ¬ (it.homes.slot other ≡ some (offset + 8))))
+  room_is_low _ _ offset (_, inl narrow) found =
+      let (_, low, aligned) = it.is_allocated.are_homes.slots _ offset found in
+      (rw narrow low, aligned, inl narrow)
+  room_is_low item _ offset (occurs, inr (wide, float)) found =
+      let (low, alone) = it.is_allocated.are_homes.wide_slots item offset occurs float found in
+      (rw wide low, (it.is_allocated.are_homes.slots _ offset found).2, inr (wide, alone))
+
+  -- One is written where the other is needed.
+  abbrev pub IsWrittenBeside : (written item : Item) → Type 0
+  IsWrittenBeside written item =
+      (position : ℕ) × (defines it.program position written ≡ true)
+      × (it.homes.is_live position item || uses it.program position item ≡ true)
+
+  pub slots_differ : (item written : Item) (offset : ℕ)
+      → IsWrittenBeside written item
+      → it.homes.slot (it.homes.life item) ≡ some offset
+      → it.homes.slot (it.homes.life written) ≡ some offset
+      → it.homes.life item ≡ it.homes.life written
+  slots_differ item written offset (position, writes, wanted) found also =
+      let homes = it.is_allocated.are_homes in
+      sym (
+        homes.writes_are_apart position offset written item writes wanted
+          (homes.slots_are_sources _ offset also) (homes.slots_are_sources _ offset found))
+
+  pub rooms_are_apart : (item other : Item) (size more offset theirs : ℕ)
+      → IsWrittenBeside other item
+      → HasRoom item size × HasRoom other more
+      → it.homes.slot (it.homes.life item) ≡ some offset
+      → it.homes.slot (it.homes.life other) ≡ some theirs
+      → ¬ (it.homes.life item ≡ it.homes.life other)
+      → (offset + size ≤ theirs) ⊎ (theirs + more ≤ offset)
+  rooms_are_apart item other size more offset theirs beside (room, their_room) found also differ =
+      let (_, aligned, own) = room_is_low item size offset room found in
+      let (_, aligned_too, their_own) = room_is_low other more theirs their_room also in
+      let apart : ¬ (offset ≡ theirs) =
+        λ same. differ (slots_differ item other offset beside found (rw same also)) in
+      let first : (size ≡ 8) ⊎ (size ≡ 16) × ¬ (theirs ≡ offset + 8) = elim own [
+        | inl narrow ↦ inl narrow
+        | inr (wide, alone) ↦ inr (wide, λ same. alone _ (rw same at also))
+      ] in
+      let second : (more ≡ 8) ⊎ (more ≡ 16) × ¬ (offset ≡ theirs + 8) = elim their_own [
+        | inl narrow ↦ inl narrow
+        | inr (wide, alone) ↦ inr (wide, λ same. alone _ (rw same at found))
+      ] in
+      grind_qf only (aligned, aligned_too, apart, first, second)
+
+  -- The home has the high half of the word.
+  abbrev pub HasAbove : (home : ℕ × ℕ) → Core → Word → Type 0
+  HasAbove home core word =
+      (¬ (home.0 ≡ 255) → SpellsAbove (core.vec (home.0 - 16)) word)
+      × (¬ (home.1 ≡ 0xffffffff) → SpellsAbove (load_bytes core.mem 16 (core.gpr 4 + home.1)) word)
+
+  mod _ {size : ℕ} {home : ℕ × ℕ} {word : ℕ} {changed : List ℕ} {core new : Core} (written : Item)
+      (is_home : IsHomeOf it written home) (room : HasRoom written size)
+      (puts : Puts size home word changed core new) (same_rsp : new.gpr 4 ≡ core.gpr 4) where
+    pub put_is_at_home : {waiting : Waiting} (wanted : Word)
+        → (waiting.arrivals ≡ []) × (waiting.call ≡ none)
+        → Fills it written word wanted
+        → (is_float it.program written ≡ true → IsNarrow wanted ⊎ HasAbove home new wanted)
+        → IsAtHome it waiting new written wanted
+    put_is_at_home _ (no_arrivals, no_call) fills above = record {
+      in_its_slot = λ offset found.
+          let is_slot : (offset ≡ home.1) × ¬ (home.1 ≡ 0xffffffff) =
+            grind_qf only (found, is_home.1) in
+          rw (is_slot.0, same_rsp, puts.in_slot is_slot.1) fills;
+      in_its_register = λ register found.
+          let is_it : (register ≡ home.0) × ¬ (home.0 ≡ 255) = grind_qf only (found, is_home.0) in
+          inr (λ _ never. rw no_arrivals at never,
+            inl (rw (is_it.0, puts.in_register is_it.1) fills));
+      above = λ float. elim (above float) [
+        | inl narrow ↦ inl narrow
+        | inr (held, spilled) ↦ inr (record {
+          in_its_slot = λ offset found.
+              let is_slot : (offset ≡ home.1) × ¬ (home.1 ≡ 0xffffffff) =
+                grind_qf only (found, is_home.1) in
+              rw is_slot.0 (spilled is_slot.1);
+          in_its_register = λ register found.
+              let is_it : (register ≡ home.0) × ¬ (home.0 ≡ 255) =
+                grind_qf only (found, is_home.0) in
+              (λ _ never. rw no_arrivals at never, inl (rw is_it.0 (held is_it.1)));
+        })
+      ];
+      in_its_source = λ _ _ (_, due, _). absurd (cc only (due, no_call));
+    }
+
+    slot_is_kept : (item : Item) (count offset : ℕ)
+        → IsWrittenBeside written item
+        → HasRoom item count
+        → ¬ (it.homes.life item ≡ it.homes.life written)
+        → it.homes.slot (it.homes.life item) ≡ some offset
+        → load_bytes new.mem count (new.gpr 4 + offset)
+          ≡ load_bytes core.mem count (core.gpr 4 + offset)
+    slot_is_kept item count offset beside own differ found =
+        let has = is_home.1 in
+        let apart = λ (there : ¬ (home.1 ≡ 0xffffffff)).
+          rooms_are_apart item written count size offset home.1 beside (own, room) found
+            (grind_qf only (has, there)) differ in
+        rw same_rsp (
+          load_bytes_alike new.mem core.mem count _ _ λ k small.
+            elim (puts.bytes (core.gpr 4 + offset + k)) [
+              | inl kept ↦ kept
+              | inr (there, from, to) ↦ absurd (grind_qf only (apart there, from, to, small))
+            ])
+
+    pub other_is_kept : {waiting : Waiting} (item : Item) (wanted : Word)
+        → Occurs it.program it.homes item
+        → (waiting.arrivals ≡ []) × (waiting.call ≡ none)
+        → IsWrittenBeside written item × Spares it.program it.homes (it.homes.life written) item
+        → ((register : ℕ)
+            → it.homes.register (it.homes.life item) ≡ some register
+            → (register < 32) × ¬ IsIn register changed)
+        → IsAtHome it waiting core item wanted
+        → IsAtHome it waiting new item wanted
+    other_is_kept item _ occurs (no_arrivals, no_call) (beside, spares) registers at_home = record {
+      in_its_slot = λ offset found.
+          rw (slot_is_kept item 8 offset beside (occurs, inl refl) spares.0 found)
+            (at_home.in_its_slot offset found);
+      in_its_register = λ register found. elim (at_home.in_its_register register found) [
+        | inl (_, moves, _) ↦ absurd (rw no_arrivals at moves)
+        | inr (_, inr (_, due, _)) ↦ absurd (cc only (due, no_call))
+        | inr (stays, inl fills) ↦
+            let same =
+              puts.keeps.registers register (registers register found).0
+                (is_spared register found) in
+            inr (stays, inl (rw same fills))
+      ];
+      above = λ float. elim (at_home.above float) [
+        | inl narrow ↦ inl narrow
+        | inr wide ↦ inr (record {
+          in_its_slot = λ offset found.
+              rw (slot_is_kept item 16 offset beside (occurs, inr (refl, float)) spares.0 found)
+                (wide.in_its_slot offset found);
+          in_its_register = λ register found.
+              let (stays, there) = wide.in_its_register register found in
+              let suits =
+                rw float at (it.is_allocated.are_homes.registers item register occurs found).0 in
+              let same =
+                puts.keeps.vectors register (grind_qf only suits) (is_spared register found) in
+              (stays, elim there [ inl spells ↦ inl (rw same spells) | inr due ↦ inr due ]);
+        })
+      ];
+      in_its_source = λ _ _ (_, due, _). absurd (cc only (due, no_call));
+    }
+      where
+        is_spared : (register : ℕ)
+            → it.homes.register (it.homes.life item) ≡ some register
+            → ¬ IsIn register (home.0 ∷ changed)
+        is_spared register found (inr is) = (registers register found).1 is
+        is_spared register found (inl is) =
+            let has = is_home.0 in
+            let apart = spares.1 home.0 in
+            let is_real = (registers register found).0 in
+            grind_qf only (has, apart, found, is_real, is)
+
+    pub put_keeps : (memory : Mem)
+        → ((register : ℕ) → IsIn register changed → IsOwn register)
+        → IsOwn home.0
+        → Keeps it core new memory memory
+    put_keeps _ are_own is_own = record {
+      rights = puts.keeps.rights;
+      registers = λ register which.
+          let same = puts.keeps.registers register (grind_qf only which) (elim [
+            | inl is ↦ grind_qf only (which, is, is_own)
+            | inr is ↦ let own = are_own register is in grind_qf only (which, own)
+          ]) in
+          let general : ltb register 16 ≡ true = grind_qf only which in rw general at same;
+      bytes = λ address. elim (puts.bytes address) [
+        | inl kept ↦ inl (refl, inl kept)
+        | inr (there, from, to) ↦
+            let has = is_home.1 in
+            let low = (room_is_low written size home.1 room (grind_qf only (has, there))).0 in
+            inl (refl, inr (omega only (from, to, low)))
+      ];
+    }
+
+-- ## A product that is left over
+
+pub with_factors :
+    (it : Setup) {waiting : Waiting} {core : Core} {now : State} (factors : Option (ℕ × ℕ))
+    → Shows it waiting core now
+    → HasProduct it factors core now
+    → Shows it (record waiting { factors = factors }) core now
+with_factors _ _ shows has = record {
+  fits = shows.fits;
+  goes_on = shows.goes_on;
+  has_base = shows.has_base;
+  has_thread_pointer = shows.has_thread_pointer;
+  are_later = shows.are_later;
+  are_unset = shows.are_unset;
+  are_at_home = λ item word live found.
+      let home = shows.are_at_home item word live found in
+      record {
+        in_its_slot = home.in_its_slot;
+        in_its_register = home.in_its_register;
+        above = λ float. elim (home.above float) [
+          | inl narrow ↦ inl narrow
+          | inr wide ↦
+              inr
+                (record { in_its_slot = wide.in_its_slot; in_its_register = wide.in_its_register })
+        ];
+        in_its_source = home.in_its_source;
+      };
+  are_values = shows.are_values;
+  has_keys = shows.has_keys;
+  has_slots = shows.has_slots;
+  has_incoming = shows.has_incoming;
+  has_arrivals = shows.has_arrivals;
+  has_outgoing = shows.has_outgoing;
+  has_product = has;
+}
+
+pub without_factors : (it : Setup) (left right : ℕ) {core : Core} {now : State}
+    → Shows it (holding left right) core now
+    → Shows it settled core now
+without_factors it _ _ shows = with_factors it none shows λ _ _ _ _ never. absurd (cc only never)
+
+pub holds_pointer : (it : Setup) (index : ℕ) {core : Core} {now : State}
+    → Shows it settled core now
+    → IsSpelled it index (core.gpr 0) now
+    → Shows it (holding index 0xffffffff) core now
+holds_pointer it index shows spelled =
+    with_factors it (factors_of index 0xffffffff) shows λ left right _ _ is.
+      let same : (index ≡ left) × (right ≡ 0xffffffff) = grind_qf only is in
+      (λ _. rw (← same.0) spelled, λ never. absurd (never same.1))
+
+pub has_pointer :
+    (it : Setup) (op : Op) (is_held : Bool) (base : Places-Place) {core : Core} {now : State}
+    → Shows it (holding_if is_held op.a) core now
+    → Has it.program it.placement now core op.a base
+    → IsPointer it.program op is_held base it.placement now core
+has_pointer _ _ false _ _ has = (has.can_read, λ word found. (has.spells word found).0)
+has_pointer _ op true _ shows has = (has.can_read,
+    elim (by_test (eqb op.a 0)) [
+      | inl is_any ↦ λ word found.
+          let same : unknown ≡ word = some-injective _ _ (rw is_any at found) in
+          rw (← same) (refl, λ _ _ _ never. absurd (cc only never))
+      | inr is_set ↦ (shows.has_product op.a 0xffffffff 0 0 (rw is_set refl)).0 refl
+    ])
+
+-- ## The step is known
+
+pub is_that_step :
+    (it : Setup) {waiting : Waiting} {old new : Core} {memory : Mem} {action : Act State}
+    (state : State) (after : Mem)
+    → action ≡ go (λ _. state) after
+    → Shows it waiting new state × Keeps it old new memory after
+    → (next : Junk → State) (later : Mem) → action ≡ go next later
+    → (junk : Junk) × Shows it waiting new (next junk) × Keeps it old new memory later
+is_that_step _ state after acts (shows, keeps) next later same =
+    let nexts : (λ (_ : Junk). state) ≡ next = cc only (acts, same) in
+    let memories : after ≡ later = cc only (acts, same) in
+    (λ _. 0, rw (← nexts) shows, rw (← memories) keeps)

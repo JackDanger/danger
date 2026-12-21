@@ -1,0 +1,496 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `int3` ends in a page fault, at the latest when it reads its gate.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.x86_processor.specs.Instruction use
+    Answers, Attempt, GetsTo, Host, IsAllowed, Progress, ReadsGate, Registers, Translates, beginning
+from Rattle.x86_processor.specs.Lemmas.Attempt use environment, granted, is_usual
+from RattleFunction.Processor use Cpu, Image, Rights
+from RattleX86Decoding.Decoding use user_dialect
+from RattleX86Execution.Environment use Environment, IsPaging as Raised, SavingWp, context_of
+from RattleX86Execution.Proofs.Saving use SavingWp_of_Wp
+from RattleX86Execution.Trees use saving_wp
+from RattleX86Execution.User use IsUserState, Yields
+from RattleX86Instructions.Atomicity use at_most_once
+from RattleX86Instructions.Cycle use IsAt, TreeLeadsTo, after_fetch
+from RattleX86Instructions.Proofs.Checks use
+    Yields-beforeFetch, Yields-dialectOf, watchingAccesses_unwatched
+from RattleX86Instructions.Proofs.Fetching use IsUserState-after_fetch, LeadsTo-instructionCycle
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt, toNat-zext
+from X86.Base.Address use Contents, Size32Up-wrap
+from X86.Base.Bits use Bits, ofNat, toNat, ule
+from X86.Base.Prelude use compareNat, ◌<ᵇ◌
+from X86.Base.Size use Size32Up
+use X86.Base.Table
+from X86.Config.Choice use Choice
+use X86.Cycle
+from X86.Decode.Decoder use decode
+use X86.Delivery.Delivery
+from X86.Delivery.EventKind use Interrupt-int3
+from X86.Delivery.FredDelivery use Fred-enter
+from X86.Delivery.LongDelivery use Delivery-enterLong, Delivery-gateHalf, Delivery-readGate
+use X86.Fetch
+from X86.Init use if◌then◌else◌
+use X86.Insn.ExecUnit
+use X86.Insn.Instr
+use X86.Insn.System.FarInstr as Far
+from X86.Insn.System.KernelEntry use softwareInterrupt
+from X86.Machine.Guest.GuestNotice use GuestNotice
+from X86.Machine.Memory use Fence
+use X86.Machine.Prog
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.Sem.Access use fence, locateLinear
+from X86.Sem.Breakpoint use dropHeldCauses, reportDebug
+from X86.Sem.Interleave use Prog-interleave, Prog-overtake, Prog-par
+from X86.Sem.Order use inTurn, inTurnUnder
+use X86.Sem.Physical
+from X86.Sem.SegmentLoad use SystemTable-locate, SystemTable-read
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+from X86.Sem.Sem use Sem, ◌>>=◌
+from X86.State.Interrupt use Exception, vector
+from X86.State.Mode use Regs-ignoresTags, Regs-systemWidth, Regs-trapDue
+from X86.State.Regs use Regs
+from X86.State.Segment use SystemTable, TableRegister-table
+from X86.State.Translation use
+    Access as PageAccess, AccessKind, PageFaultCause, Privilege, Translation
+use X86.Std.BitVec
+from X86.Std.BitVec use toNat_lt
+use X86.Std.List
+from X86.Syntax.General use FarInstr
+from X86.Syntax.Instr use Instr
+from X86User.Machine.UserConfig use UserConfig, UserMode, idtBase
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from std.Bool use Bool, false, false≢true, true, ◌&&◌
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+abbrev pub int3 : Instr
+int3 = Instr.far FarInstr.int3
+
+abbrev pub IsGateFault : Exception → Type 0
+IsGateFault (Exception.pageFault address access _) = ReadsGate address access
+IsGateFault _ = ⊥
+
+-- These change neither memory nor the saved registers.
+abbrev pub is_harmless : Req → Bool
+is_harmless (Req.translate _ _) = true
+is_harmless (Req.fetch _) = true
+is_harmless (Req.any _) = true
+is_harmless (Req.choice _) = true
+is_harmless (Req.fence Fence.drain) = true
+is_harmless _ = false
+
+-- ## The gate's two halves
+
+abbrev gate_offset : (is_upper : Bool) → ℕ
+gate_offset false = 48
+gate_offset true = 56
+
+abbrev gate : (is_upper : Bool) → Bits 64
+gate false = ofNat 64 0xFFFF_FE00_0000_0030
+gate true = ofNat 64 0xFFFF_FE00_0000_0038
+
+abbrev table_read : PageAccess
+table_read = record { kind = AccessKind.read; privilege = Privilege.implicit; width = Size32Up.b64 }
+
+locates_at :
+    (r : Regs) (table : SystemTable) (offset : ℕ) (address : Bits 64) (outside : Exception)
+    (given : Sem.Env)
+    → r.efer.lma ≡ true
+    → Regs-ignoresTags r ≡ false
+    → (toNat table.limit + 1 <ᵇ offset + 8) ≡ false
+    → Segmentation.canonical r table.base ≡ true
+    → Size32Up-wrap Size32Up.b64 (BitVec.add table.base (ofNat 64 offset)) ≡ address
+    → Segmentation.canonicalRange r address 8 ≡ true
+    → Segmentation.lassViolation r table_read address 8 ≡ false
+    → SystemTable-locate table offset 8 AccessKind.read outside given r
+      ≡ Sem.lift (Physical.locate address 8 table_read) given r
+unfolding SystemTable-locate Regs-systemWidth locateLinear Segmentation.tagged
+    Segmentation.canonicalBase ◌>>=◌ Sem.regs Sem.raiseIf Sem.when Sem.pure Prog.bind
+locates_at _ _ _ _ _ _ is_long no_tags fits has_base is_at is_canonical may_read =
+    simp (is_long, no_tags, fits, has_base, is_at, is_canonical, may_read)
+
+gate_facts : (r : Regs) (is_upper has_57_bits : Bool)
+    → r.cr4.la57 ≡ has_57_bits
+    → (Segmentation.canonical r (ofNat 64 idtBase) ≡ true)
+      × (Segmentation.canonicalRange r (gate is_upper) 8 ≡ true)
+unfolding x86_user-specs-Proofs-Unfold-all
+gate_facts _ true true same = (rw same refl, rw same refl)
+gate_facts _ true false same = (rw same refl, rw same refl)
+gate_facts _ false true same = (rw same refl, rw same refl)
+gate_facts _ false false same = (rw same refl, rw same refl)
+
+never_all : (a b : Bool) → a && b && false ≡ false
+never_all _ _ = grind_qf only tt
+
+gate_is_high : (r : Regs) (is_upper : Bool)
+    → (Size32Up-wrap Size32Up.b64 (BitVec.add (ofNat 64 idtBase) (ofNat 64 (gate_offset is_upper)))
+        ≡ gate is_upper)
+      × (Segmentation.lassViolation r table_read (gate is_upper) 8 ≡ false)
+unfolding x86_user-specs-Proofs-Unfold-all
+gate_is_high r true = (refl, never_all r.cr4.lass r.efer.lma)
+gate_is_high r false = (refl, never_all r.cr4.lass r.efer.lma)
+
+mod _ {config : UserConfig} (r : Regs) (mode : UserMode config r.system) where
+  has_base : r.idtr.base ≡ ofNat 64 idtBase
+  has_base = BitVec.ext _ _ (grind_qf only mode.idtr)
+
+  locates_gate : (is_upper : Bool) (outside : Exception) (given : Sem.Env)
+      → SystemTable-locate
+          (TableRegister-table r.idtr)
+          (gate_offset is_upper)
+          8 AccessKind.read outside given r
+        ≡ Sem.lift (Physical.locate (gate is_upper) 8 table_read) given r
+  unfolding TableRegister-table Regs-ignoresTags ule
+  locates_gate is_upper outside given =
+      let facts = gate_facts r is_upper _ refl in
+      locates_at r _ _ _ outside given (grind_qf only mode.longMode)
+        (grind_qf only (mode.noPointerMasking, mode.noKernelSwitches))
+        (grind_qf only (mode.idtr, toNat-ofNat_of_lt 16 4095 omega, toNat-zext 32 r.idtr.limit,
+          toNat_lt r.idtr.limit))
+        (ap (Segmentation.canonical r) has_base ∙ facts.0) (rw has_base (gate_is_high r is_upper).0)
+        facts.1 (gate_is_high r is_upper).1
+
+-- ## An attempt
+
+mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    (attempt : Attempt host image rights cpu) where
+  abbrev IsReply : (request : Req) → Req-Ans request → Type 0
+  IsReply (Req.translate address access) found = Translates attempt address access found
+  IsReply (Req.fetch loc) found = found ≡ some (List.map (Table.get attempt.contents) loc)
+  IsReply _ _ = Unit
+
+  abbrev IsPaging : Exception → Type 0
+  IsPaging fault = IsAllowed attempt (Prog.exit (Exit.raise fault))
+
+  abbrev IsFault : Exception → Type 0
+  IsFault fault = IsPaging fault ⊎ IsGateFault fault
+
+  -- It asks only for what is harmless, until it faults or gives a result.
+  abbrev pub Goes : {A : Type 0} (Then : A → Type 0) → Prog A → Type 0
+  Goes Then (Prog.ret result) = Then result
+  Goes _ (Prog.exit (Exit.raise fault)) = IsFault fault
+  Goes _ (Prog.exit _) = ⊥
+  Goes Then (Prog.ask request next) =
+      (is_harmless request ≡ true)
+      × ((other : Req-Ans request → Prog Regs) → IsAllowed attempt (Prog.ask request other))
+      × ((answer : Req-Ans request) → IsReply request answer → Goes Then (next answer))
+
+  goes_on : {A B : Type 0} (First : A → Type 0) (Then : B → Type 0) (rest : A → Prog B)
+      → ((result : A) → First result → Goes Then (rest result))
+      → (first : Prog A) → Goes First first
+      → Goes Then (Prog.bind first rest)
+  unfolding Prog.bind
+  goes_on _ _ _ later (Prog.ret result) holds = later result holds
+  goes_on First Then rest later (Prog.ask _ next) holds = (holds.0, holds.1,
+      λ answer says. goes_on First Then rest later (next answer) (holds.2 answer says))
+  goes_on _ _ _ _ (Prog.exit (Exit.raise _)) holds = holds
+  goes_on _ _ _ _ _ never = absurd never
+
+  picks : {A : Type 0} (Then : A → Type 0) (rest : Bool → Prog A)
+      → ((picked : Bool) → Goes Then (rest picked))
+      → Goes Then (Prog.bind Prog.anyBool rest)
+  unfolding Prog.anyBool Prog.anyUpTo Prog.request Prog.bind
+  picks _ _ either = (refl, λ _. tt, λ _ _. either _)
+
+  overtakes : {A B : Type 0} (Own : A → Type 0) (Then : B → Type 0) (resume : Prog A → Prog B)
+      → ((rest : Prog A) → Goes Own rest → Goes Then (resume rest))
+      → (early : Prog A) → Goes Own early
+      → Goes Then (Prog-overtake resume early)
+  unfolding Prog-overtake
+  overtakes _ _ _ resumes (Prog.ret result) holds = resumes (Prog.ret result) holds
+  overtakes Own Then resume resumes (Prog.ask request next) holds = picks Then _ (elim [
+    | false ↦ resumes (Prog.ask request next) holds
+    | true ↦ (holds.0, holds.1,
+        λ answer says. overtakes Own Then resume resumes (next answer) (holds.2 answer says))
+  ])
+  overtakes _ Then _ resumes (Prog.exit (Exit.raise fault)) holds =
+      picks Then _ (elim [ true ↦ holds | false ↦ resumes (Prog.exit (Exit.raise fault)) holds ])
+  overtakes _ _ _ _ _ never = absurd never
+
+  interleaves : {A B : Type 0} (Own : B → Type 0) (first : Prog A)
+      → Goes (λ _. ⊥) first
+      → (second : Prog B) → Goes Own second
+      → Goes (λ _. ⊥) (Prog-interleave first second)
+  unfolding Prog-interleave
+  interleaves Own (Prog.ask _ next) holds =
+      overtakes Own (λ _. ⊥) _
+        λ rest other. (holds.0, holds.1,
+          λ answer says. interleaves Own (next answer) (holds.2 answer says) rest other)
+  interleaves Own (Prog.exit (Exit.raise _)) holds = overtakes Own (λ _. ⊥) _ λ _ _. holds
+  interleaves _ _ never = absurd never
+
+  abbrev IsCaught : {A : Type 0} → Exception ⊎ A → Type 0
+  IsCaught (inl fault) = IsFault fault
+  IsCaught (inr _) = ⊥
+
+  catches : {A : Type 0} (tried : Prog A) → Goes (λ _. ⊥) tried → Goes IsCaught (Prog.attempt tried)
+  unfolding Prog.attempt
+  catches (Prog.ask _ next) holds =
+      (holds.0, holds.1, λ answer says. catches (next answer) (holds.2 answer says))
+  catches (Prog.exit (Exit.raise _)) holds = holds
+  catches _ never = absurd never
+
+  abbrev own : Environment
+  own = environment attempt (λ _. attempt.may_page ≡ true) λ _. ⊥
+
+  record Runs {A : Type 0} (step : Sem A) (r : Regs) (Then : A → Regs → Type 0) : Type 0 where
+    goes : Goes (λ (it : A × Regs). Then it.0 it.1) (step (context_of own) r)
+
+  abbrev Faults : {A : Type 0} → Sem A → Regs → Type 0
+  Faults step r = Runs step r λ _ _. ⊥
+
+  binds : {A B : Type 0} {first : Sem A} {rest : A → Sem B} {r : Regs} {First : A → Regs → Type 0}
+      → Runs first r First
+      → ((result : A) (later : Regs) → First result later → Faults (rest result) later)
+      → Faults (◌>>=◌ first rest) r
+  unfolding ◌>>=◌
+  binds {first} {rest} {r} {First} runs later = record {
+    goes =
+        goes_on (λ it. First it.0 it.1) (λ _. ⊥) (λ it. rest it.0 (context_of own) it.1)
+          (λ it holds. (later it.0 it.1 holds).goes) (first (context_of own) r) runs.goes;
+  }
+
+  faults_first : {A B : Type 0} {first : Sem A} (rest : A → Sem B) {r : Regs}
+      → Faults first r
+      → Faults (◌>>=◌ first rest) r
+  faults_first _ faults = binds faults λ _ _ never. absurd never
+
+  faults_later : {A B : Type 0} {first : Sem A} {rest : A → Sem B} {r : Regs}
+      → Runs first r (λ result. Faults (rest result))
+      → Faults (◌>>=◌ first rest) r
+  faults_later runs = binds runs λ _ _ faults. faults
+
+  faults_alike : {A : Type 0} {step other : Sem A} {r : Regs}
+      → step (context_of own) r ≡ other (context_of own) r
+      → Faults other r
+      → Faults step r
+  faults_alike same faults = record { goes = subst⁻¹ (Goes λ _. ⊥) same faults.goes }
+
+  after : {A B : Type 0} {first : Sem A} (rest : A → Sem B) {result : A} {r : Regs}
+      → Yields (context_of own) r first result
+      → Faults (rest result) r
+      → Faults (◌>>=◌ first rest) r
+  after _ gives faults = faults_later (record { goes = rw gives.out faults })
+
+  with_registers : {A : Type 0} (rest : Regs → Sem A) {r : Regs}
+      → Faults (rest r) r
+      → Faults (◌>>=◌ Sem.regs rest) r
+  unfolding Sem.regs
+  with_registers _ faults = faults_later (record { goes = faults })
+
+  lifts : {A : Type 0} {r : Regs} (Then : A → Type 0) (step : Prog A)
+      → Goes Then step
+      → Runs (Sem.lift step) r λ result _. Then result
+  unfolding Sem.lift
+  lifts {r} Then step holds = record {
+    goes = goes_on Then (λ it. Then it.0) (λ result. Prog.ret (result, r)) (λ _ it. it) step holds;
+  }
+
+  detaches : {A : Type 0} {step : Sem A} {r : Regs} (Then : A → Type 0)
+      → Runs step r (λ result _. Then result)
+      → Goes Then (Prog.bind (step (context_of own) r) λ it. Prog.ret it.0)
+  detaches {step} {r} Then runs =
+      goes_on (λ it. Then it.0) Then (λ it. Prog.ret it.0) (λ _ it. it) (step (context_of own) r)
+        runs.goes
+
+  tries : {A : Type 0} {step : Sem A} {r : Regs}
+      → Faults step r
+      → Runs (Sem.attempt step) r λ result _. IsCaught result
+  unfolding Sem.attempt Sem.detach ◌>>=◌ Prog.bind
+  tries {r} faults = record {
+    goes = (lifts {r = r} IsCaught _ (catches _ (detaches (λ _. ⊥) faults))).goes;
+  }
+
+  in_parallel : {B C : Type 0} (order : Choice) (Own : B → Type 0) (one : Prog C)
+      → Goes (λ _. ⊥) one
+      → (other : Prog B) → Goes Own other
+      → Goes (λ _. ⊥) (Prog-par order one other)
+  unfolding Prog-par Prog.shows Prog.request Prog.bind
+  in_parallel _ Own one stops other holds = (refl, λ _. tt,
+      elim [
+        | true ↦ λ _. interleaves Own one stops other holds
+        | false ↦ λ _. goes_on (λ _. ⊥) (λ _. ⊥) _ (λ _ never. absurd never) one stops
+      ])
+
+  beside :
+      {A B : Type 0} {first : Sem A} {second : Sem B} {r : Regs} (order : Choice) (Own : B → Type 0)
+      → Faults first r
+      → Runs second r (λ result _. Own result)
+      → Faults (Sem.parUnder order first second) r
+  unfolding Sem.parUnder Sem.detach ◌>>=◌ Prog.bind
+  beside {r} order Own faults runs = record {
+    goes =
+        (lifts {r = r} (λ _. ⊥) _
+          (in_parallel order Own _ (detaches (λ _. ⊥) faults) _ (detaches Own runs))).goes;
+  }
+
+  in_turn : {A B : Type 0} {first : Sem A} {second : Sem B} {r : Regs} (order : Choice)
+      → Faults first r
+      → Faults second r
+      → Faults (inTurn order first second) r
+  unfolding inTurn inTurnUnder Sem.shows Sem.lift Prog.shows Prog.request Prog.bind
+  in_turn _ one other = faults_later (record {
+    goes = (refl, λ _. tt,
+        elim [
+          | true ↦ λ _. beside _ (λ _. ⊥) one other
+          | false ↦ λ _. faults_first _ (beside _ IsCaught one (tries other))
+        ]);
+  })
+
+  is_refused : {A : Type 0} (address : Bits 64) (next : Translation → Prog A)
+      → ReadsGate address table_read
+      → ((cause : PageFaultCause) → Goes (λ _. ⊥) (next (Translation.pageFault cause)))
+      → Goes (λ _. ⊥) (Prog.ask (Req.translate address table_read) next)
+  is_refused _ _ reads faults = (refl, λ _. inr reads,
+      elim [
+        | Translation.ok _ ↦ λ says. absurd (says.1 reads)
+        | Translation.pageFault cause ↦ λ _. faults cause
+        | Translation.unmodelled ↦ λ never. absurd never
+      ])
+
+  gate_is_refused : (is_upper : Bool) → Goes (λ _. ⊥) (Physical.locate (gate is_upper) 8 table_read)
+  unfolding x86_user-specs-Proofs-Unfold-all
+  gate_is_refused true = is_refused (gate true) _ (refl, refl) λ _. inr (refl, refl)
+  gate_is_refused false = is_refused (gate false) _ (refl, refl) λ _. inr (refl, refl)
+
+  abbrev usual : IsUserState attempt.start
+  usual = is_usual attempt.start attempt.is_ordinary.1 attempt.is_ordinary.0 attempt.is_ordinary.2
+
+  mod _ (next : Bits 64) where
+    abbrev r : Regs
+    r = after_fetch attempt.start next
+
+    reads_gate : Faults (Delivery-readGate Interrupt-int3) r
+    unfolding Delivery-readGate Delivery-gateHalf SystemTable-read vector BitVec.toNat BitVec.ofNat
+    reads_gate =
+        let reads : (is_upper : Bool) (outside : Exception)
+            → Faults
+                (SystemTable-locate (TableRegister-table r.idtr) (gate_offset is_upper) 8
+                  AccessKind.read outside)
+                r =
+          λ is_upper outside.
+            faults_alike (locates_gate r attempt.is_ordinary.1 is_upper outside (context_of own))
+              (lifts {r = r} (λ _. ⊥) _ (gate_is_refused is_upper)) in
+        in_turn _
+          (faults_first _ (with_registers _ (faults_first _ (faults_first _ (reads false _)))))
+          (with_registers _ (faults_first _ (faults_first _ (reads true _))))
+
+    raises_again : {later : Regs} (fault : Exception)
+        → IsFault fault
+        → Faults (Delivery.raiseDuring Interrupt-int3 fault) later
+    unfolding Delivery.raiseDuring Sem.raise Sem.lift Prog.bind
+    raises_again (Exception.pageFault _ _ _) is_fault = record { goes = is_fault }
+    raises_again _ (inl never) = absurd never
+    raises_again _ (inr never) = absurd never
+
+    enters_by_mode : Faults (Delivery.enterByMode Interrupt-int3) r
+    unfolding Delivery.enterByMode Delivery-enterLong
+    enters_by_mode =
+        let no_fred : r.cr4.fred ≡ false = grind_qf only attempt.is_ordinary.1.syscall in
+        with_registers _ (
+          rw (IsUserState-after_fetch usual next).is_long_mode (
+            with_registers _ (
+              subst⁻¹
+                (λ fred.
+                  Faults
+                    (if fred then Fred-enter Interrupt-int3 else Delivery-enterLong Interrupt-int3)
+                    r)
+                no_fred (with_registers _ (faults_first _ reads_gate)))))
+
+    no_host : (notice : GuestNotice) → Yields (context_of own) r (Sem.notifyHost notice) tt
+    unfolding Sem.notifyHost ◌>>=◌ Sem.regs Prog.bind Sem.when Sem.pure
+    no_host _ = record { out = rw attempt.is_ordinary.1.notGuest }
+
+    delivers : Faults (Delivery.enter Interrupt-int3) r
+    unfolding Delivery.enter Sem.onFault
+    delivers = with_registers _ (
+        after _ (no_host _) (
+          faults_first _ (
+            binds (tries (faults_first _ enters_by_mode))
+              (elim [ inl fault ↦ λ _. raises_again fault | inr _ ↦ λ _ never. absurd never ]))))
+
+    nothing_is_due : Regs-trapDue r ≡ false
+    unfolding x86_user-specs-Proofs-Unfold-all
+    nothing_is_due = λ i. Regs-trapDue (record r {
+      hidden = attempt.is_ordinary.2 i;
+      debug.dr7.enables = attempt.is_ordinary.1.noBreakpoints i;
+    })
+
+    holds_no_causes : Yields (context_of own) r dropHeldCauses tt
+    unfolding dropHeldCauses ◌>>=◌ Sem.regs Prog.bind Sem.when Sem.pure
+    holds_no_causes = record { out = rw nothing_is_due }
+
+    may_drain : (choice : Choice) (rest : Unit {0} → Sem (Unit {0}))
+        → Faults (rest tt) r
+        → Faults (◌>>=◌ (Sem.unlessShown choice (fence Fence.drain)) rest) r
+    unfolding Sem.unlessShown fence Sem.ask Sem.shows Sem.lift Prog.shows Prog.request Prog.bind
+        ◌>>=◌ Sem.when Sem.pure
+    may_drain _ _ faults = record {
+      goes = (refl, λ _. tt,
+          elim [ true ↦ λ _. faults.goes | false ↦ λ _. (refl, λ _. tt, λ _ _. faults.goes) ]);
+    }
+
+    executes : Faults (Instr.run int3) r
+    unfolding Instr.run Instr.isBranchTarget Instr.dispatch ExecUnit.Instr-unit ExecUnit.enter
+        Instr.exec Far.run softwareInterrupt reportDebug Sem.when Sem.pure
+    executes = with_registers _ (
+        faults_later (record {
+          goes = faults_later (record {
+            goes =
+                may_drain _ _ (faults_later (record { goes = after _ holds_no_causes delivers }));
+          });
+        }))
+
+  -- ## Fetching it
+
+  skips_fetch : {A : Type 0} {rest tree : Prog A}
+      → TreeLeadsTo own attempt.contents rest tree
+      → Goes (λ _. ⊥) rest
+      → Goes (λ _. ⊥) tree
+  skips_fetch (TreeLeadsTo.arrives same) faults = rw same faults
+  skips_fetch (TreeLeadsTo.pages {kind} may paged) _ = inl (granted attempt kind _ may, paged)
+  skips_fetch (TreeLeadsTo.translates allowed later) faults =
+      (refl, λ _. inl allowed, λ found says. skips_fetch (later found says) faults)
+  skips_fetch (TreeLeadsTo.fetches allowed later) faults =
+      (refl, λ _. allowed, λ _ says. rw says (skips_fetch later faults))
+
+  changes_nothing :
+      {saved new_saved : Regs} {contents new_contents : Contents} {request : Req}
+      {answer : Req-Ans request}
+      → Answers attempt saved contents request answer new_saved new_contents
+      → is_harmless request ≡ true
+      → saved ≡ attempt.start
+      → contents ≡ attempt.contents
+      → (new_saved ≡ attempt.start) × (new_contents ≡ attempt.contents) × IsReply request answer
+  changes_nothing (Answers.translates says) _ is_saved same = (is_saved, same, says)
+  changes_nothing (Answers.fetches {loc}) _ is_saved same =
+      (is_saved, same, ap (λ it. some (List.map (Table.get it) loc)) same)
+  changes_nothing (Answers.picks _) _ is_saved same = (is_saved, same, tt)
+  changes_nothing (Answers.chooses _) _ is_saved same = (is_saved, same, tt)
+  changes_nothing Answers.fences _ is_saved same = (is_saved, same, tt)
+  changes_nothing _ never _ _ = absurd (false≢true never)
+
+  mod _ {end : ℕ} (is_at : IsAt own attempt.start attempt.contents int3 end) where
+    starts_well : Goes (λ _. ⊥) (beginning attempt).rest
+    unfolding Sem.run
+    starts_well =
+        let (next, _, leads) = LeadsTo-instructionCycle usual is_at in
+        let runs = faults_first (λ _. Cycle.singleStep int3 attempt.start) (executes next) in
+        goes_on (λ _. ⊥) (λ _. ⊥) _ (λ _ never. absurd never) _ (skips_fetch leads.out runs.goes)
+
+    pub breaks : (now : Progress)
+        → GetsTo attempt now
+        → (now.saved ≡ attempt.start) × (now.contents ≡ attempt.contents) × Goes (λ _. ⊥) now.rest
+    breaks _ GetsTo.begins = (refl, refl, starts_well)
+    breaks _ (GetsTo.continues before answers) =
+        let (is_saved, is_unchanged, goes) = breaks _ before in
+        let (still_saved, still_unchanged, is_reply) =
+          changes_nothing answers goes.0 is_saved is_unchanged in
+        (still_saved, still_unchanged, goes.2 _ is_reply)

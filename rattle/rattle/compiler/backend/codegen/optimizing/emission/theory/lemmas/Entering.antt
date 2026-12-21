@@ -1,0 +1,151 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From a jump's code to the code of the block that it names.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Rattle.ids.types use Label
+from Rattle.o3_emission.specs.Internal.Holds use Does, Holds
+from Rattle.o3_emission.specs.Internal.Setup use
+    AreMatched, CodeAt, Setup, Stands, frame, low, measure, scene, seen
+from Rattle.o3_emission.specs.Internal.Tracks use Tracks
+from Rattle.o3_emission.specs.Lemmas.Quiet use IsAt, Moves, jumps, passes_label
+from Rattle.o3_emission.specs.Lemmas.Runs use recount, runs_then
+from Rattle.o3_emission.specs.Lemmas.Showing use is_inside
+from Rattle.o3_emission.specs.Lemmas.Weight use weighs_less, weighs_one_less
+from Rattle.o3_interface.specs.Emitted use Performs, Runs
+from Rattle.wide_low.specs.Graph use jmp
+from Rattle.wide_low.specs.Meaning use finish, state, step
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.wide_x64_low.specs.Low use Code, Regs
+from Rattle.x64.specs.State use Core
+from Rattle.x64_asm.types use Item
+from Rattle.x64_layout_theory.specs.Laid use At, Each, Item_at
+from Rattle.x86_processor.specs.Instruction use Registers
+from RattleFunction.Processor use Cpu
+from RattleLanguage.Proofs.Options use index_in_bounds
+from native.List use get_elem?, length
+from std.Bool use Bool
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub each_at : {A : Type 0} (Fact : A → Type 0) (list : List A) (i : ℕ) (it : A)
+    → Each Fact list
+    → get_elem? list i ≡ some it
+    → Fact it
+each_at _ [] _ it _ found = absurd (none-ne-some it found)
+each_at Fact (first ∷ _) zero it (holds, _) found = subst Fact (some-injective first it found) holds
+each_at Fact (_ ∷ rest) (suc i) it (_, more) found = each_at Fact rest i it more found
+
+mod _ (it : Setup) (block : ℕ) (code : Code) (registers : Regs) (first : ℕ → ℕ) (bytes : Bytes)
+    (readable writable : ℕ → Bool) (found : get_elem? it.function.blocks block ≡ some code) where
+  abbrev Entered : (rank count : ℕ) → Cpu Registers → Type 0
+  Entered rank count later =
+      (new_rank : ℕ) × ((0 < count) ⊎ (new_rank < rank))
+      × Holds it new_rank (state code registers first) bytes later
+
+  inside : (i : ℕ) (cpu : Cpu Registers) (rest : CodeAt it i code.0 code.1)
+      → IsAt it registers first bytes i cpu
+      → Holds it (measure it i rest) (state code registers first) bytes cpu
+  inside _ _ rest (_, tracks, shown) =
+      is_inside it rest
+        (each_at (λ (own : Code). AreMatched it own.0) _ block code it.rewritten.matches found)
+        tracks shown
+
+  falls_inside : (own : Code) (i rank : ℕ) (cpu : Cpu Registers)
+      → get_elem? it.function.blocks block ≡ some own
+      → IsAt it registers first bytes i cpu
+      → (rest : CodeAt it i own.0 own.1) → measure it i rest < rank
+      → Entered rank 0 cpu
+  falls_inside own i rank cpu is_own here =
+      subst
+        (λ (other : Code).
+          (rest : CodeAt it i other.0 other.1) → measure it i rest < rank → Entered rank 0 cpu)
+        (some-injective code own (sym found ∙ is_own))
+        λ rest falls. (_, inr falls, inside i cpu rest here)
+
+  after_move : (rank other j : ℕ) (cpu : Cpu Registers)
+      → Moves it registers first bytes readable writable cpu j
+      → ((later : Cpu Registers)
+          → IsAt it registers first bytes j later
+          → Runs (scene it) readable writable (Entered other) 0 later)
+      → Runs (scene it) readable writable (Entered rank) 0 cpu
+  after_move _ _ _ _ moves rest = runs_then moves λ count later _ (moved, there).
+      recount count (λ _ _ _ above _ (new_rank, _, holds). (new_rank, inl omega, holds))
+        (rest later there)
+
+  after_label : (rank i : ℕ) (cpu : Cpu Registers) {label : Label}
+      → Item_at it.items i (Item.Here label)
+      → IsAt it registers first bytes i cpu
+      → ((later : Cpu Registers)
+          → IsAt it registers first bytes (suc i) later
+          → Runs (scene it) readable writable (Entered rank) 0 later)
+      → Runs (scene it) readable writable (Entered rank) 0 cpu
+  after_label _ i cpu item here rest =
+      runs_then (passes_label it registers first bytes readable writable cpu i item here)
+        λ count later _ there.
+          recount count
+            (λ _ _ _ _ below (new_rank, why, holds). (new_rank,
+              elim why [ inl moved ↦ inl (omega only (moved, below)) | inr falls ↦ inr falls ],
+              holds))
+            (rest later there)
+
+  arrives : (i rank : ℕ) (cpu : Cpu Registers) (jump : CodeAt it i [] (jmp block))
+      → measure it i jump ≤ rank
+      → IsAt it registers first bytes i cpu
+      → Runs (scene it) readable writable (Entered rank) 0 cpu
+  arrives i rank cpu (At.passes item rest) ranked here = after_label rank i cpu item here λ later.
+      arrives (suc i) rank later rest
+        (omega only (ranked, weighs_less it.weight (length it.items) i (suc i) omega))
+  arrives i rank cpu (At.jumps {j = j} item target rest) _ here =
+      after_move rank (measure it j rest) j cpu
+        (jumps it registers first bytes readable writable cpu i j item target here)
+        λ later. arrives j (measure it j rest) later rest omega
+  arrives i rank cpu (At.falls home) ranked here =
+      let own = it.is_weight block i home in
+      let fewer =
+        weighs_one_less it.weight (length it.items) i (index_in_bounds _ i _ own.has_label) in
+      after_label rank i cpu own.has_label here λ later there. Runs.arrives (
+        falls_inside own.code (suc i) rank later own.is_block there own.rest
+          (omega only (ranked, fewer, own.is_light)))
+  arrives i rank cpu (At.into is_own rest) ranked here =
+      Runs.arrives (falls_inside _ i rank cpu is_own here rest omega)
+
+mod _ (it : Setup) {i block rank : ℕ} (jump : CodeAt it i [] (jmp block))
+    (is_ranked : measure it i jump ≤ rank) where
+  pub enters :
+      (code : Code) (registers : Regs) (first : ℕ → ℕ) (bytes : Bytes) (core : Core)
+      (cpu : Cpu Registers) (readable writable : ℕ → Bool)
+      → get_elem? it.function.blocks block ≡ some code
+      → Tracks it registers first bytes core
+      → Stands it i core cpu
+      → Runs
+          (scene it)
+          readable writable
+          (λ count later.
+            (new_rank : ℕ) × ((0 < count) ⊎ (new_rank < rank))
+            × Holds it new_rank (state code registers first) bytes later)
+          0 cpu
+  enters code registers first bytes core cpu readable writable found tracks shown =
+      arrives it block code registers first bytes readable writable found i rank cpu jump is_ranked
+        (core, tracks, shown)
+
+  pub jmp_does : Does it i [] (jmp block) rank
+  unfolding step finish
+  jmp_does = record {
+    out = λ registers first bytes core cpu held _ tracks shown _.
+        let by_code : (found : Option Code)
+            → get_elem? it.function.blocks block ≡ found
+            → Performs (frame it) (low it) (Holds it) rank held bytes cpu
+                (step it.places it.function [] (jmp block) registers first (seen it held bytes)) =
+          elim [
+            | none ↦ λ missing. rw missing tt
+            | some code ↦ λ found. rw found λ readable writable _ _.
+                runs_then
+                  (enters code registers first bytes core cpu readable writable found tracks shown)
+                  λ _ _ _ entered. Runs.arrives (λ _. 0, entered.0, entered.1, entered.2)
+          ] in
+        by_code _ refl;
+  }

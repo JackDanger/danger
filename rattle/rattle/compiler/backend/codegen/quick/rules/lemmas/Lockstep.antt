@@ -1,0 +1,273 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program that follows another refines it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, act, calls, copies, goes, halts, meaning, move, or_stuck, perform, reads, returns,
+    writes
+from Rattle.flat_ir.specs.Program use Placement, Program
+from Rattle.flat_ir.specs.Words use digit
+from Rattle.flat_rules.specs.Lockstep use
+    Again, Follows, Together, both_move, source_gives_up, source_goes, source_halts, source_reads,
+    source_rewrites
+from Rattle.flat_stages.specs.Building use Slides, stays, steps
+use Rattle.wide_run.specs.Lemmas.Trailing
+from Rattle.wide_run.specs.Lemmas.Trailing use
+    Trails, Trails-refines, both_call, both_return, opens_now, source_arrives, source_steps,
+    target_steps
+from Rattle.wide_run.specs.Run use
+    AreBytes, AreWords, Bytes, Junk, Mem, go, load, perm_of, refill, store, ◌⊑◌
+from Rattle.x64_refinement.specs.Lemmas.Places.Digits use word_bytes-shift
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Memory use allowed, can_write, load_bytes, store_bytes
+from RattleLemmas.Proofs.Memory use
+    load_bytes-lt, store_bytes-lt, store_bytes_inside, store_bytes_outside
+from RattleLists.Cases use below_or_beyond
+from std.Bool use Bool, false
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Memory
+
+digit_loaded : (bytes : Bytes) (size address i : ℕ)
+    → AreBytes bytes
+    → i < size
+    → digit (load_bytes bytes size address) i ≡ bytes (address + i)
+unfolding load_bytes
+digit_loaded _ zero _ _ _ never = absurd (omega only never)
+digit_loaded bytes (suc _) address zero are_bytes _ =
+    let here : address + 0 ≡ address = omega only in rw here (omega only (are_bytes address))
+digit_loaded bytes (suc size) address (suc i) are_bytes inside =
+    let whole = load_bytes bytes (suc size) address in
+    let rest : whole / 256 ^ 1 ≡ load_bytes bytes size (suc address) =
+      omega only (are_bytes address) in
+    let index : suc i ≡ 1 + i = omega only in
+    let later : suc address + i ≡ address + suc i = omega only in
+    ap (digit whole) index
+    ∙ sym (word_bytes-shift whole 1 i)
+    ∙ ap (λ n. digit n i) rest
+    ∙ digit_loaded bytes size (suc address) i are_bytes (omega only inside)
+    ∙ ap bytes later
+
+stores_the_same : (bytes : Bytes) (size address : ℕ)
+    → AreBytes bytes
+    → store_bytes bytes size address (load_bytes bytes size address) ≡ bytes
+stores_the_same bytes size address are_bytes = fun_ext λ x. elim (below_or_beyond x address) [
+  | inl before ↦ store_bytes_outside bytes size address _ x (inl before)
+  | inr from ↦ elim (below_or_beyond x (address + size)) [
+    | inr beyond ↦ store_bytes_outside bytes size address _ x (inr beyond)
+    | inl inside ↦
+        let same : x ≡ address + (x - address) = omega only from in
+        let early : x - address < size = omega only (from, inside) in
+        ap (store_bytes bytes size address _) same
+        ∙ store_bytes_inside bytes size address _ (x - address) early
+        ∙ digit_loaded bytes size address (x - address) are_bytes early
+        ∙ ap bytes (sym same)
+  ]
+]
+
+abbrev pub written : Mem → (size address bits : ℕ) → Mem
+written m size address bits = refill m (store_bytes m.at size address bits) m.world
+
+pub stores_or_not : (m : Mem) (size address bits : ℕ)
+    → (store m size address bits ≡ none)
+      ⊎ (store m size address bits ≡ some (written m size address bits))
+unfolding store
+stores_or_not m size address _ =
+    by_test (allowed can_write (perm_of m) size address) (λ may. inr (rw may))
+      λ may_not. inl (rw may_not)
+
+-- ## Following
+
+mod _ (old new : Program) (placement : Placement)
+    (Related : (symbol : ℕ → ℕ) (rank : ℕ) (source target : State) → Type 0) where
+  abbrev Both : State → State → Mem → Type 0
+  Both source target m =
+      Again old new placement m.space.symbol (Related m.space.symbol) source target
+
+  abbrev Alike : State → Mem → State → Mem → Type 0
+  Alike source m target n =
+      (move old placement source m.space.symbol ≡ halts)
+      ⊎ ((m ≡ n) × AreBytes m.at × Both source target m)
+
+  abbrev Keeps : (moved : Bool) → State → State → Mem → Type 0
+  Keeps moved source target m =
+      Trails (meaning old placement) (meaning new placement) Alike moved source m target m
+
+  acts : (program : Program) (now : State) (m : Mem) {it : Move}
+      → move program placement now m.space.symbol ≡ it
+      → act program placement now m ≡ perform it m
+  acts _ _ m is_move = ap (λ it. perform it m) is_move
+
+  after_sliding : (source : State) (m : Mem) {ready : State} {moved : Bool} {target : State}
+      → Slides new placement m.space.symbol target ready
+      → ((moved : Bool) → Keeps moved source ready m)
+      → Keeps moved source target m
+  after_sliding _ _ stays rest = rest _
+  after_sliding source m {target = target} (steps is_move more) rest =
+      target_steps _ m (acts new target m is_move) λ _. after_sliding source m more rest
+
+  mod _ {moved : Bool} (source target : State) (m : Mem) (are_bytes : AreBytes m.at) where
+    both_step : (next later : State) (after : Mem)
+        → act old placement source m ≡ go (λ _. next) after
+        → act new placement target m ≡ go (λ _. later) after
+        → AreBytes after.at × Both next later after
+        → Keeps moved source target m
+    both_step _ _ after mine theirs both =
+        target_steps _ after theirs
+          λ junk. source_arrives _ after mine junk (inr (refl, both.0, both.1))
+
+    both_write : (size address bits : ℕ) (next later : State)
+        → act old placement source m ≡ perform (writes size address bits next) m
+        → act new placement target m ≡ perform (writes size address bits later) m
+        → Both next later m
+        → Keeps moved source target m
+    both_write size address bits next later mine theirs both =
+        elim (stores_or_not m size address bits) [
+          | inl refused ↦ Trailing.source_halts (rw refused at mine)
+          | inr done ↦
+              both_step next later _ (rw done at mine) (rw done at theirs)
+                (store_bytes-lt m.at size address bits are_bytes, both)
+        ]
+
+    both_read : (next later : ℕ → Option State) (found : Option ℕ)
+        → act old placement source m ≡ or_stuck (found >>= next >>= λ it. some (go (λ _. it) m))
+        → act new placement target m ≡ or_stuck (found >>= later >>= λ it. some (go (λ _. it) m))
+        → ((bits : ℕ) (s : State)
+            → next bits ≡ some s
+            → (t : State) × (later bits ≡ some t) × Both s t m)
+        → Keeps moved source target m
+    both_read _ _ none mine _ _ = Trailing.source_halts mine
+    both_read next later (some bits) mine theirs both = by_next (next bits) refl
+      where
+        by_next : (found : Option State) → next bits ≡ found → Keeps moved source target m
+        by_next none missing = Trailing.source_halts (rw missing at mine)
+        by_next (some s) found =
+            let (t, also, again) = both bits s found in
+            both_step s t m (rw found at mine) (rw also at theirs) (are_bytes, again)
+
+    both_copy : (size to : ℕ) (next later : State) (found : Option ℕ)
+        → act old placement source m
+          ≡ or_stuck (found >>= store m size to >>= λ after. some (go (λ _. next) after))
+        → act new placement target m
+          ≡ or_stuck (found >>= store m size to >>= λ after. some (go (λ _. later) after))
+        → Both next later m
+        → Keeps moved source target m
+    both_copy _ _ _ _ none mine _ _ = Trailing.source_halts mine
+    both_copy size to next later (some bits) mine theirs both =
+        both_write size to bits next later mine theirs both
+
+    together : (mine theirs : Move)
+        → act old placement source m ≡ perform mine m
+        → act new placement target m ≡ perform theirs m
+        → Together old new placement m.space.symbol (Related m.space.symbol) mine theirs
+        → Keeps moved source target m
+    together (goes next) (goes later) mine theirs both =
+        target_steps later m theirs
+          λ junk. source_arrives next m mine (both junk).0 (inr (refl, are_bytes, (both junk).1))
+    together (reads size address next) (reads _ _ later) mine theirs (own, at, both) =
+        both_read next later (load m size address) mine (rw (← own, ← at) at theirs) both
+    together (writes size address bits next) (writes _ _ _ later) mine theirs
+          (own, at, word, both) =
+        both_write size address bits next later mine (rw (← own, ← at, ← word) at theirs) both
+    together (copies size from to next) (copies _ _ _ later) mine theirs (own, first, at, both) =
+        both_copy size to next later (load m size from) mine (rw (← own, ← first, ← at) at theirs)
+          both
+    together (calls number words _) (calls _ _ _) mine theirs (own, sent, both) =
+        both_call number words _ _ mine (rw (← own, ← sent) at theirs)
+          λ results _ _ junk are_words still _.
+            opens_now junk (inr (refl, still, both results are_words))
+    together (returns words) (returns _) mine theirs sent =
+        both_return words mine (rw (← sent) at theirs)
+    together _ _ _ _ never = absurd never
+
+  mod _
+      (follows : (symbol : ℕ → ℕ) (rank : ℕ) (source target : State)
+        → Related symbol rank source target
+        → Follows old new placement symbol (Related symbol) rank source target) where
+    keeps : (bound rank : ℕ) (moved : Bool) (source target : State) (m : Mem)
+        → rank < bound
+        → AreBytes m.at
+        → Related m.space.symbol rank source target
+        → Keeps moved source target m
+    keeps zero _ _ _ _ _ never _ _ = absurd (omega only never)
+    keeps (suc bound) rank moved source target m below are_bytes related =
+        elim (follows m.space.symbol rank source target related) [
+          | source_halts stops ↦ Trailing.source_halts (acts old source m stops)
+          | both_move ready slides both ↦
+              after_sliding source m slides
+                λ _. together source ready m are_bytes _ _ refl refl both
+          | source_goes next junk ready less is_move slides fewer still ↦
+              source_steps next m (acts old source m is_move) junk (
+                after_sliding (next junk) m slides λ now_moved.
+                  keeps bound less now_moved (next junk) ready m (omega only (fewer, below))
+                    are_bytes still)
+          | source_reads size address next less is_move fewer still ↦
+              reads_alone next (load m size address) (acts old source m is_move) λ bits s found.
+                keeps bound less moved s target m (omega only (fewer, below)) are_bytes
+                  (still bits s found)
+          | source_rewrites next size address less is_move fewer still ↦
+              let bits = load_bytes m.at size address in
+              let (junk, later, rewrites, related_later) =
+                still bits (load_bytes-lt m.at are_bytes size address) in
+              let stores = acts old (next junk) m rewrites in
+              source_steps next m (acts old source m is_move) junk
+                (elim (stores_or_not m size address bits) [
+                  | inl refused ↦ Trailing.source_halts (rw refused at stores)
+                  | inr done ↦
+                      source_steps (λ _. later) m
+                        (rw (done, stores_the_same m.at size address are_bytes) at stores) junk
+                        (keeps bound less moved later target m (omega only (fewer, below)) are_bytes
+                          related_later)
+                ])
+          | source_gives_up next junk ready _ _ is_move gives_up slides forbids stops ↦
+              source_steps next m (acts old source m is_move) junk (
+                after_sliding (next junk) m slides λ _.
+                  both_call _ _ _ _ (acts old (next junk) m gives_up) (acts new ready m forbids)
+                    λ results _ _ own _ _ _. opens_now own (inl (stops results)))
+        ]
+      where
+        reads_alone : (next : ℕ → Option State) (found : Option ℕ)
+            → act old placement source m ≡ or_stuck (found >>= next >>= λ it. some (go (λ _. it) m))
+            → ((bits : ℕ) (s : State) → next bits ≡ some s → Keeps moved s target m)
+            → Keeps moved source target m
+        reads_alone _ none stops _ = Trailing.source_halts stops
+        reads_alone next (some bits) is_act rest = by_next (next bits) refl
+          where
+            by_next : (found : Option State) → next bits ≡ found → Keeps moved source target m
+            by_next none missing = Trailing.source_halts (rw missing at is_act)
+            by_next (some s) found =
+                source_steps (λ _. s) m (rw found at is_act) (λ _. 0) (rest bits s found)
+
+    onward : (source : State) (m : Mem) (target : State) (n : Mem)
+        → Alike source m target n
+        → Trails (meaning old placement) (meaning new placement) Alike false source m target n
+    onward source m _ _ (inl stops) = Trailing.source_halts (acts old source m stops)
+    onward source m target _ (inr (same, are_bytes, (rank, related))) =
+        subst (Trails (meaning old placement) (meaning new placement) Alike false source m target)
+          same (keeps (suc rank) rank false source target m (omega only) are_bytes related)
+
+pub by_lockstep :
+    (old new : Program) (placement : Placement)
+    (Related : (symbol : ℕ → ℕ) (rank : ℕ) (source target : State) → Type 0)
+    → ((symbol : ℕ → ℕ) (base : ℕ) (words : List ℕ) (junk : Junk)
+        → AreWords words
+        → Again old new placement symbol
+            (Related symbol)
+            ((meaning old placement).enter base words junk)
+            ((meaning new placement).enter base words junk))
+    → ((symbol : ℕ → ℕ) (rank : ℕ) (source target : State)
+        → Related symbol rank source target
+        → Follows old new placement symbol (Related symbol) rank source target)
+    → meaning old placement ⊑ meaning new placement
+unfolding ◌⊑◌
+by_lockstep old new placement Related starts follows =
+    Trails-refines (meaning old placement) (meaning new placement) (Alike old new placement Related)
+      (onward old new placement Related follows) _ refl
+      λ base words m _ junk _ are_words fresh.
+        opens_now junk (inr (refl, fresh.bytes, starts m.space.symbol base words junk are_words))

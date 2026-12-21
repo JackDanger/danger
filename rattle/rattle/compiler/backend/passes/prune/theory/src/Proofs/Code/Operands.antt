@@ -1,0 +1,235 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Operands, generic arguments and callees are read alike.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use as_pointer
+from RattleDenotation.Expressions use
+    Locals, as_witness, callee_too_deep, declares_method, holds_of, part_too_deep, read, read_any,
+    read_as, read_callee, read_generic, read_known, read_pointee, scalar_value, update
+from RattleDenotation.Intrinsics use as_c_callee, as_callee
+from RattleLanguage.Options use bind, is_some, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use FunctionRef, GenericArg, Local, Operand, Ty
+from RattleLanguage.Types use Environment, maybe_uninit_of, scalar
+from RattleLanguage.Value use
+    Value, Values, from_values, next_value, no_values, ptr, to_c_function, to_function, to_table,
+    to_values, uninit
+from RattlePruning.Names use in_argument, in_callee, in_operand, in_type
+from RattlePruning.Proofs.Code.Contexts use same_has_type, type_layouts_agree
+from RattlePruning.Proofs.Code.Operators use constant_is_live
+from RattlePruning.Proofs.Code.Types use
+    concrete_is_live, lookup_is_live, methods_agree, parts_agree, witness_impls_agree
+from RattlePruning.Proofs.Live use
+    Agree, Chosen, Every, LiveCallee, LiveLocals, LiveNames, LivePointer, LiveTerms, LiveType,
+    LiveValue, LiveValues, Scene, new_context, old, old_context
+from RattlePruning.Proofs.Options use
+    Holds, agree_bind, agree_itself, agree_none, agree_only_if, agree_some, agree_traverse,
+    cond_holds, every_cons, every_gathered, every_head, every_repeat, every_tail, everything,
+    no_element
+from RattlePruning.Selections use by_callee
+from RattleTables.Table use gather
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, not, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub same_test : {A : Type 0} {P : A → Type 0} (new old : Option A) (f g : A → Bool)
+    → Agree P new old
+    → ((a : A) → P a → f a ≡ g a)
+    → holds_of new f ≡ holds_of old g
+same_test _ (some a) f _ it same = ap (λ found. holds_of found f) it.same ∙ same a it.holds
+same_test _ none f _ it _ = ap (λ found. holds_of found f) it.same
+
+mod _ (scene : Scene) where
+  pub from_values_is_live :
+      (values : Values) → LiveValues scene values → Every (LiveValue scene) (from_values values)
+  from_values_is_live no_values _ = no_element
+  from_values_is_live (next_value _ rest) live = every_cons live.0 (from_values_is_live rest live.1)
+
+  pub to_values_is_live :
+      (list : List Value) → Every (LiveValue scene) list → LiveValues scene (to_values list)
+  to_values_is_live [] _ = tt
+  to_values_is_live (_ ∷ rest) live = (every_head live, to_values_is_live rest (every_tail live))
+
+  pub update_is_live : (locals : Locals) (local : Local) (value : Value)
+      → LiveLocals scene locals
+      → LiveValue scene value
+      → LiveLocals scene (update locals local value)
+  update_is_live locals local value others live at =
+      cond_holds (LiveValue scene) (eqb at local) (some value) (locals at) live (others at)
+
+  pub witness_is_live :
+      (value : Value) → LiveValue scene value → Holds (LiveType scene) (as_witness value)
+  witness_is_live (ptr record { address = _; provenance = to_table _ _ }) live =
+      agree_only_if _ _ _ refl live
+  witness_is_live _ _ = agree_none
+
+  pub callee_is_live :
+      (value : Value) → LiveValue scene value → Holds (LiveCallee scene) (as_callee value)
+  callee_is_live (ptr record { address = _; provenance = to_function _ _ }) live =
+      agree_only_if _ _ _ refl live
+  callee_is_live _ _ = agree_none
+
+  c_callee_is_live :
+      (value : Value) → LiveValue scene value → Holds (LiveCallee scene) (as_c_callee value)
+  c_callee_is_live (ptr record { address = _; provenance = to_c_function _ _ }) live =
+      agree_only_if _ _ _ refl (live, no_element)
+  c_callee_is_live _ _ = agree_none
+
+  pub pointer_is_live :
+      (value : Value) → LiveValue scene value → Holds (LivePointer scene) (as_pointer value)
+  pointer_is_live (ptr _) live = agree_some _ live
+  pointer_is_live _ _ = agree_none
+
+mod _ (scene : Scene) (terms : Environment) (live_terms : LiveTerms scene terms) where
+  pub scalars_agree : (ty : Ty) (bits : ℕ)
+      → LiveNames scene (in_type ty)
+      → Agree
+          (LiveValue scene)
+          (scalar_value (new_context scene terms) ty bits)
+          (scalar_value (old_context scene terms) ty bits)
+  scalars_agree ty bits names =
+      agree_bind {P = LiveValue scene} _ _ _ _
+        (agree_bind _ _ _ _ (concrete_is_live scene terms ty live_terms names) (elim [
+          | scalar known ↦ λ _. constant_is_live scene known bits
+          | maybe_uninit_of _ ↦ λ _.
+              agree_bind _ _ _ _ (type_layouts_agree scene terms live_terms ty names)
+                λ layout _. agree_only_if _ _ _ refl (every_repeat layout.size uninit tt)
+          | _ ↦ λ _. agree_none
+        ]))
+        λ value live.
+          agree_only_if _ _ value (same_has_type scene terms live_terms value ty names) live
+
+mod _ (scene : Scene) (terms : Environment) (live_terms : LiveTerms scene terms) (locals : Locals)
+    (live_locals : LiveLocals scene locals) where
+  pub reads_agree : (source : Operand)
+      → LiveNames scene (in_operand source)
+      → Agree
+          (LiveValue scene)
+          (read (new_context scene terms) locals source)
+          (read (old_context scene terms) locals source)
+  reads_agree (Mir.copy local) _ = agree_itself _ (live_locals local)
+  reads_agree (Mir.constant ty bits) names = scalars_agree scene terms live_terms ty bits names
+
+  pub all_reads_agree : (sources : List Operand)
+      → LiveNames scene (gather in_operand sources)
+      → Agree
+          (Every (LiveValue scene))
+          (traverse (read (new_context scene terms) locals) sources)
+          (traverse (read (old_context scene terms) locals) sources)
+  all_reads_agree sources names =
+      agree_traverse _ _ sources (every_gathered in_operand sources names) reads_agree
+
+  pub typed_reads_agree : (ty : Ty) (source : Operand)
+      → LiveNames scene (in_type ty)
+      → LiveNames scene (in_operand source)
+      → Agree
+          (LiveValue scene)
+          (read_as (new_context scene terms) locals ty source)
+          (read_as (old_context scene terms) locals ty source)
+  typed_reads_agree ty source typed names =
+      agree_bind _ _ _ _ (reads_agree source names) λ value live.
+        agree_only_if _ _ value (same_has_type scene terms live_terms value ty typed) live
+
+  pub witnesses_agree : (source : Operand)
+      → LiveNames scene (in_operand source)
+      → Agree
+          (LiveType scene)
+          (bind (read (new_context scene terms) locals source) as_witness)
+          (bind (read (old_context scene terms) locals source) as_witness)
+  witnesses_agree source names =
+      agree_bind _ _ _ _ (reads_agree source names) (witness_is_live scene)
+
+  pub generics_agree : (source : GenericArg)
+      → LiveNames scene (in_argument source)
+      → Agree
+          (LiveType scene)
+          (read_generic (new_context scene terms) locals source)
+          (read_generic (old_context scene terms) locals source)
+  generics_agree (Mir.known index) _ = lookup_is_live scene terms index live_terms
+  generics_agree (Mir.from_table source) names = witnesses_agree source names
+  generics_agree (Mir.table_part source index) names =
+      agree_bind _ _ _ _ (witnesses_agree source names)
+        λ witness. parts_agree scene (old scene).limits.max_type_depth witness index
+
+  pub any_witnesses_agree : (source : GenericArg)
+      → LiveNames scene (in_argument source)
+      → Agree
+          (LiveType scene)
+          (read_any (new_context scene terms) locals source)
+          (read_any (old_context scene terms) locals source)
+  any_witnesses_agree source names =
+      agree_bind _ _ _ _ (generics_agree source names) λ witness live.
+        agree_bind _ _ _ _ (witness_impls_agree scene witness live)
+          λ _ _. agree_only_if _ _ witness refl live
+
+  known_is_live : (source : GenericArg)
+      → Holds (LiveType scene) (read_known (old_context scene terms) locals source)
+  known_is_live (Mir.known index) = lookup_is_live scene terms index live_terms
+  known_is_live _ = agree_none
+
+  all_known : (sources : List GenericArg)
+      → Holds
+          (Every (LiveType scene))
+          (traverse (read_known (old_context scene terms) locals) sources)
+  all_known sources = agree_traverse _ _ sources (everything sources) λ it _. known_is_live it
+
+  pub callees_agree : (name : FunctionRef)
+      → Chosen scene (by_callee name)
+      → LiveNames scene (in_callee name)
+      → Agree
+          (LiveCallee scene)
+          (read_callee (new_context scene terms) locals name)
+          (read_callee (old_context scene terms) locals name)
+  callees_agree (Mir.function _ arguments) _ names =
+      agree_bind _ _ _ _ (all_known arguments) λ _ live. agree_some _ (every_head names, live)
+  callees_agree (Mir.method source trait index arguments) chosen names =
+      agree_bind _ _ _ _ (generics_agree source names) λ witness live.
+        agree_bind _ _ _ _ (all_known arguments)
+          λ more. methods_agree scene witness trait index more (every_head chosen) live
+  callees_agree (Mir.indirect source) _ names =
+      agree_bind _ _ _ _ (reads_agree source names) (callee_is_live scene)
+  callees_agree (Mir.indirect_c source) _ names =
+      agree_bind _ _ _ _ (reads_agree source names) (c_callee_is_live scene)
+
+  pub pointees_agree : (name : FunctionRef)
+      → Chosen scene (by_callee name)
+      → LiveNames scene (in_callee name)
+      → Agree
+          (LiveCallee scene)
+          (read_pointee (new_context scene terms) locals name)
+          (read_pointee (old_context scene terms) locals name)
+  pointees_agree (Mir.indirect_c _) _ _ = agree_none
+  pointees_agree name chosen names = callees_agree name chosen names
+
+  pub same_part_too_deep : (source : GenericArg)
+      → LiveNames scene (in_argument source)
+      → part_too_deep (new_context scene terms) locals source
+        ≡ part_too_deep (old_context scene terms) locals source
+  same_part_too_deep (Mir.table_part source index) names = λ i.
+      not (is_some ((generics_agree (Mir.table_part source index) names).same i))
+      && holds_of
+          ((agree_bind _ _ _ _ (witnesses_agree source names) (witness_impls_agree scene)).same i)
+          λ impl. ltb index (length impl.parts)
+  same_part_too_deep _ _ = refl
+
+  pub same_callee_too_deep : (name : FunctionRef)
+      → Chosen scene (by_callee name)
+      → LiveNames scene (in_callee name)
+      → callee_too_deep (new_context scene terms) locals name
+        ≡ callee_too_deep (old_context scene terms) locals name
+  same_callee_too_deep (Mir.method source trait index _) chosen names = λ i.
+      same_part_too_deep source names i
+      || same_test _ _ _ _ (generics_agree source names)
+          (λ witness live j.
+            not (is_some (
+              (methods_agree scene witness trait index [] (every_head chosen) live no_element).same
+                j))
+            && holds_of ((witness_impls_agree scene witness live).same j)
+                (declares_method witness trait index))
+          i
+  same_callee_too_deep _ _ _ = refl

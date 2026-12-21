@@ -1,0 +1,154 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the kernel makes of a system call's arguments before it asks the world.
+
+from Prim.Native.Nat use ℕ
+from RattleLemmas.Proofs.Tests use Passes_of_true, and_of_both, true_of_Passes
+from RattleLists.Cases use by_test
+from RattleX86Process.Arguments use
+    HasOutcomes, MayStayEmpty, all_list_outcomes, all_outcomes, faulted, relaxed, returns_at_once
+from RattleX86Process.Proofs.Loops use loop_rules
+from RattleX86Process.Proofs.Rules use
+    Proceeds-bind, Proceeds-if, Proceeds_then, Proceeds_weaken, kernel_operations, structure_rules
+from RattleX86Process.Refusals use may_stay_empty
+from RattleX86Process.Replies use Proceeds
+from X86.Base.Prelude use compareNat
+from X86.Init use
+    Bool, List, [], addNat, eqBits, eqList, eqNat, eqOption, none, refl, true, ◌!=◌, ◌#◌, ◌&&◌,
+    ◌||◌, ◌∷◌, ◌≡◌
+from X86.Machine.Memory use eqAgent
+from X86.Proofs.Basics use and_left, and_right, beq_self
+use X86.Std.List
+from X86User.Abi.Sysno use eqSysno
+use X86User.Linux.External.Marshal
+from X86User.Linux.External.Marshal use
+    Marshalled, Param-buffer, Param-isNull, Param-marshal, Param-mostAtFault, Shape-holds,
+    State-argMustFault, areDirents, marshalArg, marshalArgOrFault
+from X86User.Linux.External.Signature use Param, Shape
+from X86User.Linux.Interface use SyscallReply, eqArg
+use X86User.Linux.Mm.Stack
+from X86User.Linux.Monad use M, mapM
+from X86User.Linux.State use State
+from X86User.Machine.AddressSpace use Buffer
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelProg use KernelProg
+
+Proceeds_at_once : {Good : SyscallReply → Type 0} (test : Marshalled → Bool) (code : M Marshalled)
+    → returns_at_once test code ≡ true
+    → Proceeds Good (λ argument. test argument ≡ true) code
+Proceeds_at_once _ (KernelProg.ret _) holds = Proceeds.returns holds
+Proceeds_at_once _ _ holds = absurd cc
+
+unfoldable pub marshaling_code : Unit {0}
+unfolding kernel_operations Marshal.importIovec Marshal.importOutIovec Marshal.demandUserStart
+    Marshal.pinReadBuffer Marshal.pinBuffer Marshal.readNow Marshal.pinData Marshal.marshalIn
+    Marshal.marshalOut Marshal.marshalShaped Marshal.marshalInout Marshal.marshalPollfds
+    Marshal.marshalFault Marshal.outWhole Marshal.outItems Marshal.outAtLeast Stack.growToRefused
+    Stack.growTowards
+marshaling_code = tt
+
+mod _ {Good : SyscallReply → Type 0} (words : List U64) where
+  Proceeds_or_fault :
+      (Then : Marshalled → Type 0) (thread : ℕ) (state : State) (passed : Param × U64)
+      → Then (faulted (Param-mostAtFault (Param-buffer words passed.1 passed.0) passed.0))
+      → Proceeds Good (λ argument. Then (relaxed argument)) (marshalArg words passed)
+      → Proceeds Good Then (marshalArgOrFault thread state words passed)
+  unfolding marshaling_code marshalArgOrFault
+  Proceeds_or_fault _ _ state passed on_fault otherwise =
+      Proceeds-if (State-argMustFault state words passed) (hlevel structure_rules)
+        (Proceeds-bind otherwise λ _ post. Proceeds.returns post)
+
+  -- ## Every buffer may stay empty
+
+  marshal_may_stay_empty : (word : U64) (buffer : Buffer) (parameter : Param)
+      → Proceeds Good MayStayEmpty (Param-marshal words word buffer parameter)
+  unfolding marshaling_code Param-marshal Shape-holds areDirents
+  marshal_may_stay_empty word buffer (Param.optional inner) =
+      marshal_may_stay_empty word buffer inner
+  marshal_may_stay_empty word buffer (Param.perhaps inner) =
+      marshal_may_stay_empty word buffer inner
+  marshal_may_stay_empty word buffer (Param.checked _ inner) =
+      marshal_may_stay_empty word buffer inner
+  marshal_may_stay_empty _ _ (Param.outShaped _ Shape.string) = hlevel loop_rules
+  marshal_may_stay_empty _ _ (Param.inout _) =
+      Proceeds_then (hlevel loop_rules)
+        (elim [ [] ↦ Proceeds.returns tt | _ ∷ _ ↦ Proceeds.returns tt ])
+  marshal_may_stay_empty _ _ (Param.fdSet _) =
+      Proceeds_then (hlevel loop_rules)
+        (elim [ [] ↦ Proceeds.returns tt | _ ∷ _ ↦ Proceeds.returns tt ])
+  marshal_may_stay_empty _ _ (Param.iovcnt _) =
+      Proceeds_then (hlevel loop_rules) λ _. Proceeds.returns (Passes_of_true _ grind_qf)
+  marshal_may_stay_empty _ _ _ = hlevel loop_rules
+
+  pub marshalArg_may_stay_empty :
+      (passed : Param × U64) → Proceeds Good MayStayEmpty (marshalArg words passed)
+  unfolding marshalArg
+  marshalArg_may_stay_empty _ = Proceeds-if _ (Proceeds.returns tt) (marshal_may_stay_empty _ _ _)
+
+  pub marshalArgOrFault_may_stay_empty : (thread : ℕ) (state : State) (passed : Param × U64)
+      → Proceeds Good MayStayEmpty (marshalArgOrFault thread state words passed)
+  marshalArgOrFault_may_stay_empty thread state passed =
+      Proceeds_or_fault MayStayEmpty thread state passed tt (
+        Proceeds_weaken (λ _ good. good) (λ argument _. always argument)
+          (marshalArg_may_stay_empty passed))
+    where
+      always : (argument : Marshalled) → MayStayEmpty (relaxed argument)
+      always record { out = none; .. } = tt
+      always _ = tt
+
+pub all_may_stay_empty : {Good : SyscallReply → Type 0} {marshal : Param × U64 → M Marshalled}
+    → ((passed : Param × U64) → Proceeds Good MayStayEmpty (marshal passed))
+    → (all : List (Param × U64))
+    → Proceeds Good (λ arguments. List.all arguments may_stay_empty ≡ true) (mapM marshal all)
+unfolding mapM
+all_may_stay_empty _ [] = Proceeds.returns refl
+all_may_stay_empty each (passed ∷ rest) = Proceeds-bind (each passed) λ argument here.
+    Proceeds-bind (all_may_stay_empty each rest) λ _ later.
+      Proceeds.returns (and_of_both (may_stay_empty argument) _ (true_of_Passes _ here) later)
+
+-- ## Trying each way that simple arguments can come out
+
+mod _ {Good : SyscallReply → Type 0} (words : List U64) where
+  both_outcomes : (passed : Param × U64) (test : Marshalled → Bool)
+      → all_outcomes words passed.0 passed.1 test ≡ true
+      → Proceeds Good
+          (λ argument. (test argument && test (relaxed argument)) ≡ true)
+          (marshalArg words passed)
+  unfolding marshalArg
+  both_outcomes passed test holds =
+      by_test (Param-isNull passed.0 passed.1) (λ is_null. rw is_null (Proceeds.returns grind_qf))
+        λ is_null. rw is_null (
+          Proceeds_at_once (λ argument. test argument && test (relaxed argument))
+            (Param-marshal words passed.1 (Param-buffer words passed.1 passed.0) passed.0) grind_qf)
+
+  pub marshalArg_outcomes : HasOutcomes {Good = Good} words (marshalArg words)
+  marshalArg_outcomes passed test holds =
+      Proceeds_weaken (λ _ good. good)
+        (λ argument. and_left (test argument) (test (relaxed argument)))
+        (both_outcomes passed test holds)
+
+  pub marshalArgOrFault_outcomes : (thread : ℕ) (state : State)
+      → HasOutcomes {Good = Good} words (marshalArgOrFault thread state words)
+  marshalArgOrFault_outcomes thread state passed test holds =
+      Proceeds_or_fault words (λ argument. test argument ≡ true) thread state passed grind_qf
+        (Proceeds_weaken (λ _ good. good)
+          (λ argument. and_right (test argument) (test (relaxed argument)))
+          (both_outcomes passed test holds))
+
+  pub mapM_outcomes : {marshal : Param × U64 → M Marshalled}
+      → HasOutcomes {Good = Good} words marshal
+      → (parameters : List Param) (left : List U64) (test : List Marshalled → Bool)
+      → all_list_outcomes words parameters left test ≡ true
+      → Proceeds Good (λ arguments. test arguments ≡ true) (mapM marshal (List.zip parameters left))
+  unfolding mapM
+  mapM_outcomes _ [] _ _ holds = Proceeds.returns holds
+  mapM_outcomes _ (_ ∷ _) [] _ holds = Proceeds.returns (grind_qf (beq_self (0 # 64)))
+  mapM_outcomes each (parameter ∷ rest) (word ∷ left) test holds =
+      Proceeds-bind
+        (each (parameter, word)
+          (λ argument. all_list_outcomes words rest left λ later. test (argument ∷ later))
+          (and_right (test [] || word != 0 # 64) _ holds))
+        λ argument here.
+          Proceeds-bind (mapM_outcomes each rest left (λ later. test (argument ∷ later)) here)
+            λ _ all. Proceeds.returns all

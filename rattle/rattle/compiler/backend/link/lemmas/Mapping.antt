@@ -1,0 +1,313 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Linux maps the segments that our headers describe.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.link.specs.Internal.Bytes use HasAt
+from Rattle.link.specs.Internal.Elf use
+    Bounds, CanWrite, MapsBody, Sections, bounds_of, headers_with, rights_in
+from Rattle.link.specs.Internal.Sections use in_pages, locals_end, padded_total, size_in, start_of
+from Rattle.link.specs.Lemmas.Alignment use is_pages
+from Rattle.link.specs.Lemmas.Parsing use
+    AreInOrder, File-get-at, flag_bits, has_alignment, has_no_skew, loaded_segments, parse-headers,
+    parsed
+from Rattle.link.specs.Lemmas.Sections use start_of-first
+from Rattle.link.specs.Loading use
+    FitsIn, HasByte, HasBytes, IsStaticPie, WhenLoaded, file_of, writable
+from Rattle.link.specs.Types.SectionSizes use Sizes
+from Rattle.link.types use
+    Bss, Data, Pointers, Rodata, Tables, Text, ThreadLocals, section-Section as Section
+from RattleLemmas.Lists use get_or_zero
+from RattleLemmas.Quantifiers use All
+use X86.Base.Bits
+from X86.Init use Option, none, some, ◌∈◌
+use X86.Std.BitVec
+use X86User.Abi.Elf
+from X86User.Abi.Elf use
+    Elf, Image, Image-entry, Image-start, Segment-byte, Segment-contains, Segment-pageEnd,
+    Segment-pageStart
+from X86User.Linux.Execve.Loaded use
+    EntryRegs, Launch, Launch-InterpreterFor, ProcessImage, ProcessImage-MappedAs,
+    ProcessImage-Valid, ProcessImage-machine, ProcessImage-state, State-pageIn, WellFormed
+use X86User.Linux.Mm.PageRange
+from X86User.Linux.State use Boot, spaces
+from native.List use get_or-eq_default, length
+from native.Nat use add-zero, mod-eq_of_lt
+from std.Bool use false, true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+no_interpreter : (launch : Launch) (elf : Elf) (image : Option Image)
+    → Launch-InterpreterFor launch elf image
+    → elf.interpreter ≡ none
+    → image ≡ none
+no_interpreter launch elf none _ _ = refl
+no_interpreter launch elf (some image) named static = absurd (cc (rw static at named.0))
+
+mapped_in_user_space :
+    (boot : Boot) (launch : Launch) (process : ProcessImage) (file : Elf.File) (address : ℕ)
+    → ProcessImage-Valid process boot file launch
+    → ProcessImage-MappedAs process address true false
+    → address + 4096 < 2 ^ 47
+mapped_in_user_space _ _ _ _ address valid (_, page) =
+    omega only (valid.low (address / 4096) (rw page))
+
+mapped_above_null :
+    (boot : Boot) (launch : Launch) (process : ProcessImage) (address : ℕ) (s : Elf.Segment)
+    → WellFormed (ProcessImage-machine process boot launch)
+    → ProcessImage-MappedAs process address s.writable s.executable
+    → 4096 ≤ address
+unfolding ProcessImage-machine ProcessImage-state State-pageIn spaces PageRange.valid
+mapped_above_null _ _ _ address _ well_formed (_, page) =
+    grind_qf only (well_formed.pages 0 (address / 4096) _ page).0
+
+contains_own : (s : Elf.Segment) (at : ℕ)
+    → s.addr ≤ at
+    → at < s.addr + s.memSize
+    → Segment-contains s at ≡ true
+unfolding Segment-contains Segment-pageStart Segment-pageEnd
+contains_own s at above below = grind_qf
+
+no_writable_code :
+    (bounds : Bounds) → All (λ it. it.writable && it.executable ≡ false) (loaded_segments bounds)
+unfolding flag_bits
+no_writable_code _ zero _ _ = refl
+no_writable_code _ (suc zero) _ _ = refl
+no_writable_code _ (suc (suc zero)) _ _ = refl
+no_writable_code _ (suc (suc (suc k))) _ inside = absurd omega
+
+bounds_are_in_order : (sizes : Sizes) → AreInOrder (bounds_of sizes)
+bounds_are_in_order sizes = record {
+  are_pages = omega;
+  increase = omega;
+  fits = omega only sizes.fits;
+  aligns = (sizes.aligns.0,
+      is_pages sizes.align sizes.aligns.0 (omega only (sizes.aligns.1, sizes.widest.fits.1)));
+}
+
+-- The segment maps the whole section, and any part of it that isn't in the file lies past the body.
+record Covers (sizes : Sizes) (section : Section) (s : Elf.Segment) : Type 0 where
+  is_listed : s ∈ loaded_segments (bounds_of sizes)
+  rights :
+      (s.readable ≡ true)
+      × (s.writable ≡ (rights_in section).may_write)
+      × (s.executable ≡ (rights_in section).may_execute)
+  contains :
+      (s.offset ≡ s.addr)
+      × (s.addr ≤ start_of sizes section)
+      × (start_of sizes section + in_pages (size_in sizes section) ≤ s.addr + s.memSize)
+  in_file : s.addr + s.fileSize ≤ start_of sizes Bss
+  has_zeros :
+      (s.fileSize ≡ s.memSize) ⊎ ((s.writable ≡ true) × (s.addr + s.fileSize ≡ start_of sizes Bss))
+
+segment_for : (sizes : Sizes) (section : Section) → (s : Elf.Segment) × Covers sizes section s
+unfolding flag_bits
+segment_for _ Pointers = (_,
+    record {
+      is_listed = ◌∈◌.head;
+      rights = (refl, refl, refl);
+      contains = omega;
+      in_file = omega;
+      has_zeros = inl refl;
+    })
+segment_for _ Rodata = (_,
+    record {
+      is_listed = ◌∈◌.head;
+      rights = (refl, refl, refl);
+      contains = omega;
+      in_file = omega;
+      has_zeros = inl refl;
+    })
+segment_for _ Text = (_,
+    record {
+      is_listed = ◌∈◌.tail ◌∈◌.head;
+      rights = (refl, refl, refl);
+      contains = omega;
+      in_file = omega;
+      has_zeros = inl refl;
+    })
+segment_for _ Data = (_,
+    record {
+      is_listed = ◌∈◌.tail (◌∈◌.tail ◌∈◌.head);
+      rights = (refl, refl, refl);
+      contains = omega;
+      in_file = omega;
+      has_zeros = inr (refl, omega);
+    })
+segment_for _ Bss = (_,
+    record {
+      is_listed = ◌∈◌.tail (◌∈◌.tail ◌∈◌.head);
+      rights = (refl, refl, refl);
+      contains = omega;
+      in_file = omega;
+      has_zeros = inr (refl, omega);
+    })
+segment_for _ Tables = (_,
+    record {
+      is_listed = ◌∈◌.tail (◌∈◌.tail ◌∈◌.head);
+      rights = (refl, refl, refl);
+      contains = omega;
+      in_file = omega;
+      has_zeros = inr (refl, omega);
+    })
+segment_for _ ThreadLocals = (_,
+    record {
+      is_listed = ◌∈◌.tail (◌∈◌.tail ◌∈◌.head);
+      rights = (refl, refl, refl);
+      contains = omega;
+      in_file = omega;
+      has_zeros = inr (refl, omega);
+    })
+
+mod _ {bytes body : List ℕ} {sizes : Sizes} {entry : ℕ} (sections : Sections)
+    (can_write : CanWrite sizes entry body)
+    (has_headers : HasAt bytes 0 (headers_with (bounds_of sizes) entry sections))
+    (has_body : HasAt bytes 4096 body) where
+  abbrev ours : Elf
+  ours = parsed (bounds_of sizes) entry
+
+  parses : Elf.parse (file_of bytes) ≡ some ours
+  parses =
+      parse-headers (bounds_of sizes) entry sections has_headers (bounds_are_in_order sizes)
+        can_write.has_entry (omega only (has_body.fits, can_write.size))
+
+  is_small : Elf.stop ours - Elf.start ours ≤ padded_total sizes
+  unfolding Elf.stop Elf.start Segment-pageEnd Segment-pageStart
+  is_small = grind_qf only sizes.fits
+
+  pub headers_fit : FitsIn (padded_total sizes) bytes
+  headers_fit elf is_parsed =
+      let same : elf ≡ ours = cc only (parses, is_parsed) in rw same is_small
+
+  pub headers_are_static_pie : IsStaticPie bytes
+  headers_are_static_pie = record {
+    elf = ours;
+    parses = parses;
+    is_position_independent = refl;
+    is_static = refl;
+    no_executable_stack = refl;
+    no_empty_segments = refl;
+    no_writable_code = no_writable_code (bounds_of sizes);
+  }
+
+  segment_byte : {section : Section} {s : Elf.Segment}
+      → Covers sizes section s
+      → (i : ℕ) → s.addr ≤ 4096 + i
+      → 4096 + i < s.addr + s.memSize
+      → Segment-byte s (file_of bytes) (4096 + i) ≡ Bits.ofNat 8 (get_or_zero body i)
+  unfolding Segment-byte
+  segment_byte covers i above below = grind_qf only (above, below, covers.contains.0,
+      covers.in_file, covers.has_zeros, can_write.size, File-get-at has_body i,
+      get_or-eq_default body 0 {n = i})
+
+  mod _ (is_bytes : All (λ byte. byte < 256) body) {boot : Boot} {launch : Launch}
+      {process : ProcessImage}
+      (valid : ProcessImage-Valid process boot (file_of bytes) launch) where
+    is_ours : process.program.elf ≡ ours
+    is_ours = cc only (parses, valid.parsed.1)
+
+    maps_byte : (section : Section) (i : ℕ)
+        → start_of sizes section ≤ 4096 + i
+        → 4096 + i < (segment_for sizes section).0.addr + (segment_for sizes section).0.memSize
+        → HasByte process
+            (process.program.base + (4096 + i))
+            (rights_in section)
+            (get_or_zero body i)
+    maps_byte section i above below =
+        let s = (segment_for sizes section).0 in
+        let covers = (segment_for sizes section).1 in
+        let in_segment : s.addr ≤ 4096 + i = omega only (above, covers.contains) in
+        let is_small : get_or_zero body i < 256 =
+          grind_qf only (is_bytes i 0, get_or-eq_default body 0 {n = i}) in
+        record {
+          segment = s;
+          offset = 4096 + i;
+          is_listed = rw is_ours covers.is_listed;
+          contains = contains_own s (4096 + i) in_segment below;
+          is_at = refl;
+          is_byte = rw (valid.parsed.0, segment_byte covers i in_segment below, BitVec.toNat_ofNat,
+              mod-eq_of_lt is_small);
+          has_rights = covers.rights;
+        }
+
+    is_mapped : {address byte : ℕ}
+        → HasByte process address writable byte
+        → ProcessImage-MappedAs process address true false
+    is_mapped has =
+        let (frame, page, _, _) =
+          valid.segments has.segment has.offset has.is_listed has.contains in
+        (frame, rw (has.has_rights.0, has.has_rights.1, has.has_rights.2, has.is_at) at page)
+
+    maps_part : (section : Section) (start : ℕ) (part : List ℕ)
+        → start_of sizes section ≤ start
+        → start + length part ≤ start_of sizes section + in_pages (size_in sizes section)
+        → ((i : ℕ) → i < length part → get_or_zero body (start - 4096 + i) ≡ get_or_zero part i)
+        → HasBytes process (process.program.base + start) (rights_in section) part
+    maps_part section start part above below same = record {
+      byte = λ i inside.
+          let is_at : process.program.base + start + i
+              ≡ process.program.base + (4096 + (start - 4096 + i)) =
+            omega only (above, start_of-first sizes section) in
+          rw (is_at, ← same i inside)
+            (maps_byte section (start - 4096 + i) (omega only above) (
+              omega only (above, below, inside, start_of-first sizes section,
+                (segment_for sizes section).1.contains)));
+    }
+
+    -- The headers are mapped at the base, and page zero never is.
+    is_above_null :
+        WellFormed (ProcessImage-machine process boot launch) → 4096 ≤ process.program.base
+    unfolding segment_for flag_bits
+    is_above_null well_formed =
+        let s = (segment_for sizes Pointers).0 in
+        let (frame, page, _, _) =
+          valid.segments s 0 (rw is_ours (segment_for sizes Pointers).1.is_listed)
+            (contains_own s 0 omega omega) in
+        omega only (
+          mapped_above_null boot launch process (process.program.base + 0) s well_formed
+            (frame, page))
+
+    starts_at_zero : Elf.start process.program.elf ≡ 0
+    unfolding Elf.start Segment-pageStart
+    starts_at_zero = rw is_ours
+
+    is_at_base : Elf.Image-place process.program ≡ process.program.base
+    unfolding Elf.Image-place Image-start
+    is_at_base =
+        let no_skew : Elf.skew process.program.elf process.program.file ≡ 0 =
+          rw (is_ours, valid.parsed.0)
+            (has_no_skew (bounds_of sizes) entry sections has_headers (bounds_are_in_order sizes)
+              can_write.has_entry (omega only (has_body.fits, can_write.size))) in
+        rw (no_skew, starts_at_zero, add-zero, add-zero)
+
+    is_aligned : process.program.base % sizes.align ≡ 0
+    is_aligned =
+        rw (is_at_base, is_ours, has_alignment (bounds_of sizes) entry (bounds_are_in_order sizes))
+          at (valid.aligned (rw is_ours))
+
+    starts_at_entry : EntryRegs (process.program.base + entry) process.regs
+    unfolding Image-entry
+    starts_at_entry =
+        let is_static =
+          no_interpreter launch process.program.elf process.interpreter valid.interpreter
+            (rw is_ours) in
+        rw (is_static, is_ours) at valid.regs
+
+  pub headers_map_body :
+      All (λ byte. byte < 256) body → WhenLoaded bytes (MapsBody sizes entry body)
+  unfolding segment_for
+  headers_map_body is_bytes boot launch process valid well_formed =
+      let last = locals_end sizes - 4097 in
+      let has_last = is_mapped is_bytes valid (maps_byte is_bytes valid Data last omega omega) in
+      record {
+        base = process.program.base;
+        is_aligned = (valid.placed.0, is_aligned is_bytes valid);
+        in_user_space = omega only (
+            mapped_in_user_space boot launch process _ (process.program.base + (4096 + last)) valid
+              has_last);
+        is_above_null = is_above_null is_bytes valid well_formed;
+        has_part = maps_part is_bytes valid;
+        starts = starts_at_entry is_bytes valid;
+      }

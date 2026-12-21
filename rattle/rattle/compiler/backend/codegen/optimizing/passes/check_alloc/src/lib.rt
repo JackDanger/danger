@@ -1,0 +1,182 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checks that a function after allocation does what it did before.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod arrival;
+mod calls;
+mod walk;
+
+ghost { from Rattle.abi_theory.specs.Signed use places_at };
+ghost { from Rattle.alloc_theory.specs.Allocated use Allocated };
+ghost { from Rattle.check_alloc.specs.Walked use Holds, Plain, Ready as Ready_, SameFrame };
+ghost { from Rattle.equation_func.specs.Searching use Searching };
+ghost { from Rattle.equation_func.specs.Views use EntriesOk, StateOk };
+ghost { from Rattle.wide_low.specs.Graph use graph };
+ghost { from Rattle.wide_low.specs.Grown use Sized };
+ghost { from Rattle.wide_low.specs.TheConstants use BLOCKS };
+ghost { from RattleLemmas.Tests use Passes as T };
+
+use equation_func::equations::Entries;
+use equation_func::locs::Limits;
+use equation_func::search::{Next, Search};
+use equation_func::state::State;
+use equation_func::{Tables, locs};
+use ids::{Label, Signatures};
+use low_func::regs::{edge, edges};
+use low_func::rows;
+use low_func::target::FuncOf;
+use low_pairs::Paired;
+use machine::Reg;
+use support::run;
+use wide_low::{BLOCKS, CASES, Func, Term};
+
+fn same_frame<O, C>(before: &Func<O, C>, after: &Func<O, C>) -> bool
+    ensures { result ≡ true → SameFrame before.now after.now }
+{
+    before.id.id == after.id.id
+        && before.nblocks == after.nblocks
+        && 0 < before.nblocks
+        && before.nblocks <= BLOCKS
+        && before.outgoing == after.outgoing
+        && before.area == after.area
+        && !before.full
+        && !after.full
+}
+
+fn limits_of<O, C>(f: &Func<O, C>) -> Limits
+    ensures { result.outs ≡ f.now.outgoing }
+{
+    Limits {
+        gprs: f.nregs,
+        xmms: f.nxmms,
+        ins: locs::MAX_WORDS,
+        outs: f.outgoing,
+    }
+}
+
+/// Gives the search the function's graph, where its tables of cases are in range.
+fn survey<O, C>(search: &mut Search, entries: &mut Entries, f: &Func<O, C>) -> bool
+    requires { (0 < f.now.nblocks) × (f.now.nblocks ≤ BLOCKS) }
+    ensures { result ≡ true → Searching search.new entries.new f.now.nblocks }
+{
+    search.clear();
+    for b in 0..f.nblocks {
+        let term = &rows::block(f, b).term;
+        if let Term::Table { cases, .. } = *term {
+            if !run::within(cases, CASES) {
+                return false;
+            }
+        }
+        search.add_block();
+        for k in 0..edges(term) {
+            search.add_edge(edge(f, term, k));
+        }
+    }
+    search.begin(entries)
+}
+
+/// Finds equations for each block. False where a block is refused already.
+fn find<M: Paired>(
+    st: &mut State,
+    search: &mut Search,
+    entries: &mut Entries,
+    sigs: &Signatures,
+    before: &FuncOf<M>,
+    after: &FuncOf<M>,
+    base: Option<Reg>,
+) -> bool
+    requires {
+        Ready_ st.old
+        × Searching search.old entries.old before.now.nblocks
+        × Plain M-Machine.target sigs.now before.now.id.id
+        × Sized before.now
+        × Sized after.now
+    }
+    ensures { Ready_ st.new }
+{
+    while let Next::Walk { block } = search.next_block() {
+        st.needs.load(0, entries, block);
+        st.needs.load_also(entries, block);
+        if !walk::walk::<M>(st, sigs, entries, before, after, block, base)
+            || !search.keep(entries, block, &st.needs)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether each block needs no more than its own equations.
+fn blocks_hold<M: Paired>(
+    st: &mut State,
+    entries: &Entries,
+    sigs: &Signatures,
+    before: &FuncOf<M>,
+    after: &FuncOf<M>,
+    base: Option<Reg>,
+) -> bool
+    requires {
+        Ready_ st.old
+        × EntriesOk entries.now before.now.nblocks
+        × Plain M-Machine.target sigs.now before.now.id.id
+        × Sized before.now
+        × Sized after.now
+    }
+    ensures {
+        Ready_ st.new
+        × (result ≡ true
+            → Holds M-Machine.target sigs.now entries.now before.now after.now before.now.nblocks)
+    }
+{
+    for b in 0..before.nblocks {
+        let block = Label { id: b as u32 };
+        st.needs.load(0, entries, block);
+        st.needs.load_also(entries, block);
+        let had = st.needs.len;
+        if !walk::walk::<M>(st, sigs, entries, before, after, block, base) || st.needs.len != had {
+            return false;
+        }
+    }
+    true
+}
+
+/// `base` is a register that holds no value of `before`, which `after` may point into its frame.
+pub fn holds<M: Paired>(
+    before: &FuncOf<M>,
+    after: &FuncOf<M>,
+    sigs: &Signatures,
+    base: Option<Reg>,
+    t: &mut Tables,
+) -> bool
+    requires { StateOk t.old.state × Sized before.now × Sized after.now }
+    ensures state_ok { StateOk t.new.state }
+    ensures allocated {
+        T result
+        → Allocated (places_at sigs.now) (graph M-Machine.target before.now) (graph M-Machine.target after.now)
+    }
+{
+    t.state.release();
+    t.state.before.limits = limits_of(before);
+    t.state.after.limits = limits_of(after);
+    same_frame(before, after)
+        && calls::is_plain::<M>(sigs, before.id)
+        && t.state.before.limits.fit()
+        && t.state.after.limits.fit()
+        && survey(&mut t.search, &mut t.entries, before)
+        && find::<M>(
+            &mut t.state,
+            &mut t.search,
+            &mut t.entries,
+            sigs,
+            before,
+            after,
+            base,
+        )
+        && t.entries.fit(before.nblocks)
+        && blocks_hold::<M>(&mut t.state, &t.entries, sigs, before, after, base)
+        && arrival::holds::<M>(&mut t.state, &t.entries)
+}

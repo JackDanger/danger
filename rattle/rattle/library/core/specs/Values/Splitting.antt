@@ -1,0 +1,185 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the iterators yield that cut a slice where a function says to.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.core.specs.Traits.Iterator use Steps
+from Rattle.core.specs.Sequences.Slice use HasAt, IsKept, LendsHalves
+from RattleOwnership.References use MutValue, RefValue
+from native.List use drop, length, take
+from std.Bool use Bool, cond, false, not, true
+from std.List use List
+from std.Logic use Lift
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Splitting (Rest F : Type 0) : Type 0 where
+  pub rest : Option Rest
+  pub function : F
+
+pub record SplittingAtMost (Rest F : Type 0) : Type 0 where
+  pub parts : Splitting Rest F
+  pub count : ℕ
+  pub is_backward : Bool
+
+-- ---- Asking about places in turn
+
+-- A call about a place, its answer, and what the function then is.
+abbrev pub Asks {ℓ} : (F : Type 0) → Type (ℓ + 1)
+Asks F = F → (place : ℕ) → Bool → F → Type ℓ
+
+mod _ {ℓ} {A F : Type 0} where
+  abbrev pub OfElement : (post : F → RefValue A → Bool → F → Type ℓ) → List A → Asks {ℓ} F
+  OfElement post list f place answer after =
+      (x : A) × HasAt list place x × post f (record { now = x }) answer after
+
+  -- Of an element and the next.
+  abbrev pub OfNeighbors :
+      (post : F → RefValue A × RefValue A → Bool → F → Type ℓ) → List A → Asks {ℓ} F
+  OfNeighbors post list f place answer after =
+      (x : A) × (y : A) × HasAt list place x × HasAt list (place + 1) y
+      × post f (record { now = x }, record { now = y }) answer after
+
+abbrev pub upward : (turn : ℕ) → ℕ
+upward turn = turn
+
+abbrev pub downward : (count turn : ℕ) → ℕ
+downward count turn = count - 1 - turn
+
+mod _ {ℓ} {F : Type 0} (asks : Asks {ℓ} F) (wanted : Bool) (place_of : (turn : ℕ) → ℕ) where
+  -- So many turns gave the other answer.
+  abbrev pub Misses : F → (turns : ℕ) → F → Type ℓ
+  Misses f zero after = Lift {0, ℓ} (f ≡ after)
+  Misses f (suc turn) after =
+      (next : F) × Misses f turn next × asks next (place_of turn) (not wanted) after
+
+  abbrev pub Finds : (count : ℕ) → F → Option ℕ → F → Type ℓ
+  Finds count f none after = Misses f count after
+  Finds count f (some place) after =
+      (turn : ℕ) × (next : F) × turn < count × (place ≡ place_of turn)
+      × Misses f turn next
+      × asks next place wanted after
+
+mod _ {ℓ} {F : Type 0} (asks : Asks {ℓ} F) (wanted : Bool) (count : ℕ) where
+  abbrev pub FindsFirst : F → Option ℕ → F → Type ℓ
+  FindsFirst = Finds asks wanted upward count
+
+  abbrev pub FindsLast : F → Option ℕ → F → Type ℓ
+  FindsLast = Finds asks wanted (downward count) count
+
+-- The place after the one that was found.
+abbrev pub after_or : (otherwise : ℕ) → Option ℕ → ℕ
+after_or _ (some place) = place + 1
+after_or otherwise none = otherwise
+
+-- ---- How a slice is cut, for each kind of reference
+
+pub record Cuts (Rest A : Type 0) : Type 1 where
+  pub elements : Rest → List A
+  -- The whole is the front and then the back.
+  pub AreHalves : (whole : Rest) (middle : ℕ) (front back : Rest) → Type 0
+  -- The same, with one element between them that neither has.
+  pub AreAround : (whole : Rest) (place : ℕ) (front back : Rest) → Type 0
+  -- It was let go.
+  pub IsLeft : Rest → Type 0
+
+mod _ {A : Type 0} where
+  abbrev pub shared : Cuts (RefValue (List A)) A
+  shared = record {
+    elements = λ it. it.now;
+    AreHalves = λ whole middle front back.
+        (front.now ≡ take middle whole.now) × (back.now ≡ drop middle whole.now);
+    AreAround = λ whole place front back.
+        (front.now ≡ take place whole.now) × (back.now ≡ drop 1 (drop place whole.now));
+    IsLeft = λ _. Unit {0};
+  }
+
+  abbrev pub lent : Cuts (MutValue (List A)) A
+  lent = record {
+    elements = λ it. it.old;
+    AreHalves = LendsHalves;
+    AreAround = λ whole place front back.
+        (rest : MutValue (List A)) × (between : MutValue (List A))
+        × LendsHalves whole place front rest
+        × LendsHalves rest 1 between back
+        × IsKept between;
+    IsLeft = IsKept;
+  }
+
+  abbrev pub IsAllKept : Option (MutValue (List A)) → Type 0
+  IsAllKept (some rest) = IsKept rest
+  IsAllKept none = Unit {0}
+
+-- ---- Steps
+
+mod _ {ℓ} {Rest A F : Type 0} (cuts : Cuts Rest A) where
+  abbrev pub Searches : Type (ℓ + 1)
+  Searches = List A → F → Option ℕ → F → Type ℓ
+
+  abbrev pub GivesAround : (is_front : Bool) (all : Rest)
+      → Option ℕ
+      → (part left : Option Rest) → Type 0
+  GivesAround _ all none part left = (part ≡ some all) × (left ≡ none)
+  GivesAround is_front all (some place) part left =
+      (front : Rest) × (back : Rest) × cuts.AreAround all place front back
+      × (part ≡ some (cond is_front front back))
+      × (left ≡ some (cond is_front back front))
+
+  -- The run up to a separator, which is dropped. With none left, it is all of the rest.
+  abbrev pub Separates : (is_front : Bool) → Searches → Steps {ℓ} (Splitting Rest F) Rest
+  Separates is_front finds before part after = elim before.rest [
+    | none ↦ Lift {0, ℓ} ((part ≡ none) × (after ≡ before))
+    | some all ↦
+        (found : Option ℕ) × finds (cuts.elements all) before.function found after.function
+        × GivesAround is_front all found part after.rest
+  ]
+
+  abbrev pub GivesHalf : (is_front : Bool) (all : Rest)
+      → Option ℕ
+      → (part left : Option Rest) → Type 0
+  GivesHalf is_front all found part left =
+      let middle = after_or (cond is_front (length (cuts.elements all)) 0) found in
+      (front : Rest) × (back : Rest) × cuts.AreHalves all middle front back
+      × (part ≡ some (cond is_front front back))
+      × (left ≡ some (cond is_front back front))
+
+  -- The slice is cut after the place that is found, and nothing is dropped. An empty one has no part.
+  abbrev pub Groups : (is_front : Bool) → Searches → Steps {ℓ} (Splitting Rest F) Rest
+  Groups is_front finds before none after = Lift {0, ℓ} (
+      (after.rest ≡ none)
+      × (after.function ≡ before.function)
+      × ((all : Rest) → before.rest ≡ some all → (length (cuts.elements all) ≡ 0) × cuts.IsLeft all))
+  Groups is_front finds before (some part) after =
+      (all : Rest) × (found : Option ℕ) × (before.rest ≡ some all) × 0 < length (cuts.elements all)
+      × finds (cuts.elements all) before.function found after.function
+      × GivesHalf is_front all found (some part) after.rest
+
+  abbrev pub AtMost : (forward backward : Steps {ℓ} (Splitting Rest F) Rest)
+      → Steps {ℓ} (SplittingAtMost Rest F) Rest
+  AtMost forward backward before part after = elim before.count [
+    | zero ↦ Lift {0, ℓ} ((part ≡ none) × (after ≡ before))
+    | suc left ↦
+        (after.count ≡ left)
+        × (after.is_backward ≡ before.is_backward)
+        × (left ≡ 0 → (part ≡ before.parts.rest) × (after.parts ≡ record before.parts { rest = none }))
+        × (0 < left → cond before.is_backward backward forward before.parts part after.parts)
+  ]
+
+mod _ {ℓ} {A F : Type 0} where
+  mod _ (post : F → RefValue A → Bool → F → Type ℓ) where
+    abbrev pub first_match : List A → F → Option ℕ → F → Type ℓ
+    first_match list = FindsFirst (OfElement post list) true (length list)
+
+    abbrev pub last_match : List A → F → Option ℕ → F → Type ℓ
+    last_match list = FindsLast (OfElement post list) true (length list)
+
+    -- The last element ends its group whatever it is, so it isn't asked about.
+    abbrev pub last_match_before_end : List A → F → Option ℕ → F → Type ℓ
+    last_match_before_end list = FindsLast (OfElement post list) true (length list - 1)
+
+  mod _ (post : F → RefValue A × RefValue A → Bool → F → Type ℓ) where
+    abbrev pub first_break : List A → F → Option ℕ → F → Type ℓ
+    first_break list = FindsFirst (OfNeighbors post list) false (length list - 1)
+
+    abbrev pub last_break : List A → F → Option ℕ → F → Type ℓ
+    last_break list = FindsLast (OfNeighbors post list) false (length list - 1)

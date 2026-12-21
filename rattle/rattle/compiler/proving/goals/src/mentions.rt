@@ -1,0 +1,349 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The items that a piece of MIR names.
+
+mod idle;
+
+use base::ItemId;
+pub use idle::split_idle_impls;
+use mir::{
+    AllStatements, Arm, Body, Constant, Function, FunctionRef, Generics, Impl, ImplConstant,
+    Intrinsic, List, Operand, Rvalue, Statement, Static, Term,
+};
+use std::collections::BTreeSet;
+use types::{ClosedItems, Head, HeadRef, ItemKind, ItemRef, Items, KindRef, Table, Ty, TypeRef};
+use walk::Preorder;
+
+/// MIR erases some types, such as what a reference points to.
+pub fn in_table(table: &Table, found: &mut Vec<ItemId>) {
+    for index in 0..table.len() {
+        if let Head::Named(named) = table.head_at(Ty::from_index(index)) {
+            found.push(named);
+        }
+    }
+}
+
+/// A future is `Send` by the rules of its parameters' types, even behind a reference that it never reads.
+pub fn tuples_in(table: &Table, found: &mut Vec<ItemId>) {
+    for index in 0..table.len() {
+        let ty = Ty::from_index(index);
+        if table.head_at(ty) == Head::Tuple {
+            found.push(statements::tuple_id(table.children_at(ty).len()));
+        }
+    }
+}
+
+/// The same holds for a field's associated type, which only an impl may name.
+pub fn given_by_impls(items: &Items, table: &Table, found: &mut Vec<ItemId>) {
+    for index in 0..table.len() {
+        let ty = Ty::from_index(index);
+        if !matches!(table.head_at(ty), Head::Named(_)) {
+            continue;
+        }
+        for &argument in table.children_at(ty) {
+            if table.has(argument)
+                && let Head::Impl(witness) = table.head_at(argument)
+                && let Some(implementation) = items.find(witness)
+            {
+                in_table(implementation.table(), found);
+                tuples_in(implementation.table(), found);
+            }
+        }
+    }
+}
+
+/// MIR also erases a marker's witness, which may be all that has a tuple, as under `where (T, u8): Sync`.
+pub fn tuples_under_markers(items: &Items, table: &Table, found: &mut Vec<ItemId>) {
+    let (mut marked, mut index) = (BTreeSet::new(), table.len());
+    while index > 0 {
+        index -= 1;
+        let ty = Ty::from_index(index);
+        if table.has(ty) && (marked.contains(&index) || is_marker(items, table.head_at(ty))) {
+            let children = table.children_at(ty);
+            if table.head_at(ty) == Head::Tuple {
+                found.push(statements::tuple_id(children.len()));
+            }
+            for child in children {
+                marked.insert(child.index());
+            }
+        }
+    }
+}
+
+/// A marker's impl may be all that has its type, as under `where Vec<u8>: Send`.
+pub fn marked_by_impls(items: ClosedItems<'_>, table: &Table, found: &mut Vec<ItemId>) {
+    for index in 0..table.len() {
+        if let Head::Impl(id) = table.head_at(Ty::from_index(index))
+            && let Some(item) = items.find(id)
+            && let KindRef::Impl(written) = item.kind()
+            && let Some(it) = written.with_trait()
+            && it.bound.of.get().is_marker()
+        {
+            in_type(it.bound.subject, found);
+        }
+    }
+}
+
+fn in_type(whole: TypeRef<'_>, found: &mut Vec<ItemId>) {
+    let mut walk = whole.parts();
+    while let Some(ty) = walk.next() {
+        match ty.head() {
+            Head::Named(id) => found.push(id),
+            Head::Tuple if ty.children().len() > 0 => {
+                found.push(statements::tuple_id(ty.children().len()))
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_marker(items: &Items, head: Head) -> bool {
+    if let Head::BuiltIn(id) = head
+        && let Some(item) = items.find(id)
+        && let ItemKind::Trait(of) = item.kind()
+    {
+        return of.is_marker();
+    }
+    false
+}
+
+/// The types that a value holds in its own bytes, as far as this crate sees their fields.
+pub fn held_in(ty: TypeRef<'_>, found: &mut Vec<ItemId>) {
+    let mut walk = Preorder::new(ty);
+    while let Some(ty) = walk.next() {
+        let head = ty.head_ref();
+        if matches!(
+            head,
+            HeadRef::Named(_) | HeadRef::Plain(Head::Tuple | Head::Array)
+        ) {
+            let children: Vec<TypeRef<'_>> = ty.children().collect();
+            walk.enter(&children);
+        }
+        match head {
+            HeadRef::Named(data) if !found.contains(&data.id()) => {
+                found.push(data.id());
+                for (_, fields) in data.variants().iter().rev() {
+                    walk.enter(fields);
+                }
+            }
+            HeadRef::Plain(Head::Tuple) => found.push(statements::tuple_id(ty.children().len())),
+            _ => {}
+        }
+    }
+}
+
+/// The types that its fields hold as associated types of impls, and those impls.
+pub fn inner_to(item: ItemRef<'_>) -> (Vec<ItemId>, Vec<ItemId>) {
+    let (mut types, mut impls) = (Vec::new(), Vec::new());
+    for part in item.types() {
+        for inner in part.inner_types(&mut impls) {
+            in_type(inner, &mut types);
+        }
+    }
+    (types, impls)
+}
+
+pub fn in_function(function: Function<'_>, found: &mut Vec<ItemId>) {
+    let Function { generics, body, .. } = function;
+    in_generics(generics, found);
+    in_body(body, found);
+}
+
+pub fn in_impl(implementation: Impl<'_>, found: &mut Vec<ItemId>) {
+    let Impl {
+        generics,
+        constants,
+        methods,
+        ..
+    } = implementation;
+    in_generics(generics, found);
+    for constant in constants {
+        if let ImplConstant::InStatic(id) | ImplConstant::Forwarded(_, id, _) = constant {
+            found.push(id);
+        }
+    }
+    for method in methods {
+        found.push(method.function);
+    }
+}
+
+pub fn in_static(declaration: Static<'_>, found: &mut Vec<ItemId>) {
+    let Static { terms, initial, .. } = declaration;
+    in_terms(terms, found);
+    in_constant(initial, found);
+}
+
+pub(crate) fn in_constant(constant: Constant<'_>, found: &mut Vec<ItemId>) {
+    for part in constant.parts() {
+        if let Constant::Static(id, _) | Constant::Function(id, _) = part {
+            found.push(id);
+        }
+    }
+}
+
+/// Whether one of its arrays lists more elements than a proof can take.
+pub fn is_too_long(constant: Constant<'_>) -> bool {
+    for part in constant.parts() {
+        let Constant::Aggregate(_, _, mut fields) = part else {
+            continue;
+        };
+        let count = fields.len();
+        let most = match fields.next() {
+            Some(Constant::Scalar(..)) => limits::MAX_PROVED_SCALARS,
+            _ => limits::MAX_PROVED_ELEMENTS,
+        };
+        if count > most {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether it has an `isize` whose value depends on the size of a word.
+pub fn has_negative_word(constant: &Constant<'_>) -> bool {
+    for part in constant.parts() {
+        if let Constant::Scalar(mir::Ty::Isize, bits) = part
+            && bits >= 0x8000_0000_0000_0000
+        {
+            return true;
+        }
+    }
+    false
+}
+
+pub fn in_terms<'a>(terms: List<'a, Term<'a>>, found: &mut Vec<ItemId>) {
+    for term in terms {
+        if let Term::Named(id, _) | Term::Impl(id, _) = term {
+            found.push(id);
+        }
+    }
+}
+
+pub fn in_generics(generics: Generics<'_>, found: &mut Vec<ItemId>) {
+    let Generics { terms, .. } = generics;
+    in_terms(terms, found);
+}
+
+fn in_body(body: Body<'_>, found: &mut Vec<ItemId>) {
+    for statement in AllStatements::new(body) {
+        match statement {
+            Statement::Call(_, callee, _) | Statement::Assign(_, Rvalue::FunctionPointer(callee)) =>
+                {
+                    if let FunctionRef::Function(id, _) | FunctionRef::Method(_, id, _, _) = callee
+                    {
+                        found.push(id);
+                    }
+                }
+            Statement::Assign(
+                _,
+                Rvalue::CFunctionPointer(id)
+                | Rvalue::StaticPointer(id)
+                | Rvalue::ThreadLocalPointer(id),
+            ) => found.push(id),
+            Statement::ReadConstant(_, _, trait_id, _) => found.push(trait_id),
+            Statement::WithWitness(_, trait_id, terms, _, _) => {
+                found.push(trait_id);
+                in_terms(terms, found);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The intrinsics that it uses.
+pub fn intrinsics<'a>(body: Body<'a>, found: &mut Vec<Intrinsic<'a>>) {
+    for statement in AllStatements::new(body) {
+        if let Statement::Assign(_, Rvalue::Intrinsic(it, _)) = statement {
+            found.push(it);
+        }
+    }
+}
+
+/// Whether it has a `usize` or an `isize` constant, an `isize` key or a const argument, whose bits need a word of 64.
+pub fn has_wide_word(function: Function<'_>) -> bool {
+    if has_wide_argument(function.generics) {
+        return true;
+    }
+
+    let mut is_isize = Vec::new();
+    mark_isizes(function.parameters, &mut is_isize);
+    mark_isizes(function.variables, &mut is_isize);
+
+    for statement in AllStatements::new(function.body) {
+        let is_found = match statement {
+            Statement::Assign(_, value) => computes_with_wide_word(value),
+            Statement::Switch(Operand::Copy(local), arms, _) =>
+                matches!(is_isize.get(local as usize), Some(true)) && has_wide_key(arms),
+            Statement::Store(_, operand)
+            | Statement::Return(operand)
+            | Statement::Switch(operand, _, _) => is_wide_word(operand),
+            Statement::Call(_, _, operands) | Statement::Bulk(_, _, operands) => {
+                any_wide_word(operands)
+            }
+            _ => false,
+        };
+        if is_found {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_wide_argument(generics: Generics<'_>) -> bool {
+    for term in generics.terms {
+        if matches!(term, Term::Const(value) if value > u32::MAX as u64) {
+            return true;
+        }
+    }
+    false
+}
+
+fn mark_isizes(locals: List<'_, mir::Ty>, marks: &mut Vec<bool>) {
+    for ty in locals {
+        marks.push(matches!(ty, mir::Ty::Isize));
+    }
+}
+
+fn has_wide_key<'a>(arms: List<'a, Arm<'a>>) -> bool {
+    for arm in arms {
+        for key in arm.keys {
+            if key > i32::MAX as u128 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn computes_with_wide_word(value: Rvalue<'_>) -> bool {
+    match value {
+        Rvalue::Operand(operand)
+        | Rvalue::Unary(_, _, operand)
+        | Rvalue::Cast(_, _, operand)
+        | Rvalue::TruncatingCast(_, _, operand)
+        | Rvalue::RoundingCast(_, _, _, operand) => is_wide_word(operand),
+        Rvalue::Binary(_, _, left, right) => is_wide_word(left) || is_wide_word(right),
+        Rvalue::Construct(_, _, operands) | Rvalue::Intrinsic(_, operands) => {
+            any_wide_word(operands)
+        }
+        _ => false,
+    }
+}
+
+fn any_wide_word(operands: List<'_, Operand>) -> bool {
+    for operand in operands {
+        if is_wide_word(operand) {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_wide_word(operand: Operand) -> bool {
+    match operand {
+        Operand::Constant(mir::Ty::Usize, bits) => bits > u32::MAX as u64,
+        Operand::Constant(mir::Ty::Isize, bits) => bits > i32::MAX as u64,
+        _ => false,
+    }
+}

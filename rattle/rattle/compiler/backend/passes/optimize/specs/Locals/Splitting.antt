@@ -1,0 +1,435 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code that splits locals promises, in the words of `Split`.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mir.specs.Meaning use operand_of, option_of, ty_of
+from Rattle.mir.types use rvalue-Operand as MirOperand, ty-IntTy as MirIntTy, ty-Ty as MirTy
+from Rattle.mir_optimizer.specs.Locals.Keeping use OpensOnly, Spares, StoresOnly
+from Rattle.mir_optimizer.specs.Propagating.Facts use Among, onto
+from Rattle.mir_optimizer.specs.Propagating.Knowledge use on_operands
+from Rattle.mir_optimizer.specs.Propagating.Separating use IsPrefix, KeepsStorage
+from Rattle.mir_optimizer.specs.Terms use AreLaidOut, HasOutline, IsField, IsTypeBelow
+from Rattle.mir_optimizer.specs.Traversal.Bodies.Typing use
+    AreTyped, OperandIn, Reading, StaysTyped, TypeIn, Typing, keeps_terms
+from Rattle.mir_optimizer.specs.Traversal.Scoping use
+    IsAllowed, NamesOnly, ReadsOnly, Scoping, apart, below
+from Rattle.mir_optimizer.specs.Traversal.Walking use Maps, MapsLeaf, Rewriting, Rules, Same, Wrote
+from Rattle.mir_optimizer.specs.Traversal.Writing use text
+from Rattle.mir_optimizer.specs.Types.Splitting.PassesSplitPart use Part as Pieces
+from Rattle.mir_optimizer.specs.Types.Splitting.PassesSplitPartSource use Source
+from Rattle.mir_optimizer.specs.Types.Splitting.PassesSplitPlan use Plan
+from Rattle.mir_optimizer.specs.Types.Splitting.PassesSplitPlanShape use Shape
+from Rattle.mir_optimizer.specs.Types.Splitting.PassesSplitWholes use Wholes as Mapper
+from Rattle.mir_optimizer.types use
+    passes-split-part-Job as Job, passes-split-part-Source as Source-variants,
+    passes-split-plan-Opening as Opening, writer-Writer as Writer
+from RattleDenotation.Context use Context
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Options use only_if
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use
+    Body, Local, Operand, Rvalue, Statement, Ty, TypeDefinition, assign, call, constant, construct,
+    copy, extract, operand, skip, unit, ◌⨾◌
+from RattleLanguage.Value use unit
+from RattleLemmas.Options use IfSome
+from RattleMirOptimizer.Operands use have_layouts
+from RattleMirOptimizer.Split use
+    Gathered, IsPart, IsWellFormed, Part, ReadsFirst, Slot, Split, SplitLeaf, Splitting, Starts,
+    Whole, Wholes, assign_each, copy_each, field_slot, local_in
+from native.Bool use ltb
+from native.List use get_elem?, get_elem? as slice_get, get_or, length
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, Option as Maybe, none, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub part_in : Pieces → Part
+part_in it = record { ty = ty_of it.ty; tag = option_of it.tag; fields = it.variants }
+
+abbrev pub part_if : Maybe (Maybe Pieces) → Option Part
+part_if (Some (Some it)) = some (part_in it)
+part_if _ = none
+
+abbrev pub parts_in : List (Maybe Pieces) → Local → Option Part
+parts_in parts x = part_if (slice_get parts x)
+
+abbrev pub splitting_by : Context → Plan → (locals : List MirTy) → Splitting
+splitting_by c plan locals = record {
+  context = c;
+  old_types = map ty_of plan.types;
+  new_types = map ty_of locals;
+  parts = parts_in plan.parts;
+  first_temporary = plan.first_temporary;
+}
+
+-- ---- One part
+
+abbrev pub numbered : (first : Local) → List MirTy → List Local
+numbered _ [] = []
+numbered first (_ ∷ rest) = first ∷ numbered (suc first) rest
+
+abbrev pub all_numbered : (first : Local) → List (List MirTy) → List (List Local)
+all_numbered _ [] = []
+all_numbered first (row ∷ rest) = numbered first row ∷ all_numbered (first + length row) rest
+
+abbrev pub flattened : List (List MirTy) → List MirTy
+flattened [] = []
+flattened (row ∷ rest) = row ++ flattened rest
+
+-- A part's locals are its tag's, and then its fields'.
+abbrev pub added_by : List (List MirTy) → List MirTy
+added_by rows = MirTy.Int MirIntTy.U32 ∷ flattened rows
+
+abbrev pub part_from : MirTy → (first : Local) → List (List MirTy) → Part
+part_from ty first rows = record {
+  ty = ty_of ty;
+  tag = only_if (ltb 1 (length rows)) first;
+  fields = all_numbered (suc first) rows;
+}
+
+abbrev pub value_from : Source → (index : ℕ) → Rvalue
+value_from (Source-variants.FieldsOf value variant) index = extract (operand_of value) variant index
+value_from (Source-variants.Operands operands) index =
+    operand (get_or (map operand_of operands) index (constant unit 0))
+
+abbrev pub HasValues : Source → (count : ℕ) → Type 0
+HasValues (Source-variants.Operands operands) count = count ≤ length operands
+HasValues _ _ = Unit
+
+-- Each field of the second has one to copy in the first.
+abbrev pub Fills : (own other : List (List Local)) → Type 0
+Fills own other =
+    (variant : ℕ)
+    → variant < length own
+    → (variant < length other) × (length (get_or other variant []) ≤ length (get_or own variant []))
+
+abbrev pub Suits : Job → (own other : List (List Local)) → Type 0
+Suits Job.CopyOut own other = Fills own other
+Suits _ _ _ = Unit
+
+abbrev pub code_for : Job → (own other : Part) (variant : ℕ) (fields : List Local) → Body
+code_for (Job.BuildIn target) own _ variant fields =
+    assign target (construct own.ty variant (map copy fields)) ⨾ skip
+code_for (Job.ExtractFrom value) _ _ variant fields =
+    assign_each fields (extract (operand_of value) variant)
+code_for Job.CopyOut _ other variant fields =
+    copy_each (get_or other.fields variant []) (map copy fields)
+
+-- ---- The plan
+
+abbrev pub Each : {A : Type 0} → (ℕ → A → Type 0) → List A → Type 0
+Each {A} P items = (index : ℕ) (item : A) → get_elem? items index ≡ some item → P index item
+
+abbrev pub IsRow : Context → MirTy → (variant : ℕ) → List MirTy → Type 0
+IsRow c ty variant row =
+    (it : TypeDefinition) × HasOutline c ty it
+    × (own : List Ty) × (get_elem? it.variants variant ≡ some own)
+    × (length row ≡ length own)
+    × Each (IsField c ty variant) row
+
+abbrev pub AreFields : Context → MirTy → List (List MirTy) → Type 0
+AreFields c ty rows =
+    (it : TypeDefinition) × HasOutline c ty it
+    × (length rows ≡ length it.variants)
+    × (length rows < 2 ^ 32)
+    × Each (IsRow c ty) rows
+
+-- This stays true as locals are added.
+abbrev pub IsPlanned : Context → (types locals : List MirTy) → Local → Part → Type 0
+IsPlanned c types locals x part =
+    (last : List MirTy) (parts : Local → Option Part) (first : Local)
+    → IsPrefix locals last
+    → length locals ≤ first
+    → IsPart
+        (record {
+          context = c;
+          old_types = map ty_of types;
+          new_types = map ty_of last;
+          parts = parts;
+          first_temporary = first;
+        })
+        x part
+
+pub record Planned (c : Context) (types : List MirTy) (parts : List (Maybe Pieces))
+    (locals : List MirTy) : Type 0 where
+  pub prefix : IsPrefix types locals
+  pub each :
+      (x : Local) (part : Part) → parts_in parts x ≡ some part → IsPlanned c types locals x part
+  pub are_apart : (x x' y : Local) (part part' : Part) (slot slot' : Slot)
+      → parts_in parts x ≡ some part
+      → parts_in parts x' ≡ some part'
+      → local_in part slot ≡ some y
+      → local_in part' slot' ≡ some y
+      → (x ≡ x') × (slot ≡ slot')
+  pub laid : AreLaidOut c types → AreLaidOut c locals
+
+-- A type, and how many fields each variant has.
+abbrev pub Outline : Type 0
+Outline = MirTy × List ℕ
+
+abbrev pub outline_of : Pieces → Outline
+outline_of it = (it.ty, map length it.variants)
+
+abbrev pub outline_in : Shape → Outline
+outline_in it = (it.ty, map length it.rows)
+
+abbrev pub outlines : List Shape → List Outline
+outlines = map outline_in
+
+abbrev pub HaveShapes : List Outline → List (Maybe Pieces) → Type 0
+HaveShapes shapes = All λ it. IfSome it λ part. slice_get shapes part.shape ≡ Some (outline_of part)
+
+-- Parts with the same number are alike.
+abbrev pub IsShaped : Plan → Type 0
+IsShaped plan = (shapes : List Outline) × HaveShapes shapes plan.parts
+
+abbrev pub IsShapeOf : List Shape → MirTy → (index : ℕ) → Type 0
+IsShapeOf shapes ty index = (it : Shape) × (slice_get shapes index ≡ Some it) × (it.ty ≡ ty)
+
+abbrev pub AreShapes : Context → List Shape → Type 0
+AreShapes c = All λ (it : Shape). AreFields c it.ty it.rows
+
+abbrev pub HaveVariants : List Shape → Type 0
+HaveVariants = All λ (it : Shape). 0 < length it.rows
+
+abbrev pub Fewer : (old new : List (Maybe Pieces)) → Type 0
+Fewer old new = (x : Local) (part : Part) → parts_in new x ≡ some part → parts_in old x ≡ some part
+
+abbrev pub CanOpen : List (Maybe Pieces) → Opening → Type 0
+CanOpen parts it =
+    (part : Part)
+    → parts_in parts it.local ≡ some part
+    → (own : Local) × (local_in part (field_slot it.variant it.index) ≡ some own)
+
+-- ---- One leaf
+
+abbrev pub IsOld : Plan → Local → Type 0
+IsOld plan x = (x < length plan.types) × (x < length plan.parts)
+
+abbrev pub IsUnsplit : Plan → Local → Type 0
+IsUnsplit plan x = IsOld plan x × (parts_in plan.parts x ≡ none)
+
+abbrev pub IsSplittable : Plan → Statement → Type 0
+IsSplittable plan leaf =
+    NamesOnly (IsOld plan) leaf × Spares (IsUnsplit plan) leaf × OpensOnly (CanOpen plan.parts) leaf
+
+abbrev pub HasRead : Wholes → Local → Type 0
+HasRead reads x = (index : ℕ) × (temporary : Local) × (slice_get reads index ≡ Some (x, temporary))
+
+abbrev pub StillReads : (old new : Wholes) → Type 0
+StillReads old new = (x : Local) → HasRead old x → HasRead new x
+
+-- If it is split, it has been gathered.
+abbrev pub IsReady : Plan → Wholes → Local → Type 0
+IsReady plan reads x =
+    IsOld plan x × ((part : Part) → parts_in plan.parts x ≡ some part → HasRead reads x)
+
+abbrev pub ReadsReady : Plan → Wholes → Statement → Type 0
+ReadsReady plan reads = ReadsOnly (IsReady plan reads)
+
+abbrev pub IsWhole : Plan → (reads : Wholes) (old new : Operand) → Type 0
+IsWhole plan reads a b =
+    (c : Context) (locals : List MirTy) → Whole (splitting_by c plan locals) (onto reads []) a b
+
+abbrev pub as_wholes : Maps Mapper
+as_wholes = record {
+  worlds = record { World = Mapper; Fits = Same };
+  matching = λ it. on_operands (IsWhole it.plan.now it.reads);
+  Locals = λ _. Same;
+}
+
+abbrev pub MapsWholes :
+    Plan → Wholes → (Locals : Local → Local → Type 0) → Statement → Body → Type 0
+MapsWholes plan reads = MapsLeaf (on_operands (IsWhole plan reads))
+
+abbrev pub AssignsWhole : Plan → Statement → Type 0
+AssignsWhole plan (assign x _) = parts_in plan.parts x ≡ none
+AssignsWhole plan (call x _ _) = parts_in plan.parts x ≡ none
+AssignsWhole _ _ = Unit
+
+abbrev pub HaveLayouts : Context → Plan → Type 0
+HaveLayouts c plan =
+    (x : Local) (part : Part)
+    → parts_in plan.parts x ≡ some part
+    → have_layouts c [ part.ty ] ≡ true
+
+-- The new locals have the types of split ones.
+abbrev pub AddsWholes : Plan → (old new : List MirTy) → Type 0
+AddsWholes plan old new = (c : Context) → HaveLayouts c plan → AreLaidOut c old → AreLaidOut c new
+
+abbrev pub AreFirst : Context → Statement → List MirOperand → Type 0
+AreFirst c leaf operands = (x : Local) → Among (MirOperand.Copy x) operands → ReadsFirst c x leaf
+
+abbrev pub IsSplit : (Local → Option Part) → Local → Type 0
+IsSplit parts x = (part : Part) × (parts x ≡ some part)
+
+abbrev pub SplitAreFirst : Context → Plan → Statement → List MirOperand → Type 0
+SplitAreFirst c plan leaf operands =
+    (x : Local)
+    → IsSplit (parts_in plan.parts) x
+    → Among (MirOperand.Copy x) operands
+    → ReadsFirst c x leaf
+
+-- If it stores a split local, the place has a layout.
+abbrev pub CanStore : Context → (Local → Option Part) → Statement → Type 0
+CanStore c parts = StoresOnly λ x ty. IsSplit parts x → have_layouts c [ ty ] ≡ true
+
+pub record Gathering (plan : Plan) (before after : List MirTy) (operands : List MirOperand)
+    (reads : Wholes) (written : Body) : Type 0 where
+  pub prefix : IsPrefix before after
+  pub laid : AddsWholes plan before after
+  pub next : Local
+  pub is_added : next ≤ length after
+  pub holds : (c : Context) (last : List MirTy) (leaf : Statement)
+      → IsPrefix after last
+      → SplitAreFirst c plan leaf operands
+      → Gathered (splitting_by c plan last) leaf (onto reads []) next written
+
+abbrev pub GathersOne : Plan → MirOperand → (old new : List MirTy × Wholes) → Body → Type 0
+GathersOne plan a old new written =
+    (before : List MirTy) (operands : List MirOperand) (earlier : Body)
+    → Among a operands
+    → Gathering plan before old.0 operands old.1 earlier
+    → Gathering plan before new.0 operands new.1 (append earlier written)
+
+abbrev pub Finishes : Plan → Wholes → List MirTy → Statement → Body → Type 0
+Finishes plan reads locals leaf new =
+    (c : Context) (last : List MirTy)
+    → IsPrefix locals last
+    → SplitLeaf (splitting_by c plan last) (onto reads []) leaf new
+
+-- `None` means that nothing was written.
+abbrev pub Tries : Plan → Wholes → (old new : Writer) → Statement → Maybe (Unit {0}) → Type 0
+Tries _ _ old new _ None = text new ≡ text old
+Tries plan reads old new leaf (Some _) = Wrote old new λ written.
+    (c : Context) (last : List MirTy)
+    → SplitLeaf (splitting_by c plan last) (onto reads []) leaf written
+
+abbrev pub Defines : Local → Statement → Type 0
+Defines x (assign y _) = x ≡ y
+Defines x (call y _ _) = x ≡ y
+Defines _ _ = ⊥
+
+abbrev pub SplitBody : Context → Plan → List MirTy → Statement → Body → Type 0
+SplitBody c plan locals leaf new =
+    (last : List MirTy) → IsPrefix locals last → Split (splitting_by c plan last) (leaf ⨾ skip) new
+
+abbrev pub split_rules : Splitting → Rules
+split_rules s = record {
+  Leaf = λ _ leaf new. CanStore s.context s.parts leaf → Split s (leaf ⨾ skip) new;
+  Test = Whole s [];
+  Storage = λ x ty before kept. (s.parts x ≡ none) × KeepsStorage x ty before kept;
+}
+
+-- The model of `Splitter`.
+pub record Progress : Type 0 where
+  pub plan : Plan
+  pub locals : List MirTy
+  pub has_refused : Bool
+  -- How many terms the draft's table has.
+  pub term_count : ℕ
+
+pub record LeadsTo (it : Progress) (plan : Plan) (last : List MirTy) : Type 0 where
+  pub same : plan ≡ it.plan
+  pub prefix : IsPrefix it.locals last
+  pub laid : AddsWholes plan it.locals last
+  pub accepts : it.has_refused ≡ false
+
+abbrev pub splitter_rules : Rewriting Progress
+splitter_rules = record {
+  worlds = record { World = Context × Plan × List MirTy; Fits = λ w it. LeadsTo it w.1 w.2 };
+  rules = λ w. split_rules (splitting_by w.0 w.1 w.2);
+}
+
+-- The pass's contract. With `AddsLocals`, this is `IsSplit`.
+abbrev pub Splits :
+    Context → (old_types new_types : List MirTy) (parameter_count : ℕ) (old new : Body) → Type 0
+Splits c old_types new_types parameter_count old new =
+    (parts : Local → Option Part) × (first : Local) × (start : Body) × (rest : Body) × (append start
+        rest
+      ≡ new)
+    × let s : Splitting = record {
+      context = c;
+      old_types = map ty_of old_types;
+      new_types = map ty_of new_types;
+      parts = parts;
+      first_temporary = first;
+    } in
+      IsWellFormed s × Starts s parameter_count start × Split s old rest
+
+-- ---- The locals that the new code names
+
+pub record IsBelow (count : ℕ) (part : Part) : Type 0 where
+  pub tag : (tag : Local) → part.tag ≡ some tag → tag < count
+  pub fields : All (All (below count)) part.fields
+
+abbrev pub AreBelow : (count : ℕ) → List (Maybe Pieces) → Type 0
+AreBelow count = All λ it. IfSome it λ pieces. IsBelow count (part_in pieces)
+
+abbrev pub JobNames : (count : ℕ) → Job → Type 0
+JobNames count (Job.BuildIn target) = target < count
+JobNames count (Job.ExtractFrom value) = IsAllowed (below count) (operand_of value)
+JobNames _ Job.CopyOut = Unit
+
+-- This many locals are enough for the old ones and the parts.
+pub record Fits (count : ℕ) (plan : Plan) : Type 0 where
+  pub types : length plan.types ≤ count
+  pub are_old : length plan.parts ≤ length plan.types
+  pub parts : AreBelow count plan.parts
+
+abbrev pub ReadBelow : (count : ℕ) → Wholes → Type 0
+ReadBelow count = All λ (it : Local × Local). it.1 < count
+
+abbrev pub wholes_scope : Scoping Mapper
+wholes_scope = record {
+  IsSound = λ _. Unit;
+  Kept = Mapper;
+  kept = λ it. it;
+  given = λ it. apart (IsReady it.plan.now it.reads) (NamesOnly (IsReady it.plan.now it.reads));
+  Suffices = λ count it. (length it.plan.now.types ≤ count) × ReadBelow count it.reads;
+}
+
+abbrev pub splitter_scope : Scoping Progress
+splitter_scope = record {
+  IsSound = λ it. IsShaped it.plan;
+  Kept = Plan;
+  kept = λ it. it.plan;
+  given = λ plan. apart (IsUnsplit plan) (IsSplittable plan);
+  Suffices = λ count it. Fits count it.plan × (length it.locals ≤ count);
+}
+
+-- ---- The terms that the new code names
+
+abbrev pub AreShapesIn : (count : ℕ) → List Shape → Type 0
+AreShapesIn count = All λ (it : Shape). All (AreTyped count) it.rows
+
+abbrev pub ArePartsIn : (count : ℕ) → List (Maybe Pieces) → Type 0
+ArePartsIn count = All λ it. IfSome it λ part. IsTypeBelow count part.ty
+
+abbrev pub IfPartsIn : Plan → (ℕ → Type 0) → Type 0
+IfPartsIn plan P = (count : ℕ) → ArePartsIn count plan.parts → P count
+
+abbrev pub JobIn : (count : ℕ) → Job → Part → Type 0
+JobIn count (Job.BuildIn _) part = TypeIn count part.ty
+JobIn count (Job.ExtractFrom value) _ = OperandIn count (operand_of value)
+JobIn _ Job.CopyOut _ = Unit
+
+abbrev pub StayTyped : (old new : List MirTy) (count : ℕ) → Type 0
+StayTyped old new count = AreTyped count old → AreTyped count new
+
+-- Of the code that is written, and the locals that are added.
+pub record AddsTyped (old new : Writer) (before after : List MirTy) (count : ℕ) : Type 0 where
+  pub code : StaysTyped old new count
+  pub locals : StayTyped before after count
+
+pub record HoldsTypes (count : ℕ) (plan : Plan) (all : List MirTy) : Type 0 where
+  pub parts : ArePartsIn count plan.parts
+  pub locals : AreTyped count all
+
+abbrev pub splitter_reading : Reading Progress
+splitter_reading count it = it.term_count ≡ count
+
+abbrev pub splitter_typing : Typing Progress
+splitter_typing = keeps_terms λ count it. ArePartsIn count it.plan.parts

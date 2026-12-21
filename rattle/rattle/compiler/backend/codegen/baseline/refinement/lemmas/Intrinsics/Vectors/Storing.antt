@@ -1,0 +1,439 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Storing the active lanes, from a copy of the vector.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Nothing, Placement, ◌▹◌
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong, load_unchanged
+from Rattle.assembler.specs.Machine use Core, effective, set_register, wrap
+from Rattle.x64_refinement.specs.Convention use type_of
+from Rattle.x64_refinement.specs.Instructions use Rdi, Rsi
+from Rattle.x64_refinement.specs.Internal.Frame use above
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Lanewise use
+    LoadBytes, StoreBytes, lane_repr, lanes_depth, log_size
+from Rattle.x64_refinement.specs.Internal.Intrinsic.Vector use
+    IfActive, InBuffer, LanePointer, Stores, buffer_word
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, along, assuming, at_address, can_read_of_write,
+    frame_base, no_reserves, passed, readable_is_low, still_encodes, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Changes use IsInside, frame_order, is_unreachable
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use giving, if_found
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Branches use run_if_active
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Buffers use
+    Buffer, IsFound, buffer_is_apart, buffer_is_kept, buffer_is_private, lane_depth, lane_is_inside,
+    lane_place, run_find_buffer, run_in_buffer, with_buffer_written, word_order
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Building use
+    AreOwn, from_first, from_lane, next_action, no_action_left
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Bytes use run_load_pair, run_store_bytes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Fetching use AtLane
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Loading use run_lane_pointer
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Looping use
+    DoesLane, run_each_lane, run_start_lanes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Reading use Seen, lanes_seen
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Shapes use
+    encoded_vector, later_is_higher, vector_of, whole_layout, whole_size
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Types use size_bounds, vector_is_housed
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Words use
+    guarded, guarded_word, guards, has_guarded, reads_free, word_at_depth
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    Kept, Ready, Scope, bounds, in_range_of, kept, local_place
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    can_read_private, can_write_private, place_has_room
+from Rattle.x64_refinement.specs.Lemmas.Places.Accesses use after_store
+from Rattle.x64_refinement.specs.Lemmas.Places.Laws use nans_are_unused
+from Rattle.x64_refinement.specs.Lemmas.Places.Loads use choosing_nans
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use run_load_known
+from Rattle.x64_refinement.specs.Lemmas.Transfers use run_write
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+from RattleDenotation.Context use Action, gives, performs
+from RattleDenotation.Denotation use choose_nans, run_action, run_actions
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use on_memory
+from RattleDenotation.Vectors use for_lanes, is_active, lane_pointer
+from RattleFunction.Agreement use Encodes
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.MemoryOp use store
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Local, Mask, Operand, Ty, copy
+from RattleLanguage.Value use Pointer, Value, Values, from_values, has_nan, unit
+from RattleMachine.Thread use Computation
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (locals : Locals) (lends : this.lends ≡ true) (are_own : AreOwn this locals)
+    (is_running : IsInside this aim.frames) {source : Local} (seen : Seen this locals source)
+    (destination : Ty) (is_scattered : Bool) (mask : Mask) (pointer : Operand)
+    (done : Computation) where
+  abbrev pub storing : (nans lane : ℕ) → Option Action
+  storing nans lane =
+      let (count, layout) : ℕ × Layout = (seen.type.count, seen.type.layout) in
+      bind (is_active (the_context this) locals destination nans mask count lane) λ active.
+        bind
+          (lane_pointer (the_context this) locals destination nans is_scattered pointer count lane
+            layout.size)
+          λ address.
+            bind
+              (bind (get_elem? (lanes_seen seen) lane)
+                (layout.encode (nans / 256 ^ (lane * layout.size))))
+              λ bytes.
+                cond active
+                  (performs (on_memory (store address layout.size layout.align bytes))
+                    λ _. some unit)
+                  (gives unit)
+
+  mod _ (buffer : Buffer scope seen.type) (nans : ℕ) (whole : Bytes)
+      (encodes : (whole_layout seen.type.is_laid_out).encode nans seen.whole ≡ some whole) where
+    record HasStored (lane : ℕ) (tree : Computation) (h : Heap) (bytes : ℕ → ℕ) : Type 0 where
+      is_left : tree ≡ (run_actions (from_lane seen.type.count (storing nans) lane) >>= λ _. done)
+      is_found : IsFound buffer bytes
+      stands : (i : ℕ)
+          → i < seen.type.count * seen.type.layout.size
+          → Encodes
+              (DescribedIn this h.shared.tables)
+              h.shared.memory
+              (whole i)
+              (bytes (buffer.address + i))
+
+    is_part : (lane : ℕ) (bytes : Bytes)
+        → bind
+            (get_elem? (lanes_seen seen) lane)
+            (seen.type.layout.encode (nans / 256 ^ (lane * seen.type.layout.size)))
+          ≡ some bytes
+        → (i : ℕ) → i < seen.type.layout.size
+        → whole (lane * seen.type.layout.size + i) ≡ bytes i
+    is_part lane bytes found i inside =
+        let (value, is_there, is_encoded) = bind_found (get_elem? (lanes_seen seen) lane) _ found in
+        let lanes = encoded_vector seen.type.is_laid_out nans seen.whole whole encodes in
+        let same : seen.held.values ≡ lanes.values =
+          cc only (sym seen.held.is_vector ∙ lanes.is_vector) in
+        let (own, has_own, each) =
+          lanes.each lane value
+            (subst (λ (it : Values). get_elem? (from_values it) lane ≡ some value) same is_there) in
+        let is_own : own ≡ bytes = cc only (sym has_own ∙ is_encoded) in
+        each i inside ∙ ap (λ (it : Bytes). it i) is_own
+
+    stores_lane : (from to : ℕ)
+        → let lane = lane_repr this.plan source in
+          IfActive this.plan scope.depth mask
+            (LanePointer this.plan scope.depth Rdi is_scattered pointer lane
+              ▹ InBuffer this.plan Rsi scope.depth lane
+              ▹ LoadBytes lane (above Rsi 0)
+              ▹ StoreBytes lane (above Rdi 0))
+            Nothing at from to
+          → DoesLane at aim scope locals seen.type.count HasStored from to
+    stores_lane from to code lane tree h s is_inside (ready, counts, so_far) next =
+        let context = the_context this in
+        along (so_far.is_left ∙ next_action count (storing nans) lane _ is_inside) (
+          if_found later (is_active context locals destination nans mask count lane) _
+            λ active is_it.
+              if_found later
+                (lane_pointer context locals destination nans is_scattered pointer count lane size)
+                _
+                λ address is_address.
+                  if_found later
+                    (bind (get_elem? (lanes_seen seen) lane)
+                      (seen.type.layout.encode (nans / 256 ^ (lane * size))))
+                    _ λ bytes has_bytes. by_mask active address bytes is_it is_address has_bytes)
+      where
+        count : ℕ
+        count = seen.type.count
+
+        size : ℕ
+        size = seen.type.layout.size
+
+        depth : ℕ
+        depth = lane_depth scope seen.type
+
+        has_room : (scope.depth ≤ depth) × (depth ≤ this.plan.greatest_depth)
+        has_room = omega only (word_order buffer)
+
+        inner : Scope this
+        inner = guarded scope depth h.shared s.bytes
+
+        later : Value → Computation
+        later _ = run_actions (from_lane count (storing nans) (lane + 1)) >>= λ _. done
+
+        here : AtLane aim inner locals scope.depth count lane
+        here = record {
+          lends = lends;
+          are_own = are_own;
+          has_lane = rw (← counts.has_lane) (
+              guarded_word depth has_room ready (lanes_depth scope.depth)
+                (omega only (word_order buffer)));
+          is_inside = (is_inside, (size_bounds seen.type).2);
+          is_running = is_running;
+        }
+
+        goes_on : (after : Heap) (t : Core)
+            → Ready inner scope.bottom locals after.shared (kept t)
+            → At aim (later unit) after to t
+        goes_on after t still =
+            let order = word_order buffer in
+            let kept_it = has_guarded depth has_room ready still in
+            let same_word : (own : ℕ)
+                → (scope.depth + 8 ≤ own) × (own ≤ depth)
+                → word_at_depth this own t.bytes ≡ word_at_depth this own s.bytes =
+              λ own inside.
+                load_cong 8 _ _ _ _
+                  λ i early. ap (◌% 256) (kept_it.keeps _ (omega only (inside, early, order))) in
+            next _ after t kept_it.ready
+              (record {
+                has_count = same_word _ (omega only order) ∙ counts.has_count;
+                has_lane = same_word _ (omega only order) ∙ counts.has_lane;
+              })
+              (record {
+                is_left = refl;
+                is_found = same_word _ (omega only order) ∙ so_far.is_found;
+                stands = λ i inside.
+                    rw
+                      (buffer_is_kept buffer kept_it lends (buffer.address + i) (omega only inside))
+                      (still_encodes kept_it.advances _ _ (so_far.stands i inside));
+              })
+
+        by_mask : (active : Bool) (address : Pointer) (bytes : Bytes)
+            → is_active (the_context this) locals destination nans mask count lane ≡ some active
+            → lane_pointer
+                (the_context this)
+                locals destination nans is_scattered pointer count lane size
+              ≡ some address
+            → bind
+                (get_elem? (lanes_seen seen) lane)
+                (seen.type.layout.encode (nans / 256 ^ (lane * size)))
+              ≡ some bytes
+            → At aim
+                (run_action (
+                    cond active
+                      (performs
+                        (on_memory (store address size seen.type.layout.align bytes))
+                        λ _. some unit)
+                      (gives unit))
+                  >>= later)
+                h from s
+        by_mask false _ _ is_it _ _ = giving later unit (
+            run_if_active at to here (guards depth has_room ready) destination nans mask _ _ false
+              code is_it
+              λ t still _ _ is_empty rejoins.
+                at_address is_empty (rejoins _ h t (goes_on h t still)))
+        by_mask true address bytes is_it is_address has_bytes =
+            let order = word_order buffer in
+            let place = lane_place buffer lane in
+            let target = wrap address.address in
+            let has_size = seen.type.has_size in
+            run_if_active at to here (guards depth has_room ready) destination nans mask _ _ true
+              code is_it
+              λ t still _ end way rejoins.
+                run_lane_pointer at _ seen.type here still destination nans true is_scattered
+                  pointer address way.first is_address
+                  λ u now is_at is_public. assuming λ well_formed _.
+                    run_in_buffer at _ buffer lane false way.rest.first
+                      (rw (← so_far.is_found) (
+                        guarded_word depth has_room ready (buffer_word this.plan scope.depth)
+                          (omega only order) locals h u scope.bottom now well_formed))
+                      (here.has_lane locals h u scope.bottom now well_formed) is_inside
+                      λ aimed facts.
+                        run_load_pair at _ {s = aimed} place (lane_repr this.plan source)
+                          way.rest.rest.first (facts.is_at,
+                            omega only
+                              (buffer.is_below, order, later_is_higher lane count size is_inside))
+                          (can_read_private this h place _ λ a low high.
+                            buffer_is_private buffer
+                              (has_guarded depth has_room ready now).ready.frame well_formed a
+                              (lane_is_inside buffer lane a is_inside
+                                (low, omega only (high, has_size))))
+                          λ loaded near same. assuming λ formed _.
+                            let keeps = near.keeps ∙ facts.keeps in
+                            let is_ready =
+                              subst⁻¹ (Ready inner scope.bottom locals h.shared) keeps now in
+                            let kept_it = has_guarded depth has_room ready now in
+                            after_store h loaded is_ready.frame formed address is_public size
+                              seen.type.layout.align later bytes
+                              λ memory touched done_it.
+                                let after : Heap = record h {
+                                  shared.memory = memory;
+                                  touched = touched;
+                                  reserves = no_reserves;
+                                } in
+                                assuming {h = after} λ formed_after _.
+                                  run_store_bytes at {h = after} end {s = loaded} target
+                                    (lane_repr this.plan source) way.rest.rest.rest
+                                    (near.keeps_rdi ∙ facts.keeps_other ∙ is_at,
+                                      omega only (
+                                        readable_is_low this after formed_after target size
+                                          (can_read_of_write this after formed_after target size
+                                            done_it.can_write)
+                                          (omega only (size_bounds seen.type))))
+                                    (rw (← has_size) done_it.can_write)
+                                    λ new stored. rejoins _ after _ (
+                                      goes_on after (record loaded { bytes = new })
+                                        (record {
+                                          frame =
+                                              done_it.catches_up new
+                                                (λ i inside.
+                                                  let offset = lane * size + i in
+                                                  let is_lane : i < 2
+                                                        ^ log_size (lane_repr this.plan source) =
+                                                    omega only (inside, has_size) in
+                                                  let is_there : place + i
+                                                      ≡ buffer.address + offset =
+                                                    omega only in
+                                                  let is_copy : new (target + i)
+                                                      ≡ s.bytes (buffer.address + offset) =
+                                                    stored.each i is_lane
+                                                    ∙ same i is_lane
+                                                    ∙ ap (λ (k : Kept). k.bytes (place + i))
+                                                        facts.keeps
+                                                    ∙ buffer_is_kept buffer kept_it lends _ (
+                                                        lane_is_inside buffer lane _ is_inside
+                                                          (omega only inside))
+                                                    ∙ ap s.bytes is_there in
+                                                  rw (is_copy,
+                                                      ← (is_part lane bytes has_bytes i inside))
+                                                    (so_far.stands offset (
+                                                      omega only (inside,
+                                                        later_is_higher lane count size
+                                                          is_inside))))
+                                                λ a.
+                                                  by_test (leb target a && ltb a (target + size))
+                                                    (λ inside. inr (inl (grind_qf only inside)))
+                                                    λ outside. inl (
+                                                      stored.writes.keeps a
+                                                        (grind_qf only (outside, has_size)));
+                                          has_rsp = is_ready.has_rsp;
+                                          has_rbp = is_ready.has_rbp;
+                                          keeps_others = is_ready.keeps_others;
+                                        }))
+
+  pub run_stores : (from to : ℕ) (h : Heap) (s : Core) (running : (nans : ℕ) → Computation)
+      → Stores this.plan scope.depth is_scattered mask pointer (copy source) at from to
+      → scope.rooms ≡ none
+      → ((nans : ℕ)
+          → running nans ≡ (run_actions (for_lanes seen.type.count (storing nans)) >>= λ _. done))
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → ((after : Heap) (t : Core)
+          → Ready scope scope.bottom locals after.shared (kept t)
+          → At aim done after to t)
+      → At aim (choose_nans (some seen.whole) >>= running) h from s
+  run_stores _ to h s running given are_free runs ready finishes =
+      let code = given.code in
+      let it = seen.type in
+      let total = it.count * it.layout.size in
+      let has_size : value_size (the_declarations this) seen.whole ≡ total =
+        ap (value_size (the_declarations this)) seen.held.is_vector ∙ whole_size it.is_laid_out in
+      let place = local_place scope source in
+      run_start_lanes at _ ready source it code.first λ t still counts _.
+        run_find_buffer at _ still it code.rest.first are_free counts
+          λ buffer u now counted is_found. assuming λ well_formed _.
+            let order = word_order buffer in
+            let word = buffer_word this.plan scope.depth in
+            let found = reads_free h u now word (omega only order) well_formed (omega only order) in
+            let aimed = set_register Rdi buffer.address u in
+            let is_target : effective (above Rdi 0) aimed ≡ buffer.address =
+              omega only (buffer.is_below, order) in
+            let has_room =
+              (place_has_room now.frame source seen.whole
+                (now.frame.has_values source seen.whole seen.is_read).can_hold
+                (vector_is_housed this scope.places source it.is_vector)).0 in
+            let is_positive : 1 ≤ total = omega only (size_bounds it,
+              later_is_higher 0 it.count it.layout.size it.is_laid_out.has_lanes) in
+            run_load_known u buffer.address code.rest.rest.first
+              (record { can_read = found.can_read; has_word = found.has_word ∙ is_found })
+              (run_write at _ {s = aimed} {memory = h.shared.memory} now (above Rdi 0) (copy source)
+                seen.whole code.rest.rest.rest.first seen.is_read
+                (is_unreachable now.frame well_formed) (inl refl, omega only)
+                (can_write_private this h _ _ λ a low high.
+                  buffer_is_private buffer now.frame well_formed a
+                    (omega only (low, high, is_target, has_size)))
+                (omega only (is_target, buffer.is_above, frame_order now.frame))
+                (λ local is_copy.
+                  let is_source : source ≡ local = cc only is_copy in
+                  rw (← is_source, is_target)
+                    (by_test
+                      (leb place.start buffer.address && ltb buffer.address (place.start + total))
+                      (λ inside. absurd (
+                        buffer_is_apart buffer now.frame source buffer.address
+                          (omega only is_positive)
+                          (in_range_of place _ (grind_qf only (inside, has_room, has_size)))))
+                      λ outside. grind_qf only (outside, has_size)))
+                λ copied wrote holds _.
+                  let is_elsewhere = λ (own : ℕ) (inside : (scope.depth + 8 ≤ own) × (own ≤ word)).
+                    load_cong 8 (frame_base this - own) (frame_base this - own) u.bytes copied.bytes
+                      λ i early. ap (◌% 256) (
+                        omega only (wrote.1 (frame_base this - own + i), inside, early, order,
+                          is_target, has_size, buffer.is_below, now.has_rsp,
+                          frame_order now.frame)) in
+                  let is_ready : Ready scope scope.bottom locals h.shared (kept copied) =
+                    subst⁻¹ (Ready scope scope.bottom locals h.shared) wrote.0 (record {
+                      frame = with_buffer_written buffer now.frame well_formed copied.bytes λ a.
+                          elim (wrote.1 a) [
+                            | inl same ↦ inl same
+                            | inr (inl inside) ↦
+                                inr (inr (omega only (inside, is_target, has_size)))
+                            | inr (inr is_pushed) ↦ inr (inl (inl
+                                  (omega only (is_pushed, now.has_rsp, (bounds this).0))))
+                          ];
+                      has_rsp = now.has_rsp;
+                      has_rbp = now.has_rbp;
+                      keeps_others = now.keeps_others;
+                    }) in
+                  let has_whole : layout_of (the_declarations this) (type_of seen.whole)
+                      ≡ some (whole_layout it.is_laid_out) =
+                    rw seen.held.is_vector it.is_laid_out.has_whole in
+                  let is_layout : holds.layout ≡ whole_layout it.is_laid_out =
+                    cc only (sym holds.has_layout ∙ has_whole) in
+                  let encodes =
+                    subst (λ (own : Layout). own.encode holds.nans seen.whole ≡ some holds.bytes)
+                      is_layout holds.encodes in
+                  choosing_nans (some seen.whole) holds.nans running λ nans same_nans.
+                    let either : (whole_layout it.is_laid_out).encode nans seen.whole
+                        ≡ (whole_layout it.is_laid_out).encode holds.nans seen.whole =
+                      let unused =
+                        nans_are_unused (the_declarations this) this.host.is_linked.is_for_x86
+                          (vector_of it.lane it.count) (whole_layout it.is_laid_out) in
+                      by_test (has_nan seen.whole) (λ has_some. rw (same_nans has_some))
+                        λ has_none.
+                          unused nans seen.whole it.is_laid_out.has_whole has_none
+                          ∙ sym (unused holds.nans seen.whole it.is_laid_out.has_whole has_none) in
+                    let Stored = HasStored buffer nans holds.bytes (either ∙ encodes) in
+                    run_each_lane at aim scope locals it.count Stored (omega only order)
+                      (size_bounds it).2
+                      (λ _ _ _ _ _ written old. record {
+                        is_left = old.is_left;
+                        is_found =
+                            load_unchanged 8 _ written (inl (omega only order)) ∙ old.is_found;
+                        stands = λ i inside.
+                            rw
+                              (written.keeps (buffer.address + i)
+                                (inl (omega only (inside, buffer.is_below, order))))
+                              (old.stands i inside);
+                      })
+                      to
+                      (λ left after last (last_ready, _, all).
+                        along (all.is_left ∙ no_action_left it.count (storing nans) _)
+                          (finishes after last last_ready))
+                      _ _ code.rest.rest.rest.rest
+                      (stores_lane buffer nans holds.bytes (either ∙ encodes))
+                      it.is_laid_out.has_lanes _ (passed h) copied (is_ready,
+                        record {
+                          has_count = is_elsewhere _ (omega only order) ∙ counted.has_count;
+                          has_lane = is_elsewhere _ (omega only order) ∙ counted.has_lane;
+                        },
+                        record {
+                          is_left =
+                              runs nans
+                              ∙ ap (λ lanes. run_actions lanes >>= λ _. done)
+                                  (from_first it.count (storing nans));
+                          is_found = is_elsewhere _ (omega only order) ∙ is_found;
+                          stands = λ i inside. rw (← is_target) (
+                              holds.each i
+                                (omega only (inside, ap (λ (own : Layout). own.size) is_layout)));
+                        }))

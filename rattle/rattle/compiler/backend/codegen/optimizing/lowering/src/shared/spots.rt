@@ -1,0 +1,527 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Checks that locals which share the bytes of their homes keep the values that the code reads.
+//! Such a local has a loan of its own home while its value is there.
+
+ghost { from Prim.Native.Nat use suc };
+ghost { from Rattle.layout.specs.Internal.Functions use IsCurrent };
+ghost { from Rattle.mir.specs.Bodies use statement_of };
+ghost { from Rattle.mir.specs.Meaning use rvalue_of };
+ghost { from Rattle.mir.types use rvalue-Operand as Operand };
+ghost { from Rattle.o3_tracking.specs.Shared.Loans use AreAmong };
+ghost { from Rattle.o3_tracking.specs.Shared.Spots use AreOwn };
+ghost { from Rattle.to_mid.specs.Internal.Code use Writes };
+ghost { from Rattle.to_mid.specs.Internal.Control.Ceding use MayTake };
+ghost {
+  from Rattle.to_mid.specs.Internal.Control.Overlays use
+    Anchors, AreFieldsAt, AreGone, AreSafe, AreSpotted, IsBeside, IsNamed, IsSafe, IsSpot,
+    LendsSpot, Spares, StartsAt, named_in
+};
+ghost { from Rattle.to_mid.specs.Internal.Control.Usages use WritesNoRoot };
+ghost { from Rattle.to_mid.specs.Internal.Control.Walking use CoversNames, WalksLeaf };
+ghost {
+  from Rattle.to_mid.specs.Internal.Existing use
+    HasFrame, IsSet as IsSet_, Knows, Stays, borrowers, named_by_leaf, named_by_rvalue
+};
+ghost { from Rattle.to_mid.specs.Internal.Locals use at_base };
+ghost { from Rattle.to_mid.specs.Internal.Shared.Hints use Takes };
+ghost { from Rattle.to_mid.specs.Internal.Shared.Lending use loans_of };
+ghost {
+  from Rattle.to_mid.specs.Internal.Slots use
+    fixed, is_area, is_below, is_shared_in, is_special_in, is_writable
+};
+ghost { from Rattle.to_mid.specs.Internal.Statements use target_of };
+ghost { use RattleLanguage.Syntax as Mir };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from native.List use get_elem? as get_elem__, get_or };
+ghost { from std.Option use some };
+
+pub(crate) mod answer;
+pub(crate) mod ceded;
+mod inside;
+pub(crate) mod laid;
+pub(crate) mod lent;
+pub(crate) mod relay;
+
+use super::hints::Hints;
+use super::{Shared, closed};
+use crate::builder::word;
+use crate::function::Lowering;
+use crate::loans::Loan;
+use crate::place::address::find_offset;
+use crate::value::{Source, Value};
+use crate::{Declined, loans, statement};
+use layout::ShapeId;
+use mid::{Addr, Base, Index};
+use mir::{List, Local, Operand, Rvalue, Statement};
+
+/// The bytes of the area or of the result's place that a local has while its value is needed.
+#[derive(Clone, Copy)]
+pub struct Spot {
+    local: Local,
+    base: Base,
+    start: u32,
+    size: u32,
+}
+
+pub(crate) fn find(pass: &Lowering<'_>, local: Local) -> Option<Spot>
+    ensures found { IfSome result λ spot. (spot.local ≡ local) × IsSpot (fixed pass.now) spot }
+    ensures missing { result ≡ None → is_shared_in (fixed pass.now) local ≡ false }
+{
+    let home = home_in(&pass.homes, local)?;
+    let Source::Memory(address) = home.source else {
+        return None;
+    };
+    let start = start_in(address, pass.zone.end)?;
+    Some(Spot {
+        local,
+        base: address.base,
+        start,
+        size: home.size,
+    })
+}
+
+pub(crate) fn home_in(homes: &[Value], local: Local) -> Option<Value>
+    ensures found { IfSome result λ home. get_elem__ homes.now local ≡ some home }
+    ensures missing { result ≡ None → length homes.now ≤ local }
+{
+    if (local as usize) < homes.len() {
+        Some(homes[local as usize])
+    } else {
+        None
+    }
+}
+
+fn start_in(address: Addr, zone: u32) -> Option<u32>
+    ensures found {
+        IfSome result
+          λ start. (address ≡ at_base address.base start) × (is_below zone address ≡ true)
+    }
+    ensures missing { result ≡ None → is_below zone address ≡ false }
+{
+    let Index::None = address.index else {
+        return None;
+    };
+    if address.disp < 0 || (is_area(address.base) && address.disp as u32 >= zone) {
+        return None;
+    }
+    Some(address.disp as u32)
+}
+
+fn is_area(base: Base) -> bool
+    ensures { result ≡ is_area base }
+{
+    matches!(base, Base::Area)
+}
+
+fn is_same_base(first: Base, second: Base) -> bool
+    ensures { IsTrue result → first ≡ second }
+{
+    match (first, second) {
+        (Base::Area, Base::Area) => true,
+        (Base::Reg { reg }, Base::Reg { reg: other }) => reg.id == other.id,
+        _ => false,
+    }
+}
+
+/// From here on, the anchor has the address of the result's place.
+pub(crate) fn anchor(pass: &mut Lowering<'_>)
+    requires { IsSet_ pass.old }
+    ensures value {
+        (pass.new ≡ record pass.old { out = pass.new.out })
+        × Writes pass.old.out pass.new.out (Anchors (fixed pass.old))
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    if pass.zone.room == 0 {
+        return;
+    }
+    match pass.result_address {
+        Some(result) => pass.out.set(pass.zone.anchor, word(result)),
+        None => {
+            pass.out.decline(Declined::Borrow);
+        }
+    }
+}
+
+/// Whether the code can read the local here.
+pub(super) fn is_kept(pass: &Lowering<'_>, local: Local) -> bool
+    ensures { IsTrue result → (is_gone : _) → AreGone pass.now is_gone → is_gone local ≡ false }
+{
+    match find(pass, local) {
+        Some(_) => loans::find(&pass.loans, local).is_some(),
+        None => !is_set(&pass.unread, local) && !is_special(pass, local),
+    }
+}
+
+pub(crate) fn is_special(pass: &Lowering<'_>, local: Local) -> bool
+    ensures { result ≡ is_special_in (fixed pass.now) local }
+{
+    lent::is_lent(pass, local) || laid::is_rooted(pass, local)
+}
+
+fn is_set(marks: &[bool], local: Local) -> bool
+    ensures { result ≡ get_or marks.now local false }
+{
+    (local as usize) < marks.len() && marks[local as usize]
+}
+
+/// The loans that the plan wants where paths next meet.
+pub(crate) fn lasting(pass: &Lowering<'_>, hints: &mut Hints) -> Vec<Loan>
+    requires { IsSet_ pass.now }
+    ensures value { AreSpotted (fixed pass.now) (loans_of result) }
+    ensures named { borrowers result ≤ length pass.now.types }
+    ensures hints { Takes hints.old hints.new 0 }
+{
+    let mut lasting = Vec::new();
+    for &local in hints.take_lasting().as_slice() {
+        if let Some(spot) = find(pass, local) {
+            lasting.push(Loan::of_buffer(spot.local));
+        }
+    }
+    lasting
+}
+
+/// The same, with loans of memory.
+pub(crate) fn joining(pass: &Lowering<'_>, hints: &mut Hints) -> Vec<Loan>
+    requires { IsSet_ pass.now }
+    ensures value { AreOwn (loans_of result) }
+    ensures named { borrowers result ≤ length pass.now.types }
+    ensures hints { Takes hints.old hints.new 0 }
+{
+    let mut lasting = Vec::new();
+    for &local in hints.take_lasting().as_slice() {
+        if let Some(spot) = find(pass, local) {
+            lasting.push(Loan::of_buffer(spot.local));
+        } else if lent::is_lent(pass, local) {
+            lasting.push(lent::loan_of(local));
+        }
+    }
+    lasting
+}
+
+pub(super) fn lower_leaf<level l>(
+    pass: &mut Lowering<'_>,
+    shared: &Shared,
+    statement: Statement<'_>,
+)
+where
+    l >= 1,
+    logic l
+    requires {
+        IsSet_ pass.old
+        × HasFrame pass.old shared.now
+        × Knows pass.old (named_by_leaf statement)
+        × (shared.now.is_generic ≡ false)
+    }
+    ensures value {
+        CoversNames pass.old shared.now (statement_of statement)
+        → WalksLeaf pass.old pass.new shared.now shared.now (statement_of statement)
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    if let Some((pointer, spot)) = laid::root(pass, &statement) {
+        return laid::lower_leaf(pass, shared, statement, pointer, spot);
+    }
+    if let Some(taker) = inside::taker(pass, &statement) {
+        return inside::pass_on(pass, taker);
+    }
+    let target = target_of(pass, &statement);
+    if !may_assign(pass, target, &statement) {
+        pass.out.declined = Some(Declined::Borrow);
+        return;
+    }
+    let mut lent = lent::take_loans(pass);
+    spare(pass, target, &statement);
+    laid::keep_apart(pass, &mut lent, target, false);
+    if let Some(usage) = lent::usage(pass, shared, &statement) {
+        let kept = std::mem::replace(&mut pass.loans, Vec::new());
+        lent::lower(pass, &mut lent, usage);
+        return rejoin(pass, kept, &lent, target);
+    }
+    if !closed::statement(pass, shared, &statement) {
+        pass.out.declined = Some(closed::fault(pass, &statement));
+        return;
+    }
+    if lent::is_written(pass, &statement) {
+        pass.out.declined = Some(Declined::Borrow);
+        return;
+    }
+
+    lent::keep_if_quiet(&mut lent, &statement);
+    let kept = std::mem::replace(&mut pass.loans, loans::copy(&lent));
+    statement::lower_leaf(pass, statement);
+    rejoin(pass, kept, &lent, target);
+}
+
+/// The loans of spots, and then those of memory.
+fn rejoin(pass: &mut Lowering<'_>, mut kept: Vec<Loan>, lent: &[Loan], target: Option<Spot>)
+    requires {
+        IsSet_ pass.old
+        × Knows pass.old (borrowers kept)
+        × Knows pass.old (borrowers lent.now)
+        × Knows pass.old (named_in target)
+    }
+    ensures value {
+        (pass.new ≡ record pass.old { loans = pass.new.loans })
+        × (own : _) × LendsSpot (loans_of kept) own target
+        × (loans_of pass.new.loans ≡ own ++ loans_of lent.now)
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    lend(&mut kept, target);
+    kept.extend_from_slice(lent);
+    pass.loans = kept;
+}
+
+fn may_assign(pass: &Lowering<'_>, target: Option<Spot>, statement: &Statement<'_>) -> bool
+    ensures {
+        IsTrue result
+        → IfSome target (MayTake pass.now) × WritesNoRoot pass.now (statement_of statement.now)
+    }
+{
+    is_writable(pass, target) && !laid::is_written(pass, statement)
+}
+
+fn is_writable(pass: &Lowering<'_>, target: Option<Spot>) -> bool
+    ensures { IsTrue result → IfSome target (MayTake pass.now) }
+{
+    is_ours(pass, target) && !ceded::is_taken(pass, target)
+}
+
+/// An argument's place is the caller's.
+fn is_ours(pass: &Lowering<'_>, target: Option<Spot>) -> bool
+    ensures { IsTrue result → IfSome target λ spot. is_writable pass.now.zone spot.base ≡ true }
+{
+    match target {
+        Some(
+            Spot {
+                base: Base::Reg { reg },
+                ..
+            },
+        ) => reg.id == pass.zone.anchor.id,
+        _ => true,
+    }
+}
+
+fn spare(pass: &mut Lowering<'_>, target: Option<Spot>, statement: &Statement<'_>)
+    requires { IsSet_ pass.old × Knows pass.old (named_by_leaf statement.now) }
+    ensures value {
+        (pass.new ≡ record pass.old { loans = pass.new.loans })
+        × AreAmong (loans_of pass.new.loans) (loans_of pass.old.loans)
+        × IfSome target λ spot.
+          target_of (statement_of statement.now) ≡ some spot.local
+          → Spares pass.old spot (statement_of statement.now) (loans_of pass.new.loans)
+    }
+    ensures exists { Stays pass.old pass.new }
+{
+    if let Some(target) = target {
+        pass.loans = spared(pass, target, statement);
+    }
+}
+
+fn lend(loans: &mut Vec<Loan>, target: Option<Spot>)
+    ensures value { LendsSpot (loans_of loans.old) (loans_of loans.new) target }
+    ensures named { borrowers loans.new ≤ max (borrowers loans.old) (named_in target) }
+{
+    if let Some(target) = target {
+        loans::lend(loans, Loan::of_buffer(target.local));
+    }
+}
+
+fn target_of(pass: &Lowering<'_>, statement: &Statement<'_>) -> Option<Spot>
+    ensures found {
+        IfSome result λ spot.
+          (target_of (statement_of statement.now) ≡ some spot.local) × IsSpot (fixed pass.now) spot
+    }
+    ensures named { named_in result ≤ named_by_leaf statement.now }
+    ensures missing {
+        result ≡ None
+        → (local : _) → target_of (statement_of statement.now) ≡ some local
+        → is_shared_in (fixed pass.now) local ≡ false
+    }
+{
+    match statement {
+        Statement::Assign(local, _)
+        | Statement::Vector(local, _)
+        | Statement::Bulk(local, _, _)
+        | Statement::Call(local, _, _)
+        | Statement::ReadConstant(local, _, _, _)
+        | Statement::WithStorage(local, _, _) => find(pass, *local),
+        _ => None,
+    }
+}
+
+/// The loans that outlast the statement's write to the target.
+fn spared(pass: &Lowering<'_>, target: Spot, statement: &Statement<'_>) -> Vec<Loan>
+    requires { IsSet_ pass.now × Knows pass.now (named_by_leaf statement.now) }
+    ensures value {
+        target_of (statement_of statement.now) ≡ some target.local
+        → Spares pass.now target (statement_of statement.now) (loans_of result)
+    }
+    ensures among { AreAmong (loans_of result) (loans_of pass.now.loans) }
+    ensures named { borrowers result ≤ borrowers pass.now.loans }
+{
+    match statement {
+        Statement::Assign(local, rvalue) => spared_by(pass, target, *local, rvalue),
+        _ => safe(pass, target, &List::empty()),
+    }
+}
+
+fn spared_by(pass: &Lowering<'_>, target: Spot, local: Local, rvalue: &Rvalue<'_>) -> Vec<Loan>
+    requires {
+        IsSet_ pass.now × Knows pass.now (suc local) × Knows pass.now (named_by_rvalue rvalue.now)
+    }
+    ensures value {
+        local ≡ target.local
+        → Spares pass.now target (Mir.assign local (rvalue_of rvalue.now)) (loans_of result)
+    }
+    ensures among { AreAmong (loans_of result) (loans_of pass.now.loans) }
+    ensures named { borrowers result ≤ borrowers pass.now.loans }
+{
+    match rvalue {
+        Rvalue::Operand(Operand::Copy(source)) => {
+            if starts_at(pass, target, *source, target.start as u64) {
+                return loans::copy(&pass.loans);
+            }
+        }
+        Rvalue::Extract(Operand::Copy(source), variant, index) => {
+            let shape = pass.shape_of(Operand::Copy(*source));
+            if let Some(offset) = find_offset(pass.layouts, shape, *variant, *index as u64) {
+                let start = target.start as u64;
+                if offset <= start && starts_at(pass, target, *source, start - offset) {
+                    return loans::copy(&pass.loans);
+                }
+            }
+        }
+        Rvalue::Construct(_, variant, fields) => {
+            let shape = pass.shape_of(Operand::Copy(local));
+            if are_in_place(pass, target, shape, *variant, fields.clone()) {
+                return safe(pass, target, fields);
+            }
+        }
+        _ => {}
+    }
+    safe(pass, target, &List::empty())
+}
+
+fn starts_at(pass: &Lowering<'_>, target: Spot, local: Local, start: u64) -> bool
+    ensures { IsTrue result → StartsAt pass.now target local start }
+{
+    match find(pass, local) {
+        Some(other) => {
+            local != target.local
+                && is_same_base(other.base, target.base)
+                && other.start as u64 == start
+        }
+        None => false,
+    }
+}
+
+fn is_safe(pass: &Lowering<'_>, target: Spot, local: Local) -> bool
+    ensures { IsTrue result → IsSafe pass.now target local }
+{
+    let Some(other) = find(pass, local) else {
+        return true;
+    };
+    local == target.local || is_beside(target, other)
+}
+
+fn is_beside(target: Spot, other: Spot) -> bool
+    ensures { IsTrue result → IsBeside target other }
+{
+    if is_area(target.base) != is_area(other.base) {
+        return true;
+    }
+    let end = target.start as u64 + (target.size as u64 + 7) / 8 * 8;
+    is_same_base(other.base, target.base)
+        && (other.start as u64 + other.size as u64 <= target.start as u64
+            || end <= other.start as u64)
+}
+
+fn are_in_place(
+    pass: &Lowering<'_>,
+    target: Spot,
+    shape: ShapeId,
+    variant: u32,
+    mut fields: List<'_, Operand>,
+) -> bool
+    requires { IsCurrent pass.now.layouts.now shape }
+    ensures { IsTrue result → AreFieldsAt pass.now target shape variant 0 fields }
+{
+    let mut index: u64 = 0;
+    while let Some(field) = fields.next() {
+        if !is_in_place(pass, target, shape, variant, index, field) || index == u64::MAX {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn is_in_place(
+    pass: &Lowering<'_>,
+    target: Spot,
+    shape: ShapeId,
+    variant: u32,
+    index: u64,
+    field: Operand,
+) -> bool
+    requires { IsCurrent pass.now.layouts.now shape }
+    ensures { IsTrue result → AreFieldsAt pass.now target shape variant index [ field ] }
+{
+    let Operand::Copy(local) = field else {
+        return true;
+    };
+    if is_safe(pass, target, local) {
+        return true;
+    }
+    match find_offset(pass.layouts, shape, variant, index) {
+        Some(offset) if offset <= u32::MAX as u64 => {
+            starts_at(pass, target, local, target.start as u64 + offset)
+        }
+        _ => false,
+    }
+}
+
+fn safe(pass: &Lowering<'_>, target: Spot, fields: &List<'_, Operand>) -> Vec<Loan>
+    ensures value { AreSafe pass.now target fields.now (loans_of result) }
+    ensures among { AreAmong (loans_of result) (loans_of pass.now.loans) }
+    ensures named { borrowers result ≤ borrowers pass.now.loans }
+{
+    let mut kept = Vec::new();
+    for &loan in pass.loans.iter() {
+        if is_spared(pass, target, fields, loan.local) {
+            kept.push(loan);
+        }
+    }
+    kept
+}
+
+fn is_spared(pass: &Lowering<'_>, target: Spot, fields: &List<'_, Operand>, local: Local) -> bool
+    ensures { IsTrue result → IsSafe pass.now target local ⊎ IsNamed fields.now local }
+{
+    is_safe(pass, target, local) || is_named(fields.clone(), local)
+}
+
+fn is_copy_of(field: Operand, local: Local) -> bool
+    ensures { IsTrue result → field ≡ Operand.Copy local }
+{
+    match field {
+        Operand::Copy(named) => named == local,
+        _ => false,
+    }
+}
+
+fn is_named(mut fields: List<'_, Operand>, local: Local) -> bool
+    ensures { IsTrue result → IsNamed fields local }
+{
+    while let Some(field) = fields.next() {
+        if is_copy_of(field, local) {
+            return true;
+        }
+    }
+    false
+}

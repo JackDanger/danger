@@ -1,0 +1,290 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Conversion between number formats.
+use X86.Arith.Convert.{
+  Conversion-apply, Conversion-count, Conversion-reporting, Format16-toSingle, convertFloat,
+  toBfloat16Lanes,
+}
+use X86.Arith.FloatArith.{Rounding-neverFaulting}
+use X86.Arith.Fp8.{Format8-biased, Format8-nearest, Format8-toHalf}
+use X86.Arith.Ieee
+use X86.Arith.Ieee.{FloatResult-without}
+use X86.Arith.Lanes.{mapLanes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, Size16Up, Size32Up-embed, Size32Up-size, bits as Size-bits}
+use X86.Base.Size.Size.{b16, b32, b8}
+use X86.Config.ChipResult.{ChipResult}
+use X86.Config.ChipResult.ChipResult.{
+  bf8SparesInfinity, biasSkipsDenormal, biasesAdjacent, hf8SparesInfinity,
+}
+use X86.Config.Choice.Choice.{halfStoreFaultsFirst, vcvt2ps2phxNeverFaults, vcvt2ps2phxReadsAll}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  List, Nat, Option, [], addNat, divNat, id, mulNat, some, true, !◌, if◌then◌else◌, ◌#◌, ◌&&◌, ◌*◌,
+  ◌+++◌, ◌/◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{GprMem-read, locateMem}
+use X86.Insn.Simd.FloatEnv.{computeFrom, computeLanes, computeLanesOn, follows}
+use X86.Insn.Simd.MmxOperand.{MmxMem-read, loadForMmx, writeMmx}
+use X86.Insn.Simd.VecMemory.{
+  activeAmong, activeLanes, lanePieces, maskedAccess, opmaskBase, probeEnds, storeVec, touchMasked,
+  withoutAlignmentCheck,
+}
+use X86.Insn.Simd.VecOperand.{
+  Operands-run, Shape-allLanesOf, Shape-faultSuppression, Shape-noFaultSuppression, readScalar,
+  readSource, readVec, writeLanes, writeScalar, writeVec,
+}
+use X86.Sem.Physical.{Atomicity}
+use X86.Sem.Progress.{commitProgress}
+use X86.Sem.Registers.{setGpr}
+use X86.Sem.Sem.{Sem, anyBool, pure, quirk, shows, void, when, ◌>>=◌, ◌>>◌}
+use X86.State.Mxcsr
+use X86.State.Mxcsr.{FloatException, RoundMode}
+use X86.State.Regs.{Gpr, VReg}
+use X86.State.Translation.AccessKind.{write}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.General.{Sign}
+use X86.Syntax.LaneSize.{
+  Conversion-source, Conversion-target, IeeePrecision-precision, Precision-lane, SsePrecision-ieee,
+  SsePrecision-precision,
+}
+use X86.Syntax.Operand.{
+  Address, Encoding, FloatSource, GprMem, Length, Merged, Rounding, ScalarSource, Unary, VecDest,
+  VecForm, VecSource,
+}
+use X86.Syntax.Operand.Encoding.{evex, legacy, vex}
+use X86.Syntax.Operand.Rounding.{mxcsr, sae, static}
+use X86.Syntax.Operand.VecDest.{mem, reg}
+use X86.Syntax.Simd.{Conversion, Elements, Format8, IeeePrecision, SimdConvert, TooLarge}
+use X86.Syntax.Simd.Conversion.{float, fromInt, toInt, toSaturated}
+use X86.Syntax.Simd.Format8.{bf8, hf8}
+use X86.Syntax.Simd.Precision.{half, single}
+use X86.Syntax.Simd.SimdConvert.{
+  biasedToFp8, fromGpr, fromGprStatic, fromMmx, halfPairToFp8, halfToFp8, loadSingles, packed,
+  scalar, toGpr, toGprSaturated, toMmx, vcvt2ps2phx, vcvthf82ph, vcvtne2ps2bf16, vcvtneps2bf16,
+  vcvtph2ps, vcvtps2ph, vcvtps2phSae,
+}
+use X86.Syntax.VecShape.{
+  FloatScalar-rounding, FloatScalar-source, FloatSource-rounding, FloatSource-source, Merged-dst,
+  Merged-encoding, Merged-left, Merged-src, Operands, Packed-operands, Packed-rounding,
+  Scalar-operands, Scalar-rounding, ScalarSource-rounding, ScalarSource-shape, ScalarSource-source,
+  Shape, Shape-bits, Shape-lanes, Shape-whole, Unary-operands, Unary-rounding, VecDest-shape,
+  VecDest-src, VecMem-source, VexLength-length,
+}
+
+-- Convert the given lanes of `x` and put the results into `rest`.
+unfoldable pub Conversion-lanes :
+    {n m : Nat} (k : Conversion) (rounding : Rounding) (lanes : List Nat) (x : Bits n)
+    (rest : Bits m)
+    → Sem (Bits m)
+Conversion-lanes k rounding lanes x rest =
+    computeLanes (Conversion-reporting rounding k) lanes rest λ c i.
+      Conversion-apply c (Size-bits (Conversion-target k))
+        (Bits.lane x (Size-bits (Conversion-source k)) i) k
+
+-- The same for a source that may be read twice.
+unfoldable pub Conversion-lanesFrom :
+    {n m : Nat} (k : Conversion) (rounding : Rounding) (lanes : List Nat)
+    (read : VecSource → Sem (Bits n)) (src : VecSource) (rest : Bits m)
+    → Sem (Bits m)
+Conversion-lanesFrom k rounding lanes read src rest =
+    computeFrom (Conversion-reporting rounding k) lanes rest read src λ x c i.
+      Conversion-apply c (Size-bits (Conversion-target k))
+        (Bits.lane x (Size-bits (Conversion-source k)) i) k
+
+unfoldable pub Unary-convert : (operands : Unary FloatSource) (k : Conversion) → Sem Unit
+Unary-convert operands k = do
+  let v = Unary-operands FloatSource-source (Conversion-target k) operands
+  let count = Conversion-count k (Shape-bits v.shape)
+  let read =
+      readSource (record v.shape { lane = Conversion-source k })
+        (count * Size-bits (Conversion-source k))
+  lanes ← activeAmong (List.range count) v.shape.masking
+  let rounding = Unary-rounding FloatSource-rounding operands
+  writeLanes v.shape v.dst
+      (← Conversion-lanesFrom k rounding lanes read v.right
+        (0 # (count * Size-bits (Conversion-target k))))
+
+unfoldable pub convertInteger :
+    (sz : Size) (k : Conversion) (encoding : Encoding) (rounding : Rounding) (dst left : VReg)
+    (src : GprMem)
+    → Sem Unit
+convertInteger sz k encoding rounding dst left src = do
+  writeVec encoding dst
+      (← Conversion-lanes k rounding [ 0 ] (← GprMem-read sz src) (← readVec 128 left))
+
+unfoldable pub Merged-convert : (sz : Size) (k : Conversion) (v : Merged Unit GprMem) → Sem Unit
+Merged-convert sz k v =
+    convertInteger sz k (Merged-encoding v) mxcsr (Merged-dst v) (Merged-left v) (Merged-src v)
+
+unfoldable pub convertToGpr : (k : Conversion) (dst : Gpr) (src : ScalarSource) → Sem Unit
+convertToGpr k dst src = do
+  let s = ScalarSource-shape (Conversion-source k) src
+  setGpr dst
+      (← Conversion-lanes k (ScalarSource-rounding src) [ 0 ]
+        (← readScalar s (ScalarSource-source src)) (0 # 64))
+
+-- A memory access, which Intel exempts from alignment checking.
+unfoldable pub halfAccess : {α : Type 0} (m : Sem α) → Sem α
+halfAccess m = do if (← quirk Quirk.halfConversionUnchecked) then withoutAlignmentCheck m else m
+
+-- Denormal sources are not reported.
+unfoldable pub execVcvtph2ps : (v : Operands) (rounding : Rounding) → Sem Unit
+execVcvtph2ps v rounding = do
+  let s = v.shape
+  x ← halfAccess (readSource (record s { lane = b16 }) (Shape-bits s / 2) v.right)
+  writeLanes s v.dst
+      (← computeLanes rounding (← activeLanes s) (0 # Shape-bits s) λ c i.
+        FloatResult-without (convertFloat half single c (Bits.lane x 16 i))
+          [ FloatException.denormal ])
+
+-- Fault if writing `n` bits would.
+unfoldable pub VecDest-probe : (s : Shape) (n : Nat) → VecDest → Sem Unit
+VecDest-probe s n (reg _ _ _) = pure tt
+VecDest-probe s n (mem (VecForm.evex _ (some _)) dst _) = do
+  touchMasked n dst write
+  dst ← opmaskBase dst
+  lanes ← maskedAccess s n dst write
+  probeEnds s.lane dst lanes
+  void (lanePieces s.lane dst write lanes)
+VecDest-probe s n (mem _ dst _) = void (locateMem dst (n / 8) write)
+
+-- The store may fault before or after exceptions are recorded. SDM 3A 7.9.
+unfoldable pub execVcvtps2ph :
+    (v : VecDest) (rounding : Rounding) (mode : Option RoundMode) → Sem Unit
+execVcvtps2ph v rounding mode = do
+  let s = VecDest-shape b16 v
+  probes ← shows halfStoreFaultsFirst
+  when probes (halfAccess (VecDest-probe s (Shape-bits s / 2) v))
+  x ← readVec (Shape-bits s) (VecDest-src v)
+  y ←
+      computeLanesOn true rounding (← activeLanes (VecDest-shape b32 v)) (0 # (Shape-bits s / 2))
+        λ c i.
+          convertFloat single half (record c { mode = Option.getD mode c.mode }) (Bits.lane x 32 i)
+  when (! probes || (← anyBool)) commitProgress
+  elim v [
+    | reg _ dst _ ↦ writeLanes s dst y
+    | mem _ dst _ ↦ halfAccess (storeVec s Atomicity.ordinary dst y)
+  ]
+
+unfoldable pub execVcvt2ps2phx : (v : Operands) (rounding : Rounding) → Sem Unit
+execVcvt2ps2phx v rounding = do
+  let source = if (← shows vcvt2ps2phxReadsAll) then Shape-noFaultSuppression v.shape else v.shape
+  low ← readSource (record source { lane = b32 }) (Shape-bits v.shape) v.right
+  high ← readVec (Shape-bits v.shape) v.left
+  quiet ← shows vcvt2ps2phxNeverFaults
+  let reporting = if quiet then Rounding-neverFaulting rounding else rounding
+  writeLanes v.shape v.dst
+      (← Conversion-lanes (float IeeePrecision.single IeeePrecision.half) reporting
+        (← activeLanes v.shape) (high +++ low) high)
+
+-- Lane `i` of the right source gives byte `i` of a result half as long.
+unfoldable pub Operands-narrowToBytes : (v : Operands) (f : Nat → Bits 16 → Bits 8) → Sem Unit
+Operands-narrowToBytes v f = do
+  x ← readSource (Shape-noFaultSuppression v.shape) (Shape-bits v.shape) v.right
+  let bytes = List.map (λ i. f i (Bits.lane x 16 i)) (Shape-lanes v.shape)
+  writeLanes (record v.shape { lane = b8 }) v.dst (Bits.ofList (Shape-bits v.shape / 2) bytes)
+
+unfoldable pub Format8-sparesInfinity : Format8 → ChipResult
+Format8-sparesInfinity bf8 = bf8SparesInfinity
+Format8-sparesInfinity hf8 = hf8SparesInfinity
+
+unfoldable pub TooLarge-forInput :
+    (tooLarge : TooLarge) (format : Format8) → Sem (Bits 16 → TooLarge)
+TooLarge-forInput tooLarge format = do
+  let infinite =
+      if (← follows (Format8-sparesInfinity format)) then TooLarge.notFinite else tooLarge
+  pure λ x. if Ieee.isInfinity Ieee.half x then infinite else tooLarge
+
+-- The biases are bytes of `left`.
+unfoldable pub convertBiased :
+    (format : Format8) (rule : Bits 16 → TooLarge) (v : Operands) → Sem Unit
+convertBiased format rule v = do
+  biases ← readVec (Shape-bits v.shape) v.left
+  let stride = if (← follows biasesAdjacent) then 1 else 2
+  skips ← follows biasSkipsDenormal
+  Operands-narrowToBytes v λ i x.
+      let biased = Format8-biased format (rule x) (Bits.lane biases 8 (stride * i)) x in
+      let denormal = Ieee.subnormal Ieee.half (Ieee.unpack Ieee.half Mxcsr.initial x) in
+      if skips && denormal then Format8-nearest format (rule x) x else biased
+
+unfoldable pub Elements-source : (a : Address) → Elements → VecSource
+Elements-source a Elements.broadcast = VecSource.broadcast a
+Elements-source a _ = VecSource.mem a
+
+unfoldable pub Elements-pick : (x : Bits 32) → Elements → Bits 16
+Elements-pick x Elements.odd = Bits.lane x 16 1
+Elements-pick x _ = Bits.lane x 16 0
+
+unfoldable pub run : SimdConvert → Sem Unit
+run (packed k v) = Unary-convert v k
+run (scalar src dst operands) = do
+  let v = Scalar-operands FloatScalar-source (Precision-lane (IeeePrecision-precision dst)) operands
+  let read = readScalar (record v.shape { lane = Precision-lane (IeeePrecision-precision src) })
+  lanes ← activeAmong [ 0 ] v.shape.masking
+  writeScalar v.shape v.dst
+      (← Conversion-lanesFrom (float src dst) (Scalar-rounding operands) lanes read v.right
+        (← readVec 128 v.left))
+run (fromGpr sign size p v) =
+    Merged-convert (Size32Up-size size) (fromInt sign (Size32Up-embed size) p) v
+run (fromGprStatic sign size p mode dst left src) =
+    convertInteger (Size32Up-size size) (fromInt sign (Size32Up-embed size) p) evex (static mode)
+      dst left src
+run (toGpr fraction p sign size dst src) =
+    convertToGpr (toInt fraction p sign (Size32Up-embed size)) dst src
+run (toGprSaturated p sign size dst src) =
+    convertToGpr (toSaturated p sign size) dst (ScalarSource.evex src)
+run (fromMmx p dst src) = do
+  x ← MmxMem-read src
+  writeVec legacy dst
+      (← Conversion-lanes (fromInt Sign.signed Size16Up.b32 (SsePrecision-ieee p)) mxcsr [ 0, 1 ] x
+        (← readVec 128 dst))
+run (toMmx fraction p dst src) = do
+  let lane = Precision-lane (SsePrecision-precision p)
+  x ←
+      loadForMmx
+        (readSource (Shape-whole legacy Length.v128 lane) (2 * Size-bits lane) (VecMem-source src))
+  writeMmx dst
+      (← Conversion-lanes (toInt fraction (SsePrecision-ieee p) Sign.signed Size16Up.b32) mxcsr
+        [ 0, 1 ] x (0 # 64))
+run (vcvtph2ps v) =
+    execVcvtph2ps (Unary-operands FloatScalar-source b32 v) (Unary-rounding FloatScalar-rounding v)
+run (vcvtps2ph v mode) = execVcvtps2ph v mxcsr mode
+run (vcvtps2phSae masking dst src mode) =
+    execVcvtps2ph (reg (VecForm.evex Length.v512 masking) dst src) sae mode
+run (vcvtneps2bf16 operands) = do
+  let v = Unary-operands id b32 operands
+  x ← readSource v.shape (Shape-bits v.shape) v.right
+  writeLanes (record v.shape { lane = b16 }) v.dst (toBfloat16Lanes (Shape-bits v.shape / 2) x)
+run (vcvtne2ps2bf16 v) =
+    Operands-run (Packed-operands id b16 v) (Shape-allLanesOf b32)
+      λ n _ high low. toBfloat16Lanes n (high +++ low)
+run (vcvt2ps2phx v) = execVcvt2ps2phx (Packed-operands FloatSource-source b16 v) (Packed-rounding v)
+run (halfToFp8 format tooLarge v) = do
+  rule ← TooLarge-forInput tooLarge format
+  Operands-narrowToBytes (Unary-operands id b16 v) λ _ x. Format8-nearest format (rule x) x
+run (halfPairToFp8 format tooLarge v) = do
+  rule ← TooLarge-forInput tooLarge format
+  Operands-run (Packed-operands id b8 v) (Shape-allLanesOf b16) λ n _ high low.
+      Bits.ofLanes n 8
+        λ i. let x = Bits.lane (high +++ low) 16 i in Format8-nearest format (rule x) x
+run (biasedToFp8 format tooLarge v) = do
+  convertBiased format (← TooLarge-forInput tooLarge format) (Packed-operands id b16 v)
+run (vcvthf82ph operands) = do
+  let v = Unary-operands VecMem-source b16 operands
+  x ← readSource (record v.shape { lane = b8 }) (Shape-bits v.shape / 2) v.right
+  writeLanes v.shape v.dst
+      (Bits.ofLanes (Shape-bits v.shape) 16 λ i. Format8-toHalf (Bits.lane x 8 i) hf8)
+run (loadSingles format elements length dst src) =  -- VCVTNEE VCVTNEO VBCSTNE
+    Operands-run
+      (record {
+        shape = Shape-whole vex (VexLength-length length) b16;
+        dst = dst;
+        left = dst;
+        right = Elements-source src elements;
+      })
+      Shape-faultSuppression
+      λ _ _ _ x. mapLanes 32 (λ pair. Format16-toSingle (Elements-pick pair elements) format) x

@@ -1,0 +1,432 @@
+-- Copyright 2026 Jack Danger
+-- SPDX-License-Identifier: Apache-2.0
+
+mod WeakPlain where
+from Prim.Native.Nat use ℕ, ◌%◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    Request, advise_file, await_reply, fence, find_thread_local, map_file, plain, remap_pages, wake
+from RattleDenotation.Platform use Buffer, Exchange, OpenCall, SystemCall, replied, requested
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Bytes use Bytes, from_list, overwrite, range
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.MemoryOp use MemoryOp, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all, without
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use Target, signed_word
+from RattleLanguage.Value use Byte, Pointer, Value, byte, fits, no_provenance
+from RattleMachine.History use Access, History, after_fence, after_wake, record_access
+from RattleMachine.Weak use Extra, coherence_of, read_by
+from RattleMachine.Weak use after_request as after_extra
+from RattleMachine.WeakBasics use
+    Alike, CoherenceBelow, ExtraBelow, HistoryBelow, Moved, Performed, ResultBelow, both_done,
+    cleared_or_kept,
+    coherence_moved, coherence_unset, extra_after_request, extra_moved, learn_both, learned_view,
+    moved_itself, moved_twice, never_today, nothing_inside, record_access_below, then_below,
+    then_equal, then_same, weak_faults, within_left, within_right
+from RattleMachine.WeakGrowth use learn_grows
+from RattleMachine.WeakSimulation use join_within, within_itself
+from RattleMachine.World use
+    Sleeper, World, fill_buffers, is_file_advice, left_asleep, perform, perform_plain, plain_access,
+    refusals, send_buffers, start_call
+from RattleMemory.Memory use
+    MemoryChoice, ThreadId, access, block_id, is_pages, load_bytes, mark_read_only, perform_memory
+from RattleMemory.Result use Result, assume, assumed, done, require, required
+from RattleMemory.ThreadLocals use own_copy
+from native.Bool use eqb, ltb
+from native.List use drop, get_or, length
+from std.Bool use false, false≢true, not, ◌&&◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub below_map : {A B : Type 0} {R S : A → B → Type 0} {w : Result A} {t : Result B}
+    → ((a : A) (b : B) → R a b → S a b) → ResultBelow R w t → ResultBelow S w t
+below_map each (both_done r) = both_done (each _ _ r)
+below_map _ weak_faults = weak_faults
+below_map _ never_today = never_today
+
+abbrev pub Stepped : {A : Type 0} → History → A × World → A × World → Type 0
+Stepped before w t = (w.0 ≡ t.0) × Alike w.1 t.1 × Moved before t.1.history
+
+abbrev pub Filled : History → World → World → Type 0
+Filled before w t = Alike w t × Moved before t.history
+
+mod _ (target : Target) (me : ThreadId) where
+  pub logged_below : (found : Option Access) (weak today : History) → HistoryBelow weak today
+      → ResultBelow (λ (w t : History). HistoryBelow w t × Moved today t)
+          (elim found as (λ _. Result History) [
+            | some new ↦ record_access me new weak
+            | none ↦ done weak
+          ])
+          (elim found as (λ _. Result History) [
+            | some new ↦ record_access me new today
+            | none ↦ done today
+          ])
+  logged_below (some new) weak today below =
+      below_map (λ _ _ it. (it.0, it.1.moved)) (record_access_below me new weak today below)
+  logged_below none weak today below = both_done (below, moved_itself today)
+
+  pub plain_below : (o : MemoryOp) (choice : MemoryChoice o) (weak today : World) → Alike weak today
+      → ResultBelow (Stepped today.history) (perform_plain target me o choice weak)
+          (perform_plain target me o choice today)
+  plain_below o choice weak today alike =
+      then_equal (perform_memory target o choice weak.memory) (perform_memory target o choice today.memory)
+        _ _ (ap (perform_memory target o choice) alike.same_memory)
+        λ result.
+          then_below _ _ (logged_below (plain_access o result.0) weak.history today.history alike.history_below)
+            λ _ _ logged.
+              both_done (refl,
+                record {
+                  same_memory = refl;
+                  same_sleepers = alike.same_sleepers;
+                  same_trace = ap (refusals o result.0) alike.same_trace;
+                  history_below = logged.0;
+                },
+                logged.1)
+
+  pub load_below : (bw bt : Buffer) → bw ≡ bt → (weak today : World) → Alike weak today
+      → ResultBelow (Stepped today.history)
+          (perform_plain target me (load bw.start bw.size 1) tt weak)
+          (perform_plain target me (load bt.start bt.size 1) tt today)
+  load_below bw bt same weak today alike =
+      subst
+        (λ (b : Buffer). ResultBelow (Stepped today.history)
+          (perform_plain target me (load b.start b.size 1) tt weak)
+          (perform_plain target me (load bt.start bt.size 1) tt today))
+        (sym same)
+        (plain_below (load bt.start bt.size 1) tt weak today alike)
+
+  pub store_below : (pointer : Pointer) (size align : ℕ) (bw bt : Bytes) → bw ≡ bt
+      → (weak today : World) → Alike weak today
+      → ResultBelow (Stepped today.history)
+          (perform_plain target me (store pointer size align bw) tt weak)
+          (perform_plain target me (store pointer size align bt) tt today)
+  store_below pointer size align bw bt same weak today alike =
+      subst
+        (λ (b : Bytes). ResultBelow (Stepped today.history)
+          (perform_plain target me (store pointer size align b) tt weak)
+          (perform_plain target me (store pointer size align bt) tt today))
+        (sym same)
+        (plain_below (store pointer size align bt) tt weak today alike)
+
+  pub sending_below : (junk : ℕ → ℕ) (buffers : List Buffer) (weak today : World) → Alike weak today
+      → ResultBelow (Stepped today.history) (send_buffers target me junk buffers weak)
+          (send_buffers target me junk buffers today)
+  sending_below _ [] _ today alike = both_done (refl, alike, moved_itself today.history)
+  sending_below junk (buffer ∷ rest) weak today alike =
+      then_below _ _ (plain_below (load buffer.start buffer.size 1) tt weak today alike)
+        λ lw lt loaded.
+          then_below _ _ (sending_below junk rest lw.1 lt.1 loaded.1)
+            λ ow ot others.
+              both_done (rw (loaded.0, others.0) refl, others.1, moved_twice loaded.2 others.2)
+
+  pub filling_below : (buffers : List Buffer) (received : List (List ℕ)) (weak today : World)
+      → Alike weak today
+      → ResultBelow (Filled today.history) (fill_buffers target me buffers received weak)
+          (fill_buffers target me buffers received today)
+  filling_below [] received _ today alike =
+      then_same (assume (eqb (length received) 0)) _ _ λ _. both_done (alike, moved_itself today.history)
+  filling_below (buffer ∷ rest) received weak today alike =
+      then_same _ _ _ λ _.
+        then_equal (load_bytes weak.memory buffer.start buffer.size 1)
+          (load_bytes today.memory buffer.start buffer.size 1) _ _
+          (ap (λ memory. load_bytes memory buffer.start buffer.size 1) alike.same_memory)
+          λ old.
+            let bytes = map {B = Byte} (λ n. byte n no_provenance) (get_or received 0 []) in
+            then_below _ _
+              (plain_below (store buffer.start buffer.size 1 (overwrite (range 0 (length bytes)) (from_list bytes) old)) tt weak today alike)
+              λ sw st stored.
+                below_map (λ _ _ filled. (filled.0, moved_twice stored.2 filled.1))
+                  (filling_below rest (drop 1 received) sw.1 st.1 stored.1)
+
+  pub call_below : (found : Option SystemCall) (name : String) (operands : List Value) (junk : ℕ → ℕ)
+      (weak today : World) (extra : Extra) → Alike weak today → ExtraBelow extra today.history
+      → ResultBelow (λ w t. (w.0 ≡ t.0) × Alike w.1 t.1 × ExtraBelow extra t.1.history)
+          (start_call target me found name operands junk weak)
+          (start_call target me found name operands junk today)
+  call_below found name operands junk weak today extra alike below =
+      then_same (required found) _ _ λ row.
+        then_below _ _ (plain_below (load (row.header operands).start (row.header operands).size 1) tt weak today alike)
+          λ hw ht header.
+            then_below _ _
+              (load_below (row.list hw.0 operands) (row.list ht.0 operands)
+                (ap (λ bytes. row.list bytes operands) header.0) hw.1 ht.1 header.1)
+              λ lw lt list.
+                then_equal (required (row.footprint hw.0 lw.0 operands))
+                  (required (row.footprint ht.0 lt.0 operands)) _ _
+                  (ap required
+                    (ap (λ bytes. row.footprint bytes lw.0 operands) header.0
+                      ∙ ap (λ bytes. row.footprint ht.0 bytes operands) list.0))
+                  λ footprint.
+                    then_below _ _ (sending_below junk footprint.sent lw.1 lt.1 list.1)
+                      λ sw st sent.
+                        then_equal (require (row.accepts sw.0))
+                          (require (row.accepts st.0)) _ _
+                          (ap (λ numbers. require (row.accepts numbers)) sent.0)
+                          λ _.
+                            both_done (
+                              ap
+                                (λ x. record {
+                                  row = row;
+                                  request = record { name = name; arguments = footprint.arguments; sent = x };
+                                  filled = footprint.filled;
+                                })
+                                sent.0,
+                              record {
+                                same_memory = sent.1.same_memory;
+                                same_sleepers = sent.1.same_sleepers;
+                                same_trace =
+                                    ap (λ t. t ++ [ requested me (record { name = name; arguments = footprint.arguments; sent = sw.0 }) ]) alike.same_trace
+                                    ∙ ap (λ x. today.trace ++ [ requested me (record { name = name; arguments = footprint.arguments; sent = x }) ]) sent.0;
+                                history_below = sent.1.history_below;
+                              },
+                              extra_moved (moved_twice header.2 (moved_twice list.2 sent.2)) below)
+
+  pub quiet_extra : (request : Request) (choice : RattleMachine.World.RequestChoice request) (weak : World)
+      (extra : Extra) (before after : History)
+      → ExtraBelow extra before → Moved before after
+      → coherence_of extra (read_by request choice weak) ≡ (λ _. false)
+      → RattleMachine.Weak.gains_fenced request ≡ false
+      → RattleMachine.Weak.publishes_fenced request ≡ false
+      → CoherenceBelow
+          (RattleMachine.Weak.set_coherence (RattleMachine.Weak.written_number request weak)
+            (extra.observed me) extra.coherence)
+          after
+      → ExtraBelow (after_extra me request choice weak extra) after
+  quiet_extra request choice weak extra before after below moved no_read no_gain no_publish coherent =
+      extra_after_request me request choice weak extra before after below moved.grows moved.fenced_grows
+        (λ access is. absurd (false≢true (sym (ap (λ (v : RattleMachine.History.View). v access) no_read) ∙ is)))
+        (λ gained. absurd (false≢true (sym no_gain ∙ gained)))
+        (λ published. absurd (false≢true (sym no_publish ∙ published)))
+        coherent
+
+  pub plain_request_below : (o : MemoryOp) (choice : MemoryChoice o) (weak today : World) (extra : Extra)
+      → Alike weak today → ExtraBelow extra today.history
+      → ResultBelow (Performed me (plain o) choice weak extra) (perform target me (plain o) choice weak)
+          (perform target me (plain o) choice today)
+  plain_request_below o choice weak today extra alike below =
+      below_map
+        (λ w t stepped.
+          (stepped.0, stepped.1,
+            quiet_extra (plain o) choice weak extra today.history t.1.history below stepped.2 refl refl refl
+              (coherence_unset (extra.observed me) (coherence_moved stepped.2 below.coherent))))
+        (plain_below o choice weak today alike)
+
+  pub remap_request_below : (pointer : Pointer) (size new_size : ℕ) (choice : Option ℕ)
+      (weak today : World) (extra : Extra) → Alike weak today → ExtraBelow extra today.history
+      → ResultBelow (Performed me (remap_pages pointer size new_size) choice weak extra)
+          (perform target me (remap_pages pointer size new_size) choice weak)
+          (perform target me (remap_pages pointer size new_size) choice today)
+  remap_request_below pointer size new_size none weak today extra alike below =
+      both_done (refl, alike,
+        quiet_extra (remap_pages pointer size new_size) none weak extra today.history today.history below
+          (moved_itself today.history) refl refl refl
+          (coherence_unset (extra.observed me) below.coherent))
+  remap_request_below pointer size new_size (some address) weak today extra alike below =
+      then_equal (access weak.memory pointer size) (access today.memory pointer size) _ _
+        (ap (λ m. access m pointer size) alike.same_memory)
+        λ found.
+          then_same (require found.1.writable) _ _ λ _.
+            then_below _ _ (plain_below (load pointer size 1) tt weak today alike)
+              λ lw lt loaded.
+                then_below _ _ (plain_below (unmap_pages pointer size) tt lw.1 lt.1 loaded.1)
+                  λ fw ft freed.
+                    then_below _ _ (plain_below (map_pages new_size) (some address) fw.1 ft.1 freed.1)
+                      λ mw mt mapped.
+                        then_equal (assumed mw.0) (assumed mt.0) _ _ (ap assumed mapped.0)
+                          λ moved_to.
+                            then_below _ _ (store_below moved_to new_size 1 lw.0 lt.0 loaded.0 mw.1 mt.1 mapped.1)
+                              λ sw st stored.
+                                let moved = moved_twice loaded.2 (moved_twice freed.2 (moved_twice mapped.2 stored.2)) in
+                                both_done (refl, stored.1,
+                                  quiet_extra (remap_pages pointer size new_size) (some address) weak extra
+                                    today.history st.1.history below moved refl refl refl
+                                    (coherence_unset (extra.observed me) (coherence_moved moved below.coherent)))
+
+  pub map_file_request_below : (descriptor offset size : ℕ) (choice : Option (ℕ × List ℕ))
+      (weak today : World) (extra : Extra) → Alike weak today → ExtraBelow extra today.history
+      → ResultBelow (Performed me (map_file descriptor offset size) choice weak extra)
+          (perform target me (map_file descriptor offset size) choice weak)
+          (perform target me (map_file descriptor offset size) choice today)
+  map_file_request_below descriptor offset size none weak today extra alike below =
+      both_done (refl, alike,
+        quiet_extra (map_file descriptor offset size) none weak extra today.history today.history below
+          (moved_itself today.history) refl refl refl
+          (coherence_unset (extra.observed me) below.coherent))
+  map_file_request_below descriptor offset size (some (address, contents)) weak today extra alike below =
+      let bytes = map (λ n. byte n no_provenance) contents in
+      then_same
+        (assume (
+            ltb 0 size
+            && eqb (offset % target.page_size) 0
+            && eqb (length bytes) size
+            && all is_byte bytes)) _ _ λ _.
+        then_below _ _ (plain_below (map_pages size) (some address) weak today alike)
+          λ mw mt mapped.
+            then_equal (assumed mw.0) (assumed mt.0) _ _ (ap assumed mapped.0)
+              λ pointer.
+                then_below _ _ (plain_below (store pointer size 1 (from_list bytes)) tt mw.1 mt.1 mapped.1)
+                  λ sw st stored.
+                    let moved = moved_twice mapped.2 stored.2 in
+                    both_done (refl,
+                      record {
+                        same_memory = ap (mark_read_only (block_id pointer)) stored.1.same_memory;
+                        same_sleepers = stored.1.same_sleepers;
+                        same_trace = stored.1.same_trace;
+                        history_below = stored.1.history_below;
+                      },
+                      quiet_extra (map_file descriptor offset size) (some (address, contents)) weak extra
+                        today.history st.1.history below moved refl refl refl
+                        (coherence_unset (extra.observed me) (coherence_moved moved below.coherent)))
+
+  pub advise_file_request_below : (pointer : Pointer) (size advice : ℕ) (choice : Unit {0})
+      (weak today : World) (extra : Extra) → Alike weak today → ExtraBelow extra today.history
+      → ResultBelow (Performed me (advise_file pointer size advice) choice weak extra)
+          (perform target me (advise_file pointer size advice) choice weak)
+          (perform target me (advise_file pointer size advice) choice today)
+  advise_file_request_below pointer size advice choice weak today extra alike below =
+      then_equal (access weak.memory pointer size) (access today.memory pointer size) _ _
+        (ap (λ m. access m pointer size) alike.same_memory)
+        λ found.
+          then_same
+            (require (
+                is_file_advice advice
+                && not found.1.writable
+                && is_pages found.1.kind
+                && eqb (pointer.address % target.page_size) 0)) _ _ λ _.
+            both_done (refl, alike,
+              quiet_extra (advise_file pointer size advice) choice weak extra today.history today.history
+                below (moved_itself today.history) refl refl refl
+                (coherence_unset (extra.observed me) below.coherent))
+
+  pub local_request_below : (id : StaticId) (size align : ℕ) (address : ℕ)
+      (weak today : World) (extra : Extra) → Alike weak today → ExtraBelow extra today.history
+      → ResultBelow (Performed me (find_thread_local id size align) address weak extra)
+          (perform target me (find_thread_local id size align) address weak)
+          (perform target me (find_thread_local id size align) address today)
+  local_request_below id size align address weak today extra alike below =
+      then_equal (own_copy target me id size align address weak.memory)
+        (own_copy target me id size align address today.memory) _ _
+        (ap (own_copy target me id size align address) alike.same_memory)
+        λ found.
+          both_done (refl,
+            record {
+              same_memory = refl;
+              same_sleepers = alike.same_sleepers;
+              same_trace = alike.same_trace;
+              history_below = alike.history_below;
+            },
+            quiet_extra (find_thread_local id size align) address weak extra today.history today.history
+              below (moved_itself today.history) refl refl refl
+              (coherence_unset (extra.observed me) below.coherent))
+
+  pub fence_request_below : (choice : Unit {0}) (weak today : World) (extra : Extra)
+      → Alike weak today → ExtraBelow extra today.history
+      → ResultBelow (Performed me fence choice weak extra) (perform target me fence choice weak)
+          (perform target me fence choice today)
+  fence_request_below choice weak today extra alike below =
+      let hw = weak.history in
+      let ht = today.history in
+      let history_below = alike.history_below in
+      let moved : Moved ht (after_fence me ht) = record {
+        grows = λ id. learn_grows me id ht.fenced ht.views;
+        fenced_grows = within_right (ht.views me) ht.fenced;
+        counted = (moved_itself ht).counted;
+        kept = λ location. cleared_or_kept false (ht.messages location);
+      } in
+      both_done (refl,
+        record {
+          same_memory = alike.same_memory;
+          same_sleepers = alike.same_sleepers;
+          same_trace = alike.same_trace;
+          history_below = record {
+            same_accesses = history_below.same_accesses;
+            messages_below = history_below.messages_below;
+            views_below = learn_both me hw.fenced ht.fenced hw.views ht.views history_below.fenced_below
+              history_below.views_below;
+            fenced_below = join_within (hw.views me) hw.fenced (ht.views me) ht.fenced
+              (history_below.views_below me) history_below.fenced_below;
+            woken_below = history_below.woken_below;
+          };
+        },
+        extra_after_request me fence choice weak extra ht (after_fence me ht) below moved.grows
+          moved.fenced_grows
+          (nothing_inside _)
+          (λ _. learned_view me ht.fenced ht.views)
+          (λ _. within_left (ht.views me) ht.fenced)
+          (coherence_unset (extra.observed me) (coherence_moved moved below.coherent)))
+
+  pub wake_request_below : (address : ℕ) (count : Option ℕ) (pick : ℕ → ℕ)
+      (weak today : World) (extra : Extra) → Alike weak today → ExtraBelow extra today.history
+      → ResultBelow (Performed me (wake address count) pick weak extra)
+          (perform target me (wake address count) pick weak)
+          (perform target me (wake address count) pick today)
+  wake_request_below address count pick weak today extra alike below =
+      let hw = weak.history in
+      let ht = today.history in
+      let history_below = alike.history_below in
+      let moved : Moved ht (after_wake me address ht) = record {
+        grows = λ id. within_itself (ht.views id);
+        fenced_grows = within_itself ht.fenced;
+        counted = (moved_itself ht).counted;
+        kept = λ location. cleared_or_kept false (ht.messages location);
+      } in
+      both_done (refl,
+        record {
+          same_memory = alike.same_memory;
+          same_sleepers = sleepers_alike count;
+          same_trace = alike.same_trace;
+          history_below = record {
+            same_accesses = history_below.same_accesses;
+            messages_below = history_below.messages_below;
+            views_below = history_below.views_below;
+            fenced_below = history_below.fenced_below;
+            woken_below = learn_both address (hw.views me) (ht.views me) hw.woken ht.woken
+              (history_below.views_below me) history_below.woken_below;
+          };
+        },
+        quiet_extra (wake address count) pick weak extra ht (after_wake me address ht) below moved refl refl
+          refl (coherence_unset (extra.observed me) (coherence_moved moved below.coherent)))
+    where
+      here : List Sleeper → List Sleeper
+      here sleepers = without (λ (it : Sleeper). not (eqb it.address address)) sleepers
+      elsewhere : List Sleeper → List Sleeper
+      elsewhere sleepers = without (λ (it : Sleeper). eqb it.address address) sleepers
+      sleepers_alike : (count : Option ℕ)
+          → elim count as (λ _. List Sleeper) [
+              | some n ↦ left_asleep n pick (here weak.sleepers) ++ elsewhere weak.sleepers
+              | none ↦ elsewhere weak.sleepers
+            ]
+            ≡ elim count as (λ _. List Sleeper) [
+              | some n ↦ left_asleep n pick (here today.sleepers) ++ elsewhere today.sleepers
+              | none ↦ elsewhere today.sleepers
+            ]
+      sleepers_alike (some n) =
+          ap (λ sleepers. left_asleep n pick (here sleepers) ++ elsewhere sleepers) alike.same_sleepers
+      sleepers_alike none = ap elsewhere alike.same_sleepers
+
+  pub reply_request_below : (call : OpenCall) (choice : List (List ℕ) × ℤ)
+      (weak today : World) (extra : Extra) → Alike weak today → ExtraBelow extra today.history
+      → ResultBelow (Performed me (await_reply call) choice weak extra)
+          (perform target me (await_reply call) choice weak)
+          (perform target me (await_reply call) choice today)
+  reply_request_below call (received, result) weak today extra alike below =
+      let it : Exchange = record { request = call.request; received = received; result = result } in
+      then_below _ _ (filling_below call.filled received weak today alike)
+        λ fw ft filled.
+          then_equal (assume (fits (signed_word target) result && call.row.allows weak.trace it))
+            (assume (fits (signed_word target) result && call.row.allows today.trace it)) _ _
+            (ap (λ trace. assume (fits (signed_word target) result && call.row.allows trace it))
+              alike.same_trace)
+            λ _.
+              both_done (refl,
+                record {
+                  same_memory = filled.0.same_memory;
+                  same_sleepers = filled.0.same_sleepers;
+                  same_trace = ap (λ trace. trace ++ [ replied me it ]) alike.same_trace;
+                  history_below = filled.0.history_below;
+                },
+                quiet_extra (await_reply call) (received, result) weak extra today.history ft.history below
+                  filled.1 refl refl refl
+                  (coherence_unset (extra.observed me) (coherence_moved filled.1 below.coherent)))

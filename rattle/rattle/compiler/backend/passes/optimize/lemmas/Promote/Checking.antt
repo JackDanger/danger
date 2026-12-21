@@ -1,0 +1,443 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas for the check of a body.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.mir.specs.Meaning use operand_of, project, ty_of
+from Rattle.mir.types use
+    rvalue-Operand as WrittenOperand, rvalue-Projection as Projection, ty-Ty as Written
+from Rattle.mir_optimizer.specs.Lemmas.Lists use found_at, take_next
+from Rattle.mir_optimizer.specs.Promote.Checking use
+    AreKept, AreLasting, AreOfParts, ArmChecks, ArmsSoFar, BitsCheck, Filters, IsSole, IsTested,
+    IsVariant, Passes, SparesAll, SwitchChecks, and_test, has, is_field, is_key, pushed_if, tag_of,
+    test_of, tests_of, written_by
+from Rattle.mir_optimizer.specs.Promote.Plans use
+    Below, Has, IsOutside, after_steps, as_maybe, id_of, plan_of, use_of, within_steps
+from Rattle.mir_optimizer.specs.Promote.Reading use AddsReads, reads, step_operands
+from Rattle.mir_optimizer.specs.Terms use HasFields, HasOutline, IsField
+from Rattle.mir_optimizer.specs.Traversal.Walking use IsLeaf
+from Rattle.mir_optimizer.specs.Types.Promoting.PassesPromotePlan use Plan as Table
+from Rattle.mir_optimizer.types use
+    passes-promote-check-Tag as Tag, passes-promote-plan-Access as Access,
+    passes-promote-tested-Test as Test
+from RattleDenotation.Context use Context, concrete
+from RattleLanguage.Options use all, any, bind
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use Arms, Body, Local, Operand, Place, Statement, Ty, TypeDefinition
+from RattleLanguage.Types use Concrete, variants_of
+from RattleLemmas.Options use IfSome
+from RattleMirOptimizer.Promote.Parts use arm_for, field_type
+from RattleMirOptimizer.Promote.Reads use place_operands
+from RattleMirOptimizer.Proofs.Promote.Assignments use compared
+from RattlePlans.Checks use
+    AllKept, ChecksInside, IsJustified, IsKept, IsLeftSafe, UseSpares, checked_switch, is_jump,
+    is_simple, mentioned
+from RattlePlans.Plan use
+    PartId, Plan, StartsAtRoot, Tests, as_struct, begins, has_only_fields, part_at, staying_at,
+    with_test
+from native.Bool use eqb
+from native.List use get_elem?, get_elem? as slice_get, get_or, length, take
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List as Items, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use
+    Option, Option as Maybe, none, none as None, none-ne-some, some, some as Some, some-injective
+from std.Path use ap, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub any-++ :
+    {A : Type 0} (test : A → Bool) (a b : Items A) → any test (a ++ b) ≡ any test a || any test b
+any-++ _ [] _ = refl
+any-++ test (_ ∷ a) b = grind_qf only (any-++ test a b)
+
+pub any_at : {A : Type 0} (test : A → Bool) (items : Items A) (i : ℕ) {item : A}
+    → slice_get items i ≡ Some item
+    → test item ≡ true
+    → any test items ≡ true
+any_at {A} test items i {item} found holds = go items i (found_at items i found)
+  where
+    go : (items : Items A) (i : ℕ) → get_elem? items i ≡ some item → any test items ≡ true
+    go [] _ e = absurd (none-ne-some item e)
+    go (_ ∷ _) zero e = grind_qf only (e, holds)
+    go (_ ∷ rest) (suc i) e = grind_qf only (go rest i e)
+
+pub below_none : (P : ℕ → Type 0) → Below 0 P
+below_none _ = λ _ small. absurd (omega only small)
+
+pub below_next : (P : ℕ → Type 0) (n : ℕ) → Below n P → P n → Below (n + 1) P
+below_next P n earlier last = λ i small. elim (compared n i) [
+  | inl e ↦ subst P e last
+  | inr other ↦ earlier i (grind_qf only (small, other))
+]
+
+pub below_all : (P : ℕ → Type 0) (n count : ℕ) → count ≤ n → Below n P → Below count P
+below_all _ _ _ enough each = λ i small. each i (omega only (small, enough))
+
+-- ---- Reads
+
+pub reads_both : (a b c : Items Local) (first second : Items Operand)
+    → AddsReads a b first
+    → AddsReads b c second
+    → AddsReads a c (first ++ second) × AddsReads a c (second ++ first)
+reads_both _ _ _ first second p q = (λ x. grind_qf only (p x, q x, any-++ (reads x) first second),
+    λ x. grind_qf only (p x, q x, any-++ (reads x) second first))
+
+pub one_step : (place : Place) (step : Projection)
+    → (step_operands step ++ place_operands place ≡ place_operands (project place [ step ]))
+      × ((rest : Items Projection)
+          → project (project place [ step ]) rest ≡ project place (step ∷ rest))
+one_step _ Projection.Unaligned = (refl, λ _. refl)
+one_step _ _ = (refl, λ _. refl)
+
+pub mentions_kept : (plan : Table) (locals : Items Local) (operands : Items Operand)
+    → AreKept plan locals
+    → ((x : Local) → any (reads x) operands ≡ true → any (eqb x) locals ≡ true)
+    → AllKept (plan_of plan) operands
+mentions_kept _ _ [] _ _ = tt
+mentions_kept plan locals (Syntax.constant _ _ ∷ rest) kept listed =
+    (tt, mentions_kept plan locals rest kept listed)
+mentions_kept plan locals (Syntax.copy x ∷ rest) kept listed =
+    (one locals kept (listed x (grind_qf only (refl {a = x}))),
+      mentions_kept plan locals rest kept λ y found. listed y (grind_qf only found))
+  where
+    one : (items : Items Local)
+        → AreKept plan items
+        → any (eqb x) items ≡ true
+        → IsKept (plan_of plan) (Syntax.copy x)
+    one [] _ wrong = absurd (false≢true wrong)
+    one (first ∷ others) each found =
+        let later = one others λ i. each (suc i) in
+        elim (compared x first) [
+          | inl e ↦ each 0 x (rw e)
+          | inr other ↦ later (grind_qf only (found, other))
+        ]
+
+-- ---- Places
+
+stops : (found : Maybe PartId) → none ≡ bind {B = PartId} found λ _. none
+stops none = refl
+stops _ = refl
+
+mod _ (plan : Plan) where
+  pub after_nothing : (steps : Items Projection) → after_steps plan steps none ≡ none
+  after_nothing [] = refl
+  after_nothing (_ ∷ rest) = after_nothing rest
+
+  pub projected : (place : Place) (steps : Items Projection)
+      → (part_at plan (project place steps) ≡ after_steps plan steps (part_at plan place))
+        × (StartsAtRoot plan place → StartsAtRoot plan (project place steps))
+  projected _ [] = (refl, λ it. it)
+  projected place (Projection.Field variant index ∷ rest) =
+      projected (Syntax.field_of place variant index) rest
+  projected place (Projection.Further count ∷ rest) =
+      projected (Syntax.further place (operand_of count)) rest
+  projected place (Projection.Element index ∷ rest) =
+      let it = projected (Syntax.element_of place (operand_of index)) rest in
+      (it.0 ∙ ap (after_steps plan rest) (stops (part_at plan place)), it.1)
+  projected place (step ∷ rest) =
+      let it = projected (project place [ step ]) rest in
+      (it.0 ∙ ap (after_steps plan rest) (stops (part_at plan place)), λ _. it.1 tt)
+
+  pub within_nothing : (steps : Items Projection) → within_steps plan steps none ≡ none
+  within_nothing [] = refl
+  within_nothing (_ ∷ rest) = within_nothing rest
+
+  pub projected_within : (place : Place) (steps : Items Projection)
+      → staying_at plan (project place steps) ≡ within_steps plan steps (staying_at plan place)
+  projected_within _ [] = refl
+  projected_within place (Projection.Field variant index ∷ rest) =
+      projected_within (Syntax.field_of place variant index) rest
+  projected_within place (Projection.Element index ∷ rest) =
+      projected_within (Syntax.element_of place (operand_of index)) rest
+  projected_within place (step ∷ rest) =
+      projected_within (project place [ step ]) rest
+      ∙ ap (within_steps plan rest) (stops (staying_at plan place))
+
+  pub none_within : (pointer : WrittenOperand) (ty : Ty)
+      → ((local : ℕ) → pointer ≡ WrittenOperand.Copy local → ⊥)
+      → staying_at plan (Syntax.deref (operand_of pointer) ty) ≡ none
+  none_within (WrittenOperand.Copy local) _ never = absurd (never local refl)
+  none_within _ _ _ = refl
+
+  pub left_if_kept : (scope : Items Local) (tests : Tests) (statement : Statement)
+      → AllKept plan (mentioned statement)
+      → IsLeftSafe plan scope tests statement
+  left_if_kept _ _ (Syntax.assign _ (Syntax.load _)) kept = inl kept
+  left_if_kept _ _ (Syntax.assign _ (Syntax.variant_at _)) kept = inl kept
+  left_if_kept _ _ (Syntax.store _ _) kept = inl kept
+  left_if_kept _ _ (Syntax.assign _ _) kept = kept
+  left_if_kept _ _ _ kept = kept
+
+  pub only_fields : (place : Place) (steps : Items Projection)
+      → all is_field steps ≡ true
+      → has_only_fields place ≡ true
+      → has_only_fields (project place steps) ≡ true
+  only_fields _ [] _ it = it
+  only_fields place (Projection.Field variant index ∷ rest) fields it =
+      only_fields (Syntax.field_of place variant index) rest fields it
+  only_fields _ (_ ∷ _) wrong _ = absurd (false≢true wrong)
+
+  pub no_pointer : (pointer : WrittenOperand) (ty : Ty)
+      → ((local : ℕ) → pointer ≡ WrittenOperand.Copy local → ⊥)
+      → (part_at plan (Syntax.deref (operand_of pointer) ty) ≡ none)
+        × StartsAtRoot plan (Syntax.deref (operand_of pointer) ty)
+  no_pointer (WrittenOperand.Copy local) _ never = absurd (never local refl)
+  no_pointer _ _ _ = (refl, tt)
+
+-- ---- Tests
+
+pub tests_with : (tests : Items Test) (passed : Option Test)
+    → tests_of (and_test tests passed) ≡ with_test (test_of passed) (tests_of tests)
+tests_with _ None = refl
+tests_with tests (Some test) = fun_ext λ id. fun_ext λ variant.
+    grind_qf only (any-++ (λ (it : Test). eqb it.part id && eqb it.variant variant) tests [ test ])
+
+pub with_part : (plan : Table) (tests : Items Test) (passed : Option Test)
+    → AreOfParts plan tests
+    → IfSome passed (λ test. Has plan test.part)
+    → AreOfParts plan (and_test tests passed)
+with_part _ _ None each _ = each
+with_part _ tests (Some test) each has_it = λ id variant found. grind_qf only (each id variant,
+    has_it, found, any-++ (λ (it : Test). eqb it.part id && eqb it.variant variant) tests [ test ])
+
+pub tested_part : (plan : Table) (tests : Items Test) (i : ℕ) {test : Test}
+    → AreOfParts plan tests
+    → slice_get tests i ≡ Some test
+    → Has plan test.part
+tested_part _ tests i {test} each found = each test.part test.variant (
+    any_at (λ (it : Test). eqb it.part test.part && eqb it.variant test.variant) tests i found
+      (grind_qf only))
+
+mod _ (plan : Table) (tests : Items Test) (statement : Statement) where
+  pub one_lasts : (kept : Items Test) (i : ℕ) (wanted : Bool) {test : Test} {more : Items Test}
+      → slice_get tests i ≡ Some test
+      → more ≡ pushed_if wanted test kept
+      → (wanted ≡ true → SparesAll plan test.part statement)
+      → AreLasting plan tests statement kept
+      → AreLasting plan tests statement more
+  one_lasts _ _ false _ e _ before = subst⁻¹ (AreLasting plan tests statement) e before
+  one_lasts kept i true {test} {more} found e spared before =
+      let which : (id variant : ℕ)
+          → tests_of more id variant ≡ true
+          → (tests_of kept id variant ≡ true) ⊎ ((test.part ≡ id) × (test.variant ≡ variant)) =
+        λ id variant holds. grind_qf only (holds,
+          ap (λ (it : Tests). it id variant) (ap tests_of e ∙ tests_with kept (Some test))) in
+      (λ id variant holds. elim (which id variant holds) [
+        | inl old ↦ before.0 id variant old
+        | inr same ↦
+            any_at (λ (it : Test). eqb it.part id && eqb it.variant variant) tests i found
+              (grind_qf only same)
+      ],
+        λ id variant holds. elim (which id variant holds) [
+          | inl old ↦ before.1 id variant old
+          | inr same ↦ subst (λ it. SparesAll plan it statement) same.0 (spared refl)
+        ])
+
+pub begin_spares : (plan : Table) (tested : PartId) (found : Option ℕ)
+    → IfSome found (λ id. IsOutside plan id tested)
+    → UseSpares (plan_of plan) tested (bind (id_of found) λ id. some (begins id))
+begin_spares _ _ (Some _) outside = outside
+begin_spares _ _ None _ = tt
+
+pub written_spares : (plan : Table) (tested written : PartId) (found : Option Access)
+    → written_by found ≡ Some written
+    → IsOutside plan written tested
+    → UseSpares (plan_of plan) tested (as_maybe use_of found)
+written_spares _ _ written (Some (Access.Store id _)) same outside =
+    rw (some-injective id written same) outside
+written_spares _ _ written (Some (Access.Clear id)) same outside =
+    rw (some-injective id written same) outside
+written_spares _ _ written (Some (Access.Begin id)) same outside =
+    rw (some-injective id written same) outside
+written_spares _ _ _ (Some (Access.Load _ _)) _ _ = tt
+written_spares _ _ _ (Some (Access.ReadVariant _ _)) _ _ = tt
+written_spares _ _ _ None _ _ = tt
+
+pub filters_next :
+    (variants keys kept : Items ℕ) (wanted pushes : Bool) (i : ℕ) {variant : ℕ} {more : Items ℕ}
+    → slice_get variants i ≡ Some variant
+    → more ≡ pushed_if pushes variant kept
+    → (is_key variant keys ≡ wanted → pushes ≡ true)
+    → Filters (take i variants) keys wanted kept
+    → Filters (take (i + 1) variants) keys wanted more
+filters_next variants keys kept _ _ i {variant} found e listed before = λ bits holds is.
+    let same : bits ≡ variant → is_key bits keys ≡ is_key variant keys = ap λ it. is_key it keys in
+    grind_qf only (holds, is, e, listed, same, before bits, any-++ (eqb bits) kept [ variant ],
+      ap (has bits) (take_next variants i found) ∙ any-++ (eqb bits) (take i variants) [ variant ])
+
+-- ---- Switches
+
+mod _ (plan : Plan) (scope : Items Local) (tests : Tests) where
+  mod _ (tested : Option ℕ) where
+    sole_passes : (variants : Items ℕ) (bits : ℕ) (passed : Option Test)
+        → IsSole tested variants passed
+        → (IsVariant plan tested bits → has bits variants ≡ true)
+        → Passes plan tested bits passed
+    sole_passes _ _ None _ _ = tt
+    sole_passes _ bits (Some _) sole listed =
+        (sole.0, λ is. grind_qf only (listed is, ap (has bits) sole.1))
+
+    and_then : {bits : ℕ} {body : Body} {Was Then : Type 0}
+        → (Was → Then)
+        → BitsCheck plan scope tests tested bits body Was
+        → BitsCheck plan scope tests tested bits body Then
+    and_then implies it = record {
+      passed = it.passed;
+      goes_on = it.goes_on;
+      passes = it.passes;
+      checks = it.checks;
+      then = λ open_arm. implies (it.then open_arm);
+    }
+
+    abbrev Done : (going_on : Items ℕ) (bits : ℕ) → Body → Type 0
+    Done going_on bits body =
+        BitsCheck plan scope tests tested bits body
+          (IsVariant plan tested bits → has bits going_on ≡ true)
+
+    arm_done : (taken before after : Items ℕ) (body : Body) (bits : ℕ)
+        → ArmChecks plan scope tests tested taken before after body
+        → ((IsVariant plan tested bits → has bits taken ≡ true) → Done after bits body)
+          × ((other : Body) → Done before bits other → Done after bits other)
+    arm_done taken before _ _ bits (passed, goes_on, sole, checks, e) =
+        let both = any-++ (eqb bits) before taken in
+        (λ listed. record {
+          passed = passed;
+          goes_on = goes_on;
+          passes = sole_passes taken bits passed sole listed;
+          checks = checks;
+          then = λ open_arm is. grind_qf only (e, open_arm, both, listed is);
+        },
+          λ _. and_then λ was is. grind_qf only (e, both, was is))
+
+    pub next_arm : (arms rest : Arms) (keys left taken later before after : Items ℕ) (body : Body)
+        → Filters left keys true taken
+        → Filters left keys false later
+        → ArmChecks plan scope tests tested taken before after body
+        → ArmsSoFar plan scope tests tested arms (Syntax.arm keys body rest) left before
+        → ArmsSoFar plan scope tests tested arms rest later after
+    next_arm arms rest keys left taken later before after body matched unmatched checks so_far =
+        λ bits. elim (so_far bits) [
+          | inl done ↦
+              inl ((arm_done taken before after body bits checks).1 (arm_for arms bits) done)
+          | inr (e, listed) ↦ go bits (is_key bits keys) refl e listed
+        ]
+      where
+        go : (bits : ℕ) (b : Bool)
+            → is_key bits keys ≡ b
+            → cond b body (arm_for rest bits) ≡ arm_for arms bits
+            → (IsVariant plan tested bits → has bits left ≡ true)
+            → Done after bits (arm_for arms bits)
+              ⊎ ((arm_for rest bits ≡ arm_for arms bits)
+                  × (IsVariant plan tested bits → has bits later ≡ true))
+        go bits true is e listed = inl (
+            subst (Done after bits) e (
+              (arm_done taken before after body bits checks).0
+                λ variant. matched bits (listed variant) is))
+        go bits false is e listed = inr (e, λ variant. unmatched bits (listed variant) is)
+
+    pub last_arm : (arms : Arms) (left before after : Items ℕ) (body : Body) (more : Option Test)
+        → ArmChecks plan scope tests tested left before after body
+        → IsSole tested after more
+        → ArmsSoFar plan scope tests tested arms (Syntax.otherwise body) left before
+        → SwitchChecks plan scope tests tested arms more
+    last_arm arms left before after body more checks sole so_far = λ bits.
+        let (this, others) = arm_done left before after body bits checks in
+        let it : Done after bits (arm_for arms bits) = elim (so_far bits) [
+          | inl done ↦ others (arm_for arms bits) done
+          | inr (e, listed) ↦ subst (Done after bits) e (this listed)
+        ] in
+        and_then (sole_passes after bits more sole) it
+
+pub switch_checked :
+    (plan : Table) (scope : Items Local) (tests : Tests) (previous : Option Tag)
+    (source : WrittenOperand) (tested : Option ℕ) (arms : Arms) (more : Option Test)
+    → IfSome tested (IsTested plan previous source)
+    → SwitchChecks (plan_of plan) scope tests tested arms more
+    → ChecksInside
+        (plan_of plan)
+        scope tests
+        (tag_of previous)
+        (Syntax.switch (operand_of source) arms)
+        (test_of more)
+switch_checked plan _ _ previous source tested arms more is_tested each =
+    checked_switch (operand_of source) arms (λ bits. test_of (each bits).passed)
+      (λ bits. (each bits).goes_on) (test_of more) (λ bits. (each bits).checks)
+      (λ bits. justified bits (each bits).passed (each bits).passes)
+      λ bits open_arm. justified bits more ((each bits).then open_arm)
+  where
+    justified : (bits : ℕ) (passed : Option Test)
+        → Passes (plan_of plan) tested bits passed
+        → IsJustified (plan_of plan) (tag_of previous) (operand_of source) bits (test_of passed)
+    justified _ None _ = tt
+    justified bits (Some _) (e, same) =
+        let (local, is_tag, is_copy, has_variants) =
+          subst (λ o. IfSome o (IsTested plan previous source)) e is_tested in
+        (local, is_tag, is_copy, has_variants,
+          λ small. same (subst⁻¹ (λ o. IsVariant (plan_of plan) o bits) e small))
+
+pub same_definition : (c : Context) (ty : Written) (a b : TypeDefinition)
+    → HasOutline c ty a
+    → HasOutline c ty b
+    → a ≡ b
+same_definition _ _ _ _ (inr (count, (_, is), is_a)) (inr (other, (_, also), is_b)) =
+    let same : count ≡ other = cc only (sym is ∙ also) in is_a ∙ ap as_struct same ∙ sym is_b
+same_definition _ _ _ _ (inl (_, _, is, _)) (inr (_, (_, also), _)) =
+    absurd (cc only (sym is ∙ also))
+same_definition _ _ _ _ (inr (_, (_, is), _)) (inl (_, _, also, _)) =
+    absurd (cc only (sym is ∙ also))
+same_definition c _ a b (inl (id, _, is_named, is_a)) (inl (other, _, also_named, is_b)) =
+    let same : id ≡ other = cc only (sym is_named ∙ also_named) in
+    some-injective a b (sym is_a ∙ ap c.declarations.types same ∙ is_b)
+
+pub expected :
+    {A : Type 0} (P : A → Type 0) {found : Option A} {a : A} → found ≡ Some a → IfSome found P → P a
+expected P e = subst (λ it. IfSome it P) e
+
+pub row_length : (rows : Items (Items Ty)) (i start end : ℕ)
+    → HasFields rows i start end
+    → end - start ≡ length (get_or rows i [])
+row_length rows i _ _ (own, found, _, e) = omega only (e, ap length (go rows i found))
+  where
+    go : (rows : Items (Items Ty)) (i : ℕ) → get_elem? rows i ≡ some own → get_or rows i [] ≡ own
+    go [] _ wrong = absurd (none-ne-some own wrong)
+    go (first ∷ _) zero is = some-injective first own is
+    go (_ ∷ rest) (suc i) is = go rest i is
+
+pub leaf_is_simple :
+    (it : Statement) (depth : ℕ) → IsLeaf depth it → is_jump it ≡ false → is_simple it ≡ true
+leaf_is_simple (Syntax.assign _ _) _ _ _ = refl
+leaf_is_simple (Syntax.store _ _) _ _ _ = refl
+leaf_is_simple (Syntax.vector _ _) _ _ _ = refl
+leaf_is_simple (Syntax.bulk _ _ _) _ _ _ = refl
+leaf_is_simple (Syntax.call _ _ _) _ _ _ = refl
+leaf_is_simple (Syntax.label _) _ _ _ = refl
+leaf_is_simple (Syntax.exit _) _ _ never = absurd (false≢true (sym never))
+leaf_is_simple (Syntax.return _) _ _ never = absurd (false≢true (sym never))
+leaf_is_simple (Syntax.abort _) _ _ never = absurd (false≢true (sym never))
+leaf_is_simple Syntax.unreachable _ _ never = absurd (false≢true (sym never))
+leaf_is_simple _ _ never _ = absurd never
+
+pub plus_one : (P : ℕ → Type 0) (n : ℕ) → P (suc n) → P (n + 1)
+plus_one P n = subst P let e : suc n ≡ n + 1 = omega in e
+
+pub as_field : (c : Context) (ty : Written) (variant index : ℕ) (inner : Written)
+    → IsField c ty variant index inner
+    → (outer own : Concrete) → concrete c (ty_of ty) ≡ some outer
+    → field_type c.declarations outer variant index ≡ some own
+    → concrete c (ty_of inner) ≡ some own
+as_field c _ variant index _ is_field outer own is found =
+    is_field outer own is (go (variants_of c.declarations outer) refl found)
+  where
+    row : (rows : Items (Items Concrete)) (i : ℕ)
+        → get_elem? (get_or rows i []) index ≡ some own
+        → (bind (get_elem? rows i) λ it. get_elem? it index) ≡ some own
+    row [] _ has = has
+    row (_ ∷ _) zero has = has
+    row (_ ∷ rest) (suc i) has = row rest i has
+
+    go : (variants : Maybe (Items (Items Concrete)))
+        → variants_of c.declarations outer ≡ variants
+        → field_type c.declarations outer variant index ≡ some own
+        → (bind variants λ rows. bind (get_elem? rows variant) λ it. get_elem? it index) ≡ some own
+    go none e = rw e λ has. has
+    go (some rows) e = rw e (row rows variant)

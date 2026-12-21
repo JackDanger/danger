@@ -1,0 +1,357 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a body does once its exits are sent elsewhere.
+
+from Prim.Native.Nat use zero, ℕ
+from Rattle.specializer_rules.specs.Shifting use
+    lifted, shifted, shifted_arms, shifted_flow, shifted_statement
+from RattleDenotation.Context use Context
+from RattleDenotation.Denotation use
+    Flow, aborting, after_block, after_iteration, after_scope, and_then, can_enter, exiting,
+    finish_with, normally, or_fault, reserving, returning, run_action, run_arms, run_body,
+    run_statement, with_terms, write
+from RattleDenotation.Expressions use Locals, end_storage, read
+use RattleDenotation.Operations
+from RattleDenotation.Operations use Room, end_of_scope, for_tables
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use
+    AbortKind, Arms, Body, Local, Statement, Ty, abort, arm, assign, block, bulk, call, exit, label,
+    loop, otherwise, read_constant, return, skip, store, switch, type_overflow, unreachable, vector,
+    with_storage, with_witness, ◌⨾◌
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Proofs.Copying.Guarded use reserving-bind
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleTrees.Node use Node, Signature, choose, fault, fin, graft, map_children, op, ret
+from RattleTrees.Proofs.Tree use
+    again, bind-pure, bind_assoc, fault-bind, generate_unique, graft-graft, iterate_unfold,
+    map_children-id, node-bind, pure-bind, root-bind, root-node, step-bind
+from RattleTrees.Tree use Tree, generate, iterate, node, pure, root, step, ◌>>=◌
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub on_leaving : {A B C : Type 0} → (B → C) → A ⊎ B → A ⊎ C
+on_leaving _ (inl a) = inl a
+on_leaving f (inr b) = inr (f b)
+
+mod _ {E : Signature} where
+  abbrev pub mapped : {A B : Type 0} → (A → B) → Tree E A → Tree E B
+  mapped f t = t >>= λ a. pure (f a)
+
+  pub mapped-bind : {A B C : Type 0} (f : A → B) (t : Tree E A) (next : B → Tree E C)
+      → (mapped f t >>= next) ≡ (t >>= λ a. next (f a))
+  mapped-bind f t next =
+      bind_assoc t (λ a. pure (f a)) next ∙ λ i. t >>= λ a. pure-bind (f a) next i
+
+  -- The same steps come first.
+  pub mapped_after :
+      {A B C : Type 0} (f : B → C) (first : Tree E A) (new : A → Tree E C) (old : A → Tree E B)
+      → ((a : A) → new a ≡ mapped f (old a))
+      → (first >>= new) ≡ mapped f (first >>= old)
+  mapped_after f first _ old same =
+      (λ i. first >>= λ a. same a i) ∙ sym (bind_assoc first old λ b. pure (f b))
+
+  mod _ {A B C : Type 0} (f : B → C) (body : A → Tree E (A ⊎ B)) where
+    abbrev changed : A → Tree E (A ⊎ C)
+    changed a = mapped (on_leaving f) (body a)
+
+    abbrev grow : Tree E (A ⊎ B) → Node E C (Tree E (A ⊎ B))
+    grow t =
+        graft (elim [ inl a ↦ choose (fin 0) λ _. body a | inr b ↦ ret (f b) ]) (λ u. u) (root t)
+
+    abbrev early : Tree E (A ⊎ B) → Tree E C
+    early t = mapped (on_leaving f) t >>= again changed
+
+    abbrev late : Tree E (A ⊎ B) → Tree E C
+    late t = mapped f (t >>= again body)
+
+    early_grows : (t : Tree E (A ⊎ B)) → root (early t) ≡ map_children early (grow t)
+    early_grows t =
+        ap root (mapped-bind (on_leaving f) t (again changed))
+        ∙ root-bind t (λ it. again changed (on_leaving f it))
+        ∙ by_root (root t)
+      where
+        by_root : (n : Node E (A ⊎ B) (Tree E (A ⊎ B)))
+            → graft
+                (λ it. root (again changed (on_leaving f it)))
+                (λ u. u >>= λ it. again changed (on_leaving f it))
+                n
+              ≡ map_children early (
+                  graft
+                    (elim [ inl a ↦ choose (fin 0) λ _. body a | inr b ↦ ret (f b) ])
+                    (λ u. u)
+                    n)
+        by_root (ret (inl a)) = root-node _ ∙ λ i. choose (fin 0) λ _. iterate_unfold changed a i
+        by_root (ret (inr _)) = root-node _
+        by_root fault = refl
+        by_root (choose arity next) =
+            λ i. choose arity λ c. sym (mapped-bind (on_leaving f) (next c) (again changed)) i
+        by_root (op o next) =
+            λ i. op o λ x. sym (mapped-bind (on_leaving f) (next x) (again changed)) i
+
+    late_grows : (t : Tree E (A ⊎ B)) → root (late t) ≡ map_children late (grow t)
+    late_grows t =
+        ap root (bind_assoc t (again body) λ b. pure (f b))
+        ∙ root-bind t (λ it. mapped f (again body it))
+        ∙ by_root (root t)
+      where
+        by_root : (n : Node E (A ⊎ B) (Tree E (A ⊎ B)))
+            → graft
+                (λ it. root (mapped f (again body it)))
+                (λ u. u >>= λ it. mapped f (again body it))
+                n
+              ≡ map_children late (
+                  graft
+                    (elim [ inl a ↦ choose (fin 0) λ _. body a | inr b ↦ ret (f b) ])
+                    (λ u. u)
+                    n)
+        by_root (ret (inl a)) = ap root (node-bind _ _) ∙ root-node _ ∙ λ i.
+            choose (fin 0) λ _. mapped f (iterate_unfold body a i)
+        by_root (ret (inr b)) = ap root (pure-bind b λ it. pure (f it)) ∙ root-node _
+        by_root fault = refl
+        by_root (choose arity next) =
+            λ i. choose arity λ c. sym (bind_assoc (next c) (again body) λ b. pure (f b)) i
+        by_root (op o next) =
+            λ i. op o λ x. sym (bind_assoc (next x) (again body) λ b. pure (f b)) i
+
+    pub iterate-mapped : (a : A) → iterate changed a ≡ mapped f (iterate body a)
+    iterate-mapped a =
+        iterate_unfold changed a
+        ∙ generate_unique grow early early_grows (body a)
+        ∙ sym (generate_unique grow late late_grows (body a))
+        ∙ ap (mapped f) (sym (iterate_unfold body a))
+
+mod _ {E : Signature} {A B C : Type 0} (body : A → Tree E (A ⊎ B)) (next : B → Tree E C) where
+  abbrev pub onward : A ⊎ B → Tree E (A ⊎ C)
+  onward (inl a) = pure (inl a)
+  onward (inr b) = mapped inr (next b)
+
+  abbrev whole : A → Tree E (A ⊎ C)
+  whole a = body a >>= onward
+
+  abbrev Seed : Type 0
+  Seed = Tree E (A ⊎ B) ⊎ Tree E C
+
+  abbrev landing : A ⊎ B → Node E C Seed
+  landing (inl a) = choose (fin 0) λ _. inl (body a)
+  landing (inr b) = map_children inr (root (next b))
+
+  abbrev unrolled : Seed → Node E C Seed
+  unrolled (inl t) = graft landing inl (root t)
+  unrolled (inr t) = map_children inr (root t)
+
+  mod _ (turn : A ⊎ B → Tree E C) (leaves : (b : B) → turn (inr b) ≡ next b)
+      (goes_round : (a : A) → turn (inl a) ≡ step (body a >>= turn)) where
+    abbrev grown : Seed → Tree E C
+    grown (inl t) = t >>= turn
+    grown (inr t) = t
+
+    copies : (t : Tree E C) → root t ≡ map_children grown (map_children inr (root t))
+    copies t = sym (graft-graft ret grown ret inr (root t) ∙ map_children-id (root t))
+
+    grows : (seed : Seed) → root (grown seed) ≡ map_children grown (unrolled seed)
+    grows (inr t) = copies t
+    grows (inl t) =
+        root-bind t turn
+        ∙ (λ i. graft (λ it. by_result it i) (λ u. u >>= turn) (root t))
+        ∙ sym (graft-graft ret grown landing inl (root t))
+      where
+        by_result : (it : A ⊎ B) → root (turn it) ≡ map_children grown (landing it)
+        by_result (inl a) = ap root (goes_round a) ∙ root-node _
+        by_result (inr b) = ap root (leaves b) ∙ copies (next b)
+
+    is_generated : (a : A) → (body a >>= turn) ≡ generate unrolled (inl (body a))
+    is_generated a = generate_unique unrolled grown grows (inl (body a))
+
+  -- What follows a loop may be run inside its last turn.
+  pub iterate-then : (a : A) → (iterate body a >>= next) ≡ iterate whole a
+  iterate-then a =
+      unfolded a
+      ∙ is_generated (λ it. again body it >>= next) (λ b. pure-bind b next)
+          (λ b. step-bind _ next ∙ ap step (unfolded b)) a
+      ∙ sym (
+          is_generated (λ it. onward it >>= again whole)
+            (λ b. mapped-bind inr (next b) (again whole) ∙ bind-pure (next b))
+            (λ b. pure-bind (inl b) (again whole) ∙ ap step (joined b)) a)
+      ∙ sym (joined a)
+    where
+      unfolded : (b : A) → (iterate body b >>= next) ≡ (body b >>= λ it. again body it >>= next)
+      unfolded b =
+          ap (λ t. t >>= next) (iterate_unfold body b) ∙ bind_assoc (body b) (again body) next
+
+      joined : (b : A) → iterate whole b ≡ (body b >>= λ it. onward it >>= again whole)
+      joined b = iterate_unfold whole b ∙ bind_assoc (body b) onward (again whole)
+
+mod _ (f : Flow → Flow) where
+  abbrev IsFixed : Code Flow → Type 0
+  IsFixed t = t ≡ mapped f t
+
+  fixed_after : {A : Type 0} (first : Code A) (next : A → Code Flow)
+      → ((a : A) → IsFixed (next a))
+      → IsFixed (first >>= next)
+  fixed_after first next = mapped_after f first next next
+
+  fixed_pure : (flow : Flow) → flow ≡ f flow → IsFixed (pure flow)
+  fixed_pure flow same = ap pure same ∙ sym (pure-bind flow λ it. pure (f it))
+
+  fixed_unless : {A : Type 0} (found : Option A) (make : A → Flow)
+      → ((a : A) → make a ≡ f (make a))
+      → IsFixed (or_fault (bind found λ a. some (make a)))
+  fixed_unless none _ _ = sym (fault-bind _)
+  fixed_unless (some a) make same = fixed_pure (make a) (same a)
+
+  aborts : (kind : AbortKind) → IsFixed (aborting kind)
+  aborts kind = sym (node-bind _ _ ∙ λ i. node (op (inl (Operations.abort kind)) (no_answer i)))
+    where
+      no_answer : (λ (never : ⊥). absurd {A = Code Flow} never >>= λ it. pure (f it)) ≡ absurd
+      no_answer = fun_ext λ never. absurd never
+
+  mapped_choice : (test : Bool) (a b c d : Code Flow)
+      → a ≡ mapped f c
+      → b ≡ mapped f d
+      → cond test a b ≡ mapped f (cond test c d)
+  mapped_choice true _ _ _ _ p _ = p
+  mapped_choice false _ _ _ _ _ q = q
+
+  mapped_reserving : (needed : Bool) (room : Room) {new : Code Flow} (old : Code Flow)
+      → new ≡ mapped f old
+      → reserving needed room new ≡ mapped f (reserving needed room old)
+  mapped_reserving needed room old same =
+      ap (reserving needed room) same ∙ sym (reserving-bind needed room old λ it. pure (f it))
+
+  -- Both end by a function of the flow, and `inner` of the flow is as good as `f` after it.
+  mapped_end :
+      {A : Type 0} (inner : Flow → Flow) (last : Flow → A) (outer : A → A) {new : Code Flow}
+      (old : Code Flow)
+      → new ≡ mapped inner old
+      → ((flow : Flow) → last (inner flow) ≡ outer (last flow))
+      → mapped last new ≡ mapped outer (mapped last old)
+  mapped_end inner last outer old same commutes =
+      ap (mapped last) same
+      ∙ mapped-bind inner old (λ it. pure (last it))
+      ∙ (λ i. old >>= λ flow. pure (commutes flow i))
+      ∙ sym (mapped-bind last old λ it. pure (outer it))
+
+abbrev asking : Context → Statement → Locals → Code Flow → Code Flow
+asking context it l = reserving (is_some (late_method it)) for_tables
+
+mod _ (moved : ℕ → ℕ) where
+  finishes : (context : Context) (types : List Ty) (l : Locals) (x : Local) (value : Value)
+      → IsFixed (shifted_flow moved) (finish_with context types l x value)
+  finishes context types l x value =
+      fixed_unless (shifted_flow moved) (write context types l x value) normally λ _. refl
+
+  block_commutes : (flow : Flow)
+      → after_block (shifted_flow (lifted moved) flow) ≡ shifted_flow moved (after_block flow)
+  block_commutes (exiting zero _) = refl
+  block_commutes _ = refl
+
+  loop_commutes : (flow : Flow)
+      → after_iteration (shifted_flow (lifted moved) flow)
+        ≡ on_leaving (shifted_flow moved) (after_iteration flow)
+  loop_commutes (exiting zero _) = refl
+  loop_commutes _ = refl
+
+  scope_commutes : (count : ℕ) (flow : Flow)
+      → after_scope count (shifted_flow moved flow) ≡ shifted_flow moved (after_scope count flow)
+  scope_commutes _ (exiting _ _) = refl
+  scope_commutes _ _ = refl
+
+mutual
+  pub run-shifted : (context : Context) (types : List Ty) (moved : ℕ → ℕ) (body : Body) (l : Locals)
+      → run_body context types (shifted moved body) l
+        ≡ mapped (shifted_flow moved) (run_body context types body l)
+  run-shifted _ _ moved skip l = fixed_pure (shifted_flow moved) (normally l) refl
+  run-shifted context types moved (first ⨾ rest) l =
+      let f = shifted_flow moved in
+      let next = and_then (run_body context types (shifted moved rest)) in
+      ap (λ t. t >>= next) (asks_alike context types moved first l)
+      ∙ mapped-bind f _ next
+      ∙ mapped_after f _ _ (and_then (run_body context types rest)) (elim [
+        | normally m ↦ run-shifted context types moved rest m
+        | exiting depth m ↦ sym (pure-bind (exiting depth m) λ it. pure (f it))
+        | returning value ↦ fixed_pure f (returning value) refl
+      ])
+
+  asks_alike : (context : Context) (types : List Ty) (moved : ℕ → ℕ) (it : Statement) (l : Locals)
+      → let new = shifted_statement moved it in
+        asking context new l (run_statement context types new l)
+        ≡ mapped (shifted_flow moved) (asking context it l (run_statement context types it l))
+  asks_alike context types moved (assign x e) l =
+      mapped_reserving _ _ _ _ (fixed_after _ _ _ (finishes moved context types l x))
+  asks_alike context types moved (call x name arguments) l = mapped_reserving _ _ _ _ (
+      fixed_after _ _ _ λ _.
+        fixed_after _ _ _
+          λ _. fixed_after _ _ _ λ _. fixed_after _ _ _ (finishes moved context types l x))
+  asks_alike _ _ _ (store _ _) l =
+      fixed_after _ _ _ λ _. fixed_after _ _ _ λ _. fixed_pure _ (normally l) refl
+  asks_alike context types moved (vector x _) l = fixed_after _ _ _ λ _.
+      fixed_after _ _ _
+        λ plan. fixed_after _ _ _ λ lanes. finishes moved context types l x (plan.result lanes)
+  asks_alike context types moved (bulk x _ _) l =
+      fixed_after _ _ _ λ _. fixed_after _ _ _ (finishes moved context types l x)
+  asks_alike context types moved (read_constant x _ _ _) l = fixed_after _ _ _ λ _.
+      fixed_after _ _ _
+        λ _. fixed_after _ _ _ λ _. fixed_after _ _ _ (finishes moved context types l x)
+  asks_alike context types moved (with_storage _ ty body) _ =
+      let f = shifted_flow moved in
+      mapped_after f _ _ _ λ pointer. mapped_after f _ _ _ λ inner.
+        let last = run_action (end_storage context ty pointer) in
+        ap (λ t. t >>= λ flow. last >>= λ _. pure flow) (run-shifted context types moved body inner)
+        ∙ mapped-bind f _ (λ flow. last >>= λ _. pure flow)
+        ∙ mapped_after f _ _ (λ flow. last >>= λ _. pure flow)
+            λ flow.
+              mapped_after f last _ (λ _. pure flow) λ _. sym (pure-bind flow λ it. pure (f it))
+  asks_alike context types moved (with_witness _ _ terms variables body) l =
+      let f = shifted_flow moved in
+      let leave : Flow → Code Flow =
+        λ flow. reserving true end_of_scope (pure (after_scope (length types) flow)) in
+      mapped_after f _ _ _ λ witness.
+        let inner = with_terms context witness terms in
+        mapped_reserving f true _ _ (
+          mapped_choice f (can_enter inner (types ++ variables)) _ _ _ _
+            (mapped_reserving f true _ _ (
+              ap (λ t. t >>= leave) (run-shifted inner (types ++ variables) moved body l)
+              ∙ mapped-bind f _ leave
+              ∙ mapped_after f _ _ leave λ flow. mapped_reserving f true end_of_scope _ (
+                  ap pure (scope_commutes moved (length types) flow)
+                  ∙ sym (pure-bind _ λ it. pure (f it)))))
+            (aborts f type_overflow))
+  asks_alike context types moved (Statement.cond _ on_true on_false) l =
+      mapped_after _ _ _ _ λ holds.
+        mapped_choice _ holds _ _ _ _ (run-shifted context types moved on_true l)
+          (run-shifted context types moved on_false l)
+  asks_alike context types moved (switch _ arms) l =
+      mapped_after _ _ _ _ λ bits. arms_alike context types moved arms bits l
+  asks_alike context types moved (block body) l =
+      mapped_end (shifted_flow moved) (shifted_flow (lifted moved)) after_block (shifted_flow moved)
+        _ (run-shifted context types (lifted moved) body l) (block_commutes moved)
+  asks_alike context types moved (loop body) l =
+      let f = shifted_flow moved in
+      (λ i.
+        iterate
+          (λ m.
+            mapped_end f (shifted_flow (lifted moved)) after_iteration (on_leaving f) _
+              (run-shifted context types (lifted moved) body m) (loop_commutes moved) i)
+          l)
+      ∙ iterate-mapped f (λ m. mapped after_iteration (run_body context types body m)) l
+  asks_alike _ _ moved (exit depth) l =
+      sym (pure-bind (exiting depth l) λ it. pure (shifted_flow moved it))
+  asks_alike context _ _ (return a) l = fixed_unless _ (read context l a) returning λ _. refl
+  asks_alike _ _ _ (label _) l = fixed_pure _ (normally l) refl
+  asks_alike _ _ _ (abort kind) _ = aborts _ kind
+  asks_alike _ _ _ unreachable _ = sym (fault-bind _)
+
+  arms_alike :
+      (context : Context) (types : List Ty) (moved : ℕ → ℕ) (arms : Arms) (bits : ℕ) (l : Locals)
+      → run_arms context types (shifted_arms moved arms) bits l
+        ≡ mapped (shifted_flow moved) (run_arms context types arms bits l)
+  arms_alike context types moved (arm _ body rest) bits l =
+      mapped_choice _ _ _ _ _ _ (run-shifted context types moved body l)
+        (arms_alike context types moved rest bits l)
+  arms_alike context types moved (otherwise body) _ l = run-shifted context types moved body l

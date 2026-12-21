@@ -1,0 +1,191 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The program that is left after the sweep, and how long its values and variables live.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Sets use live_in
+from Rattle.flat.specs.Types.SweepSweeper use Sweeper
+from Rattle.flat.specs.View use number_of, program_of
+from Rattle.flat.types use
+    builder-Builder as Builder, sweep-Assigned as Assigned, sweep-Life as Life
+from Rattle.flat_ir.specs.Program use
+    IsShaped, Program, gives_value, is_loop, is_silent, kind_at, nothing, op_at
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Allocated use
+    Homes, IsJustAfter, Outlasts, is_incoming, is_outgoing, overwrites_rdx, stays
+from Rattle.flat_machine.specs.Live use
+    IsLiveness, Item, defines, returns_here, uses, value, variable
+from Rattle.flat_sweeping.specs.Markers use AreMarked
+from RattleTables.Table use IsIn
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌↔◌, ◌⊎◌
+from std.Option use none, some
+from std.Path use ◌≡◌
+
+abbrev pub no_life : Life
+no_life = record { end = 0; weight = 0; shared = 0; slot = 0xffffffff; partner = 0; register = 255 }
+
+abbrev pub unassigned : Assigned
+unassigned = record { start = 0xffffffff; next_set = 0xffffffff; is_float = false }
+
+abbrev pub AreDescending : List ℕ → Type 0
+AreDescending (first ∷ second ∷ rest) = (second < first) × AreDescending (second ∷ rest)
+AreDescending _ = Unit
+
+-- The life that a value shares is in the table.
+abbrev pub SharesExist : Sweeper → Type 0
+SharesExist s = (life : ℕ) → (get_or s.lives life no_life).shared < length s.lives
+
+-- So is the life whose register it would like.
+abbrev pub PartnersExist : Sweeper → Type 0
+PartnersExist s = (life : ℕ) → (get_or s.lives life no_life).partner < length s.lives
+
+-- The table still has the loops of the program before the sweep, and names only labels that exist.
+pub record HasMarkers (b : Builder) : Type 0 where
+  pub before : Program
+  pub is_shaped : IsShaped before
+  pub are_marked : AreMarked (op_at before) (length b.targets) (op_at (program_of b))
+
+-- A value may live across any call in its span, and a variable only if it is marked.
+abbrev pub may_cross : Sweeper → (life : ℕ) → Bool
+may_cross s life =
+    let count = length s.lives - length s.assigned in
+    ltb life count || live_in s.crossed (life - count)
+
+mod _ (b : Builder) (s : Sweeper) where
+  abbrev pub count : ℕ
+  count = length b.ops
+
+  abbrev pub life_at : ℕ → Life
+  life_at index = get_or s.lives index no_life
+
+  -- Variables go by their numbers.
+  abbrev pub kept : (position : ℕ) → Op → Op
+  kept position op = elim op.kind [
+    | Kind.Constant ↦ op
+    | Kind.Frame ↦ cond (ltb position (life_at position).end) (record op { x = 0 }) nothing
+    | Kind.Set ↦ record op { c = op.c - count; d = 0 }
+    | Kind.EndLoop ↦ op
+    | Kind.Unreachable ↦ op
+    | Kind.Get ↦ cond (eqb (life_at position).end 0) nothing (record op { c = number_of b op.c })
+    | _ ↦ cond (eqb (life_at position).end 0) nothing op
+  ]
+
+  abbrev pub keep_from : (position : ℕ) → List Op → List Op
+  keep_from _ [] = []
+  keep_from position (first ∷ rest) = kept position first ∷ keep_from (suc position) rest
+
+  abbrev pub swept : Program
+  swept = record (program_of b) {
+    ops = keep_from 0 b.ops;
+    is_float =
+        λ number. elim (get_elem? s.assigned number) [ some it ↦ it.is_float | none ↦ false ];
+  }
+
+  abbrev pub life_of : Item → ℕ
+  life_of (value index) = cond (eqb (life_at index).shared 0) index (life_at index).shared
+  life_of (variable number) = count + number
+
+  abbrev pub start_of : (life : ℕ) → ℕ
+  start_of life =
+      cond (ltb life count) life
+        (elim (get_elem? s.assigned (life - count)) [ some it ↦ it.start | none ↦ 0xffffffff ])
+
+  abbrev pub homeless : (is_live : ℕ → Item → Bool) → Homes
+  homeless is_live = record {
+    is_live = is_live;
+    life = life_of;
+    register = λ _. none;
+    slot = λ _. none;
+    source = λ _. none;
+    is_reloaded = λ _ _. false;
+  }
+
+  pub record Lasts (is_live : ℕ → Item → Bool) : Type 0 where
+    pub is_liveness : IsLiveness swept is_live
+    pub covers : (position : ℕ) (it : Item)
+        → is_live position it ≡ true
+        → (start_of (life_of it) ≤ position) × (position ≤ (life_at (life_of it)).end)
+    -- Even a variable that no run has set.
+    pub covers_reads : (position number : ℕ)
+        → uses swept position (variable number) ≡ true
+        → start_of (count + number) ≤ position
+    pub reads_last : (position number : ℕ)
+        → uses swept position (variable number) ≡ true
+        → position ≤ (life_at (count + number)).end
+    -- What is written has a life that reaches here, or none at all.
+    pub covers_writes : (position : ℕ) (it : Item)
+        → defines swept position it ≡ true
+        → ((start_of (life_of it) ≤ position) × (position < (life_at (life_of it)).end))
+          ⊎ ((life_of it ≡ position)
+              × ((life_at position).end ≤ position)
+              × ((life_at position).register ≡ 255))
+    pub lives_differ : (position : ℕ) (new it : Item)
+        → defines swept position new ≡ true
+        → stays swept (homeless is_live) position ≡ false
+        → Outlasts swept (homeless is_live) position it
+        → ¬ (life_of it ≡ life_of new)
+
+  -- What the allocator leaves true, and the emitter relies on.
+  pub record HasTables : Type 0 where
+    pub has_lives : length s.lives ≡ count + length s.assigned
+    pub are_few : (length s.assigned < 2 ^ 31) × (s.stack_slots ≤ 2 ^ 28)
+    pub sets : (position : ℕ) (op : Op)
+        → get_elem? b.ops position ≡ some op
+        → op.kind ≡ Kind.Set
+        → (count ≤ op.c) × ((life_at position).end ≡ 0 → op.a ≡ 0)
+    pub only_values_share : (index : ℕ)
+        → ((life_at index).shared ≡ 0)
+          ⊎ ((gives_value (op_at swept index).kind ≡ true)
+              × (is_incoming (op_at swept index) ≡ false))
+    pub only_values_spill : (index : ℕ)
+        → index < count
+        → (gives_value (op_at swept index).kind ≡ true) ⊎ ((life_at index).slot ≡ 0xffffffff)
+
+  pub record IsSwept : Type 0 where
+    pub has_tables : HasTables
+    pub has_markers : HasMarkers b
+    pub start_late : (number : ℕ) → 0 < start_of (count + number)
+    pub is_live : ℕ → Item → Bool
+    pub lasts : Lasts is_live
+    -- So no register changes hands before the moves that follow a call, or the start, are made.
+    pub end_elsewhere : (call life : ℕ)
+        → (call ≡ 0) ⊎ (kind_at swept call ≡ Kind.Call)
+        → IsJustAfter swept (homeless is_live) call (life_at life).end
+        → start_of life < (life_at life).end
+        → let op = op_at swept (life_at life).end in
+          is_silent op || is_incoming op || is_loop op.c op ≡ false
+    pub only_values_last : (index : ℕ)
+        → index < count
+        → index < (life_at index).end
+        → (gives_value (kind_at swept index) ≡ true)
+          ⊎ (kind_at swept index ≡ Kind.Constant)
+          ⊎ (kind_at swept index ≡ Kind.Frame)
+    pub shares_variables : (index : ℕ)
+        → ((life_at index).shared ≡ 0)
+          ⊎ ((count ≤ (life_at index).shared)
+              × (eqb (op_at swept index).class 16
+                  ≡ swept.is_float ((life_at index).shared - count)))
+    pub has_no_slots : (index : ℕ) → (life_at index).slot ≡ 0xffffffff
+    pub lists_calls :
+        AreDescending (map (λ (it : ℕ × ℕ). it.0) s.calls)
+        × ((position : ℕ)
+            → IsIn position (map (λ (it : ℕ × ℕ). it.0) s.calls)
+              ↔ (returns_here (op_at swept position) ≡ true))
+    pub crossed : (call number : ℕ) (it : Item)
+        → returns_here (op_at swept call) ≡ true
+        → life_of it ≡ count + number
+        → (is_live call it ≡ true) × (is_live (suc call) it ≡ true)
+        → live_in s.crossed number ≡ true
+    pub lists_divisions :
+        AreDescending s.divisions
+        × ((position : ℕ)
+            → overwrites_rdx (op_at swept position) ≡ true
+            → IsIn position s.divisions)
+    pub has_slots : (position : ℕ)
+        → let op = op_at swept position in
+          is_outgoing op && eqb op.x 32 ≡ true → op.d < s.stack_slots

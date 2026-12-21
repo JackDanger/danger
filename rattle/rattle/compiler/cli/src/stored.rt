@@ -1,0 +1,350 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Objects whose code stays on disk until a link has chosen what it needs.
+
+use crate::disk::{self, Opened};
+use crate::header::Kind;
+use base::{ItemId, ItemIndex};
+use foreign::Crossing;
+use limits::{BLOCKS_PER_LOAD, CompilationConfig, MAX_SKIPPED_BYTES};
+use link_prune::{Choice, Kept};
+use link_versions::Versions;
+use object::{
+    Batch, Contents, Declaration, Definition, FOOTER_BYTES, Import, Linkable, Object, Place,
+    StoredObject, Symbol,
+};
+use pool::Pool;
+use std::collections::HashSet;
+use std::io;
+
+/// An object to link.
+#[derive(Drop)]
+pub enum Input {
+    Loaded(Object),
+    Stored(ObjectFile),
+}
+
+/// It isn't kept open, since a link may have more objects than a process may open files.
+#[derive(Drop)]
+pub struct ObjectFile {
+    path: String,
+    limits: CompilationConfig,
+    /// What it recorded when it was opened.
+    versions: Versions,
+    /// Where the blocks start.
+    first: u64,
+    /// Where the pages start and end.
+    pages: (u64, u64),
+    object: StoredObject,
+}
+
+impl Input {
+    /// If the listing can't be read, reading the rest of the file may say more. A pipe is read whole.
+    #[unconfined]
+    pub fn open(
+        path: &str,
+        limits: CompilationConfig,
+        pool: &Pool,
+    ) -> Result<(Versions, Input), String> {
+        if let Some((versions, file)) = ObjectFile::open(path, limits) {
+            return Ok((versions, Input::Stored(file)));
+        }
+        let (versions, object) = disk::read_object(path, limits, pool)?;
+        if disk::is_file(path) {
+            return Err(disk::damaged(path));
+        }
+        Ok((versions, Input::Loaded(object)))
+    }
+
+    fn linkable(&self) -> Linkable<'_> {
+        match self {
+            Input::Loaded(object) => Linkable::Loaded(object),
+            Input::Stored(file) => Linkable::Stored(&file.object),
+        }
+    }
+
+    #[unconfined]
+    fn into_whole(self, pool: &Pool) -> Result<Object, String> {
+        match self {
+            Input::Loaded(object) => Ok(object),
+            Input::Stored(file) => {
+                let (versions, object) = disk::read_object(&file.path, file.limits, pool)?;
+                disk::check_unchanged(&file.path, &file.versions, versions)?;
+                Ok(object)
+            }
+        }
+    }
+
+    #[unconfined]
+    fn crossings(&self, pool: &Pool) -> Result<Object, String> {
+        let batches = match self {
+            Input::Loaded(object) => batches_that_cross(object),
+            Input::Stored(file) => file.load(&file.object.marked(), pool)?,
+        };
+        Ok(Object::from_batches(batches, Vec::new()))
+    }
+
+    #[unconfined]
+    fn load(&self, kept: &Kept, pool: &Pool) -> Result<Loaded, String> {
+        match self {
+            Input::Loaded(_) => Ok((Vec::new(), Vec::new())),
+            Input::Stored(file) => {
+                Ok((
+                    file.load(kept.blocks(), pool)?,
+                    file.load_imports(kept.imports())?,
+                ))
+            }
+        }
+    }
+}
+
+type Loaded = (Vec<Batch>, Vec<Declaration>);
+
+#[unconfined]
+pub(crate) fn load_whole(inputs: Vec<Input>, pool: &Pool) -> Result<Vec<Object>, String> {
+    let mut objects = Vec::new();
+    for input in inputs {
+        objects.push(input.into_whole(pool)?);
+    }
+    Ok(objects)
+}
+
+pub fn imported_items(inputs: &[Input]) -> HashSet<ItemId> {
+    let mut ids = HashSet::new();
+    for input in inputs {
+        match input {
+            Input::Loaded(it) => ids.extend(
+                it.imports().iter().filter_map(|it| it.symbol().item()),
+            ),
+            Input::Stored(it) => {
+                ids.reserve(it.object.imports().len());
+                ids.extend(it.object.imports().iter().filter_map(|it| it.symbol.item()));
+            }
+        }
+    }
+    ids
+}
+
+/// They have each crossing to or from foreign code, and no imports.
+#[unconfined]
+pub(crate) fn load_crossings(inputs: &[Input], pool: &Pool) -> Result<Vec<Object>, String> {
+    let mut objects = Vec::new();
+    for object in pool.map(inputs, |input| input.crossings(pool)) {
+        objects.push(object?);
+    }
+    Ok(objects)
+}
+
+/// What `link_prune::prune` would keep of the whole objects.
+#[unconfined]
+pub(crate) fn load_reached(
+    inputs: &[Input],
+    main: ItemId,
+    pool: &Pool,
+) -> Result<Vec<Object>, String> {
+    let linkable: Vec<Linkable<'_>> = inputs.iter().map(|it| it.linkable()).collect();
+    let chosen = choose(inputs, Choice::new(&linkable, vec![main], pool), pool)?;
+    let loaded = load_all(inputs, &chosen, pool);
+
+    let mut objects = Vec::new();
+    for (kept, loaded) in chosen.into_iter().zip(loaded) {
+        let (batches, imports) = loaded?;
+        objects.push(kept.into_object(batches, imports));
+    }
+    Ok(objects)
+}
+
+#[unconfined]
+fn choose(inputs: &[Input], mut choice: Choice<'_>, pool: &Pool) -> Result<Vec<Kept>, String> {
+    let (stored, mut files) = (stored_among(inputs), Vec::new());
+    let damaged = |number: usize| disk::damaged(stored.get(number).map_or("", |it| &it.path));
+    'waves: loop {
+        let runs = choice.advance(pool).map_err(damaged)?;
+        if runs.is_empty() {
+            return Ok(choice.finish(pool));
+        }
+        'runs: for run in runs {
+            let it = stored.get(run.file).ok_or_else(|| damaged(run.file))?;
+            let is_whole = disk::open_again(&mut files, run.file, &it.path)
+                .and_then(|file| disk::read_run(file, it.pages, run, choice.catalog()))
+                .map_err(|error| it.cannot_read(&error))?;
+            if !is_whole {
+                return Err(damaged(run.file));
+            }
+        }
+    }
+}
+
+fn stored_among(inputs: &[Input]) -> Vec<&ObjectFile> {
+    let mut stored = Vec::new();
+    for input in inputs {
+        if let Input::Stored(file) = input {
+            stored.push(file);
+        }
+    }
+    stored
+}
+
+#[unconfined]
+fn load_all(inputs: &[Input], chosen: &[Kept], pool: &Pool) -> Vec<Result<Loaded, String>> {
+    let pairs: Vec<(&Input, &Kept)> = inputs.iter().zip(chosen.iter()).collect();
+    pool.map(&pairs, |pair| pair.0.load(pair.1, pool))
+}
+
+impl ObjectFile {
+    #[unconfined]
+    fn open(path: &str, limits: CompilationConfig) -> Option<(Versions, Self)> {
+        let file = Opened::new(path).ok()?;
+        let footer_at = file.len().ok()?.checked_sub(FOOTER_BYTES as u64)?;
+        let (read, whole) = StoredObject::lengths_in(&file.read_part(footer_at, FOOTER_BYTES)?)?;
+        let end = footer_at.checked_sub(read as u64)?;
+        let object = StoredObject::from_vec(file.read_part(end, read as usize)?)?;
+
+        let start = footer_at.checked_sub(whole as u64)?;
+        let first = start.checked_sub(object.front())?;
+        let before = file.read_part(0, first as usize)?;
+        let versions = disk::check_header(path, &before, Kind::Object, limits)?;
+        let opened = ObjectFile {
+            path: String::from(path),
+            limits,
+            versions: versions.copy(),
+            first,
+            pages: (start.checked_add(object.declared())?, end),
+            object,
+        };
+        Some((versions, opened))
+    }
+
+    #[unconfined]
+    fn load(&self, blocks: &[Place], pool: &Pool) -> Result<Vec<Batch>, String> {
+        if blocks.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let (pieces, mut batches) = (parallel::pieces(blocks, BLOCKS_PER_LOAD), Vec::new());
+        for batch in pool.map(&pieces, |piece| self.load_some(*piece)) {
+            batches.push(batch?);
+        }
+        Ok(batches)
+    }
+
+    /// It opens the file itself, since no proof can share one between threads.
+    #[unconfined]
+    fn load_some(&self, blocks: &[Place]) -> Result<Batch, String> {
+        let file = Opened::new(&self.path).map_err(|error| self.cannot_read(&error))?;
+        let (mut definitions, mut buffer, mut rest) = (Vec::new(), Vec::new(), blocks);
+        while let Some(first) = rest.first() {
+            let (count, end) = neighbors(first, rest);
+            let (close, after) = rest.split_at(count);
+            self.read(&file, first.start(), end, &mut buffer)?;
+            self.decode(close, &buffer, first.start(), &mut definitions)?;
+            rest = after;
+        }
+        Ok(Batch::new(definitions))
+    }
+
+    /// They lie together, in this order.
+    #[unconfined]
+    fn load_imports(&self, imports: &[Import]) -> Result<Vec<Declaration>, String> {
+        let (Some(first), Some(last)) = (imports.first(), imports.last()) else {
+            return Ok(Vec::new());
+        };
+        let file = Opened::new(&self.path).map_err(|error| self.cannot_read(&error))?;
+        let (mut loaded, mut buffer) = (Vec::with_capacity(imports.len()), Vec::new());
+        let front = self.object.front();
+        let start = front.saturating_add(first.start as u64);
+        let end = front.saturating_add(last.end as u64);
+        self.read(&file, start, end, &mut buffer)?;
+        for import in imports {
+            let found = import.load(&buffer, first.start);
+            loaded.push(found.ok_or_else(|| disk::damaged(&self.path))?);
+        }
+        Ok(loaded)
+    }
+
+    #[unconfined]
+    fn read(
+        &self,
+        file: &Opened,
+        start: u64,
+        end: u64,
+        buffer: &mut Vec<u8>,
+    ) -> Result<(), String> {
+        if self.first.saturating_add(end) > self.pages.0 {
+            return Err(disk::damaged(&self.path));
+        }
+        buffer.resize(end.saturating_sub(start) as usize, 0);
+        file.read_at(buffer, self.first.saturating_add(start))
+            .map_err(|error| self.cannot_read(&error))
+    }
+
+    fn cannot_read(&self, error: &io::Error) -> String {
+        disk::cannot("read", &self.path, error)
+    }
+
+    fn decode(
+        &self,
+        blocks: &[Place],
+        bytes: &[u8],
+        from: u64,
+        out: &mut Vec<Definition>,
+    ) -> Result<(), String> {
+        for block in blocks {
+            match block.load(bytes, from) {
+                Some(mut definitions) => out.append(&mut definitions),
+                None => return Err(disk::damaged(&self.path)),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// How many blocks from the first on are worth reading in one call, and where the last ends.
+fn neighbors(first: &Place, blocks: &[Place]) -> (usize, u64)
+    ensures { result.0 ≤ length blocks.now }
+{
+    let mut end = first.end();
+    for index in 1..blocks.len() {
+        if blocks[index].start() > end.saturating_add(MAX_SKIPPED_BYTES) {
+            return (index, end);
+        }
+        end = blocks[index].end();
+    }
+    (blocks.len(), end)
+}
+
+fn batches_that_cross(object: &Object) -> Vec<Batch> {
+    let mut found = Vec::new();
+    for batch in object.batches() {
+        if batch.definitions().iter().any(|it| is_crossing(it)) {
+            found.push(batch.clone());
+        }
+    }
+    found
+}
+
+fn is_crossing(definition: &Definition) -> bool {
+    if let Symbol::Static(id) = definition.symbol()
+        && let Contents::Constant(data) = definition.contents()
+        && let Some(first) = data.bytes().runs().first()
+    {
+        return Crossing::is_in(id, first.parts().0);
+    }
+    false
+}
+
+/// The items of the statics that hold one.
+pub(crate) fn crossings_in(object: &Object) -> ItemIndex {
+    let mut ids = ItemIndex::new();
+    'batches: for batch in object.batches() {
+        'definitions: for definition in batch.definitions() {
+            if is_crossing(definition)
+                && let Some(id) = definition.symbol().item()
+            {
+                ids.insert(id, 0);
+            }
+        }
+    }
+    ids
+}

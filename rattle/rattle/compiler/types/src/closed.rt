@@ -1,0 +1,676 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Checking that items mention nothing that is missing, so that no [`ItemRef`](crate::ItemRef) has to.
+
+pub(crate) mod arity;
+mod traits;
+
+ghost { from Rattle.types.specs.Arity use HasAllChildren };
+ghost {
+  from Rattle.types.specs.Closure.Closed use
+    HasItsParameters, HasItsTraits, HasItsTypes, HasTraits, IsClosed, IsDynForm, Knows, KnowsEntry,
+    KnowsHead, KnowsIfCurrent, KnowsItem, KnowsLang, KnowsLangs, KnowsNode, KnowsOwner, NameTraits,
+    SuitsLang, of_impl, parameters_at, sort_at
+};
+ghost { from Rattle.types.specs.Closure.Closing use CanClose, SuitsItsLang };
+ghost { from Rattle.types.specs.Internal.Needs use HasTraitsIfCurrent };
+ghost {
+  from Rattle.types.specs.Closure.Mentions use
+    head_of_part, parameters_of_lang, sort_of, sort_of_lang
+};
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from Rattle.types.types use closed-Sort as Sort };
+ghost { from RattleLemmas.Options use IfSome, IsSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IsOk, OnOk };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from std.Option use map as option_map };
+
+use crate::closed::arity::{has_all_children, has_result, has_subject, have_subjects, left_out};
+use crate::definition::MarkerRule;
+use crate::proved::Inference;
+use crate::{
+    Head, Item, ItemKind, Items, LangItem, Library, Needs, Owner, Parameter, Part, Table, Ty,
+};
+use base::ItemId;
+use pool::Pool;
+use std::sync::Arc;
+
+/// What is wrong with an item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Flaw {
+    /// It lacks a type that it should have, or names an item that is missing or of another kind.
+    Dangling,
+    /// It isn't the kind of item that this one has to be.
+    WrongKind(LangItem),
+    /// One of its types has arguments that don't fit. An earlier pass should have refused it.
+    IllKinded,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Sort {
+    /// A struct or an enum.
+    Data,
+    Trait,
+    Impl,
+    Function,
+    Other,
+}
+
+impl Sort {
+    pub(crate) fn of(item: &Item) -> Sort
+        ensures { result ≡ sort_of item.now.kind }
+    {
+        match item.kind() {
+            ItemKind::Type(_) => Sort::Data,
+            ItemKind::Trait(_) => Sort::Trait,
+            ItemKind::Impl(_) => Sort::Impl,
+            ItemKind::Function(_) => Sort::Function,
+            _ => Sort::Other,
+        }
+    }
+
+    /// `specs/Closure/Mentions.antt` lists those that aren't traits again.
+    pub(crate) fn of_lang(lang: LangItem) -> Sort
+        ensures { result ≡ sort_of_lang lang }
+    {
+        use LangItem::*;
+        match lang {
+            Copy
+            | Clone
+            | Drop
+            | Send
+            | Sync
+            | Unpin
+            | Fn
+            | FnMut
+            | FnOnce
+            | Future
+            | Model
+            | Owns => Sort::Trait,
+            Deref | DerefMut | DerefMove | DerefSlice | DerefSliceMut | DerefStr => Sort::Trait,
+            DerefUnsized | DerefUnsizedMut | DynFnOnce | FromArray => Sort::Trait,
+            PartialEq | Eq | PartialOrd | Ord | Hash | Default | From | Into | FloatCast =>
+                Sort::Trait,
+            Index | IndexMut | Subslice | Iterator | IntoIterator | Pattern => Sort::Trait,
+            FromSized | DynDrop | Unconditional | OnAccount | TryFrom => Sort::Trait,
+            Add | Sub | Mul | Div | Rem | Neg | BitAnd | BitOr | BitXor | Shl | Shr | Not =>
+                Sort::Trait,
+            AddAssign | SubAssign | MulAssign | DivAssign | RemAssign => Sort::Trait,
+            BitAndAssign | BitOrAssign | BitXorAssign | ShlAssign | ShrAssign => Sort::Trait,
+            ControlFlow | PinRef => Sort::Data,
+            Option | Result | Poll | Context | Overlap | Table | Local | RustBox => Sort::Data,
+            Range | RangeFrom | RangeTo | RangeInclusive | RangeToInclusive | RangeFull =>
+                Sort::Data,
+            PhantomData | UnsafeCell | MaybeUninit | MaybeNan | NonNull | ExternFn => Sort::Data,
+            ManuallyDrop => Sort::Data,
+            Simd | Letters => Sort::Data,
+            SimdElement | SupportedLaneCount => Sort::Trait,
+            RefSlice | MutSlice | RefStr | RefCStr | RefDyn | MutDyn | BoxDyn => Sort::Data,
+            PinDyn | PinBoxDyn => Sort::Data,
+            BoxDynRef | BoxDynMut | Offset | Allocate | DynFree | OpenRef | OpenMut | OpenBox =>
+                Sort::Function,
+            BoxPin => Sort::Function,
+            SliceIndex | SliceIndexMut | CheckedIndex | CheckedIndexMut => Sort::Function,
+            CheckedSubslice | RangeInclusiveNew | Report | ExitStatus | PinSlice => Sort::Function,
+            TruncatingCast | RoundingCast | WrappingAdd => Sort::Function,
+            WrappingSub | OverflowingMul | LeadingZeros | ChooseBits => Sort::Function,
+            FailedOperator | WithAddrInbounds => Sort::Function,
+            ShiftAmount | SaturatingCast | RawTag => Sort::Function,
+            ExternFnNew | DestroyLocals | EnterMain | LeaveMain => Sort::Function,
+            LoosePartialEq | LooseEq | LoosePartialOrd | LooseOrd | LooseHash => Sort::Trait,
+            LooseBorrow | LooseEquivalent | LooseComparable => Sort::Trait,
+            Spelled | FmtWrite => Sort::Trait,
+            NotGeneric | IsEnum | IntoFuture | FnPtr => Sort::Trait,
+            LooseByPartialEq | LooseByEq | LooseByPartialOrd | LooseByOrd | LooseByHash =>
+                Sort::Impl,
+            DropForCopy | DropForMut | CloneForCopy | CloneForArray => Sort::Impl,
+            DebugForFnPtr | PointerForFnPtr | HashForFnPtr => Sort::Impl,
+            PartialEqForFnPtr | EqForFnPtr | PartialOrdForFnPtr | OrdForFnPtr => Sort::Impl,
+            FnMutForFn | FnOnceForFnMut | RustF64 | RustRefSlice | RustMutSlice => Sort::Impl,
+            IntoIteratorForIterator | PatternForClosure | IntoByFrom | BoxFromError => Sort::Impl,
+        }
+    }
+}
+
+impl Items {
+    pub(crate) fn check_closed(&self) -> Result<(), (ItemId, Flaw)>
+        ensures closed { OnOk result (IsClosed self.now) }
+        ensures complete { CanClose self.now → IsOk result }
+    {
+        if self.changes_pass() {
+            return Ok(());
+        }
+        self.check_items(self.added())?;
+        self.check_rest(&[])
+    }
+
+    pub(crate) fn check_in_parallel(
+        &self,
+        needs: &[&Needs],
+        pool: &Pool,
+    ) -> Result<(), (ItemId, Flaw)>
+        ensures closed { OnOk result (IsClosed self.now) }
+        ensures complete { CanClose self.now → IsOk result }
+    {
+        if self.changes_pass() {
+            return Ok(());
+        }
+        if !self.all_pass(self.added(), pool) {
+            return self.check_closed();
+        }
+        self.check_rest(needs)
+    }
+
+    /// The table has been checked, so most items need no trait looked up again.
+    #[inline]
+    fn has_known_traits(&self, item: &Item) -> bool
+        requires { Knows self.now item.now.table }
+        ensures { IsTrue result ↔ HasItsTraits self.now item.now }
+    {
+        if item.has_only_bounds() {
+            return true;
+        }
+        self.has_its_traits(item)
+    }
+
+    fn added_have_traits(&self, pool: &Pool) -> bool
+        ensures { IsTrue result → All (HasTraitsIfCurrent self.now) self.now.added }
+    {
+        self.all_have_traits(self.added(), pool)
+    }
+
+    fn all_have_traits(&self, items: &[Item], pool: &Pool) -> bool
+        ensures { IsTrue result → All (HasTraitsIfCurrent self.now) items.now }
+    {
+        let outcomes = pool.map(
+            items,
+            |item: &Item|
+                ensures { IsTrue result → HasTraitsIfCurrent self.now item.now }
+            { self.surely_has_traits(item) },
+        );
+        are_all_true(outcomes.as_slice())
+    }
+
+    fn surely_has_traits(&self, item: &Item) -> bool
+        ensures { IsTrue result → HasTraitsIfCurrent self.now item.now }
+    {
+        self.has_its_traits(item)
+    }
+
+    fn all_pass(&self, items: &[Item], pool: &Pool) -> bool
+        ensures { IsTrue result → All (KnowsIfCurrent self.now) items.now }
+    {
+        let outcomes = pool.map(
+            items,
+            |item: &Item|
+                ensures { IsTrue result → KnowsIfCurrent self.now item.now }
+            { self.passes(item) },
+        );
+        are_all_true(outcomes.as_slice())
+    }
+
+    fn passes(&self, item: &Item) -> bool
+        ensures { IsTrue result → KnowsIfCurrent self.now item.now }
+    {
+        self.check_listed(item).is_ok()
+    }
+
+    /// A quicker [`Self::have_traits`]. An item that was removed or replaced can make it false.
+    pub fn have_traits_in_parallel(&self, pool: &Pool) -> bool
+        ensures { IsTrue result → HasTraits self.now }
+    {
+        if !self.added_have_traits(pool) {
+            return false;
+        }
+        self.libraries_have_traits(pool)
+    }
+
+    fn libraries_have_traits(&self, pool: &Pool) -> bool
+        requires { All (HasTraitsIfCurrent self.now) self.now.added }
+        ensures { IsTrue result → HasTraits self.now }
+    {
+        let libraries = self.libraries();
+        for index in self.settled()..libraries.len() {
+            if !self.library_has_traits(&libraries[index], pool) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn library_has_traits(&self, library: &Arc<Library>, pool: &Pool) -> bool
+        ensures { IsTrue result → All (HasTraitsIfCurrent self.now) (library.now).items }
+    {
+        if library.items.have_traits_in(self) {
+            return true;
+        }
+        self.all_have_traits(library.items(), pool)
+    }
+
+    fn check_rest(&self, needs: &[&Needs]) -> Result<(), (ItemId, Flaw)>
+        requires { All (KnowsIfCurrent self.now) self.now.added }
+        ensures closed { OnOk result (IsClosed self.now) }
+        ensures complete { CanClose self.now → IsOk result }
+    {
+        let libraries = self.libraries();
+        for index in self.settled()..libraries.len() {
+            self.check_library(&libraries[index], needs)?;
+        }
+        self.check_all_langs()?;
+        Ok(())
+    }
+
+    fn check_library(&self, library: &Arc<Library>, needs: &[&Needs]) -> Result<(), (ItemId, Flaw)>
+        ensures known { OnOk result (All (KnowsIfCurrent self.now) (library.now).items) }
+        ensures complete { CanClose self.now → IsOk result }
+    {
+        if self.knows_library(library, needs) {
+            return Ok(());
+        }
+        self.check_items(library.items())
+    }
+
+    fn check_all_langs(&self) -> Result<(), (ItemId, Flaw)>
+        ensures known { OnOk result ((lang : _) → KnowsLang self.now lang) }
+        ensures complete { CanClose self.now → IsOk result }
+    {
+        self.check_langs(LangItem::ALL)?;
+        Ok(())
+    }
+
+    pub(crate) fn check_items(&self, items: &[Item]) -> Result<(), (ItemId, Flaw)>
+        ensures known { OnOk result (All (KnowsIfCurrent self.now) items.now) }
+        ensures complete { CanClose self.now → IsOk result }
+    {
+        for item in items {
+            if let Err(flaw) = self.check_listed(item) {
+                return Err((item.id(), flaw));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_langs(&self, langs: &[LangItem]) -> Result<(), (ItemId, Flaw)>
+        ensures known { OnOk result (KnowsLangs self.now langs.now) }
+        ensures complete { CanClose self.now → IsOk result }
+    {
+        for &lang in langs {
+            self.check_lang_entry(lang)?;
+        }
+        Ok(())
+    }
+
+    fn check_lang_entry(&self, lang: LangItem) -> Result<(), (ItemId, Flaw)>
+        ensures known { OnOk result (KnowsLang self.now lang) }
+        ensures complete { CanClose self.now → IsOk result }
+    {
+        match self.lang(lang) {
+            Some(id) if !self.suits_lang(lang, id) => Err((id, Flaw::WrongKind(lang))),
+            _ => Ok(()),
+        }
+    }
+
+    fn suits_lang(&self, lang: LangItem, id: ItemId) -> bool
+        ensures { IsTrue result ↔ SuitsLang self.now lang id }
+    {
+        match parameters_of_lang(lang) {
+            Some(count) => self.has_with(id, Sort::of_lang(lang), count),
+            None => self.has(id, Sort::of_lang(lang)),
+        }
+    }
+
+    /// A library's item stays listed after an edit replaces or removes it.
+    fn check_listed(&self, item: &Item) -> Result<(), Flaw>
+        ensures known { OnOk result (KnowsIfCurrent self.now item.now) }
+        ensures complete { CanClose self.now → IsOk result }
+    {
+        if self.check_item(item).is_ok() {
+            return Ok(());
+        }
+        if let Some(current) = self.find(item.id()) {
+            self.check_item(current)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_item(&self, item: &Item) -> Result<(), Flaw>
+        ensures known { OnOk result (KnowsItem self.now item.now) }
+        ensures complete { SuitsItsLang item.now → KnowsItem self.now item.now → IsOk result }
+    {
+        check_lang(item)?;
+        if self.knows_kind(item)
+            && self.knows_types(item)
+            && has_all_children(item.table())
+            && item.has_its_parameters()
+            && self.has_known_traits(item)
+        {
+            Ok(())
+        } else {
+            Err(Flaw::Dangling)
+        }
+    }
+
+    /// The part of closing that is about one item's own table.
+    pub fn knows_types(&self, item: &Item) -> bool
+        ensures { IsTrue result ↔ HasItsTypes item.now × Knows self.now item.now.table }
+    {
+        self.knows_table(item.table()) && item.has_its_types()
+    }
+
+    fn knows_kind(&self, item: &Item) -> bool
+        ensures known {
+            IsTrue result
+            → HasItsTypes item.now
+            → Knows self.now item.now.table
+            → HasAllChildren item.now.table
+            → HasItsParameters item.now
+            → HasItsTraits self.now item.now
+            → KnowsItem self.now item.now
+        }
+        ensures complete { KnowsItem self.now item.now → IsTrue result }
+    {
+        match item.kind() {
+            ItemKind::Type(it) => {
+                self.knows_markers(it.markers())
+                    && self.are_all(Sort::Trait, it.default_only())
+                    && self.has_form(it.dyn_form())
+            }
+            ItemKind::Trait(it) => {
+                self.are_all(Sort::Function, it.methods())
+                    && self.has_all(it.constants())
+                    && self.has_all(it.final_methods())
+                    && self.has_families(it.parts())
+            }
+            ItemKind::Impl(it) => {
+                self.has_all(it.members()) && self.are_all(Sort::Impl, item.namesakes())
+            }
+            ItemKind::Function(it) => {
+                self.knows_owner_of(it.owner(), item.generics().parameters().len())
+            }
+            _ => true,
+        }
+    }
+
+    fn has_form(&self, form: Option<ItemId>) -> bool
+        ensures { IsTrue result ↔ IfSome form (IsDynForm self.now) }
+    {
+        match form {
+            Some(id) => self.has_with(id, Sort::Data, 1),
+            None => true,
+        }
+    }
+
+    fn knows_markers(&self, rules: &[MarkerRule]) -> bool
+        ensures { IsTrue result ↔ All (λ it. NameTraits self.now it.1) rules.now }
+    {
+        for it in rules {
+            if !self.has_traits(it.1.as_slice()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn has_traits(&self, pairs: &[(u32, ItemId)]) -> bool
+        ensures { IsTrue result ↔ All (λ it. sort_at self.now it.1 ≡ Some Sort.Trait) pairs.now }
+    {
+        for it in pairs {
+            if !self.has(it.1, Sort::Trait) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn has_families(&self, parts: &[Part]) -> bool
+        ensures { IsTrue result ↔ All (λ it. KnowsHead self.now (head_of_part it)) parts.now }
+    {
+        for it in parts {
+            if let Part::Family(id) = it
+                && !self.has(*id, Sort::Trait)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn knows_table(&self, table: &Table) -> bool
+        ensures { IsTrue result ↔ Knows self.now table.now }
+    {
+        for index in 0..table.len() {
+            if !self.knows_entry(table, Ty::from_index(index)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn knows_entry(&self, table: &Table, ty: Ty) -> bool
+        requires { Has table.now ty }
+        ensures { IsTrue result ↔ KnowsEntry self.now table.now ty }
+    {
+        self.knows_node(table.head_at(ty), table.children_at(ty).len())
+    }
+
+    #[inline(always)]
+    fn knows_node(&self, head: Head, children: usize) -> bool
+        ensures { IsTrue result ↔ KnowsNode self.now head children }
+    {
+        match head {
+            Head::Named(id) => self.has_at_most(id, Sort::Data, children),
+            Head::Impl(id) => self.has_at_most(id, Sort::Impl, children),
+            Head::Bound {
+                has_self,
+                trait_id,
+                ..
+            } => match self.outline(trait_id) {
+                Some((sort, count)) => {
+                    sort == Sort::Trait && count.saturating_sub(left_out(has_self)) <= children
+                }
+                None => false,
+            },
+            other => self.knows_head(other),
+        }
+    }
+
+    /// The head for a bound with so many children. If that is too few, it is a flaw, and a tuple's
+    /// head stands in.
+    pub fn counted(&self, inference: &Inference, head: Head, children: usize) -> Head
+        ensures { KnowsNode self.now result children }
+    {
+        if self.knows_node(head, children) {
+            return head;
+        }
+        inference.note_flaw();
+        Head::Tuple
+    }
+
+    #[inline]
+    pub fn knows_head(&self, head: Head) -> bool
+        ensures { IsTrue result ↔ KnowsHead self.now head }
+    {
+        match head {
+            Head::Named(id) => self.has(id, Sort::Data),
+            Head::Bound { trait_id: id, .. } | Head::BuiltIn(id) => self.has(id, Sort::Trait),
+            Head::Impl(id) => self.has(id, Sort::Impl),
+            _ => true,
+        }
+    }
+
+    pub fn knows_owner(&self, owner: Owner) -> bool
+        ensures { IsTrue result ↔ KnowsOwner self.now owner }
+    {
+        match owner {
+            Owner::Module => true,
+            Owner::Trait(id, _) | Owner::Final(id) => self.has(id, Sort::Trait),
+            Owner::Impl(id) => self.has(id, Sort::Impl),
+        }
+    }
+
+    /// The same, for a member with this many parameters.
+    fn knows_owner_of(&self, owner: Owner, parameters: usize) -> bool
+        ensures {
+            IsTrue result ↔ KnowsOwner self.now owner × (of_impl self.now owner ≤ parameters)
+        }
+    {
+        match owner {
+            Owner::Impl(id) => self.has_at_most(id, Sort::Impl, parameters),
+            _ => self.knows_owner(owner),
+        }
+    }
+
+    fn are_all(&self, sort: Sort, ids: &[ItemId]) -> bool
+        ensures { IsTrue result ↔ All (λ it. sort_at self.now it ≡ Some sort) ids.now }
+    {
+        for it in ids {
+            if !self.has(*it, sort) {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn has_all(&self, ids: &[ItemId]) -> bool
+        ensures { IsTrue result ↔ All (λ it. IsSome (sort_at self.now it)) ids.now }
+    {
+        for it in ids {
+            if self.sort_at(*it).is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn has(&self, id: ItemId, sort: Sort) -> bool
+        ensures { IsTrue result ↔ sort_at self.now id ≡ Some sort }
+    {
+        match self.sort_at(id) {
+            Some(found) => found == sort,
+            None => false,
+        }
+    }
+
+    /// Whether it has such an item, with this many parameters.
+    pub(crate) fn has_with(&self, id: ItemId, sort: Sort, parameters: usize) -> bool
+        ensures {
+            IsTrue result
+            ↔ (sort_at self.now id ≡ Some sort) × (parameters_at self.now id ≡ parameters)
+        }
+    {
+        match self.outline(id) {
+            Some((found, count)) => found == sort && count == parameters,
+            None => false,
+        }
+    }
+
+    /// The same, with at most this many.
+    #[inline(always)]
+    pub(crate) fn has_at_most(&self, id: ItemId, sort: Sort, parameters: usize) -> bool
+        ensures {
+            IsTrue result
+            ↔ (sort_at self.now id ≡ Some sort) × (parameters_at self.now id ≤ parameters)
+        }
+    {
+        match self.outline(id) {
+            Some((found, count)) => found == sort && count <= parameters,
+            None => false,
+        }
+    }
+
+    #[inline(always)]
+    fn outline(&self, id: ItemId) -> Option<(Sort, usize)>
+        ensures sort { option_map (λ it. it.0) result ≡ sort_at self.now id }
+        ensures parameters { IfSome result (λ it. it.1 ≡ parameters_at self.now id) }
+    {
+        let found = self.outline_at(self.position(id)?)?;
+        if found.0.to_bits() == id.to_bits() {
+            Some((found.1, found.2))
+        } else {
+            None
+        }
+    }
+
+    fn sort_at(&self, id: ItemId) -> Option<Sort>
+        ensures { result ≡ sort_at self.now id }
+    {
+        Some(self.outline(id)?.0)
+    }
+}
+
+fn check_lang(item: &Item) -> Result<(), Flaw>
+    ensures { SuitsItsLang item.now → IsOk result }
+{
+    match item.lang() {
+        Some(lang) if Sort::of_lang(lang) != Sort::of(item) => Err(Flaw::WrongKind(lang)),
+        _ => Ok(()),
+    }
+}
+
+impl Item {
+    /// Whether each of its bounds has a subject. Closing the items checks this too.
+    #[inline(always)]
+    pub fn has_its_types(&self) -> bool
+        ensures { IsTrue result ↔ HasItsTypes self.now }
+    {
+        let table = self.own_table();
+        match self.kind() {
+            ItemKind::Trait(it) => have_subjects(table, it.parts()),
+            ItemKind::Impl(it) => has_subject(table, it.implements()),
+            _ => has_result(table, self.kind()),
+        }
+    }
+}
+
+fn are_all_true(outcomes: &[bool]) -> bool
+    ensures { IsTrue result → All IsTrue outcomes.now }
+{
+    for it in outcomes {
+        if !*it {
+            return false;
+        }
+    }
+    true
+}
+
+fn parameters_of_lang(lang: LangItem) -> Option<usize>
+    ensures { result ≡ parameters_of_lang lang }
+{
+    match lang {
+        LangItem::RangeInclusiveNew
+        | LangItem::WrappingAdd
+        | LangItem::WithAddrInbounds
+        | LangItem::ExternFnNew
+        | LangItem::BoxPin => Some(1),
+        LangItem::OpenRef | LangItem::OpenMut | LangItem::OpenBox | LangItem::PinSlice => Some(2),
+
+        LangItem::RangeFull | LangItem::RefStr | LangItem::RefCStr => Some(0),
+        LangItem::Letters => Some(5),
+        LangItem::Option
+        | LangItem::Poll
+        | LangItem::PinRef
+        | LangItem::Range
+        | LangItem::RangeInclusive
+        | LangItem::RangeFrom
+        | LangItem::RangeTo
+        | LangItem::RangeToInclusive
+        | LangItem::RefSlice
+        | LangItem::MutSlice
+        | LangItem::RefDyn
+        | LangItem::MutDyn
+        | LangItem::PinDyn
+        | LangItem::BoxDyn
+        | LangItem::PinBoxDyn
+        | LangItem::ExternFn
+        | LangItem::PhantomData
+        | LangItem::NonNull
+        | LangItem::DropForMut => Some(1),
+        LangItem::Result | LangItem::ControlFlow | LangItem::CloneForCopy | LangItem::DropForCopy =>
+            Some(2),
+        LangItem::Fn | LangItem::FnMut | LangItem::FnOnce | LangItem::DynFnOnce => Some(3),
+        _ => None,
+    }
+}

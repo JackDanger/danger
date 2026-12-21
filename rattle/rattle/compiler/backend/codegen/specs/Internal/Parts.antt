@@ -1,0 +1,299 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program's code, item by item, as linking asks for it.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.codegen.specs.Closed use HasTypedValue, body_names
+from Rattle.codegen.specs.Internal.Definitions use DefinesDeclaration, HasRecipe, laid_out_terms
+from Rattle.codegen.specs.Internal.Fills use holds_table
+from Rattle.codegen.specs.Internal.Index use AreLayoutsOf, Assumed, Every, IsAssumed
+from Rattle.codegen.specs.Internal.Scopes use Mention, mentions_in
+from Rattle.codegen.specs.Program use
+    as_impl, as_static, as_thread_local, as_type, selected, without_id
+from Rattle.codegen.types use unit-Named as Named
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.mir.specs.Constants use constant_of
+from Rattle.mir.specs.Items use generics_of
+from Rattle.mir.specs.Types.Items.ItemDeclaration use Declaration
+from Rattle.mir.types use item-Declaration as Kinds
+from Rattle.object.specs.Object use Definition
+from Rattle.object.types use contents-Contents as Forms, symbol-Symbol as Symbols
+from Rattle.recipes.specs.Recipes use targets_of
+from Rattle.recipes.specs.Writing use target_of
+from Rattle.recipes.types use data-Reference as Reference, writer-Written as Written
+use Rattle.table_linking.specs.Objects as Tables
+from Rattle.table_linking.specs.Written use Declares, Use, WritesCopy, copy_needs
+from Rattle.x64_linking.specs.Objects use Choices, DefinesDescriptor, HoldsFunction
+from Rattle.x64_refinement.specs.Convention use Signature
+from Rattle.x64_refinement.specs.Internal.Uses use function_constants
+from RattleDenotation.Program use Program
+from RattleGuarantees.Crates use with_id
+from RattleInstances.Program use Instances, no_instances
+from RattleLanguage.Options use bind, is_some, traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Environment, instantiate, lookup
+from RattleTables.Prepared use part_at
+from RattleTables.Requests use Needs
+from RattleTables.Table use
+    IsIn, Item, function_item, impl_item, scope_item, startup_item, type_item
+from native.List use length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some, some as Some
+from std.Path use ◌≡◌
+
+pub record HasDeclarations (program : Program) (all : List (Named Declaration)) : Type 0 where
+  pub is_x86 : program.declarations.target ≡ x86_64
+  pub types : (id : ℕ) → program.declarations.types id ≡ with_id (selected as_type all) id
+  pub impls : (id : ℕ) → program.declarations.impls id ≡ with_id (selected as_impl all) id
+  pub statics : program.statics ≡ map without_id (selected as_static all)
+  pub thread_locals :
+      (id : ℕ) → program.declarations.thread_locals id ≡ with_id (selected as_thread_local all) id
+
+abbrev pub has_kind : (is_local : Bool) → Declaration → Bool
+has_kind is_local (Kinds.ThreadLocal _) = is_local
+has_kind is_local (Kinds.Static it) = not is_local && holds_table (constant_of it.initial)
+has_kind _ _ = false
+
+-- It is a thread local, or else a static that holds a table.
+pub record IsStoredIn (is_local : Bool) (all : List (Named Declaration)) (id : ℕ) : Type 0 where
+  pub it : Named Declaration
+  pub is_listed : IsIn it all
+  pub has_id : it.id ≡ id
+  pub is_of_kind : has_kind is_local it.item ≡ true
+
+pub record OwnsData (all : List (Named Declaration)) (locals holders : List ℕ) : Type 0 where
+  pub has_locals : Every (IsStoredIn true all) locals
+  pub has_holders : Every (IsStoredIn false all) holders
+
+-- Whether it has room of its own, which no build leaves out.
+abbrev pub is_stored : Declaration → Bool
+is_stored (Kinds.Static _) = true
+is_stored (Kinds.ThreadLocal _) = true
+is_stored _ = false
+
+mod _ (program : Program) (whole : List Definition) where
+  pub record IsDefined (id : ℕ) (it : Declaration) : Type 0 where
+    pub assumed : Assumed
+    pub has_items : IsAssumed program.declarations assumed
+    pub layouts : Layouts
+    pub are_layouts : AreLayoutsOf assumed (generics_of (laid_out_terms id it)) layouts
+    pub defines : DefinesDeclaration id layouts it whole
+
+mod _ (tables : Tables.Choices) where
+  abbrev pub HasRecipeOf : Mir.Term → Type 0
+  HasRecipeOf (Mir.named_term id _) = tables.has_recipe (type_item id) ≡ true
+  HasRecipeOf (Mir.impl_term id _) = tables.has_recipe (impl_item id) ≡ true
+  HasRecipeOf _ = Unit
+
+  -- All that a function's steps may name is there.
+  pub record HasNamed (f : Mir.Function) : Type 0 where
+    pub terms : (term : Mir.Term) → IsIn term f.generics.terms → HasRecipeOf term
+    pub callees : (id : ℕ) (arguments : List Mir.GenericArg)
+        → IsIn (Mir.FunctionRef.function id arguments) (body_names f.body)
+        → tables.has_recipe (function_item id) ≡ true
+
+-- Each copy has a thunk, and is declared for what the function asks for.
+abbrev pub CanUse : Program → Tables.Choices → (id : ℕ) → Use → Type 0
+CanUse program tables id it =
+    (tables.has_thunk it.copy ≡ true)
+    × ((f : Mir.Function)
+        → program.functions id ≡ some f
+        → Declares program.declarations tables.copies f.generics it)
+
+-- The choices for one function.
+pub record Chosen : Type 0 where
+  pub needs : Option Needs
+  pub has_recipe : Bool
+  pub has_globals : Bool
+  pub has_thunk : Bool
+  pub scopes : (id : ℕ) → Option Needs
+
+pub record Chooses (tables : Tables.Choices) (id : ℕ) (it : Chosen) : Type 0 where
+  pub needs : tables.needs (function_item id) ≡ it.needs
+  pub recipe : tables.has_recipe (function_item id) ≡ it.has_recipe
+  pub globals : tables.has_globals (function_item id) ≡ it.has_globals
+  pub thunk : tables.has_thunk id ≡ it.has_thunk
+  pub descriptor : tables.has_descriptor id ≡ it.has_thunk
+  pub scopes : (scope : ℕ) (own : Needs)
+      → it.scopes scope ≡ some own
+      → (tables.needs (scope_item scope) ≡ some own) × (tables.has_recipe (scope_item scope) ≡ true)
+
+-- A scope belongs to the last function before it.
+abbrev pub last_function : Program → (before : ℕ) → ℕ
+last_function _ zero = 0
+last_function program (suc id) = cond (is_some (program.functions id)) id (last_function program id)
+
+pub record ScopesFit (program : Program) (tables : Tables.Choices) (id : ℕ) (all : List Mention)
+    : Type 0 where
+  pub have_room : (index : ℕ) → index < length all → program.functions (id + 1 + index) ≡ none
+  pub are_known : (it : Reference) → IsIn (Some it) all → Tables.IsKnown tables (target_of it)
+  pub pointers :
+      (other : ℕ) → IsIn (Some (Reference.Function other)) all → tables.has_descriptor other ≡ true
+
+-- The recipe that makes a copy's descriptor.
+pub record CopyPart (program : Program) (whole : List Definition) (copies : Instances) (id : ℕ)
+    : Type 0 where
+  pub generics : Mir.Generics
+  pub callee : ℕ
+  pub terms : List ℕ
+  pub copy : ℕ
+  pub written : Written
+  pub writes :
+      WritesCopy program.declarations written.code
+        (targets_of written)
+        generics callee terms copy written.globals id
+  pub is_defined : HasRecipe id written true whole
+  pub is_declared : (environment : Environment) (values : List Concrete)
+      → instantiate program.declarations generics [] ≡ some environment
+      → traverse (lookup environment) terms ≡ some values
+      → IsIn copy (copies (record { id = callee; generic_args = values }))
+
+abbrev pub copy_or : {program : Program} {whole : List Definition} {copies : Instances} {id : ℕ}
+    → Option Needs
+    → Option (CopyPart program whole copies id)
+    → Option Needs
+copy_or _ (some it) = some (copy_needs it.generics)
+copy_or other none = other
+
+pub record Startup (program : Program) (whole : List Definition) : Type 0 where
+  pub copies : Instances
+  pub ids : List ℕ
+  pub part_at : (id : ℕ) → Option (CopyPart program whole copies id)
+  pub has_each : (id : ℕ) → IsIn id ids → is_some (part_at id) ≡ true
+
+abbrev pub no_startup : {program : Program} {whole : List Definition} → Startup program whole
+no_startup = record {
+  copies = no_instances;
+  ids = [];
+  part_at = λ _. none;
+  has_each = λ _ never. absurd never;
+}
+
+mod _ (program : Program) (declared : ℕ → Signature) (declarations : List (Named Declaration))
+    (whole : List Definition) where
+  -- The choices for one id, with what holds in any program that makes them.
+  pub record FunctionPart (id : ℕ) : Type 1 where
+    pub chosen : Chosen
+    pub has_steps : Bool
+    pub uses : List Use
+    pub holds :
+        is_some (program.functions id) ≡ true
+        → (choices : Choices) → declared ≡ choices.declared
+        → Chooses choices.tables id chosen
+        → HoldsFunction program choices whole id
+    pub recipe :
+        chosen.has_recipe ≡ true
+        → (tables : Tables.Choices) → Chooses tables id chosen
+        → (has_steps ≡ true
+            → (f : Mir.Function) → program.functions id ≡ some f
+            → HasNamed tables f)
+        → ((it : Use) → IsIn it uses → CanUse program tables id it)
+        → Tables.HoldsRecipe program tables whole (function_item id)
+    pub mentions : List Mention
+    pub scopes_follow : (scope : ℕ) (needs : Needs)
+        → chosen.scopes scope ≡ some needs
+        → (is_some (program.functions id) ≡ true) × id < scope × scope ≤ id + length mentions
+    pub scope_recipe : (scope : ℕ) (needs : Needs)
+        → chosen.scopes scope ≡ some needs
+        → (tables : Tables.Choices) → Chooses tables id chosen
+        → tables.has_globals (scope_item scope) ≡ false
+        → ScopesFit program tables id mentions
+        → Tables.HoldsRecipe program tables whole (scope_item scope)
+    pub has_mentions : (f : Mir.Function) (it : Mention)
+        → program.functions id ≡ some f
+        → IsIn it (mentions_in false f.body)
+        → IsIn it mentions
+    pub needs_fit : (needs : Needs)
+        → chosen.needs ≡ some needs
+        → (f : Mir.Function) × (program.functions id ≡ some f) × (needs.generics ≡ f.generics)
+    pub has_new_id :
+        chosen.has_recipe ≡ true → (it : Named Declaration) → IsIn it declarations → ¬ (it.id ≡ id)
+    pub globals : chosen.has_globals ≡ true → chosen.has_recipe ≡ true
+    pub descriptor : chosen.has_thunk ≡ true → DefinesDescriptor whole id
+    pub exists : chosen.has_thunk ≡ true → is_some (program.functions id) ≡ true
+
+  -- `is_kept` says which types and impls have a recipe.
+  mod _ (function_at : (id : ℕ) → FunctionPart id) (is_kept : ℕ → Bool)
+      (startup : Startup program whole) (of_static : (id : ℕ) → Option Needs) where
+    abbrev pub startup_needs : (id : ℕ) → Option Needs
+    startup_needs id = copy_or (of_static id) (startup.part_at id)
+
+    abbrev pub scope_at : (id : ℕ) → Option Needs
+    scope_at id = (function_at (last_function program id)).chosen.scopes id
+
+    abbrev pub has_recipe : Item → Bool
+    has_recipe (type_item id) = is_some (program.declarations.types id) && is_kept id
+    has_recipe (impl_item id) = is_some (program.declarations.impls id) && is_kept id
+    has_recipe (function_item id) = (function_at id).chosen.has_recipe
+    has_recipe (startup_item id) = is_some (startup_needs id)
+    has_recipe (scope_item id) = is_some (scope_at id)
+
+    abbrev pub has_globals : Item → Bool
+    has_globals (function_item id) = (function_at id).chosen.has_globals
+    has_globals (startup_item id) = is_some (startup_needs id)
+    has_globals _ = false
+
+    abbrev pub needs_at : Item → Option Needs
+    needs_at (function_item id) = (function_at id).chosen.needs
+    needs_at (startup_item id) = startup_needs id
+    needs_at (scope_item id) = scope_at id
+    needs_at _ = none
+
+    abbrev pub choices_of : Choices
+    choices_of = record {
+      declared = declared;
+      tables = record {
+        needs = needs_at;
+        has_recipe = has_recipe;
+        has_globals = has_globals;
+        has_thunk = λ id. (function_at id).chosen.has_thunk;
+        has_descriptor = λ id. (function_at id).chosen.has_thunk;
+        copies = startup.copies;
+        startup = startup.ids;
+      };
+    }
+
+mod _ (program : Program) (tables : Tables.Choices) (has_steps : ℕ → Bool) where
+  -- Whatever code or a recipe leads to is there.
+  pub record LeadsWithin : Type 0 where
+    pub types : (id : ℕ) (it : Mir.TypeDefinition) (term : Mir.Term)
+        → tables.has_recipe (type_item id) ≡ true
+        → program.declarations.types id ≡ some it
+        → IsIn term it.generics.terms
+        → HasRecipeOf tables term
+    pub impls : (id : ℕ) (it : Mir.Impl) (term : Mir.Term)
+        → tables.has_recipe (impl_item id) ≡ true
+        → program.declarations.impls id ≡ some it
+        → IsIn term it.generics.terms
+        → HasRecipeOf tables term
+    pub methods : (id : ℕ) (it : Mir.Impl) (method : ℕ × List ℕ)
+        → tables.has_recipe (impl_item id) ≡ true
+        → program.declarations.impls id ≡ some it
+        → IsIn method it.methods
+        → tables.has_recipe (function_item method.0) ≡ true
+    pub functions : (id : ℕ) (f : Mir.Function)
+        → has_steps id ≡ true
+        → program.functions id ≡ some f
+        → HasNamed tables f
+    pub pointers : (caller id : ℕ) (f : Mir.Function)
+        → program.functions caller ≡ some f
+        → IsIn (Mir.FunctionRef.function id []) (body_names f.body)
+        → tables.has_descriptor id ≡ true
+    pub static_functions : (item : Mir.Static) (it : ℕ × List ℕ)
+        → IsIn item program.statics
+        → IsIn it (function_constants item.initial)
+        → (tables.has_descriptor it.0 ≡ true) × (tables.has_recipe (function_item it.0) ≡ true)
+    pub static_terms : (item : Mir.Static) (term : Mir.Term)
+        → IsIn item program.statics
+        → holds_table item.initial ≡ true
+        → IsIn term item.terms
+        → HasRecipeOf tables term
+    pub static_values : (item : Mir.Static) (environment : Environment)
+        → IsIn item program.statics
+        → instantiate program.declarations (record { parameter_count = 0; terms = item.terms }) []
+          ≡ some environment
+        → HasTypedValue program item
+            (record { declarations = program.declarations; environment = environment })

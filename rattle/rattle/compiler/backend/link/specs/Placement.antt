@@ -1,0 +1,98 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Where things are in the executable. Offsets count from the load address, in this order:
+--
+--   LoadAddress      a page of headers
+--   PointersStart    the list of the pointers in statics
+--   PointersEnd      every item but the thread locals
+--   LocalsStart      room for the thread locals, of which each thread has a copy
+--   FirstLocal       the thread locals
+--   LocalsEnd
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.link.specs.Link use is_code, is_from_linux
+from Rattle.object.specs.Contents use size_of
+from Rattle.object.specs.Object use Definition, symbol_of
+from Rattle.object.specs.Types.Contents use Contents
+from Rattle.object.types use
+    FirstLocal, LoadAddress, LocalsAlign, LocalsEnd, LocalsStart, Marker, PointersEnd,
+    PointersStart, ThreadLocal, symbol-Symbol as Symbol
+from RattleGenerated.Prelude use ⊤
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Tests use IsTrue, MatchBool
+from std.Bool use Bool, false
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+mod _ (offset : Symbol → ℕ) where
+  abbrev pub start_of_item : Definition → ℕ
+  start_of_item it = offset (symbol_of it)
+
+  abbrev pub end_of_item : Definition → ℕ
+  end_of_item it = start_of_item it + size_of it.contents
+
+  pub record HasBounds (base : ℕ) : Type 0 where
+    -- The thread locals take one or more whole pages.
+    pub is_aligned :
+        (base % 4096 ≡ 0)
+        × (offset (Marker LocalsStart) % 4096 ≡ 0)
+        × (offset (Marker LocalsEnd) % 4096 ≡ 0)
+    pub has_locals : offset (Marker LocalsStart) < offset (Marker LocalsEnd)
+    pub has_first_local :
+        let align = offset (Marker LocalsAlign) in
+        (0 < align)
+        × (align % 4096 ≡ 0)
+        × ((base + offset (Marker FirstLocal)) % align ≡ 0)
+        × (offset (Marker LocalsStart) ≤ offset (Marker FirstLocal))
+        × (offset (Marker FirstLocal) + 4096 ≤ offset (Marker LocalsStart) + align)
+    pub first : (offset (Marker LoadAddress) ≡ 0) × (4096 ≤ offset (Marker PointersStart))
+    -- The runtime's proof puts the two exceptions on Linux's stack.
+    pub last :
+        (symbol : Symbol) → is_from_linux symbol ≡ false → offset symbol ≤ offset (Marker LocalsEnd)
+    -- Linux never maps the first or the last page of user space.
+    pub is_above_null : 4096 ≤ base
+    pub in_user_space : base + offset (Marker LocalsEnd) + 4096 ≤ 2 ^ 47
+
+  abbrev pub IsInRange : (start end : ℕ) → Contents → Type 0
+  IsInRange start end (ThreadLocal _ _) =
+      (offset (Marker LocalsStart) ≤ start) × (end ≤ offset (Marker LocalsEnd))
+  IsInRange start end _ =
+      (offset (Marker PointersEnd) ≤ start) × (end ≤ offset (Marker LocalsStart))
+
+  -- A thread's room may start at any page, and its locals start at the next multiple of their
+  -- alignment.
+  abbrev pub FitsEachCopy : (start : ℕ) → Contents → Type 0
+  FitsEachCopy start (ThreadLocal size align) =
+      let distance = start - offset (Marker FirstLocal) in
+      (offset (Marker FirstLocal) ≤ start)
+      × (offset (Marker LocalsAlign) % align ≡ 0)
+      × (distance % align ≡ 0)
+      × (offset (Marker LocalsStart) + (offset (Marker LocalsAlign) - 4096) + distance + size
+          ≤ offset (Marker LocalsEnd))
+  FitsEachCopy _ _ = ⊤
+
+-- Empty code is a label for the code that follows it, which is how a function gets a second symbol.
+abbrev pub Labels : (offset : Symbol → ℕ) (label next : Definition) → Type 0
+Labels offset label next =
+    IsTrue (is_code label.contents)
+    → size_of label.contents ≡ 0
+    → IsTrue (is_code next.contents)
+    → start_of_item offset label ≡ start_of_item offset next
+
+-- One range has all of the items that pass the test, and no others.
+pub record AreTogether (test : Contents → Bool) (offset : Symbol → ℕ)
+    (definitions : List Definition) : Type 0 where
+  pub start : ℕ
+  pub end : ℕ
+  pub is_in_range :
+      (offset (Marker PointersEnd) ≤ start) × (start ≤ end) × (end ≤ offset (Marker LocalsStart))
+  pub separates :
+      All
+        (λ it.
+          MatchBool
+            (test it.contents)
+            ((start ≤ start_of_item offset it) × (end_of_item offset it ≤ end))
+            ((end_of_item offset it ≤ start) ⊎ (end ≤ start_of_item offset it)))
+        definitions

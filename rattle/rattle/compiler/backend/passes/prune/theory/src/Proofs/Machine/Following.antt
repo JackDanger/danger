@@ -1,0 +1,304 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A request does the same in the world that has the old blocks back in place.
+
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    AtomicOp, Request, atomic, await_reply, fence, find_thread_local, plain, remap_pages, wait, wake
+from RattleDenotation.Platform use Buffer
+from RattleLanguage.Bytes use Bytes, from_list, overwrite, range, read_number
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Syntax use acquire_release, seq_cst
+from RattleLanguage.Target use Target, signed_word
+from RattleLanguage.Value use Pointer, Value, byte, fits, no_provenance, uninit
+from RattleMachine.History use
+    Access, History, Message, insert_message, join, learn, message_at_age, messages_at,
+    record_access, set_messages
+from RattleMachine.World use
+    RequestChoice, World, access_at, before_seq_cst, fill_buffers, may_write, needs_a_number,
+    perform, perform_atomic, perform_plain, plain_access, reads, send_buffers, skips_nothing_fenced,
+    start_call, written
+from RattleMemory.Memory use MemoryChoice, ThreadId, load_bytes, perform_memory, store_bytes
+from RattleMemory.Result use Result, assume, assumed, done, require, required, ◌>>=◌
+from RattleMemory.ThreadLocals use own_copy
+from RattlePruning.Proofs.Code.Encoding use overwrite_is_live
+from RattlePruning.Proofs.Live use
+    Clear, ClearMemoryOp, Every, LiveBuffers, LiveBytes, LiveRequest, LiveValue, LiveWorld, Scene,
+    back, is_clear, op_is_clear
+from RattlePruning.Proofs.Machine.Calls use footprint_is_live, header_is_live, list_is_live
+from RattlePruning.Proofs.Machine.Memory use load_is_live
+from RattlePruning.Proofs.Machine.Restoring use
+    beside, memory_op_follows, own_copy_follows, restore, same_load, store_follows
+from RattlePruning.Proofs.Machine.Results use
+    Follows, anyway, follows_after, follows_any, follows_either, follows_with, if_required
+from RattlePruning.Proofs.Machine.Worlds use
+    Replied, assumed_is_live, numbers_are_live, plain_is_live
+from RattlePruning.Proofs.Options use every_head, every_tail
+from native.Bool use eqb, leb
+from native.List use drop, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+mod _ (scene : Scene) where
+  abbrev pub there : {A : Type 0} → A × World → A × World
+  there it = (it.0, back scene it.1)
+
+  mod _ (target : Target) (me : ThreadId) where
+    plain_follows : (o : MemoryOp) (choice : MemoryChoice o) (world : World)
+        → LiveWorld scene world
+        → ClearMemoryOp scene o
+        → Follows there
+            (perform_plain target me o choice world)
+            (perform_plain target me o choice (back scene world))
+    plain_follows o choice world live holds =
+        follows_after there (beside scene) (λ _. Unit) (perform_memory target o choice world.memory)
+          _ _ _ (memory_op_follows scene world.memory live.0 target o choice holds) (anyway _)
+          λ result _.
+            follows_any there
+              (elim (plain_access o result.0) as (λ _. Result History) [
+                | some new ↦ record_access me new world.history
+                | none ↦ done world.history
+              ])
+              _ _ λ _. refl
+
+    mod _ (pointer : Pointer) (size age : ℕ) (is_update : Bool) (current : Bytes) (as_read : Access)
+        (messages : List Message) (found : Message) (acquired : History) where
+      abbrev finish : World → Option Bytes → Result (Bytes × World)
+      finish world result = elim result [
+        | none ↦ do
+          history ← record_access me as_read acquired
+          done (found.bytes, record world { history = history })
+        | some bytes ↦ do
+          _ ← insert_message found age messages
+          history ← record_access me (record as_read { writes = true }) acquired
+          let new : Message = record {
+            access = length world.history.accesses;
+            bytes = overwrite (range 0 size) bytes λ _. uninit;
+            view = history.views me;
+            is_update = is_update;
+          }
+          inserted ← insert_message new age messages
+          memory ← store_bytes world.memory pointer size size (cond (eqb age 0) bytes current)
+          done (found.bytes,
+              record world {
+                memory = memory;
+                history = set_messages as_read.location inserted history;
+              })
+      ]
+
+      finish_follows : (world : World) (result : Option Bytes)
+          → LiveWorld scene world
+          → Clear scene pointer
+          → Follows there (finish world result) (finish (back scene world) result)
+      finish_follows _ none _ _ =
+          follows_any there (record_access me as_read acquired) _ _ λ _. refl
+      finish_follows world (some bytes) live at =
+          follows_any there (insert_message found age messages) _ _ λ _.
+            follows_any there (record_access me (record as_read { writes = true }) acquired) _ _
+              λ history.
+                follows_any there
+                  (insert_message
+                    (record {
+                      access = length world.history.accesses;
+                      bytes = overwrite (range 0 size) bytes λ _. uninit;
+                      view = history.views me;
+                      is_update = is_update;
+                    })
+                    age messages)
+                  _ _
+                  λ _.
+                    follows_after there (restore scene) (λ _. Unit)
+                      (store_bytes world.memory pointer size size (cond (eqb age 0) bytes current))
+                      _ _ _
+                      (store_follows scene world.memory live.0 pointer size size
+                        (cond (eqb age 0) bytes current) at)
+                      (anyway _) λ _ _. refl
+
+    atomic_follows : (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (world : World)
+        → LiveWorld scene world
+        → Clear scene pointer
+        → Follows there
+            (perform_atomic target me o pointer size age world)
+            (perform_atomic target me o pointer size age (back scene world))
+    atomic_follows o pointer size age world live at =
+        follows_with there (λ _. Unit) (load_bytes world.memory pointer size size) _ _ _
+          (same_load scene world.memory live.0 pointer size size at) (anyway _)
+          λ current _.
+            follows_any there (required (access_at pointer size false true)) _ _ λ as_read.
+              let messages = messages_at as_read.location current world.history in
+              follows_any there (message_at_age (world.history.views me) age messages) _ _ λ found.
+                follows_any there
+                  (require (
+                    not (needs_a_number o)
+                    || is_some (read_number target.endianness size found.bytes)))
+                  _ _
+                  λ _.
+                    follows_after there (restore scene) (λ _. Unit)
+                      (cond (may_write o) (store_bytes world.memory pointer size size current)
+                        (done world.memory))
+                      _ _ _
+                      (follows_either (restore scene) (may_write o) _ (done world.memory) _
+                        (done (restore scene world.memory))
+                        (store_follows scene world.memory live.0 pointer size size current at) refl)
+                      (anyway _)
+                      λ _ _.
+                        finish_follows pointer size age (reads o) current as_read messages found
+                          (cond (reads o) (learn me found.view world.history) world.history) world
+                          (written target.endianness o size found.bytes) live at
+
+    -- A plain operation, and then the rest.
+    after_plain :
+        {B : Type 0} (g : B → B) (o : MemoryOp) (choice : MemoryChoice o) (world : World)
+        (next : MemoryAnswer o × World → Result B)
+        → LiveWorld scene world
+        → ClearMemoryOp scene o
+        → ((it : MemoryAnswer o × World)
+            → Replied scene target me (plain o) it
+            → Follows g (next it) (next (there it)))
+        → Follows g
+            (perform_plain target me o choice world >>= next)
+            (perform_plain target me o choice (back scene world) >>= next)
+    after_plain g o choice world next live holds =
+        follows_after g there (Replied scene target me (plain o))
+          (perform_plain target me o choice world) _ next next
+          (plain_follows o choice world live holds)
+          (plain_is_live scene target me o choice world live holds)
+
+    send_follows : (junk : ℕ → ℕ) (buffers : List Buffer) (world : World)
+        → LiveWorld scene world
+        → LiveBuffers scene buffers
+        → Follows there
+            (send_buffers target me junk buffers world)
+            (send_buffers target me junk buffers (back scene world))
+    send_follows _ [] _ _ _ = refl
+    send_follows junk (buffer ∷ rest) world live named =
+        after_plain there (load buffer.start buffer.size 1) tt world _ live (every_head named)
+          λ loaded later.
+            follows_after there there (λ _. Unit) (send_buffers target me junk rest loaded.1) _ _ _
+              (send_follows junk rest loaded.1 later.1 (every_tail named)) (anyway _) λ _ _. refl
+
+    fill_follows : (buffers : List Buffer) (received : List (List ℕ)) (world : World)
+        → LiveWorld scene world
+        → LiveBuffers scene buffers
+        → Follows
+            (back scene)
+            (fill_buffers target me buffers received world)
+            (fill_buffers target me buffers received (back scene world))
+    fill_follows [] received _ _ _ =
+        follows_any (back scene) (assume (eqb (length received) 0)) _ _ λ _. refl
+    fill_follows (buffer ∷ rest) received world live named =
+        let new = map (λ n. byte n no_provenance) (get_or received 0 []) in
+        let at = every_head named in
+        follows_any (back scene) (assume (leb (length new) buffer.size && all is_byte new)) _ _ λ _.
+          follows_with (back scene) (LiveBytes scene)
+            (load_bytes world.memory buffer.start buffer.size 1) _ _ _
+            (same_load scene world.memory live.0 buffer.start buffer.size 1 at)
+            (load_is_live scene world.memory live.0 buffer.start buffer.size 1 at)
+            λ old held.
+              let bytes = overwrite (range 0 (length new)) (from_list new) old in
+              after_plain (back scene) (store buffer.start buffer.size 1 bytes) tt world _ live (at,
+                  overwrite_is_live scene (range 0 (length new)) (from_list new) old
+                    (numbers_are_live scene (get_or received 0 [])) held)
+                λ stored later.
+                  fill_follows rest (drop 1 received) stored.1 later.1 (every_tail named)
+
+    pub system_call_follows : (name : String) (operands : List Value) (junk : ℕ → ℕ) (world : World)
+        → LiveWorld scene world
+        → Every (LiveValue scene) operands
+        → Follows there
+            (start_call target me (scene.source.system_calls name) name operands junk world)
+            (start_call target me
+              (scene.source.system_calls name)
+              name operands junk
+              (back scene world))
+    system_call_follows name operands junk world live given =
+        let found = scene.source.system_calls name in
+        follows_with there (λ row. found ≡ some row) (required found) _ _ _ refl (if_required found)
+          λ row is.
+            let first = row.header operands in
+            after_plain there (load first.start first.size 1) tt world _ live
+              (header_is_live scene name row operands is given)
+              λ header held.
+                let list = row.list header.0 operands in
+                after_plain there (load list.start list.size 1) tt header.1 _ held.1
+                  (list_is_live scene name row operands is given header.0 held.0)
+                  λ loaded still.
+                    let touched = row.footprint header.0 loaded.0 operands in
+                    follows_with there (λ it. touched ≡ some it) (required touched) _ _ _ refl
+                      (if_required touched)
+                      λ footprint has.
+                        follows_after there there (λ _. Unit)
+                          (send_buffers target me junk footprint.sent loaded.1) _ _ _
+                          (send_follows junk footprint.sent loaded.1 still.1
+                            (footprint_is_live scene name row operands is given header.0 held.0
+                              loaded.0 still.0 footprint has).0)
+                          (anyway _)
+                          λ sent _. follows_any there (require (row.accepts sent.0)) _ _ λ _. refl
+
+    pub request_follows : (request : Request) (choice : RequestChoice request) (world : World)
+        → LiveWorld scene world
+        → LiveRequest scene request
+        → Follows there
+            (perform target me request choice world)
+            (perform target me request choice (back scene world))
+    request_follows (plain o) choice world live holds =
+        plain_follows o choice world live (op_is_clear scene o holds)
+    request_follows (remap_pages _ _ _) none _ _ _ = refl
+    request_follows (remap_pages pointer size new_size) (some address) world live holds =
+        let at = is_clear scene pointer holds in
+        after_plain there (load pointer size 1) tt world _ live at λ loaded a.
+          after_plain there (unmap_pages pointer size) tt loaded.1 _ a.1 at λ freed b.
+            after_plain there (map_pages new_size) (some address) freed.1 _ b.1 tt λ mapped c.
+              follows_with there _ (assumed mapped.0) _ _ _ refl
+                (assumed_is_live scene target me mapped.0 c.0)
+                λ moved is_live.
+                  after_plain there (store moved new_size 1 loaded.0) tt mapped.1 _ c.1
+                    (is_clear scene moved is_live, a.0) λ _ _. refl
+    request_follows (atomic acquire_release o pointer size) age world live holds =
+        follows_after there there (λ _. Unit) (perform_atomic target me o pointer size age world) _
+          _ _ (atomic_follows o pointer size age world live (is_clear scene pointer holds.0))
+          (anyway _) λ _ _. refl
+    request_follows (atomic seq_cst o pointer size) age world live holds =
+        let before = before_seq_cst target me o world in
+        follows_any there (assume (skips_nothing_fenced world pointer size age)) _ _ λ _.
+          follows_after there there (λ _. Unit) (perform_atomic target me o pointer size age before)
+            _ _ _ (atomic_follows o pointer size age before live (is_clear scene pointer holds.0))
+            (anyway _) λ _ _. refl
+    request_follows (find_thread_local id size align) address world live _ =
+        follows_after there (beside scene) (λ _. Unit)
+          (own_copy target me id size align address world.memory) _ _ _
+          (own_copy_follows scene world.memory live.0 target me id size align address) (anyway _)
+          λ _ _. refl
+    request_follows fence _ _ _ _ = refl
+    request_follows (wait pointer _ _) age world live holds =
+        follows_any there (assume (skips_nothing_fenced world pointer 4 age)) _ _ λ _.
+          follows_with there (λ _. Unit) (load_bytes world.memory pointer 4 4) _ _ _
+            (same_load scene world.memory live.0 pointer 4 4 (is_clear scene pointer holds))
+            (anyway _)
+            λ current _. follows_any there (required (access_at pointer 4 false true)) _ _ λ new.
+              follows_any there
+                (message_at_age
+                  (join (world.history.views me) (world.history.woken pointer.address)) age
+                  (messages_at new.location current world.history))
+                _ _
+                λ found.
+                  follows_any there (required (read_number target.endianness 4 found.bytes)) _ _
+                    λ _. follows_any there (record_access me new world.history) _ _ λ _. refl
+    request_follows (wake _ _) _ _ _ _ = refl
+    request_follows (await_reply call) (received, result) world live named =
+        follows_after there (back scene) (λ _. Unit)
+          (fill_buffers target me call.filled received world) _ _ _
+          (fill_follows call.filled received world live named) (anyway _)
+          λ _ _.
+            follows_any there
+              (assume (
+                fits (signed_word target) result
+                && call.row.allows world.trace
+                    (record { request = call.request; received = received; result = result })))
+              _ _ λ _. refl

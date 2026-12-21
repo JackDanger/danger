@@ -1,0 +1,187 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Taking the parameters out of the frame.
+mod Captures {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleAssertions.Assertion {𝓁} use Resources, ◌-∗◌, ◌∗◌, ◌⊢◌
+from RattleAssertions.Shares use whole
+from RattleChecker.Async.Captures {𝓁} use may_capture, may_start, start_code, take_code
+from RattleChecker.Async.Frames {𝓁} use concrete_of_use, slot_at, vacancies
+from RattleChecker.Async.Framing {𝓁} use Framing, memory_of
+from RattleChecker.Async.Lowering {𝓁} use at_cursor
+from RattleChecker.Async.States {𝓁} use Hiding, captured_slots, hidden_concrete
+from RattleChecker.Function {𝓁} use parameter_locals, parameter_values
+from RattleChecker.Meaning {𝓁} use Laws, Scene, concrete_for
+from RattleChecker.Proofs.Async.Frames {𝓁} use HasFrame, pointing_to_slot
+from RattleChecker.Proofs.Async.Stops {𝓁} use hiding_in
+from RattleChecker.Proofs.Invariant {𝓁} use other_local, this_local
+from RattleChecker.Proofs.Paths {𝓁} use dereferenced
+from RattleChecker.Proofs.Regions {𝓁} use address_local, mir_is, value_local
+from RattleChecker.Proofs.Tests {𝓁} use is_less, never_both
+from RattleChecker.Tables {𝓁} use Kind, LocalUse, a_value, holds_value, info
+from RattleChecker.Tests use Passes, ◌&◌
+from RattleCoroutines.Frames {𝓁} use Contents, Slots, vacant, with_slot, without_copies
+from RattleCoroutines.Proofs.Frames {𝓁} use frame_at, frame_place, frame_slot
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete, same_type
+from RattleLanguage.Value use Pointer, Value, Values, ptr
+from RattleOwnership.Builtin {𝓁} use HasBuiltins
+from RattleOwnership.Meaning {𝓁} use own
+from RattleOwnership.Place {𝓁} use points
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Values use first_value, non_null_type, other_values
+from RattleSep.Obtaining use learn
+from RattleSep.Statements.Accesses {𝓁} use LoadsInto, loading_from
+from RattleSep.Statements.Control {𝓁} use Stack, before_body
+from RattleSep.Statements.Steps {𝓁} use After
+from RattleSep.Statements.Symbolic use Assigned, Typed, local_value
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Proofs.SepAssertion {𝓁} use along, ◌⨾◌
+from RattleSpecs.Proofs.SepScript {𝓁} use Hypotheses, ◌>>=◌, ◌>>◌
+from RattleTyping.Context {𝓁} use activation
+from native.Bool use eqb, eqb-eq-false_iff
+from native.List use get_elem?, length
+from std.Bool use false
+from std.List use List, [], ◌∷◌
+from std.Option use some, some-injective
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+are_different : (x y : ℕ) → (x ≡ y → ⊥) → eqb x y ≡ false
+are_different x y = (eqb-eq-false_iff x y).1
+
+same_slot : (c : Concrete) (old : Contents) (slot : ℕ) (slots : Slots)
+    → get_elem? slots slot ≡ some (c, old)
+    → with_slot slot old slots ≡ slots
+same_slot _ _ _ [] _ = refl
+same_slot c old zero (it ∷ rest) e = λ i. (it.0, (sym (some-injective it (c, old) e) i).1) ∷ rest
+same_slot c old (suc slot) (it ∷ rest) e = λ i. it ∷ same_slot c old slot rest e i
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
+  mod _ (H : Hiding) where
+    abbrev concrete : ℕ → Concrete
+    concrete = hidden_concrete H
+
+    still_vacant : (slots : List LocalUse)
+        → without_copies (vacancies concrete slots λ _. false) ≡ vacancies concrete slots λ _. false
+    still_vacant [] = refl
+    still_vacant (it ∷ slots) = λ i. (concrete_of_use concrete it, vacant) ∷ still_vacant slots i
+
+    pub all_vacant : (all : List Kind) (slots : List LocalUse) (values : Values)
+        → without_copies (captured_slots H all slots values) ≡ vacancies concrete slots λ _. false
+    all_vacant (_ ∷ rest) (it ∷ slots) values =
+        λ i. (concrete_of_use concrete it, vacant) ∷ all_vacant rest slots (other_values values) i
+    all_vacant _ slots _ = still_vacant slots
+
+  mod _ {Z : Scene} (laws : Laws Z) (F : Framing Z) (carried : Hiding) (contents : Slots) where
+    abbrev H : Hiding
+    H = hiding_in laws F carried
+
+    abbrev cursor : ℕ
+    cursor = Z.tables.frame.cursor
+
+    abbrev pub Taking : Hypotheses → Assigned → Mir.Body → Stack → Type (𝓁 + 2)
+    Taking Δ A body stack =
+        After (activation Z.typing) (("frame", frame_at F.type F.address contents) ∷ Δ) A
+          (before_body body stack)
+
+    -- No earlier local has changed.
+    abbrev pub KeepsBelow : (local : ℕ) (before after : Assigned) → Type 0
+    KeepsBelow x before after = (y : ℕ) → y < x → local_value after y ≡ local_value before y
+
+    keeps_below : (x : ℕ) (before after : Assigned) (changed : ℕ) (it : Typed)
+        → x ≤ changed
+        → KeepsBelow x before after
+        → KeepsBelow x before ((changed, it) ∷ after)
+    keeps_below _ _ after changed it is_above keeps y is_below =
+        other_local after changed y it (are_different y changed λ e. omega e) ∙ keeps y is_below
+
+    reading_slot : (slot : ℕ) (c : Concrete) (value : Value)
+        → get_elem? contents slot ≡ some (c, Contents.holding value)
+        → let it = points c whole (slot_at (memory_of F) slot) value in
+          frame_at F.type F.address contents ⊢ it ∗ (it -∗ frame_at F.type F.address contents)
+    reading_slot slot c value e =
+        let it = points c whole (slot_at (memory_of F) slot) value in
+        frame_slot F.type F.address c (Contents.holding value) (Contents.holding value) slot
+          contents e
+        ⨾ along (λ all. it ∗ (it -∗ frame_at F.type F.address all))
+            (same_slot c (Contents.holding value) slot contents e)
+
+    through_cursor : (x type : ℕ) (p : Pointer) (A : Assigned)
+        → Passes (holds_value Z.tables x type)
+        → let c = concrete_for Z.types type in
+          LoadsInto Z.typing.frame
+            ((cursor, (non_null_type, ptr p)) ∷ A)
+            x
+            (at_cursor Z.tables (a_value type))
+            c c p
+    through_cursor x type p A is_its i = ((value_local laws x type is_its).0 i,
+        dereferenced Z.typing.frame ((cursor, (non_null_type, ptr p)) ∷ A) cursor
+          (info Z.tables type).mir (concrete_for Z.types type) (ptr p)
+          (this_local A cursor (non_null_type, ptr p)) (mir_is laws type type (refl, is_its.1.1)) i)
+
+    taking :
+        {Δ : Hypotheses} (x slot type : ℕ) (it : LocalUse) (value : Value) (A : Assigned)
+        (rest : Mir.Body) (stack : Stack)
+        → let c = concrete_for Z.types type in
+          slot < length Z.tables.frame.slots
+          → x < cursor
+          → Passes (holds_value Z.tables x type & may_capture type it)
+          → HasFrame laws F A
+          → get_elem? contents slot
+            ≡ some (concrete_of_use (concrete_for Z.types) it, Contents.holding value)
+          → ((z : (after : Assigned) × KeepsBelow x A after
+                × (local_value after x ≡ some (c, value)))
+              → Taking Δ z.0 rest stack)
+          → Taking Δ A (take_code Z.tables x slot type rest) stack
+    taking x slot type (a_value its) value A _ _ in_range before_cursor (is_its, same_type) found
+          is_there next =
+        do
+          let c = concrete_for Z.types type
+          let p = slot_at (memory_of F) slot
+          let now : Assigned = (cursor, (non_null_type, ptr p)) ∷ A
+          here ← learn [ "frame" ] (frame_place F.type F.address contents)
+          pointing_to_slot laws F cursor slot found here in_range
+              (address_local laws cursor F.has_cursor).0
+          loading_from {c = c} {p = p} whole value (frame_at F.type F.address contents) "frame"
+              (through_cursor x type p A is_its)
+              (reading_slot slot c value
+                (is_there ∙ λ i. some (concrete_for Z.types (same_type i), Contents.holding value)))
+          next ((x, (c, value)) ∷ now,
+              keeps_below x A now x (c, value) omega
+                (keeps_below x A A cursor (non_null_type, ptr p) omega λ _ _. refl),
+              this_local now x (c, value))
+    taking _ _ _ _ _ _ _ _ _ _ test _ _ _ = never_both refl test.1
+
+    -- These are the frame's contents, from that slot on.
+    abbrev pub AreCaptured : (slot : ℕ) → Slots → Type 0
+    AreCaptured slot own = (i j : ℕ) → j ≡ slot + i → get_elem? contents j ≡ get_elem? own i
+
+    pub taking_all :
+        {Δ : Hypotheses} (slot : ℕ) (all : List Kind) (slots : List LocalUse) (values : Values)
+        (A : Assigned) (rest : Mir.Body) (stack : Stack)
+        → Passes (may_start Z.tables slot all slots)
+        → HasFrame laws F A
+        → AreCaptured slot (captured_slots H all slots values)
+        → let x = suc (suc slot) in
+          ((z : (after : Assigned) × KeepsBelow x A after
+              × (parameter_locals after x all ≡ parameter_values Z.types all values))
+            → Taking Δ z.0 rest stack)
+          → Taking Δ A (start_code Z.tables slot all rest) stack
+    taking_all _ [] _ _ A _ _ _ _ _ next = next (A, λ _ _. refl, refl)
+    taking_all _ (_ ∷ _) [] _ _ _ _ test _ _ _ = never_both refl test
+    taking_all slot (own ∷ others) (it ∷ slots) values A rest stack
+          (((in_range, before_cursor), may), later) found are_there next =
+        do
+          let x = suc (suc slot)
+          this ←
+              taking x slot own.type it (first_value values) A
+                (start_code Z.tables (suc slot) others rest) stack
+                (is_less slot (length Z.tables.frame.slots) in_range)
+                (is_less x cursor before_cursor) may found (are_there 0 slot omega)
+          z ←
+              taking_all (suc slot) others slots (other_values values) this.0 rest stack later
+                (this.1 0 omega ∙ found) λ i j e. are_there (suc i) j (omega e)
+          next (z.0, λ y is_below. z.1 y omega ∙ this.1 y is_below,
+              λ i. (z.1 x omega ∙ this.2) i ∷ z.2 i)

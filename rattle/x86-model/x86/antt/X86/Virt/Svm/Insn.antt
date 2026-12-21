@@ -1,0 +1,287 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The SVM instructions. APM 2 15.5 and 15.17.
+use X86.Base.Address.{PAddr, pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size16Up}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  apicPageIgnoresAsid, controlsNeedFlush, guestInterruptShadowHoldsTraps, hostShadowEnds,
+  legacyUpperHalvesLost, oddVmcb, refusedVmrunLoadsFree, spareCleanBitsCount, wholeSaveArea,
+  writeProtectNeedsFlush,
+}
+use X86.Config.Config.{CpuModel-has}
+use X86.Config.Feature.{hypervisor, vmcbClean}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, eqBits, eqBool, eqList, eqNat, eqOption, false, none, some, subNat,
+  true, !◌, if◌then◌else◌, ◌!=◌, ◌#◌, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.System.Privileged.{implicitAddress}
+use X86.Insn.System.VirtualMachine.{SvmOp-require}
+use X86.Machine.Guest.TlbFlush
+use X86.Machine.Memory.{BufferedFence, Fence}
+use X86.Machine.Prog.{Unmodelled}
+use X86.Machine.Request.{Req, VirtReq}
+use X86.Msr.AmdMsr
+use X86.Msr.Masks.{CpuModel-aligned}
+use X86.Msr.MsrSwitch
+use X86.Msr.PlatformMsr
+use X86.Sem.Access.{fence}
+use X86.Sem.Fault.{gpIf, mayGpIf, orStuck, stuckIf, stuckUnless}
+use X86.Sem.Registers.{setGpr, usuallyKeepUpperHalves, writeApic}
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBoolIf, anyOf, ask, attempt, cpu, maybe, modifyRegs, pure, regs, shows, showsIf,
+  startRegs, stuck, when, whenShown, ◌>>=◌, ◌>>◌,
+}
+use X86.Sem.Stack.{checkTarget}
+use X86.State.Control.{Cr0-ofBits}
+use X86.State.Mode.{Regs-in64BitMode, Regs-trapPending}
+use X86.State.Regs.{Gpr, InterruptShadow, Regs, eqInterruptShadow}
+use X86.State.SvmExit
+use X86.State.SvmState.{AvicPages, AvicPages-sameGuest, SvmGuest, Vmcb, eqAvicPages}
+use X86.State.Translation.{AccessKind, eqTlbFlush}
+use X86.State.Vmcb
+use X86.Std.List
+use X86.Std.Option
+use X86.Std.Sum
+use X86.Syntax.System.{SvmOp}
+use X86.Syntax.System.SvmOp.{clgi, skinit, stgi, vmload, vmmcall, vmrun, vmsave}
+use X86.Virt.Common.{
+  ActivityState, EventWord-valid, Virt-ExitContext-start, Virt-forgetPast, Virt-resume,
+  Virt-setVirt,
+}
+use X86.Virt.ControlMemory.{
+  Virt-checkLeases, Virt-lease, Virt-loadPhysical, Virt-misusedIf, Virt-occupy, Virt-renew,
+}
+use X86.Virt.Space.{Virt-enterSpace, Virt-flush, Virt-leaveLongModeUnless, Virt-openLog}
+use X86.Virt.Svm.Avic.{SvmGuest-answerDoorbell, SvmGuest-refreshPpr}
+use X86.Virt.Svm.Check.{
+  Vmcb-contradicts, Vmcb-inForce, Vmcb-knownFlushes, Vmcb-matchesCache, Vmcb-refusedForEvent,
+  Vmcb-refuses, Vmcb-runnable, Vmcb-spareClean,
+}
+use X86.Virt.Svm.Exit.{SvmGuest-exit}
+use X86.Virt.Svm.Slot.{Vmcb-Slot, Vmcb-fill, Vmcb-injected}
+use X86.Virt.Svm.Space.{Vmcb-flushes, Vmcb-samePaging, Vmcb-space}
+use X86.Virt.Svm.Swap.{
+  SvmGuest-setGuest, Vmcb-branchFields, Vmcb-exchanged, Vmcb-execVmload, Vmcb-execVmsave,
+  Vmcb-guestRegs, Vmcb-restoreBranches, Vmcb-restoreSpeculation, Vmcb-trimCr0, Vmcb-trimDebugCtl,
+  Vmcb-trimDr6, Vmcb-trimStack,
+}
+
+-- A startup signal that came while INIT was held back may be lost.
+unfoldable pub setGif : Sem Unit
+setGif = do
+  when (! (← regs).virt.gif)
+      (maybe (writeApic λ a. if a.initPending then record a { sipiVector = none } else a))
+  Virt-setVirt λ v. record v { gif = true }
+
+unfoldable pub Vmcb-address : (size : Size16Up) → Sem PAddr
+Vmcb-address size = do
+  a ← implicitAddress size
+  gpIf (! CpuModel-aligned (← cpu) 12 a)
+  pure (Bits.toNat a)
+
+-- The parts of a page, as offset and size, that VMRUN may use: all but the fields of VMSAVE.
+unfoldable pub Vmcb-vmrunParts : List (Nat × Nat)
+Vmcb-vmrunParts = [
+  (0, Vmcb.Save-fs),
+  (Vmcb.Save-gdtr, 16),
+  (Vmcb.Save-idtr, 16),
+  (Vmcb.Save-tr + 16, Vmcb.Save-star - (Vmcb.Save-tr + 16)),
+  (Vmcb.Save-cr2, pageBytes - Vmcb.Save-cr2),
+]
+
+-- One part is leased. Some run picks the part that software goes on to change.
+unfoldable pub Vmcb-leaseBlock : (a : PAddr) → Sem Unit
+Vmcb-leaseBlock a = do
+  x ←
+      anyOf (0, Vmcb.hostArea)
+        ((Vmcb.Save-es, Vmcb.Save-fs - Vmcb.Save-es) ∷ List.drop 1 Vmcb-vmrunParts)
+  Virt-lease (a + x.0) x.1
+
+-- The area stays the processor's until its address is written again, as it may skip saving
+-- what has not changed.
+unfoldable pub Vmcb-saveHost : (area : PAddr) → Sem Unit
+Vmcb-saveHost area = do
+  Virt-checkLeases
+  when (List.isEmpty (← regs).virt.leases) do
+    if (← shows wholeSaveArea)
+        then Virt-occupy area pageBytes
+        else Sem.forM (λ x. Virt-occupy (area + x.0) x.1) Vmcb-vmrunParts
+
+-- An exit writes these even if the guest has not changed them.
+unfoldable pub Vmcb-alwaysWritten : List Nat
+Vmcb-alwaysWritten =
+    [ Vmcb.attrib Vmcb.Save-cs, Vmcb.Save-cpl, Vmcb.Save-rflags, Vmcb.Save-rip, Vmcb.Save-rsp,
+      Vmcb.Save-ssp, Vmcb.Save-isstAddr, Vmcb.Save-debugCtl, Vmcb.Save-specCtrl ]
+    ++ Vmcb-branchFields
+
+unfoldable pub Vmcb-adjustments : (raw : Vmcb) (loaded : List Vmcb-Slot) → List (Nat × Bits 64)
+Vmcb-adjustments raw loaded =
+    List.map (λ x. (x.offset, x.value))
+      (List.filter (λ x. Vmcb-fill raw [ x ] != raw && ! List.contains Vmcb-alwaysWritten x.offset)
+        loaded)
+
+-- Compares with the last exit of a guest with this ASID, if it ran.
+unfoldable pub Vmcb-checkFlushed : (v : Vmcb) (cached : List (PAddr × Vmcb)) → Sem Unit
+Vmcb-checkFlushed v cached = do
+  let last = List.find? (λ x. Vmcb.guestAsid x.1 == Vmcb.guestAsid v) cached
+  let ran = Option.filter (λ x. Bits.toNat (Vmcb.word x.1 Vmcb.exitCode) != SvmExit.invalid) last
+  let needs : Choice → Sem Unit =
+      λ d. do Virt-misusedIf (← showsIf d (← ask (Req.virt (VirtReq.caches (Vmcb.guestAsid v)))))
+  let wp : Vmcb → Bool = λ x. (Cr0-ofBits (Vmcb.word x Vmcb.Save-cr0)).wp
+  when (! Option.any (λ x. Vmcb-samePaging v x.1) ran) (needs controlsNeedFlush)
+  when (Option.any (λ x. wp v != wp x.1) ran) (needs writeProtectNeedsFlush)
+
+-- With xAVIC, the page of any sibling that ran here since a flush may still be reached.
+-- APM 2 15.29.4.3 names only the last one.
+unfoldable pub Vmcb-checkSiblings : (v : Vmcb) → Sem Unit
+Vmcb-checkSiblings v = do
+  let own : AvicPages = record {
+    table = Vmcb.frame v Vmcb.physicalTable;
+    root = Vmcb.frame v Vmcb.nestedCr3;
+    backing = Bits.toNat (Vmcb.word v Vmcb.backingPage);
+  }
+  let others =
+      List.filter
+        (λ x.
+          x != own
+          && Vmcb.tlbCommand v != 1
+          && (Vmcb.tlbCommand v != 3 || ! AvicPages-sameGuest x own))
+        (← regs).virt.entered
+  let stale = List.any others λ x. AvicPages-sameGuest x own && x.backing != own.backing
+  Virt-misusedIf (← showsIf apicPageIgnoresAsid (Vmcb.xAvic v && stale))
+  Virt-setVirt λ s. record s { entered = own ∷ others }
+
+-- What VMRUN delivers itself runs in the host's interrupt shadow, the guest's or none.
+unfoldable pub Vmcb-leakInterruptShadow : Sem Unit
+Vmcb-leakInterruptShadow = do
+  let host =
+      if (← startRegs).interruptShadow == InterruptShadow.none
+      then InterruptShadow.none
+      else InterruptShadow.sti
+  shadow ←
+      if (← shows hostShadowEnds)
+      then do anyOf InterruptShadow.none [ (← regs).interruptShadow ]
+      else pure host
+  modifyRegs λ r. record r { interruptShadow = shadow }
+
+-- The guest's shadow acts as after STI or MOV SS.
+unfoldable pub Vmcb-startGuest : Sem Unit
+Vmcb-startGuest = do
+  Vmcb-trimStack
+  when ((← regs).interruptShadow == InterruptShadow.sti) do
+    whenShown guestInterruptShadowHoldsTraps
+        (modifyRegs λ r. record r { interruptShadow = InterruptShadow.movSs })
+
+-- What the change of mode may lose.
+unfoldable pub Vmcb-changeMode : (guest : Regs) → Sem Unit
+Vmcb-changeMode guest = do
+  when (guest.efer.lma && ! Regs-in64BitMode (← regs))
+      (usuallyKeepUpperHalves legacyUpperHalvesLost)
+  Virt-leaveLongModeUnless guest.efer.lma
+
+unfoldable pub Vmcb-loadGuest : (guest : Regs) → Sem Unit
+Vmcb-loadGuest guest = do
+  Vmcb-changeMode guest
+  Sem.forM (λ x. setGpr x (Table.get guest.gpr x)) [ Gpr.rax, Gpr.rsp ]
+  modifyRegs λ r. record guest { gpr = r.gpr; vec = r.vec }
+
+-- Usually CR2 and DR6 are loaded just before the event is checked, and the mode stays. AVIC may
+-- have written PPR by then.
+unfoldable pub Vmcb-failVmrun : (g : SvmGuest) (host guest : Regs) → Sem Unit
+Vmcb-failVmrun g host guest = do
+  Sem.forM Virt-renew (List.filter (λ x. x.occupied) (← regs).virt.leases)
+  late ← Vmcb-refusedForEvent g.vmcb host guest
+  odd ← shows refusedVmrunLoadsFree
+  when odd (Vmcb-changeMode guest)
+  when (late != odd) (modifyRegs λ r. record r { cr2 = guest.cr2; debug = guest.debug })
+  when (late && Vmcb.flag g.vmcb Vmcb.avicEnable) (maybe (SvmGuest-refreshPpr g (Vmcb.vTpr g.vmcb)))
+  SvmGuest-exit g (SvmExit.plain SvmExit.invalid) (Virt-ExitContext-start ActivityState.active)
+
+-- A save area at address 0 may be refused. Exits for system management are not modelled. The
+-- guest's stores follow the host's non-temporal stores (APM 2 15.25.8). In 64-bit mode a pending
+-- event may come before the #GP for the guest's bad RIP (15.5.1, Table 8-9).
+unfoldable pub Vmcb-execVmrun : (a : PAddr) → Sem Unit
+Vmcb-execVmrun a = do
+  stuckIf (← regs).virt.saveAreaUnknown
+  saveArea ← orStuck (← PlatformMsr.setting AmdMsr.vmHsavePa)
+  mayGpIf (saveArea == 0 # 64)
+  Vmcb-saveHost (Bits.toNat saveArea)
+  Virt-misusedIf (Bits.toNat saveArea == a)
+  Vmcb-leaseBlock a
+  (raw : Vmcb) ← Virt-loadPhysical 16384 a
+  v ← Vmcb-inForce raw
+  c ← cpu
+  host ← regs
+  stuckUnless (! host.virt.pastUnknown || Vmcb-flushes v == some [ TlbFlush.allAsids ])
+  spare ← showsIf spareCleanBitsCount (Vmcb-spareClean v)
+  Virt-misusedIf
+      (CpuModel-has c vmcbClean && ! Vmcb-matchesCache v spare (List.lookup a host.virt.vmcbCache))
+  early ←
+      anyBoolIf
+        (CpuModel-has c hypervisor && List.any [ SvmExit.intr, SvmExit.nmi ] (Vmcb.intercepts v))
+  let g : SvmGuest = record {
+    address = a;
+    saveArea = Bits.toNat saveArea;
+    vmcb = v;
+    host = Vmcb-fill (0 # 16384) (← Vmcb-exchanged v);
+    owesEvent = EventWord-valid (Vmcb-injected v);
+    exitsEarly = early;
+    pauses = Vmcb.pauseCount v;
+    adjusted = [];
+    seen = none;
+    offered = none;
+    level = 0 # 8;
+    busy = 0 # 4;
+  }
+  setGif
+  SvmGuest-setGuest g
+  guest ← Vmcb-trimDr6 (Vmcb-guestRegs v c (← regs))
+  when (← Vmcb-refuses v host guest) (Vmcb-failVmrun g host guest)
+  stuckIf (Regs-trapPending host)
+  stuckUnless (Vmcb-runnable v c guest && ! (← showsIf oddVmcb (Vmcb-contradicts v guest)))
+  when (Vmcb.intercepts v SvmExit.smi && ! CpuModel-has c hypervisor)
+      do stuckUnless (← MsrSwitch.applies MsrSwitch.smmLocked)
+  Vmcb-loadGuest guest
+  Vmcb-restoreSpeculation v
+  when (Vmcb.swapsBranches v) do Vmcb-trimDebugCtl; Vmcb-restoreBranches v
+  Vmcb-trimCr0
+  loaded ← Vmcb-exchanged v
+  let bad = Sum.isLeft (← attempt (checkTarget guest.rip))
+  let owes = g.owesEvent || (bad && ! (← anyBoolIf (bad && Regs-in64BitMode guest)))
+  if owes then Vmcb-leakInterruptShadow else Vmcb-startGuest
+  SvmGuest-setGuest (record g { owesEvent = owes; adjusted = Vmcb-adjustments raw loaded })
+  Sem.forM Virt-flush (Option.getD (Vmcb-knownFlushes v c) [])
+  Virt-forgetPast
+  Vmcb-checkFlushed v host.virt.vmcbCache
+  Vmcb-checkSiblings v
+  Virt-misusedIf (
+      Vmcb.logs v
+      && List.contains [ a, Bits.toNat saveArea ] (Bits.toNat (Vmcb.word v Vmcb.pmlBase)))
+  when (Vmcb.logs v) (Virt-openLog (Vmcb.word v Vmcb.pmlBase) (Vmcb.logIndex v))
+  fence (Fence.buffered BufferedFence.sfence)
+  Virt-enterSpace (Vmcb-space v host)
+  when (Vmcb.flag v Vmcb.avicEnable) (SvmGuest-answerDoorbell g true)
+  Virt-resume ActivityState.active
+
+-- `place` gives the real address of the block.
+unfoldable pub SvmOp-runAt : (place : PAddr → AccessKind → Sem PAddr) (op : SvmOp) → Sem Unit
+SvmOp-runAt place op = do
+  SvmOp-require op
+  elim op [
+    | vmrun size ↦ do Vmcb-execVmrun (← Vmcb-address size)
+    | vmload size ↦ do Vmcb-execVmload (← place (← Vmcb-address size) AccessKind.read)
+    | vmsave size ↦ do Vmcb-execVmsave (← place (← Vmcb-address size) AccessKind.write)
+    | stgi ↦ setGif
+    | clgi ↦ Virt-setVirt λ v. record v { gif = false }
+    | vmmcall ↦ stuck Unmodelled.system
+    | skinit ↦ stuck Unmodelled.system
+  ]
+
+unfoldable pub SvmOp-exec : (op : SvmOp) → Sem Unit
+SvmOp-exec op = SvmOp-runAt (λ a _. pure a) op

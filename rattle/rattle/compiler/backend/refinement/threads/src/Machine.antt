@@ -1,0 +1,479 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A process of many threads over store buffers. It sits between MIR's machine and the model of x86
+-- and Linux, and knows nothing of MIR or of the calling convention.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from RattleBehavior.Behavior use Ledger, Status
+from RattleBehavior.Budget use Resource, bytes_for, mapped_bytes, new_threads, unmappings
+from RattleDenotation.Platform use Event, Exchange, SystemCall, replied, requested
+from RattleFunction.Processor use Image, Processor, Rights
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Options use any, is_some
+from RattleLanguage.Syntax use i64
+from RattleLanguage.Value use fits
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use
+    Action, Buffered, CanAct, Holds, IsPlain, IsWithin, Log, Patch, Permits, Replays, Store,
+    after_action, assigned, lets_read, lets_write, moved_memory, no_patch, patched, replayed,
+    seen_by, stores
+from RattleThreads.Kernel use
+    IsEnough, Kernel, LentStack, Service, Size, Transfer, advises, claims_stack, discards,
+    ends_process, ends_thread, filled_with, fits_buffers, found_in, in_lent, kernel_fills,
+    kernel_writes, maps, memory_size, reads_size, remaps, request_for, sent_from, sets_up,
+    stack_limit, starts_thread, transfers, unmaps, waits, wakes, whole_pages, yields
+from native.Bool use eqb, ltb
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record Host (processor : Processor) : Type 1 where
+  pub kernel : Kernel processor
+  pub image : Image
+  pub system_calls : (name : String) → Option SystemCall
+  -- The executable's own memory, which is never unmapped.
+  pub is_loaded : (address : ℕ) → Bool
+  pub is_loaded_writable : (address : ℕ) → Bool
+  pub stack_limit : ℕ
+  pub stack_room : Range  -- what the main stack may claim, from the top down
+
+-- How far the kernel has got with a service.
+pub data Phase : Type 0 where
+  entered working : Phase
+  asleep : (may_retry : Bool) → Phase
+  holding asking : (sent : List (List ℕ)) → Phase  -- before and after the request shows
+  copying : (wanted : ℕ → ℕ) (result : ℤ) → Phase
+  abandoned : Phase  -- never answered, so a fair run has to end
+  withdrawn : Phase  -- the same, before the request shows
+  answered : (result : ℤ) → Phase
+
+pub data Task (processor : Processor) : Type 0 where
+  ready : processor.Registers → Task processor
+  executing : (start : processor.Registers) → Log → Task processor
+  in_kernel : processor.Registers → Service → Phase → Task processor
+  absent : Task processor
+
+pub record Process (processor : Processor) : Type 0 where
+  pub tasks : ThreadId → Task processor
+  pub task_count : ℕ  -- ids aren't reused
+  pub memory : Buffered
+  pub mapped : (address : ℕ) → Bool  -- by `maps` or `claims_stack`, and arbitrary before the claim
+  pub leaving : (address : ℕ) → Bool  -- discarded, so out of use, but not yet unmapped
+  pub stable : ThreadId → (address : ℕ) → Bool  -- mapped ever since its instruction began
+  pub trace : List Event
+  pub ledger : Ledger
+  pub is_set_up : Bool
+  pub has_stack : Bool
+  pub main_stack : Range  -- what it has claimed, which Linux won't remap
+  pub ended : Option Status
+
+abbrev pub cost : Service → Resource → ℕ
+cost (maps size) mapped_bytes = bytes_for size
+cost (remaps _ size) mapped_bytes = bytes_for size
+cost (remaps _ _) unmappings = 1
+cost (unmaps _) unmappings = 1
+cost (advises _) unmappings = 1
+cost starts_thread new_threads = 1
+cost _ _ = 0
+
+-- The pages that a service gives with this result.
+abbrev pub pages_from : Service → (result : ℤ) (address : ℕ) → Bool
+pages_from (maps size) (pos start) = in_range (whole_pages (range start size))
+pages_from (remaps _ size) (pos start) = in_range (whole_pages (range start size))
+pages_from _ _ = λ _. false
+
+abbrev pub charged : Ledger → Service → Ledger
+charged ledger service = record ledger {
+  asked = λ resource. ledger.asked resource + cost service resource;
+}
+
+pub data Label : Type 0 where
+  advancing : ThreadId → Label  -- an instruction retires, or enters the kernel
+  landing : ThreadId → Label
+  other_step : Label
+
+-- The executable part of the image, which is right even before any pointer is filled in.
+abbrev pub code_bytes : Image → (address : ℕ) → Option ℕ
+code_bytes image address = cond (in_range image.code address) (image.bytes address) none
+
+abbrev pub word_at : (bytes : ℕ → ℕ) (address : ℕ) → ℕ
+word_at bytes a = bytes a + 256 * (bytes (a + 1) + 256 * (bytes (a + 2) + 256 * bytes (a + 3)))
+
+abbrev pub long_at : (bytes : ℕ → ℕ) (address : ℕ) → ℕ
+long_at bytes a = word_at bytes a + 2 ^ 32 * word_at bytes (a + 4)
+
+abbrev pub HasReturn : Option LentStack → (bytes : ℕ → ℕ) → Type 0
+HasReturn (some it) bytes =
+    8 ≤ it.bytes.size × (long_at bytes (end_of it.bytes - 8) ≡ it.returns_to)
+HasReturn none _ = Unit
+
+abbrev pub with_bytes : Range → (new old : ℕ → ℕ) (address : ℕ) → ℕ
+with_bytes part new old address = cond (in_range part address) (new address) (old address)
+
+abbrev pub count_below : (limit : ℕ) → (ℕ → Bool) → ℕ
+count_below zero _ = 0
+count_below (suc limit) test = cond (test limit) 1 0 + count_below limit test
+
+mod _ {processor : Processor} where
+  abbrev pub with_task : Process processor → ThreadId → Task processor → Process processor
+  with_task now id task = record now { tasks = assigned now.tasks id task }
+
+  abbrev pub with_action : Process processor → ThreadId → Action → Process processor
+  with_action now id action = record now { memory = after_action now.memory id action }
+
+  abbrev pub sleeps_at : (address : ℕ) → Task processor → Bool
+  sleeps_at address (in_kernel _ (waits own _ _) (asleep _)) = eqb own address
+  sleeps_at _ _ = false
+
+  abbrev pub woken_up : Task processor → Task processor
+  woken_up (in_kernel registers service _) = in_kernel registers service (answered (pos 0))
+  woken_up task = task
+
+  -- The call has got these pages, and has yet to return.
+  abbrev pub is_new : Task processor → (address : ℕ) → Bool
+  is_new (in_kernel _ service (answered result)) = pages_from service result
+  is_new _ = λ _. false
+
+mod _ {processor : Processor} (host : Host processor) where
+  -- Only the limit's first word is known.
+  abbrev pub IsAnswer : Size → (place : ℕ) (bytes : ℕ → ℕ) → Type 0
+  IsAnswer stack_limit place bytes = long_at bytes place ≡ host.stack_limit
+  IsAnswer memory_size _ _ = Unit
+
+  -- Its lowest page is the one above the probe.
+  abbrev pub stack_above : (probe : ℕ) → Range
+  stack_above probe =
+      let start = (probe / 4096 + 1) * 4096 in range start (end_of host.stack_room - start)
+
+  -- The instruction could be running alone, with these rights, from these bytes.
+  pub record MayBeAlone (stable : ℕ → Bool) (start : processor.Registers) (log : Log)
+      (rights : Rights) (bytes : ℕ → ℕ) : Type 0 where
+    pub may_run : processor.MayRun host.image rights (record { registers = start; bytes = bytes })
+    pub can_read : (address : ℕ)
+        → lets_read rights address ≡ true
+        → host.is_loaded address || stable address ≡ true
+    pub can_write : (address : ℕ)
+        → lets_write rights address ≡ true
+        → host.is_loaded_writable address || stable address ≡ true
+    pub reads_enough : (address : ℕ)
+        → IsPlain rights
+        → lets_write rights address || is_some (code_bytes host.image address) ≡ true
+        → lets_read rights address ≡ true
+    pub has_bytes : (address : ℕ) → bytes address < 256
+    pub has_image : Holds bytes (code_bytes host.image)
+    pub replays : Replays log bytes
+
+  abbrev pub MayRetire : (stable : ℕ → Bool) (start : processor.Registers)
+      → Log
+      → (last : Action) → processor.Registers
+      → Type 0
+  MayRetire stable start log last registers =
+      (rights : Rights) (bytes : ℕ → ℕ)
+      → MayBeAlone stable start log rights bytes
+      → Permits rights last
+        × (Replays (last ∷ log) bytes
+            → processor.Step host.image rights (record { registers = start; bytes = bytes })
+                (record { registers = registers; bytes = replayed (last ∷ log) bytes }))
+
+  mod _ (now : Process processor) (id : ThreadId) where
+    -- Each action is one that the instruction would make if it were alone. If it can't be, then
+    -- anything may happen, and the theorem shows that it always can.
+    pub data UserStep : Task processor → Label → Process processor → Type 0 where
+      begins : {start : processor.Registers}
+          → host.kernel.service_at start ≡ none
+          → UserStep (ready start) other_step (record (with_task now id (executing start [])) {
+            stable = assigned now.stable id now.mapped;
+          })
+      acts : {start : processor.Registers} {log : Log} (action : Action)
+          → CanAct now.memory id action
+          → ((rights : Rights) (bytes : ℕ → ℕ)
+              → MayBeAlone (now.stable id) start log rights bytes
+              → IsPlain rights × Permits rights action)
+          → UserStep
+              (executing start log)
+              other_step
+              (with_task (with_action now id action) id (executing start (action ∷ log)))
+      -- An instruction with no last action has `loads no_patch`.
+      retires :
+          {start : processor.Registers} {log : Log} (last : Action)
+          (registers : processor.Registers)
+          → CanAct now.memory id last
+          → MayRetire (now.stable id) start log last registers
+          → UserStep
+              (executing start log)
+              (advancing id)
+              (with_task (with_action now id last) id (ready registers))
+      enters : {registers : processor.Registers} {service : Service}
+          → host.kernel.service_at registers ≡ some service
+          → UserStep (ready registers) (advancing id) (
+              with_task now id
+                (in_kernel registers (found_in (seen_by now.memory id) service) entered))
+      resumes : {before after : processor.Registers} {service : Service} {result : ℤ}
+          → host.kernel.Resumes before result after
+          → UserStep
+              (in_kernel before service (answered result))
+              other_step
+              (with_task now id (ready after))
+      leaves : {registers : processor.Registers}
+          → UserStep (in_kernel registers ends_thread entered) other_step (with_task now id absent)
+
+    -- A step of a service: its next phase, and what else changes.
+    pub data KernelStep (registers : processor.Registers)
+        : Service → (before after : Phase) → Process processor → Type 0 where
+      reserves_pages : {size : ℕ}
+          → KernelStep registers
+              (maps size)
+              entered working
+              (record now { ledger = charged now.ledger (maps size) })
+      grants_pages : {size : ℕ} (start : ℕ)
+          → start % 4096 ≡ 0
+          → 4096 ≤ start
+          → end_of (whole_pages (range start size)) + 4096 ≤ 2 ^ 47
+          → ((address : ℕ)
+              → in_range (whole_pages (range start size)) address ≡ true
+              → host.is_loaded address || now.mapped address || now.leaving address ≡ false)
+          → KernelStep registers (maps size) working (answered (pos start)) (record now {
+            mapped =
+                λ address. in_range (whole_pages (range start size)) address || now.mapped address;
+            memory.ram = λ address.
+                cond (in_range (whole_pages (range start size)) address) 0 (now.memory.ram address);
+          })
+      refuses_pages : {size : ℕ} (error : ℕ)
+          → KernelStep registers (maps size) entered (answered (negsuc error)) (record now {
+            ledger = record (charged now.ledger (maps size)) {
+              refused_maps = λ has_size.
+                  now.ledger.refused_maps has_size
+                  + cond (ltb 0 (bytes_for size) && has_size (bytes_for size)) 1 0;
+            };
+          })
+      removes_pages : {part : Range} (result : ℤ)
+          → now.memory.buffers id ≡ []
+          → KernelStep registers (unmaps part) entered (answered result) (record now {
+            ledger = charged now.ledger (unmaps part);
+            mapped = λ address. not (in_range (whole_pages part) address) && now.mapped address;
+            leaving = λ address. not (in_range (whole_pages part) address) && now.leaving address;
+            stable = λ other address.
+                not (in_range (whole_pages part) address) && now.stable other address;
+          })
+      keeps_pages : {part : Range} (result : ℤ)
+          → now.memory.buffers id ≡ []
+          → KernelStep registers
+              (unmaps part)
+              entered
+              (answered result)
+              (record now { ledger = charged now.ledger (unmaps part) })
+      moves_pages : {part : Range} {size : ℕ} (start : ℕ)
+          → start % 4096 ≡ 0
+          → 4096 ≤ start
+          → end_of (whole_pages (range start size)) + 4096 ≤ 2 ^ 47
+          → ((address : ℕ)
+              → in_range (whole_pages (range start size)) address ≡ true
+              → host.is_loaded address
+                  || not (in_range (whole_pages part) address) && now.mapped address
+                  || now.leaving address
+                ≡ false)
+          → KernelStep registers (remaps part size) entered (answered (pos start)) (record now {
+            ledger = charged now.ledger (remaps part size);
+            mapped = λ address.
+                in_range (whole_pages (range start size)) address
+                || not (in_range (whole_pages part) address) && now.mapped address;
+            stable = λ other address.
+                not (
+                  in_range (whole_pages part) address
+                  && not (in_range (whole_pages (range start size)) address))
+                && now.stable other address;
+            memory = moved_memory (whole_pages part) (whole_pages (range start size)) now.memory;
+          })
+      refuses_move : {part : Range} {size : ℕ} (error : ℕ)
+          → KernelStep registers
+              (remaps part size)
+              entered
+              (answered (negsuc error))
+              (record now { ledger = charged now.ledger (remaps part size) })
+      takes_advice : {part : Range}
+          → KernelStep registers
+              (advises part)
+              entered working
+              (record now { ledger = charged now.ledger (advises part) })
+      has_advised : {part : Range} (result : ℤ)
+          → KernelStep registers (advises part) working (answered result) now
+      starts_discard : {part : Range}
+          → now.memory.buffers id ≡ []
+          → KernelStep registers (discards part) entered working (record now {
+            mapped = λ address. not (in_range (whole_pages part) address) && now.mapped address;
+            leaving = λ address. in_range (whole_pages part) address || now.leaving address;
+            stable = λ other address.
+                not (in_range (whole_pages part) address) && now.stable other address;
+          })
+      has_discarded : {part : Range} (result : ℤ)
+          → KernelStep registers (discards part) working (answered result) now
+      grants_thread : (child : processor.Registers) (number : ℕ)
+          → now.memory.buffers id ≡ []
+          → host.kernel.Forks registers child
+          → KernelStep registers starts_thread entered
+              (answered (pos (suc number)))
+              (record (with_task now now.task_count (ready child)) {
+                task_count = suc now.task_count;
+                ledger = charged now.ledger starts_thread;
+              })
+      refuses_thread : (error : ℕ)
+          → KernelStep registers starts_thread entered (answered (negsuc error)) (record now {
+            ledger = record (charged now.ledger starts_thread) {
+              refused_threads = suc now.ledger.refused_threads;
+            };
+          })
+      set_up : {settings : Range}
+          → KernelStep registers
+              (sets_up settings)
+              entered working
+              (record now { is_set_up = true })
+      has_set_up : {settings : Range}
+          → now.memory.buffers id ≡ []
+          → KernelStep registers (sets_up settings) working (answered (pos 0)) now
+      tells_size : {size : Size} {place : ℕ} (wanted : ℕ → ℕ)
+          → IsAnswer size place wanted
+          → KernelStep registers (reads_size size place) entered (copying wanted (pos 0)) now
+      has_told : {size : Size} {place : ℕ} {wanted : ℕ → ℕ} {result : ℤ}
+          → IsAnswer size place (seen_by now.memory id)
+          → KernelStep registers
+              (reads_size size place)
+              (copying wanted result)
+              (answered result)
+              now
+      -- The call fails either way, with EINVAL if it could read the address and else with EFAULT.
+      grants_stack : {probe : ℕ} (bytes : ℕ → ℕ)
+          → ((address : ℕ)
+              → in_range (stack_above probe) address ≡ true
+              → (host.is_loaded address ≡ false) × bytes address < 256)
+          → KernelStep registers (claims_stack probe) entered (answered (negsuc 21)) (record now {
+            mapped = in_range (stack_above probe);
+            stable =
+                λ other address. in_range (stack_above probe) address && now.stable other address;
+            memory.ram = with_bytes (stack_above probe) bytes now.memory.ram;
+            has_stack = true;
+            main_stack = stack_above probe;
+          })
+      refuses_stack :
+          {probe : ℕ} → KernelStep registers (claims_stack probe) entered (answered (negsuc 13)) now
+      ends : {status : Status}
+          → KernelStep registers
+              (ends_process status)
+              entered entered
+              (record now { ended = some status })
+      sleeps : {address expected : ℕ} {timeout : Option Range}
+          → now.memory.buffers id ≡ []
+          → word_at now.memory.ram address ≡ expected
+          → KernelStep registers (waits address expected timeout) entered (asleep true) now
+      -- Soon after it sleeps, the kernel either starts the wait again or leaves it be.
+      retries : {service : Service} → KernelStep registers service (asleep true) entered now
+      settles : {service : Service} → KernelStep registers service (asleep true) (asleep false) now
+      skips_sleep : {address expected : ℕ} {timeout : Option Range} (result : ℤ)
+          → KernelStep registers (waits address expected timeout) entered (answered result) now
+      stops_sleeping : {service : Service} {may_retry : Bool} (result : ℤ)
+          → KernelStep registers service (asleep may_retry) (answered result) now
+      has_yielded : (result : ℤ) → KernelStep registers yields entered (answered result) now
+      -- A wake empties the store buffer first, unless Linux rejects the address.
+      wakes_some : {address : ℕ} {count : Option ℕ} (is_woken : ThreadId → Bool) (result : ℤ)
+          → (address % 4 ≡ 0 → address + 4096 < 2 ^ 47 → now.memory.buffers id ≡ [])
+          → ((other : ThreadId)
+              → is_woken other ≡ true
+              → sleeps_at address (now.tasks other) ≡ true)
+          → IsEnough count (some (count_below now.task_count is_woken))
+            ⊎ ((other : ThreadId) → is_woken other ≡ sleeps_at address (now.tasks other))
+          → KernelStep registers (wakes address count) entered (answered result) (record now {
+            tasks = λ other. cond (is_woken other) (woken_up (now.tasks other)) (now.tasks other);
+          })
+      gathers : {it : Transfer}
+          → KernelStep registers
+              (transfers it)
+              entered
+              (holding (sent_from (seen_by now.memory id) it))
+              now
+      uses_stack : {it : Transfer} {sent : List (List ℕ)} (piece : Store)
+          → CanAct now.memory id (stores piece)
+          → IsWithin piece.patch (in_lent it.lent)
+          → KernelStep registers
+              (transfers it)
+              (holding sent)
+              (holding sent)
+              (with_action now id (stores piece))
+      sends : {it : Transfer} {sent : List (List ℕ)}
+          → KernelStep registers
+              (transfers it)
+              (holding sent)
+              (asking sent)
+              (record now { trace = now.trace ++ [ requested id (request_for it sent) ] })
+      replies :
+          {it : Transfer} {sent : List (List ℕ)} (row : SystemCall) (received : List (List ℕ))
+          (result : ℤ) (event : Exchange)
+          → event ≡ record { request = request_for it sent; received = received; result = result }
+          → host.system_calls it.name ≡ some row
+          → row.allows now.trace event ≡ true
+          → fits i64 result ≡ true
+          → fits_buffers it.filled received ≡ true
+          → KernelStep registers
+              (transfers it)
+              (asking sent)
+              (copying (filled_with it.filled received (seen_by now.memory id)) result)
+              (record now { trace = now.trace ++ [ replied id event ] })
+      copies : {service : Service} {wanted : ℕ → ℕ} {result : ℤ} (piece : Store)
+          → CanAct now.memory id (stores piece)
+          → IsWithin piece.patch (kernel_writes service)
+          → KernelStep registers service
+              (copying wanted result)
+              (copying wanted result)
+              (with_action now id (stores piece))
+      has_copied : {service : Service} {wanted : ℕ → ℕ} {result : ℤ}
+          → ((address : ℕ)
+              → kernel_fills service address ≡ true
+              → seen_by now.memory id address ≡ wanted address)
+          → KernelStep registers service (copying wanted result) (answered result) now
+      abandons : {service : Service} {sent : List (List ℕ)}
+          → KernelStep registers service (asking sent) abandoned now
+      clobbers : {service : Service} (piece : Store)
+          → CanAct now.memory id (stores piece)
+          → IsWithin piece.patch (kernel_writes service)
+          → KernelStep registers service abandoned abandoned (with_action now id (stores piece))
+      withdraws : {service : Service} {sent : List (List ℕ)}
+          → KernelStep registers service (holding sent) withdrawn now
+      clobbers_early : {service : Service} (piece : Store)
+          → CanAct now.memory id (stores piece)
+          → IsWithin piece.patch (kernel_writes service)
+          → KernelStep registers service withdrawn withdrawn (with_action now id (stores piece))
+
+    pub data ProcessStep : Label → Process processor → Type 0 where
+      by_user : {task : Task processor} {label : Label} {after : Process processor}
+          → now.tasks id ≡ task
+          → UserStep task label after
+          → ProcessStep label after
+      by_kernel :
+          {registers : processor.Registers} {service : Service} {phase next : Phase}
+          {after : Process processor}
+          → now.tasks id ≡ in_kernel registers service phase
+          → KernelStep registers service phase next after
+          → ProcessStep other_step (with_task after id (in_kernel registers service next))
+      flushes : (oldest : Store) (rest : List Store)
+          → now.memory.buffers id ≡ oldest ∷ rest
+          → ProcessStep (landing id) (record now {
+            memory = record {
+              ram = patched oldest.patch now.memory.ram;
+              buffers = assigned now.memory.buffers id rest;
+            };
+          })
+      -- A loose store reaches memory early. It stays in the buffer, or leaves an empty one there.
+      flushes_early : (older : List Store) (patch : Patch) (newer : List Store) (stays : Bool)
+          → now.memory.buffers id ≡ older ++ record { patch = patch; is_unordered = true } ∷ newer
+          → IsWithin patch (λ address. not (any (λ (it : Store). is_some (it.patch address)) older))
+          → ProcessStep other_step (record now {
+            memory = record {
+              ram = patched patch now.memory.ram;
+              buffers = assigned now.memory.buffers id (
+                  older
+                  ++ record { patch = cond stays patch no_patch; is_unordered = true } ∷ newer);
+            };
+          })

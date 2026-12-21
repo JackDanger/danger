@@ -1,0 +1,796 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A body that has been checked and then rewritten is promoted.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from RattleDenotation.Context use concrete
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Expressions use holds_of, read
+from RattleLanguage.Options use any, bind, find, is_some
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Operand, Place, Rvalue, Statement, Ty, abort, arm, assign, bulk, call,
+    constant, copy, deref, exit, label, load, otherwise, return, skip, store, switch, unreachable,
+    variant_at, variant_of, with_storage, ◌⨾◌
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Promote use
+    Accesses, Implies, Known, Promotes, Promotion, Steps, Tags, are_kept, at_end, by_load, by_store,
+    by_tag, clearing, forgetting, is_kept, is_unrelated, loading, of_part, of_seen, promoting,
+    reading_variant, same_block, same_cond, same_exit, same_final, same_leaf, same_loop,
+    same_storage, same_switch, staying, storing, storing_too, testing_again, testing_variant,
+    viewing
+from RattleMirOptimizer.Promote.Parts use NewLocals, arm_for, blank_value, is_enum, variant_in
+from RattleMirOptimizer.Proofs.Bodies use append_assoc
+from RattleMirOptimizer.Proofs.Promote.Assignments use compared
+from RattleMirOptimizer.Proofs.Promote.Fields use enum_facts
+from RattlePlans.Checks use
+    AllKept, Checks, ChecksInside, Fewer, InAllArms, IsJustified, IsKept, IsSafe, OrWithin, Outlast,
+    Spares, Throughout, UseIsSafe, UseSpares, checked_again, checked_block, checked_cond,
+    checked_end, checked_jump, checked_leaf, checked_loop, checked_next, checked_storage,
+    checked_switch, is_jump, is_simple, mentioned, scope_in, tag_read
+from RattlePlans.Code use
+    ArmReplaced, LeafCode, Replaced, Replaces, Site, Started, StorageCode, tree, variant_code,
+    whole_type
+from RattlePlans.Plan use
+    IsFresh, IsReachable, IsReady, NamesRoots, NeedsBytes, PartId, Plan, Tests, Under, Use, Writes,
+    begins, clears, fresh_root, is_cleared, loads, moved, moved_at, part_at, pieces, reads_variant,
+    stores, use_in, with_test
+from RattlePlans.Proofs.Paths use
+    after_storing, after_testing, all_kept, facts_of, fewer_facts, follow, has_type, name_of,
+    one_kept, root_is_listed, seen_at, staying_in
+from RattlePlans.Proofs.Trees use
+    are_variants, by_flag, has_no_place, is_an_enum, is_split, is_whole, promotion, splits,
+    storage_of, typed
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, ap₂, fun_ext, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (plan : Plan) (frame : NewLocals) where
+  arm_replaced : (arms : Arms) (bits : ℕ) (new : Body)
+      → ArmReplaced plan frame arms bits new
+      → Replaced plan frame (arm_for arms bits) new
+  arm_replaced (arm keys body rest) bits new =
+      go (arm_replaced rest bits new) (is_some (find (eqb bits) keys)) refl
+    where
+      go :
+          (ArmReplaced plan frame rest bits new → Replaced plan frame (arm_for rest bits) new)
+          → (b : Bool) → is_some (find (eqb bits) keys) ≡ b
+          → ArmReplaced plan frame (arm keys body rest) bits new
+          → Replaced plan frame (arm_for (arm keys body rest) bits) new
+      go _ true e = rw e λ it. it
+      go later false e = rw e later
+  arm_replaced (otherwise _) _ _ = λ it. it
+
+in_its_arm : (P : Statement → Type 0) (arms : Arms) (bits : ℕ)
+    → InAllArms P arms
+    → Throughout P (arm_for arms bits)
+in_its_arm P (arm keys body rest) bits each =
+    let later = in_its_arm P rest bits each.1 in
+    elim (is_some (find (eqb bits) keys)) as (λ b. Throughout P (cond b body (arm_for rest bits))) [
+      | true ↦ each.0
+      | false ↦ later
+    ]
+in_its_arm _ (otherwise _) _ each = each
+
+abbrev either : Tests → Tests → Tests
+either a b id variant = a id variant || b id variant
+
+from_either : {P : Type 0} (a b : Bool) → (a ≡ true → P) → (b ≡ true → P) → a || b ≡ true → P
+from_either true _ left _ _ = left refl
+from_either false _ _ right holds = right holds
+
+with_more : (more : Option (PartId × ℕ)) (a b : Tests)
+    → Fewer a b
+    → Fewer (with_test more a) (with_test more b) × Fewer a (with_test more b)
+with_more none _ _ less = (less, less)
+with_more (some _) _ _ less = (λ id variant holds. grind_qf only (holds, less id variant),
+    λ id variant holds. rw (less id variant holds))
+
+mod _ {plan : Plan} {frame : NewLocals} (ready : IsReady plan frame) (old_types : List Ty)
+    (count : length old_types ≡ plan.locals) where
+  abbrev it : Promotion
+  it = promotion plan frame old_types
+
+  abbrev pub Goal :
+      List Local → List Known → (before : Tests) (old new : Body) (after : Tests) → Type 0
+  Goal scope exits before old new after =
+      Promotes (promotion plan frame old_types) (record { pointers = scope; exits = exits })
+        (facts_of plan before) old new (facts_of plan after)
+
+  -- After the code, the expression gives the part's variant.
+  pub record Tagged (scope : List Local) (tests : Tests) (place : Place) (id : PartId)
+      (first : Body) (tag : Rvalue) : Type 0 where
+    pub pointer : Local
+    pub steps : Steps
+    pub exists : id < plan.size
+    pub found : follow plan (plan.root pointer) steps ≡ some id
+    pub tags :
+        Tags
+          (promotion plan frame old_types)
+          scope
+          (facts_of plan tests)
+          pointer place steps
+          (whole_type plan frame.context id)
+          first tag
+
+  -- The same, with the statement before it if that read a variant.
+  abbrev pub After :
+      Option (Local × PartId) → List Local → List Known → Tests → (old new : Body) → Tests → Type 0
+  After none scope exits before old new after = Goal scope exits before old new after
+  After (some read) scope exits before old new after =
+      (place : Place) (first : Body) (tag : Rvalue)
+      → Tagged scope before place read.1 first tag
+      → is_kept (promotion plan frame old_types) read.0
+          && is_enum frame.context.declarations (whole_type plan frame.context read.1)
+        ≡ true
+      → Goal scope exits before (assign read.0 (variant_at place) ⨾ old)
+          (append first (assign read.0 tag ⨾ new)) after
+
+  mod _ (scope : List Local) (exits : List Known) (before after : Tests) where
+    untested : (previous : Option (Local × PartId)) (old new : Body)
+        → Goal scope exits before old new after
+        → After previous scope exits before old new after
+    untested none _ _ rest = rest
+    untested (some read) _ _ rest =
+        λ _ _ _ own tests. reading_variant read.0 tests own.tags rest refl
+
+    abbrev Continues : (joined : Tests) → Option (Local × PartId) → (rest later : Body) → Type 0
+    Continues joined read rest later =
+        (now : Tests) → Fewer joined now → After read scope exits now rest later after
+
+    variant_is : {id depth : ℕ}
+        → Site plan frame id depth
+        → plan.has_variants id ≡ true
+        → plan.stays id ≡ false
+        → variant_in (tree plan depth id) ≡ variant_code plan id
+    variant_is {depth = zero} site _ _ = absurd (omega only (site.exists, site.deep))
+    variant_is {id} {depth = suc depth} site has_variants free =
+        let enum = is_an_enum ready id site.exists ((ready.parts id site.exists).2 has_variants) in
+        let which : (pieces plan id ≡ 0) ⊎ (0 < pieces plan id) = omega only count in
+        elim which [
+          | inl e ↦ rw (is_whole plan depth id e free, e)
+          | inr more ↦
+              let same = are_variants plan id more in
+              let several : 1 < plan.variants id =
+                omega only ((splits ready id site.exists (omega only (more, same))).count,
+                  (enum_facts frame.context.declarations (whole_type plan frame.context id)
+                    enum).0) in
+              rw (is_split plan depth id more, same) (grind_qf only several)
+        ]
+
+    no_blank : (id : PartId)
+        → id < plan.size
+        → NeedsBytes frame.context (plan.type id)
+        → blank_value frame.context.declarations (whole_type plan frame.context id) ≡ none
+    no_blank id exists needs = go _ refl
+      where
+        go : (found : Option Value)
+            → blank_value frame.context.declarations (whole_type plan frame.context id) ≡ found
+            → blank_value frame.context.declarations (whole_type plan frame.context id) ≡ none
+        go none e = e
+        go (some value) e = absurd (needs.faults _ value (typed ready id exists).0 e)
+
+    leaf_promotes : (tests joined : Tests) (leaf : Statement) (code rest later : Body)
+        → is_simple leaf ≡ true
+        → Fewer tests before
+        → Fewer joined before
+        → IsSafe plan scope tests leaf
+        → ((id variant : ℕ) → joined id variant ≡ true → Spares plan id leaf)
+        → Replaces plan frame leaf code
+        → Continues joined (tag_read plan (use_in plan leaf)) rest later
+        → Goal scope exits before (leaf ⨾ rest) (append code later) after
+    leaf_promotes tests joined leaf code rest later simple known framed = go leaf simple
+      where
+        For : Statement → Option Use → Type 0
+        For leaf found =
+            NamesRoots plan leaf × UseIsSafe plan scope tests leaf found
+            → ((id variant : ℕ) → joined id variant ≡ true → UseSpares plan id found)
+            → LeafCode plan frame leaf found code
+            → Continues joined (tag_read plan found) rest later
+            → Goal scope exits before (leaf ⨾ rest) (append code later) after
+
+        written : {old first : Body}
+            → code ≡ first
+            → Goal scope exits before old (append first later) after
+            → Goal scope exits before old (append code later) after
+        written {old} e = subst⁻¹ (λ it. Goal scope exits before old (append it later) after) e
+
+        unrelated : (leaf : Statement)
+            → is_unrelated it leaf ≡ are_kept it (mentioned leaf)
+            → AllKept plan (mentioned leaf)
+            → code ≡ (leaf ⨾ skip)
+            → Continues joined none rest later
+            → Goal scope exits before (leaf ⨾ rest) (append code later) after
+        unrelated leaf same kept e next = written e (
+            same_leaf leaf (same ∙ all_kept ready old_types count (mentioned leaf) kept)
+              (next before framed))
+
+        left : (leaf : Statement) (other : Operand) (place : Place)
+            → is_unrelated it leaf ≡ are_kept it (mentioned leaf)
+            → (IsKept plan other → Accesses it place leaf)
+            → OrWithin plan scope tests leaf other place
+            → code ≡ (leaf ⨾ skip)
+            → Continues joined none rest later
+            → Goal scope exits before (leaf ⨾ rest) (append code later) after
+        left leaf _ _ same _ (inl kept) e next = unrelated leaf same kept e next
+        left leaf _ place _ accesses (inr (kept, within)) e next =
+            let own = staying_in ready old_types count before place within known in
+            written e (staying leaf own.names own.within (accesses kept) (next before framed))
+
+        at_place :
+            (leaf : Statement) (place : Place) (use_of : PartId → Use) (found : Option PartId)
+            → moved_at plan place ≡ found
+            → For leaf none
+            → ((id : PartId)
+                → moved_at plan place ≡ some id
+                → part_at plan place ≡ some id
+                → plan.stays id ≡ false
+                → For leaf (some (use_of id)))
+            → For leaf (bind found λ id. some (use_of id))
+        at_place _ _ _ none _ nothing _ = nothing
+        at_place _ place _ (some id) e _ each =
+            let (own, at, is) = bind_found (part_at plan place) (moved plan) e in
+            let free : plan.stays own ≡ false = grind_qf only is in
+            let same : own ≡ id = some-injective own id (rw free at is) in
+            each id e (at ∙ ap some same) (ap plan.stays (sym same) ∙ free)
+
+        cleared : (pointer : Local) (ty : Ty) (id : PartId)
+            → plan.root pointer ≡ some id
+            → plan.cover id ≡ some ty
+            → IsReachable plan scope tests id
+            → plan.holds id ≡ false
+            → ((j v : ℕ) → joined j v ≡ true → Under plan id j → ⊥)
+            → (IsFresh plan id → Started plan frame id code)
+            → Continues joined none rest later
+            → Goal scope exits before
+                (store (deref (copy pointer) ty) (constant ty 0) ⨾ rest)
+                (append code later)
+                after
+        cleared pointer ty id found covered reachable free spared started next =
+            let (exists, parent, index) = ready.roots pointer id found in
+            let (position, listed) =
+              root_is_listed ready old_types count pointer id found reachable in
+            let (laid, covers) = (ready.parts id exists).3 ty covered in
+            clearing pointer ty (storage_of plan frame.context id) position code listed (rw found)
+              (covers _ (typed ready id exists).0) laid
+              (has_no_place ready plan.size id exists free)
+              ((started (fresh_root id (omega only parent) (ap plan.root index ∙ found))).out
+                plan.size (record { ready = ready; exists = exists; deep = omega only exists }))
+              (forgetting (after_storing ready joined before pointer id [] found framed spared)
+                (next joined λ _ _ holds. holds))
+              refl
+
+        writing : (place : Place) (source : Operand) (id : PartId)
+            → moved_at plan place ≡ some id
+            → part_at plan place ≡ some id
+            → (is : Bool) → is_cleared plan source id ≡ is
+            → For (store place source) (some (cond is (clears id) (stores id source)))
+        writing place source id moving found true is = λ safe spared started next.
+            let (pointer, ty, at, from, covered) =
+              subst (Writes plan place source id) is (safe.0 id moving) in
+            rw (at, from)
+              (cleared pointer ty id (rw at at found) covered safe.1.0 safe.1.1 spared started next)
+        writing place source id moving found false is = λ safe spared (first, scattered, e) next.
+            let starts = subst (Writes plan place source id) is (safe.0 id moving) in
+            let own = name_of ready old_types count before place id found starts safe.1.1 known in
+            let kept = all_kept ready old_types count [ source ] (safe.1.0, tt) in
+            let apart = scattered.out own.depth frame.scratch own.site (omega only count) in
+            let others =
+              forgetting
+                (after_storing ready joined before own.pointer id own.steps own.found framed spared)
+                (next joined λ _ _ holds. holds) in
+            by_flag (plan.holds id)
+              (λ free. written (rw free at e) (
+                storing source first kept own.names
+                  (has_no_place ready own.depth id own.site.exists free) apart others refl))
+              λ holds.
+                written (rw holds at e) (storing_too source first kept own.names apart others refl)
+
+        go : (leaf : Statement)
+            → is_simple leaf ≡ true
+            → IsSafe plan scope tests leaf
+            → ((id variant : ℕ) → joined id variant ≡ true → Spares plan id leaf)
+            → Replaces plan frame leaf code
+            → Continues joined (tag_read plan (use_in plan leaf)) rest later
+            → Goal scope exits before (leaf ⨾ rest) (append code later) after
+        go (assign x (load place)) _ =
+            at_place (assign x (load place)) place (loads x) (moved_at plan place) refl
+              (λ safe _.
+                left (assign x (load place)) (copy x) place refl
+                  (λ kept. by_load x (one_kept ready old_types count x kept)) safe.1)
+              λ id moving found _ safe _ taken next.
+                let kept = one_kept ready old_types count x safe.1.0 in
+                by_flag (plan.is_seen id)
+                  (λ outside.
+                    let own =
+                      name_of ready old_types count before place id found safe.0.0
+                        (safe.1.1.0 outside) known in
+                    loading x code kept own.names
+                      (has_no_place ready own.depth id own.site.exists safe.1.3)
+                      ((taken.0 outside).out own.depth frame.scratch own.site (omega only count)
+                        safe.1.3)
+                      (next before framed) refl)
+                  λ inside.
+                    let own =
+                      seen_at ready old_types count before place found safe.0.0
+                        (safe.0.1 id moving inside) (safe.1.1.1 inside) known (taken.1 inside) in
+                    viewing x code kept own.sees
+                      (no_blank id own.exists (ready.solid id own.exists (safe.1.2 inside)))
+                      (next before framed) refl
+        go (assign x (variant_at place)) _ =
+            at_place (assign x (variant_at place)) place (reads_variant x) (moved_at plan place)
+              refl
+              (λ safe _.
+                left (assign x (variant_at place)) (copy x) place refl
+                  (λ kept. by_tag x (one_kept ready old_types count x kept)) safe.1)
+              λ id moving found free safe _ read next.
+                let tests = λ (exists : id < plan.size).
+                  ap₂ (λ (a b : Bool). a && b) (one_kept ready old_types count x safe.1.0)
+                    (is_an_enum ready id exists ((ready.parts id exists).2 safe.1.2)) in
+                by_flag (plan.is_seen id)
+                  (λ outside.
+                    let own =
+                      name_of ready old_types count before place id found safe.0.0
+                        (safe.1.1.0 outside) known in
+                    written
+                      (read.0 outside
+                        ∙ ap (λ it. assign x it ⨾ skip) (sym (variant_is own.site safe.1.2 free)))
+                      (next before framed place skip _
+                        (record {
+                          pointer = own.pointer;
+                          steps = own.steps;
+                          exists = own.site.exists;
+                          found = own.found;
+                          tags = of_part own.names;
+                        })
+                        (tests own.site.exists)))
+                  λ inside.
+                    let (value, first, late, declared, opens, e) = read.1 inside in
+                    let own =
+                      seen_at ready old_types count before place found safe.0.0
+                        (safe.0.1 id moving inside) (safe.1.1.1 inside) known opens in
+                    let tag = variant_of (copy value) in
+                    written e (
+                      subst⁻¹
+                        (λ new.
+                          Goal scope exits before (assign x (variant_at place) ⨾ rest) new after)
+                        (append_assoc first (assign x tag ⨾ skip) later)
+                        (next before framed place first tag
+                          (record {
+                            pointer = own.pointer;
+                            steps = own.steps;
+                            exists = own.exists;
+                            found = own.found;
+                            tags =
+                                of_seen value own.sees late
+                                  (has_type ready old_types count id value own.exists declared);
+                          })
+                          (tests own.exists)))
+        go (store place source) _ =
+            at_place (store place source) place (RattlePlans.Plan.written plan source)
+              (moved_at plan place) refl
+              (λ safe _.
+                left (store place source) source place refl
+                  (λ kept. by_store source (all_kept ready old_types count [ source ] (kept, tt)))
+                  safe.1)
+              λ id moving found _.
+                writing place source id moving found (is_cleared plan source id) refl
+        go (assign x e) _ = λ safe _. unrelated (assign x e) refl safe.1
+        go (Statement.vector x operation) _ =
+            λ safe _. unrelated (Statement.vector x operation) refl safe.1
+        go (bulk x operation sources) _ = λ safe _. unrelated (bulk x operation sources) refl safe.1
+        go (call x callee arguments) _ = λ safe _. unrelated (call x callee arguments) refl safe.1
+        go (label n) _ = λ safe _. unrelated (label n) refl safe.1
+        go _ wrong = absurd (false≢true wrong)
+
+  -- What is known at the start, and what has to stay known throughout.
+  pub record Given (exits : List Known) (tests before kept : Tests) : Type 0 where
+    pub known : Fewer tests before
+    pub framed : Fewer kept before
+    pub leaving : (depth : ℕ) → Implies (facts_of plan kept) (get_or exits depth λ _ _ _. false)
+
+  abbrev pub BodyPromotes :
+      List Local → Tests → Option (Local × PartId) → Body → (goes_on : Bool) → Type 0
+  BodyPromotes scope tests previous old goes_on =
+      (exits : List Known) (before kept after : Tests) (new : Body)
+      → Given exits tests before kept
+      → (goes_on ≡ true → Fewer after kept)
+      → ((id variant : ℕ) → kept id variant ≡ true → Throughout (Spares plan id) old)
+      → Replaced plan frame old new
+      → After previous scope exits before old new after
+
+  abbrev StatementPromotes :
+      List Local → Tests → Option (Local × PartId) → Statement → Option (PartId × ℕ) → Type 0
+  StatementPromotes scope tests previous first more =
+      (exits : List Known) (before kept joined after : Tests) (code rest later : Body)
+      → Given exits tests before kept
+      → Fewer kept joined × Fewer joined (with_test more before)
+      → IsSafe plan scope tests first
+      → Outlast plan joined first
+      → Replaces plan frame first code
+      → Continues scope exits before after joined (tag_read plan (use_in plan first)) rest later
+      → After previous scope exits before (first ⨾ rest) (append code later) after
+
+  keeping : {exits : List Known} {tests before kept : Tests} (others now joined : Tests)
+      → Given exits tests before kept
+      → Fewer others now
+      → Fewer kept joined × Fewer joined now
+      → Given exits others now joined
+  keeping {kept} _ _ joined given known between = record {
+    known = known;
+    framed = between.1;
+    leaving = λ depth p steps v fact.
+        fewer_facts plan kept joined between.0 p steps v (given.leaving depth p steps v fact);
+  }
+
+  entering : {exits : List Known} {tests before kept : Tests}
+      → Given exits tests before kept
+      → Given (facts_of plan kept ∷ exits) tests before kept
+  entering given = record {
+    known = given.known;
+    framed = given.framed;
+    leaving = elim [ zero ↦ λ _ _ _ fact. fact | suc depth ↦ given.leaving depth ];
+  }
+
+  as_written :
+      (previous : Option (Local × PartId)) (scope : List Local) (exits : List Known)
+      (before after : Tests) (old later : Body) {code first : Body}
+      → code ≡ first
+      → Goal scope exits before old (append first later) after
+      → After previous scope exits before old (append code later) after
+  as_written previous scope exits before after old later {code} e rest =
+      untested scope exits before after previous old (append code later)
+        (subst⁻¹ (λ it. Goal scope exits before old (append it later) after) e rest)
+
+  jump_promotes :
+      (scope : List Local) (tests : Tests) (previous : Option (Local × PartId)) (last : Statement)
+      (rest : Body)
+      → is_jump last ≡ true
+      → IsSafe plan scope tests last
+      → BodyPromotes scope tests previous (last ⨾ rest) false
+  jump_promotes scope tests previous last rest jumps safe =
+      λ exits before kept after new given _ _ (code, later, first, _, e).
+        untested scope exits before after previous (last ⨾ rest) new (
+          subst⁻¹ (λ it. Goal scope exits before (last ⨾ rest) it after) e
+            (go exits before after code later
+              (λ depth p steps v fact.
+                fewer_facts plan kept before given.framed p steps v
+                  (given.leaving depth p steps v fact))
+              last jumps safe first))
+    where
+      go : (exits : List Known) (before after : Tests) (code later : Body)
+          → ((depth : ℕ) → Implies (facts_of plan before) (get_or exits depth λ _ _ _. false))
+          → (last : Statement) → is_jump last ≡ true
+          → IsSafe plan scope tests last
+          → Replaces plan frame last code
+          → Goal scope exits before (last ⨾ rest) (append code later) after
+      go _ _ _ _ later leaving (exit depth) _ _ e =
+          rw e (same_exit _ _ _ depth rest later (leaving depth))
+      go _ _ _ _ later _ (return source) _ safe e = rw e (
+          same_final _ _ _ (return source) rest later
+            (all_kept ready old_types count [ source ] safe.1))
+      go _ _ _ _ later _ (abort kind) _ _ e = rw e (same_final _ _ _ (abort kind) rest later refl)
+      go _ _ _ _ later _ unreachable _ _ e = rw e (same_final _ _ _ unreachable rest later refl)
+      go _ _ _ _ _ _ _ wrong _ _ = absurd (false≢true wrong)
+
+  storage_promotes :
+      (scope : List Local) (tests : Tests) (previous : Option (Local × PartId)) (x : Local)
+      (ty : Ty) (body : Body) (goes_on : Bool)
+      → BodyPromotes (scope_in plan x (plan.root x) scope) tests none body goes_on
+      → ((id : PartId)
+          → plan.root x ≡ some id
+          → (tested variant : ℕ) → tests tested variant ≡ true
+          → Under plan id tested
+          → ⊥)
+      → StatementPromotes scope tests previous (with_storage x ty body) none
+  storage_promotes scope tests previous x ty body goes_on inner fresh =
+      λ exits before _ joined after code rest later given between safe outlast (new, replaced, is)
+          next.
+        let spared =
+          λ (id variant : ℕ) (holds : joined id variant ≡ true). outlast id variant holds in
+        let go : (found : Option PartId)
+            → plan.root x ≡ found
+            → BodyPromotes (scope_in plan x found scope) tests none body goes_on
+            → UseIsSafe plan scope tests (with_storage x ty body)
+                (bind found λ id. some (begins id))
+            → ((id variant : ℕ)
+                → joined id variant ≡ true
+                → UseSpares plan id (bind found λ id. some (begins id)))
+            → StorageCode plan frame x ty found new code
+            → Continues scope exits before after joined
+                (tag_read plan (bind found λ id. some (begins id))) rest later
+            → After previous scope exits before (with_storage x ty body ⨾ rest) (append code later)
+                after =
+          elim [
+            | none ↦ λ _ promotes kept _ e others.
+                as_written previous scope exits before after _ later e (
+                  same_storage x ty (one_kept ready old_types count x kept.0)
+                    (promotes exits before joined joined new
+                      (keeping tests before joined given given.known between) (λ _ _ _ holds. holds)
+                      (λ id variant holds. (spared id variant holds).1) replaced)
+                    (others joined λ _ _ holds. holds))
+            | some id ↦ λ found promotes outermost apart (first, started, e) others.
+                let (exists, _, index) = ready.roots x id found in
+                let is_type = (typed ready id exists).0 in
+                let now = either tests joined in
+                as_written previous scope exits before after _ later e (
+                  promoting x ty (storage_of plan frame.context id) first (rw found)
+                    (elim (safe.0 id found) [
+                      | inl same ↦ inl (ap (concrete frame.context) same ∙ is_type)
+                      | inr covered ↦ inr (((ready.parts id exists).3 ty covered).1 _ is_type)
+                    ])
+                    (ap (λ y. any (eqb y) scope) (sym index) ∙ outermost)
+                    (started.out plan.size
+                      (record { ready = ready; exists = exists; deep = omega only exists }))
+                    (forgetting
+                      (after_storing ready now before x id [] found
+                        (λ j v.
+                          from_either (tests j v) (joined j v) (given.known j v) (between.1 j v))
+                        λ j v.
+                          from_either (tests j v) (joined j v) (fresh id found j v) (apart j v))
+                      (promotes exits now joined joined new
+                        (keeping tests now joined given (λ _ _ holds. rw holds)
+                          (between.0, λ _ _ holds. grind_qf only holds))
+                        (λ _ _ _ holds. holds) (λ j v holds. (spared j v holds).1) replaced))
+                    (others joined λ _ _ holds. holds))
+          ] in
+        go (plan.root x) refl inner safe.1 (λ id variant holds. (spared id variant holds).0) is next
+
+  any_tests :
+      (scope : List Local) (a b : Tests) (x : Local) (ty : Ty) (body : Body) (found : Option PartId)
+      → UseIsSafe plan scope a (with_storage x ty body) (bind found λ id. some (begins id))
+      → UseIsSafe plan scope b (with_storage x ty body) (bind found λ id. some (begins id))
+  any_tests _ _ _ _ _ _ none safe = safe
+  any_tests _ _ _ _ _ _ _ safe = safe
+
+  switch_promotes :
+      (scope : List Local) (tests : Tests) (previous : Option (Local × PartId)) (source : Operand)
+      (arms : Arms) (passed : ℕ → Option (PartId × ℕ)) (goes_on : ℕ → Bool)
+      (more : Option (PartId × ℕ))
+      → ((bits : ℕ)
+          → BodyPromotes scope
+              (with_test (passed bits) tests)
+              none
+              (arm_for arms bits)
+              (goes_on bits))
+      → ((bits : ℕ) → IsJustified plan previous source bits (passed bits))
+      → ((bits : ℕ) → goes_on bits ≡ true → IsJustified plan previous source bits more)
+      → StatementPromotes scope tests previous (switch source arms) more
+  switch_promotes scope tests previous source arms passed goes_on more each justified survives =
+      λ exits before kept joined after _ rest later given between safe outlast (new, replaced, e)
+          next.
+        let others = next joined λ _ _ holds. holds in
+        -- `now` has every test that these bits justify.
+        let one_arm =
+          λ (bits : ℕ) (now : Tests)
+              (has : (test : Option (PartId × ℕ))
+                → IsJustified plan previous source bits test
+                → Fewer (with_test test before) now).
+            let known : Fewer (with_test (passed bits) tests) now = λ id v holds.
+              has (passed bits) (justified bits) id v
+                ((with_more (passed bits) tests before given.known).0 id v holds) in
+            let keeping_only =
+              λ (frozen : Tests) (above : Fewer kept frozen) (inside : Fewer frozen now)
+                  (less : Fewer frozen joined) (enough : goes_on bits ≡ true → Fewer joined frozen).
+                each bits exits now frozen joined (arm_for new bits)
+                  (keeping _ now frozen given known (above, inside)) enough
+                  (λ id v holds.
+                    in_its_arm (Spares plan id) arms bits (outlast id v (less id v holds)).1)
+                  (arm_replaced plan frame arms bits _ (replaced bits)) in
+            let by_end : (b : Bool)
+                → goes_on bits ≡ b
+                → Goal scope exits now (arm_for arms bits) (arm_for new bits) joined =
+              elim [
+                | true ↦ λ open_arm.
+                    keeping_only joined between.0
+                      (λ id v holds. has more (survives bits open_arm) id v (between.1 id v holds))
+                      (λ _ _ holds. holds) λ _ _ _ holds. holds
+                | false ↦ λ jumps.
+                    keeping_only kept (λ _ _ holds. holds)
+                      (λ id v holds. has none tt id v (given.framed id v holds)) between.0
+                      λ wrong. absurd (false≢true (sym jumps ∙ wrong))
+              ] in
+            by_end (goes_on bits) refl in
+        subst⁻¹
+          (λ it.
+            After previous scope exits before (switch source arms ⨾ rest) (append it later) after)
+          e
+          (elim (is_on_tag previous source) [
+            | inr unjustified ↦ untested scope exits before after previous _ _ (
+                same_switch source arms new (all_kept ready old_types count [ source ] safe.1)
+                  (λ bits. one_arm bits before (elim [
+                    | none ↦ λ _ _ _ holds. holds
+                    | some test ↦ λ why. absurd (unjustified why.0 test.0 why.1 why.2)
+                  ]))
+                  others)
+            | inl (x, id, is_read, is_copy) ↦
+                rw (is_read, is_copy)
+                  λ _ _ _ own is_tag.
+                    testing_variant x arms new is_tag own.tags
+                      (λ variant small.
+                        forgetting
+                          (after_testing ready before own.pointer id variant own.steps own.found)
+                          (one_arm variant (with_test (some (id, variant)) before) (elim [
+                            | none ↦ λ _ _ _ holds. rw holds
+                            | some test ↦ λ why.
+                                let same : test.0 ≡ id =
+                                  ap (λ (read : Local × PartId). read.1)
+                                    (some-injective _ _ (sym why.1 ∙ is_read)) in
+                                let all = (splits ready id own.exists (rw (← same) why.3)).count in
+                                let chosen : variant ≡ test.1 =
+                                  why.4 (omega only (small, all, ap plan.variants same)) in
+                                rw (same, chosen) λ _ _ holds. holds
+                          ])))
+                      others refl
+          ])
+    where
+      is_on_tag : (read : Option (Local × PartId)) (test : Operand)
+          → ((x id : ℕ) × (read ≡ some (x, id)) × (test ≡ copy x))
+            ⊎ ((x id : ℕ) → read ≡ some (x, id) → test ≡ copy x → ⊥)
+      is_on_tag none _ = inr λ _ _ wrong _. none-ne-some _ wrong
+      is_on_tag (some _) (constant _ _) = inr λ _ _ _ wrong. cc only wrong
+      is_on_tag (some read) (copy y) = elim (compared y read.0) [
+        | inl e ↦ inl (read.0, read.1, refl, ap copy e)
+        | inr other ↦ inr λ x _ p q. other (
+            (let e : y ≡ x = cc only q in e)
+            ∙ sym (ap (λ (it : Local × PartId). it.0) (some-injective _ _ p)))
+      ]
+
+  again_promotes :
+      (scope : List Local) (tests : Tests) (x : Local) (id : PartId) (arms : Arms) (found : ℕ)
+      (goes_on : Bool)
+      → 1 < plan.variants id
+      → tests id found ≡ true
+      → BodyPromotes scope tests none (arm_for arms found) goes_on
+      → StatementPromotes scope tests (some (x, id)) (switch (copy x) arms) none
+  again_promotes scope tests x id arms found _ _ known inner =
+      λ exits before _ joined after code rest later given between _ outlast (new, replaced, e) next
+          place first tag own is_tag.
+        subst⁻¹
+          (λ written.
+            Goal scope exits before (assign x (variant_at place) ⨾ switch (copy x) arms ⨾ rest)
+              (append first (assign x tag ⨾ append written later)) after)
+          e
+          (testing_again x arms new found is_tag own.tags
+            (rw own.found (given.known id found known))
+            (λ _.
+              forgetting (λ _ _ _ fact. rw fact)
+                (inner exits before joined joined (arm_for new found)
+                  (keeping tests before joined given given.known between) (λ _ _ _ holds. holds)
+                  (λ j v holds. in_its_arm (Spares plan j) arms found (outlast j v holds).1)
+                  (arm_replaced plan frame arms found _ (replaced found))))
+            (next joined λ _ _ holds. holds) refl)
+
+  mutual
+    pub checks_promotes :
+        {scope : List Local} {tests : Tests} {previous : Option (Local × PartId)} {old : Body}
+        {goes_on : Bool}
+        → Checks plan scope tests previous old goes_on
+        → BodyPromotes scope tests previous old goes_on
+    checks_promotes (checked_end {scope} {previous}) = λ exits before _ after new given less _ e.
+        untested scope exits before after previous skip new (
+          rw e (
+            forgetting
+              (fewer_facts plan after before λ id v holds. given.framed id v (less refl id v holds))
+              (at_end _ _)))
+    checks_promotes (checked_jump {scope} {tests} {previous} last rest jumps safe) =
+        jump_promotes scope tests previous last rest jumps safe
+    checks_promotes
+          (checked_next {scope} {tests} {later = next} {previous} {first} {rest} {more} safe inner
+            fewer outlast others) =
+        λ exits before kept after _ given less spared (code, later, replaces, replaced, e).
+          let joined = either kept next in
+          let above : Fewer kept joined = λ _ _ holds. rw holds in
+          subst⁻¹ (λ it. After previous scope exits before (first ⨾ rest) it after) e
+            (inside_promotes inner exits before kept joined after code rest later given (above,
+                λ id v.
+                  from_either (kept id v) (next id v)
+                    ((with_more more kept before given.framed).1 id v)
+                    λ holds. (with_more more tests before given.known).0 id v (fewer id v holds))
+              safe
+              (λ id v.
+                from_either (kept id v) (next id v)
+                  (λ holds. let it = spared id v holds in (it.0, it.1)) (outlast id v))
+              replaces
+              λ now has.
+                checks_promotes others exits now kept after later
+                  (record {
+                    known = λ id v holds. has id v (grind_qf only holds);
+                    framed = λ id v holds. has id v (above id v holds);
+                    leaving = given.leaving;
+                  })
+                  less (λ id v holds. (spared id v holds).2) replaced)
+
+    inside_promotes :
+        {scope : List Local} {tests : Tests} {previous : Option (Local × PartId)}
+        {first : Statement} {more : Option (PartId × ℕ)}
+        → ChecksInside plan scope tests previous first more
+        → StatementPromotes scope tests previous first more
+    inside_promotes (checked_leaf {scope} {tests} {previous} leaf simple) =
+        λ exits before _ joined after code rest later given between safe outlast replaces next.
+          untested scope exits before after previous _ _ (
+            leaf_promotes scope exits before after tests joined leaf code rest later simple
+              given.known between.1 safe (λ id v holds. (outlast id v holds).0) replaces next)
+    inside_promotes
+          (checked_storage {scope} {tests} {fewer} {previous} {body} {goes_on} x ty less fresh
+            inner) =
+        λ exits before kept joined after code rest later given between safe.
+          storage_promotes scope fewer previous x ty body goes_on (checks_promotes inner)
+            (λ _ found tested v holds. rw found at (fresh tested v holds).0) exits before kept
+            joined after code rest later
+            (keeping fewer before kept given (λ id v holds. given.known id v (less id v holds))
+              (λ _ _ holds. holds, given.framed))
+            between (safe.0, any_tests scope tests fewer x ty body (plan.root x) safe.1)
+    inside_promotes (checked_block {scope} {tests} {previous} inner) =
+        λ exits before _ joined after _ _ later given between _ outlast (new, replaced, e) next.
+          as_written previous scope exits before after _ later e (
+            same_block
+              (checks_promotes inner _ before joined joined new
+                (entering (keeping tests before joined given given.known between))
+                (λ _ _ _ holds. holds) (λ id v holds. (outlast id v holds).1) replaced)
+              (next joined λ _ _ holds. holds))
+    inside_promotes (checked_loop {scope} {fewer} {previous} less lasting inner) =
+        λ exits before _ joined after _ rest later given between _ outlast (new, replaced, e) _.
+          let always = either fewer joined in
+          as_written previous scope exits before after _ later e (
+            forgetting
+              (fewer_facts plan always before λ id v.
+                from_either (fewer id v) (joined id v) (λ holds. given.known id v (less id v holds))
+                  (between.1 id v))
+              (same_loop rest later _ (
+                checks_promotes inner _ always always always new
+                  (entering (
+                    keeping fewer always always given (λ _ _ holds. rw holds)
+                      (λ id v holds. grind_qf only (between.0 id v holds), λ _ _ holds. holds)))
+                  (λ _ _ _ holds. holds)
+                  (λ id v holds.
+                    (from_either (fewer id v) (joined id v) (lasting id v) (outlast id v) holds).1)
+                  replaced)))
+    inside_promotes (checked_cond {scope} {tests} {previous} test first second) =
+        λ exits before _ joined after _ _ later given between safe outlast
+            (c, d, on_true, on_false, e) next.
+          let inner = keeping tests before joined given given.known between in
+          as_written previous scope exits before after _ later e (
+            same_cond test (all_kept ready old_types count [ test ] safe.1)
+              (checks_promotes first exits before joined joined c inner (λ _ _ _ holds. holds)
+                (λ id v holds. (outlast id v holds).1.0) on_true)
+              (checks_promotes second exits before joined joined d inner (λ _ _ _ holds. holds)
+                (λ id v holds. (outlast id v holds).1.1) on_false)
+              (next joined λ _ _ holds. holds))
+    inside_promotes (checked_again {scope} {tests} {goes_on} x id arms found several known inner) =
+        again_promotes scope tests x id arms found goes_on several known (checks_promotes inner)
+    inside_promotes
+          (checked_switch {scope} {tests} {previous} source arms passed goes_on more each justified
+            survives) =
+        switch_promotes scope tests previous source arms passed goes_on more
+          (λ bits. checks_promotes (each bits)) justified survives
+
+  pub body_promotes : {old : Body} {goes_on : Bool} (new : Body)
+      → Checks plan [] (λ _ _. false) none old goes_on
+      → Replaced plan frame old new
+      → Promotes
+          (promotion plan frame old_types)
+          (record { pointers = []; exits = [] })
+          (λ _ _ _. false)
+          old new
+          λ _ _ _. false
+  body_promotes {old} new checks replaced =
+      let nothing : Tests = λ _ _. false in
+      let e : facts_of plan nothing ≡ λ _ _ _. false = fun_ext λ p. fun_ext λ steps. fun_ext λ _.
+        elim (follow plan (plan.root p) steps) as (λ o. holds_of o (λ _. false) ≡ false) [
+          | none ↦ refl
+          | some _ ↦ refl
+        ] in
+      subst (λ facts. Promotes it (record { pointers = []; exits = [] }) facts old new facts) e
+        (checks_promotes checks [] nothing nothing nothing new
+          (record {
+            known = λ _ _ holds. holds;
+            framed = λ _ _ holds. holds;
+            leaving = λ _ _ _ _ wrong. absurd (false≢true wrong);
+          })
+          (λ _ _ _ holds. holds) (λ _ _ wrong. absurd (false≢true wrong)) replaced)

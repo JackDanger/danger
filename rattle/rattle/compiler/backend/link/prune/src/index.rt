@@ -1,0 +1,500 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Each item's definitions, and whether a search has reached it.
+
+ghost { from Rattle.base.specs.ItemIndex use positions };
+ghost { from Rattle.limits.specs.TheConstants use RECENT_SYMBOLS };
+ghost { from RattleLemmas.Options use ForSome };
+
+use base::{ItemId, ItemIndex};
+use encoding::catalog::{Catalog, Entry, Row};
+use encoding::paged::{Finder, Lookup};
+use limits::{MAX_PRUNING_SHARDS, RECENT_SYMBOLS};
+use object::{Declaration, Definition, Group, Import, Kinds, Linkable, Place, Symbol};
+use pool::Pool;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering::Relaxed;
+
+/// The loaded ones are split by id, so that threads can add them apart.
+#[derive(Drop)]
+pub struct Index<'a> {
+    /// Stands for whatever belongs to no item, such as a routine. It always stays.
+    no_item: ItemId,
+    shards: Vec<Shard<'a>>,
+    /// Its files are the stored objects, in order.
+    pub stored: Catalog<'a>,
+}
+
+/// What a search leaves.
+#[derive(Drop)]
+pub struct Left {
+    pub pending: Vec<ItemId>,
+    /// The records of blocks that stay, which it has yet to follow.
+    pub unread: Vec<Entry>,
+    /// The blocks that stay, with their files' positions.
+    pub blocks: Vec<(usize, Place)>,
+    /// The position of the first file whose listing is damaged.
+    pub damaged: Option<usize>,
+}
+
+/// What an import expects.
+#[derive(Clone, Copy)]
+pub enum Expected<'a> {
+    Loaded(&'a Declaration),
+    Stored(&'a Import),
+}
+
+#[derive(Drop)]
+struct Shard<'a> {
+    by_id: ItemIndex,
+    items: Vec<Item<'a>>,
+    defined_twice: Vec<ItemId>,
+    statics: Vec<ItemId>,
+    ghost in_range: {
+        (id : ℕ) → ForSome (positions by_id id) (λ position. position < length items)
+    },
+}
+
+#[derive(Drop)]
+struct Item<'a> {
+    first: &'a [Definition],
+    /// Most items have all their definitions in one group.
+    others: Option<Box<Vec<&'a [Definition]>>>,
+    kinds: Kinds,
+    /// Whether a stored object has more of it.
+    is_stored: bool,
+    is_reached: AtomicBool,
+}
+
+/// Some of the items that a search has looked up, since nearby code names the same few.
+#[derive(Drop)]
+struct Recent {
+    slots: Vec<Option<ItemId>>,
+    ghost has_slots: { length slots ≡ RECENT_SYMBOLS },
+}
+
+impl Recent {
+    fn new() -> Self {
+        Recent {
+            slots: vec![None; RECENT_SYMBOLS],
+        }
+    }
+
+    /// Says whether its slot had something else.
+    #[inline]
+    fn replace(&mut self, id: ItemId) -> bool {
+        let bits = id.to_bits();
+        let slot = (bits ^ (bits >> 32)) as usize % RECENT_SYMBOLS;
+        let is_new = self.slots[slot] != Some(id);
+        self.slots[slot] = Some(id);
+        is_new
+    }
+}
+
+impl<'a> Index<'a> {
+    pub fn new(objects: &[Linkable<'a>], pool: &Pool) -> Self {
+        // This is a keyword, so no crate has its id.
+        let no_item = ItemId::root("crate");
+        let stored = Catalog::new(&finders_of(objects));
+        let batches = groups_of(&batches_of(objects), pool);
+        let shards = fill_shards(&batches, &stored, no_item, pool);
+        Index {
+            no_item,
+            shards,
+            stored,
+        }
+    }
+
+    pub fn add_roots(&self, out: &mut Vec<ItemId>) {
+        out.push(self.no_item);
+        for shard in &self.shards {
+            out.extend_from_slice(&shard.defined_twice);
+        }
+        for key in self.stored.repeated() {
+            if has_repeat(&rows_of(&self.stored, ItemId::from_bits(key))) {
+                out.push(ItemId::from_bits(key));
+            }
+        }
+    }
+
+    pub fn statics(&self) -> Vec<ItemId> {
+        let mut ids = Vec::new();
+        for shard in &self.shards {
+            ids.extend_from_slice(&shard.statics);
+        }
+        ids
+    }
+
+    /// Those of its loaded definitions.
+    pub fn targets(&self, id: ItemId) -> Vec<ItemId> {
+        let mut ids = Vec::new();
+        if let Some(item) = self.find(id) {
+            item.add_targets(&mut ids);
+        }
+        ids
+    }
+
+    /// The items that haven't been reached, and aren't defined as these imports expect.
+    pub fn stale(&self, imports: &[Expected<'_>]) -> Vec<ItemId> {
+        let (mut ids, mut rows) = (Vec::new(), Vec::new());
+        for &import in imports {
+            if let Some(id) = import.symbol().item()
+                && self.lacks(id, import, &mut rows)
+            {
+                ids.push(id);
+            }
+        }
+        ids
+    }
+
+    fn lacks<'b>(&'b self, id: ItemId, expected: Expected<'_>, rows: &mut Vec<Row<'b>>) -> bool {
+        let item = self.find(id);
+        if item.is_some_and(|it| it.is_reached() || it.provides(expected)) {
+            return false;
+        }
+        rows.clear();
+        self.stored.add_rows(id.to_bits(), rows);
+        let stays = item.is_none() && rows.first().is_none_or(|it| it.is_taken());
+        !stays && !rows.iter().any(|it| expected.is_met_by(*it))
+    }
+
+    /// Marks up to `budget` items from each of these.
+    pub fn search(&self, starts: &[ItemId], budget: usize) -> Left {
+        let (mut left, mut later, mut recent) = (Left::new(), Vec::new(), Recent::new());
+        for &start in starts {
+            left.pending.push(start);
+            self.search_from(&mut left, budget, &mut recent);
+            later.append(&mut left.pending);
+        }
+        left.pending = later;
+        left
+    }
+
+    fn search_from(&self, left: &mut Left, mut budget: usize, recent: &mut Recent) {
+        let mut rows = Vec::new();
+        while budget > 0
+            && let Some(id) = left.pending.pop()
+        {
+            if recent.replace(id) && self.visit(id, left, &mut rows) {
+                budget -= 1;
+            }
+        }
+    }
+
+    /// Says whether it reached anything new.
+    #[inline]
+    fn visit<'b>(&'b self, id: ItemId, left: &mut Left, rows: &mut Vec<Row<'b>>) -> bool {
+        let Some(item) = self.find(id) else {
+            return self.visit_stored(id, left, rows);
+        };
+        if !item.visit() {
+            return false;
+        }
+        item.add_targets(&mut left.pending);
+        if item.is_stored {
+            self.visit_stored(id, left, rows);
+        }
+        true
+    }
+
+    fn visit_stored<'b>(&'b self, id: ItemId, left: &mut Left, rows: &mut Vec<Row<'b>>) -> bool {
+        rows.clear();
+        self.stored.add_rows(id.to_bits(), rows);
+        let mut is_new = false;
+        for row in rows.iter() {
+            if row.take() {
+                left.follow(row.entry(), &self.stored);
+                is_new = true;
+            }
+        }
+        is_new
+    }
+
+    pub fn stays(&self, item: Option<ItemId>) -> bool {
+        let id = item.unwrap_or(self.no_item);
+        match self.find(id) {
+            Some(item) => item.is_reached(),
+            None => rows_of(&self.stored, id)
+                .first()
+                .is_none_or(|it| it.is_taken()),
+        }
+    }
+
+    fn find(&self, id: ItemId) -> Option<&Item<'a>> {
+        let shard = self.shards.get(shard_of(id, self.shards.len()))?;
+        shard.find(id)
+    }
+}
+
+impl<'a> Shard<'a> {
+    fn new(
+        batches: &[Vec<Group<'a>>],
+        stored: &Catalog<'_>,
+        no_item: ItemId,
+        (position, count): (usize, usize),
+    ) -> Self {
+        let mut shard = Shard {
+            by_id: ItemIndex::new(),
+            items: Vec::new(),
+            defined_twice: Vec::new(),
+            statics: Vec::new(),
+        };
+        shard.reserve(group_count(batches) / count.max(1));
+        'batches: for groups in batches {
+            'groups: for group in groups {
+                let id = group.item().unwrap_or(no_item);
+                if shard_of(id, count) == position {
+                    shard.add(id, group, &rows_of(stored, id));
+                }
+            }
+        }
+        shard
+    }
+
+    fn reserve(&mut self, additional: usize) {
+        self.by_id.reserve(additional);
+        self.items.reserve(additional);
+    }
+
+    fn add(&mut self, id: ItemId, group: &Group<'a>, stored: &[Row<'_>]) {
+        let (kinds, part) = (group.kinds(), group.definitions());
+        if kinds.meets(Kinds::of(Symbol::Static(id))) {
+            self.statics.push(id);
+        }
+        if stored.iter().any(|it| kinds_of(*it).meets(kinds)) {
+            self.defined_twice.push(id);
+        }
+        let Some(position) = self.by_id.get_or_insert(id, self.items.len()) else {
+            return self.items.push(Item::new(kinds, part, !stored.is_empty()));
+        };
+
+        if self.items[position].add(kinds, part) {
+            self.defined_twice.push(id);
+        }
+    }
+
+    #[inline]
+    fn find(&self, id: ItemId) -> Option<&Item<'a>> {
+        Some(&self.items[self.by_id.get(id)?])
+    }
+}
+
+impl<'a> Item<'a> {
+    fn new(kinds: Kinds, first: &'a [Definition], is_stored: bool) -> Self {
+        Item {
+            first,
+            others: None,
+            kinds,
+            is_stored,
+            is_reached: AtomicBool::new(false),
+        }
+    }
+
+    /// Says whether it had a symbol of one of these kinds.
+    fn add(&mut self, kinds: Kinds, part: &'a [Definition]) -> bool {
+        let is_repeat = self.kinds.meets(kinds);
+        self.kinds = self.kinds.with(kinds);
+        match &mut self.others {
+            Some(others) => others.push(part),
+            None => self.others = Some(Box::new(vec![part])),
+        }
+        is_repeat
+    }
+
+    fn others(&self) -> &[&'a [Definition]] {
+        match &self.others {
+            Some(others) => others.as_slice(),
+            None => &[],
+        }
+    }
+
+    fn provides(&self, expected: Expected<'_>) -> bool {
+        expected.is_in(self.first) || self.others().iter().any(|it| expected.is_in(*it))
+    }
+
+    fn is_reached(&self) -> bool {
+        self.is_reached.load(Relaxed)
+    }
+
+    /// Only the first visit gives `true`. The load spares the cache lines of popular items from writes.
+    fn visit(&self) -> bool {
+        !self.is_reached() && !self.is_reached.swap(true, Relaxed)
+    }
+
+    fn add_targets(&self, out: &mut Vec<ItemId>) {
+        add_targets(self.first, out);
+        for part in self.others() {
+            add_targets(*part, out);
+        }
+    }
+}
+
+/// The linker compares the bytes if the item stays.
+impl<'a> Expected<'a> {
+    fn is_in(self, group: &[Definition]) -> bool {
+        group.iter().any(|it| self.is_defined_by(it))
+    }
+
+    fn is_defined_by(self, it: &Definition) -> bool {
+        match self {
+            Expected::Loaded(import) => it.declaration().matches(import),
+            Expected::Stored(import) => {
+                it.symbol() == import.symbol && it.declaration().sum() == import.sum
+            }
+        }
+    }
+
+    fn is_met_by(self, row: Row<'_>) -> bool {
+        kinds_of(row).meets(Kinds::of(self.symbol())) && row.extra() == Some(self.sum())
+    }
+
+    fn symbol(self) -> Symbol {
+        match self {
+            Expected::Loaded(import) => import.symbol(),
+            Expected::Stored(import) => import.symbol,
+        }
+    }
+
+    fn sum(self) -> u64 {
+        match self {
+            Expected::Loaded(import) => import.sum(),
+            Expected::Stored(import) => import.sum,
+        }
+    }
+}
+
+fn rows_of<'a>(stored: &'a Catalog<'_>, id: ItemId) -> Vec<Row<'a>> {
+    let mut rows = Vec::new();
+    stored.add_rows(id.to_bits(), &mut rows);
+    rows
+}
+
+fn kinds_of(row: Row<'_>) -> Kinds {
+    Kinds::from_bits(row.bits())
+}
+
+/// Whether they have a symbol twice.
+fn has_repeat(rows: &[Row<'_>]) -> bool {
+    let mut earlier = Kinds::from_bits(0);
+    for &row in rows {
+        if earlier.meets(kinds_of(row)) {
+            return true;
+        }
+        earlier = earlier.with(kinds_of(row));
+    }
+    false
+}
+
+impl Left {
+    pub fn new() -> Self {
+        Left {
+            pending: Vec::new(),
+            unread: Vec::new(),
+            blocks: Vec::new(),
+            damaged: None,
+        }
+    }
+
+    pub fn append(&mut self, mut other: Left) {
+        self.pending.append(&mut other.pending);
+        self.unread.append(&mut other.unread);
+        self.blocks.append(&mut other.blocks);
+        if let Some(number) = other.damaged {
+            self.note_damage(number);
+        }
+    }
+
+    fn note_damage(&mut self, number: usize) {
+        self.damaged = Some(self.damaged.map_or(number, |first| first.min(number)));
+    }
+
+    /// Keeps the record's block and goes on to its targets, once its page has been read.
+    pub fn follow(&mut self, entry: Entry, stored: &Catalog<'_>) {
+        match stored.record(entry) {
+            Lookup::Unread(_) => self.unread.push(entry),
+            Lookup::Found(words) if let Some((place, targets)) = Place::at_start(words) => {
+                self.blocks.push((entry.0, place));
+                for target in targets {
+                    let id = u64::from_le_bytes(*target);
+                    self.pending.push(ItemId::from_bits(id));
+                }
+            }
+            _ => self.note_damage(entry.0),
+        }
+    }
+}
+
+fn group_count(batches: &[Vec<Group<'_>>]) -> usize {
+    let mut count = 0usize;
+    for groups in batches {
+        count = count.saturating_add(groups.len());
+    }
+    count
+}
+
+fn batches_of<'a>(objects: &[Linkable<'a>]) -> Vec<&'a [Definition]> {
+    let mut batches = Vec::new();
+    'objects: for object in objects {
+        if let Linkable::Loaded(loaded) = *object {
+            'batches: for batch in loaded.batches() {
+                batches.push(batch.definitions());
+            }
+        }
+    }
+    batches
+}
+
+fn finders_of<'a>(objects: &[Linkable<'a>]) -> Vec<&'a Finder> {
+    let mut finders = Vec::new();
+    for object in objects {
+        if let Linkable::Stored(it) = *object {
+            finders.push(it.finder());
+        }
+    }
+    finders
+}
+
+fn groups_of<'a>(batches: &[&'a [Definition]], pool: &Pool) -> Vec<Vec<Group<'a>>> {
+    pool.map(batches, |batch| object::groups(*batch))
+}
+
+fn fill_shards<'a>(
+    batches: &[Vec<Group<'a>>],
+    stored: &Catalog<'_>,
+    no_item: ItemId,
+    pool: &Pool,
+) -> Vec<Shard<'a>> {
+    let count = pool.threads().min(MAX_PRUNING_SHARDS);
+    let positions: Vec<usize> = (0..count).collect();
+    pool.map(&positions, move |position| {
+        Shard::new(batches, stored, no_item, (*position, count))
+    })
+}
+
+/// An id is a hash, so this scales its low byte, which is faster than dividing.
+fn shard_of(id: ItemId, count: usize) -> usize {
+    ((id.to_bits() % 256) as usize).saturating_mul(count) / 256
+}
+
+/// A recipe's relocations name the types, impls and functions that its tables point to.
+fn add_targets(group: &[Definition], out: &mut Vec<ItemId>) {
+    'group: for definition in group {
+        'code: for relocation in definition.contents().relocations() {
+            add_item(relocation.target(), out);
+        }
+        'data: for pointer in definition.contents().pointers() {
+            add_item(pointer.target(), out);
+        }
+    }
+}
+
+/// The two halves of a distance have one target.
+#[inline]
+fn add_item(symbol: Symbol, out: &mut Vec<ItemId>) {
+    if let Some(id) = symbol.item()
+        && out.last() != Some(&id)
+    {
+        out.push(id);
+    }
+}

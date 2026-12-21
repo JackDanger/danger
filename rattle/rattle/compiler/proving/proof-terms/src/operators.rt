@@ -1,0 +1,868 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Operators, casts, and the intrinsics that are operators in MIR.
+//!
+//! `Scalars.antt` says what each one gives and asks. A common one is written out here as an author would
+//! write it, which is what that definition computes to.
+
+mod addresses;
+mod bits;
+mod checked;
+mod in_constants;
+mod large;
+mod on_tags;
+mod raw_tags;
+mod repeats;
+mod saturating;
+pub(crate) mod vectors;
+mod wide;
+mod widening;
+
+use crate::Unsupported;
+use crate::builder::Builder;
+use crate::handles::steps::Step;
+use crate::handles::{Callee, CalleeId, Operand, Operands, Rvalue, Variable};
+use crate::ownership::values::{Typed, Value};
+use crate::scalars::fixed_width;
+use crate::terms::expr::{Expr, Exprs, Node};
+use crate::terms::instances::Type;
+use body::{BinaryOp, UnaryOp};
+use types::{Head, Implementation, IntTy, LangItem, Scalar};
+use vectors::{LaneOp, lane_op};
+use wide::Wide;
+
+/// An operand that has been read.
+#[derive(Clone, Copy)]
+pub(crate) struct Input<'a> {
+    /// As the checker has it.
+    argument: Expr<'a>,
+    scalar: Scalar,
+    value: Typed<'a>,
+    /// Its bits, if it is a constant.
+    literal: Option<u64>,
+}
+
+/// One that takes two operands comes with its second.
+#[derive(Clone, Copy)]
+pub(crate) enum Operator<'a> {
+    Binary(BinaryOp, Input<'a>),
+    Wrapping(BinaryOp, Input<'a>),
+    /// This and the next three have MIR's operator.
+    Total(Expr<'a>, Input<'a>),
+    /// The least or the greatest of two.
+    Extreme(Expr<'a>, Input<'a>),
+    /// A rotation, or a shift that takes any amount.
+    Shift(Expr<'a>, Input<'a>),
+    OnBits(Expr<'a>),
+    Unary(UnaryOp),
+    Abs,
+    Sqrt,
+    /// With the way that it rounds.
+    ToWhole(Expr<'a>),
+    Cast,
+    TruncatingCast,
+    SaturatingCast,
+    RoundingCast,
+    BitCast,
+}
+
+/// A call that is an operator in MIR.
+#[derive(Clone, Copy)]
+pub(crate) enum Intrinsic<'a> {
+    Unary(Operator<'a>, Operand<'a>),
+    Wrapping(BinaryOp, Operand<'a>, Operand<'a>),
+    Total(Expr<'a>, Operand<'a>, Operand<'a>),
+    Extreme(Expr<'a>, Operand<'a>, Operand<'a>),
+    Shift(Expr<'a>, Operand<'a>, Operand<'a>),
+    /// It isn't a function of its operand.
+    ChooseBits(Operand<'a>),
+    RawTag(Operand<'a>),
+    Wide(Wide<'a>, Operands<'a>),
+    OnLanes(LaneOp<'a>, Operands<'a>),
+}
+
+/// An operator at some operands.
+#[derive(Clone, Copy)]
+struct Applied<'a> {
+    /// The checker's `Operator`, and its list of operands.
+    operator: Expr<'a>,
+    arguments: Expr<'a>,
+    /// The library's `Partial`, which has the condition and the result.
+    partial: Typed<'a>,
+}
+
+fn is_comparison(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::Eq | BinaryOp::Ne | BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge
+    )
+}
+
+fn mir_operator<'a>(x: &'a Exprs, op: BinaryOp, mode: Expr<'a>) -> Expr<'a> {
+    match op {
+        BinaryOp::Add => x.call("op_add", &[mode]),
+        BinaryOp::Sub => x.call("op_sub", &[mode]),
+        BinaryOp::Mul => x.call("op_mul", &[mode]),
+        BinaryOp::Div => x.call("op_div", &[mode]),
+        BinaryOp::Rem => x.call("op_rem", &[mode]),
+        BinaryOp::BitAnd => x.library("op_and"),
+        BinaryOp::BitOr => x.library("op_or"),
+        BinaryOp::BitXor => x.library("op_xor"),
+        BinaryOp::Shl => x.call("op_shl", &[mode]),
+        BinaryOp::Shr => x.call("op_shr", &[mode]),
+        BinaryOp::Eq => x.library("op_eq"),
+        BinaryOp::Ne => x.library("op_ne"),
+        BinaryOp::Lt => x.library("op_lt"),
+        BinaryOp::Le => x.library("op_le"),
+        BinaryOp::Gt => x.library("op_gt"),
+        BinaryOp::Ge => x.library("op_ge"),
+    }
+}
+
+fn on_naturals<'a>(x: &'a Exprs, op: BinaryOp) -> Option<Expr<'a>> {
+    match op {
+        BinaryOp::Add => Some(x.library("natural_add")),
+        BinaryOp::Sub => Some(x.library("natural_sub")),
+        BinaryOp::Mul => Some(x.library("natural_mul")),
+        BinaryOp::Div => Some(x.library("natural_div")),
+        BinaryOp::Rem => Some(x.library("natural_rem")),
+        BinaryOp::BitAnd => Some(x.library("natural_and")),
+        BinaryOp::BitOr => Some(x.library("natural_or")),
+        BinaryOp::BitXor => Some(x.library("natural_xor")),
+        BinaryOp::Eq => Some(x.library("natural_eq")),
+        BinaryOp::Lt => Some(x.library("natural_lt")),
+        BinaryOp::Le => Some(x.library("natural_le")),
+        _ => None,
+    }
+}
+
+fn on_integers<'a>(x: &'a Exprs, op: BinaryOp) -> Option<Expr<'a>> {
+    match op {
+        BinaryOp::Add => Some(x.library("integer_add")),
+        BinaryOp::Sub => Some(x.library("integer_sub")),
+        BinaryOp::Mul => Some(x.library("integer_mul")),
+        BinaryOp::Div => Some(x.library("integer_div")),
+        BinaryOp::Rem => Some(x.library("integer_rem")),
+        BinaryOp::Eq => Some(x.library("integer_eq")),
+        BinaryOp::Lt => Some(x.library("integer_lt")),
+        BinaryOp::Le => Some(x.library("integer_le")),
+        _ => None,
+    }
+}
+
+fn on_floats<'a>(x: &'a Exprs, op: BinaryOp, format: Expr<'a>) -> Option<Expr<'a>> {
+    match op {
+        BinaryOp::Add => Some(x.call("float_add", &[format])),
+        BinaryOp::Sub => Some(x.call("float_sub", &[format])),
+        BinaryOp::Mul => Some(x.call("float_mul", &[format])),
+        BinaryOp::Div => Some(x.call("float_div", &[format])),
+        BinaryOp::Rem => Some(x.call("float_rem", &[format])),
+        BinaryOp::Eq => Some(x.library("float_eq")),
+        BinaryOp::Lt => Some(x.library("float_lt")),
+        BinaryOp::Le => Some(x.library("float_le")),
+        _ => None,
+    }
+}
+
+fn is_signed(scalar: Scalar) -> bool {
+    matches!(scalar, Scalar::Int(int) if int.is_signed())
+}
+
+/// `to` is the result's type.
+fn has_condition<'a>(operator: Operator<'a>, from: Scalar, to: Scalar) -> bool {
+    let is_from_float = matches!(from, Scalar::Float(_) | Scalar::MaybeNan(_));
+    match operator {
+        Operator::Binary(BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor, _) => false,
+        Operator::Binary(..) | Operator::Sqrt => matches!(to, Scalar::Int(_) | Scalar::Float(_)),
+        Operator::ToWhole(_) | Operator::Extreme(..) => matches!(to, Scalar::Float(_)),
+        Operator::Unary(UnaryOp::Neg) => !is_from_float,
+        Operator::Cast => from != Scalar::Bool,
+        Operator::TruncatingCast => is_from_float,
+        Operator::RoundingCast => is_from_float && matches!(to, Scalar::Float(_)),
+        Operator::Wrapping(..)
+        | Operator::Total(..)
+        | Operator::Shift(..)
+        | Operator::OnBits(_)
+        | Operator::Unary(UnaryOp::Not)
+        | Operator::Abs
+        | Operator::SaturatingCast
+        | Operator::BitCast => false,
+    }
+}
+
+impl<'a> Builder<'a> {
+    pub(crate) fn operator(
+        &mut self,
+        value: Rvalue<'a>,
+        ty: &Type<'a>,
+        variable: Variable<'a>,
+        step: &Step<'a>,
+    ) -> Result<Value<'a>, Unsupported> {
+        let goal = step.name().unwrap_or("");
+        match &value {
+            Rvalue::Unary(op, operand) => {
+                let input = self.input(*operand)?;
+                self.operate(input, Operator::Unary(*op), ty, variable, goal)
+            }
+            Rvalue::Cast(operand) if self.is_raw_pointer(*operand) => self.cast_pointer(
+                *operand, ty, variable,
+            ),
+            Rvalue::Cast(operand) if self.are_chars(*operand, ty) => self.keep_char(
+                *operand, false, ty, variable,
+            ),
+            Rvalue::Binary(op, left, right) => {
+                let (first, second) = (self.input(*left)?, self.input(*right)?);
+                self.operate(first, Operator::Binary(*op, second), ty, variable, goal)
+            }
+            Rvalue::Cast(operand) => {
+                let input = self.input(*operand)?;
+                self.operate(input, Operator::Cast, ty, variable, goal)
+            }
+            Rvalue::ThreadLocal(_) => self.unsupported("a use of a thread local"),
+            Rvalue::ToTable(witness, _) => self.make_table(
+                *witness,
+                ty,
+                variable,
+                self.name_of(step)?,
+            ),
+            Rvalue::Borrow(..) => self.unsupported("a pinned or owning borrow of this place"),
+            _ => self.unsupported("this kind of expression"),
+        }
+    }
+
+    pub(crate) fn pure_intrinsic(
+        &self,
+        callee: CalleeId<'a>,
+        operands: Operands<'a>,
+    ) -> Option<Intrinsic<'a>> {
+        let Callee::Function(declared, _) = self.function.callee(callee) else {
+            return None;
+        };
+        let Implementation::Intrinsic(name) = self
+            .callable(declared)
+            .ok()?
+            .seen
+            .get()
+            .implementation()
+        else {
+            return None;
+        };
+
+        let x = self.exprs;
+        Some(
+            match (name.as_str(), self.function.operands(operands).as_slice()) {
+                ("wrapping_add", &[left, right]) => Intrinsic::Wrapping(BinaryOp::Add, left, right),
+                ("wrapping_sub", &[left, right]) => Intrinsic::Wrapping(BinaryOp::Sub, left, right),
+                ("wrapping_mul", &[left, right]) => Intrinsic::Wrapping(BinaryOp::Mul, left, right),
+                ("saturating_add", &[a, b]) => Intrinsic::Total(
+                    x.call("op_add", &[x.library("mode_saturating")]),
+                    a,
+                    b,
+                ),
+                ("saturating_sub", &[a, b]) => Intrinsic::Total(
+                    x.call("op_sub", &[x.library("mode_saturating")]),
+                    a,
+                    b,
+                ),
+                ("saturating_mul", &[a, b]) => Intrinsic::Total(
+                    x.call("op_mul", &[x.library("mode_saturating")]),
+                    a,
+                    b,
+                ),
+                ("copy_sign", &[a, b]) => Intrinsic::Total(x.library("op_copy_sign"), a, b),
+                ("carryless_mul", &[a, b]) => {
+                    Intrinsic::Total(x.library("op_carryless_mul"), a, b)
+                }
+                ("min", &[a, b]) => Intrinsic::Extreme(
+                    x.call("op_min", &[x.library("mode_strict")]),
+                    a,
+                    b,
+                ),
+                ("max", &[a, b]) => Intrinsic::Extreme(
+                    x.call("op_max", &[x.library("mode_strict")]),
+                    a,
+                    b,
+                ),
+                ("wrapping_shl", &[it, amount]) => Intrinsic::Shift(
+                    x.call("op_shl", &[x.library("mode_wrapping")]),
+                    it,
+                    amount,
+                ),
+                ("wrapping_shr", &[it, amount]) => Intrinsic::Shift(
+                    x.call("op_shr", &[x.library("mode_wrapping")]),
+                    it,
+                    amount,
+                ),
+                ("rotate_left", &[it, amount]) => Intrinsic::Shift(
+                    x.library("op_rotate_left"),
+                    it,
+                    amount,
+                ),
+                ("rotate_right", &[it, amount]) => Intrinsic::Shift(
+                    x.library("op_rotate_right"),
+                    it,
+                    amount,
+                ),
+                ("count_ones", &[it]) => Intrinsic::Unary(
+                    Operator::OnBits(x.library("op_count_ones")),
+                    it,
+                ),
+                ("leading_zeros", &[it]) => Intrinsic::Unary(
+                    Operator::OnBits(x.library("op_leading_zeros")),
+                    it,
+                ),
+                ("trailing_zeros", &[it]) => Intrinsic::Unary(
+                    Operator::OnBits(x.library("op_trailing_zeros")),
+                    it,
+                ),
+                ("swap_bytes", &[it]) => Intrinsic::Unary(
+                    Operator::OnBits(x.library("op_swap_bytes")),
+                    it,
+                ),
+                ("reverse_bits", &[it]) => Intrinsic::Unary(
+                    Operator::OnBits(x.library("op_reverse_bits")),
+                    it,
+                ),
+                ("wrapping_abs", &[it]) => {
+                    let op = x.call("op_abs", &[x.library("mode_wrapping")]);
+                    Intrinsic::Unary(Operator::OnBits(op), it)
+                }
+                ("abs", &[it]) => Intrinsic::Unary(Operator::Abs, it),
+                ("sqrt", &[it]) => Intrinsic::Unary(Operator::Sqrt, it),
+                ("floor", &[it]) => Intrinsic::Unary(
+                    Operator::ToWhole(x.library("toward_negative")),
+                    it,
+                ),
+                ("ceil", &[it]) => Intrinsic::Unary(
+                    Operator::ToWhole(x.library("toward_positive")),
+                    it,
+                ),
+                ("trunc", &[it]) => Intrinsic::Unary(
+                    Operator::ToWhole(x.library("toward_zero")),
+                    it,
+                ),
+                ("round", &[it]) => Intrinsic::Unary(Operator::ToWhole(x.library("ties_away")), it),
+                ("round_ties_even", &[it]) => Intrinsic::Unary(
+                    Operator::ToWhole(x.library("ties_even")),
+                    it,
+                ),
+                ("truncating_cast", &[it]) => Intrinsic::Unary(Operator::TruncatingCast, it),
+                ("saturating_cast", &[it]) => Intrinsic::Unary(Operator::SaturatingCast, it),
+                ("rounding_cast", &[it]) => Intrinsic::Unary(Operator::RoundingCast, it),
+                ("bit_cast", &[it]) => Intrinsic::Unary(Operator::BitCast, it),
+                ("choose_bits", &[it]) => Intrinsic::ChooseBits(it),
+                ("transmute", &[it]) if declared.item().lang() == Some(LangItem::RawTag) =>
+                    Intrinsic::RawTag(it),
+                (other, _) if let Some(op) = lane_op(x, other) => Intrinsic::OnLanes(op, operands),
+                (other, _) => Intrinsic::Wide(Wide::named(x, other)?, operands),
+            },
+        )
+    }
+
+    pub(crate) fn intrinsic(
+        &mut self,
+        intrinsic: Intrinsic<'a>,
+        variable: Variable<'a>,
+        step: &Step<'a>,
+    ) -> Result<(), Unsupported> {
+        let (name, ty) = (self.name_of(step)?, self.variable_type(variable, &[]));
+        let goal = format!("{name}-requires");
+        let value = match intrinsic {
+            Intrinsic::Unary(Operator::TruncatingCast, operand) if self.are_chars(operand, &ty) =>
+                self.keep_char(operand, true, &ty, variable)?,
+            Intrinsic::Unary(Operator::TruncatingCast, operand)
+                if let Some(from) = self.narrower(operand, &ty) => self.widening_cast(
+                operand, from, &ty, variable,
+            )?,
+            Intrinsic::Unary(Operator::SaturatingCast, operand) => self.saturating_cast(
+                operand, &ty, variable, name,
+            )?,
+            Intrinsic::Unary(operator, operand) => {
+                let input = self.input(operand)?;
+                self.operate(input, operator, &ty, variable, &goal)?
+            }
+            Intrinsic::Wrapping(op, left, right) => {
+                let (first, second) = (self.input(left)?, self.input(right)?);
+                self.operate(first, Operator::Wrapping(op, second), &ty, variable, &goal)?
+            }
+            Intrinsic::Total(op, left, right) => {
+                let (first, second) = (self.input(left)?, self.input(right)?);
+                self.operate(first, Operator::Total(op, second), &ty, variable, &goal)?
+            }
+            Intrinsic::Extreme(op, left, right) => {
+                let (first, second) = (self.input(left)?, self.input(right)?);
+                self.operate(first, Operator::Extreme(op, second), &ty, variable, &goal)?
+            }
+            Intrinsic::Shift(op, operand, amount) => {
+                let (first, second) = (self.input(operand)?, self.input(amount)?);
+                self.operate(first, Operator::Shift(op, second), &ty, variable, &goal)?
+            }
+            Intrinsic::ChooseBits(operand) => self.choose_bits(operand, &ty, variable, name)?,
+            Intrinsic::RawTag(operand) => self.read_raw_tag(operand, &ty, variable, name)?,
+            Intrinsic::Wide(op, operands) => self.operate_wide(op, operands, &ty, variable)?,
+            Intrinsic::OnLanes(op, operands) => self.on_lanes(op, operands, &ty, variable, name)?,
+        };
+        Ok(self.define(variable, &ty, value))
+    }
+
+    fn input(&mut self, operand: Operand<'a>) -> Result<Input<'a>, Unsupported> {
+        let (argument, value) = self.argument(operand)?;
+        Ok(Input {
+            argument,
+            scalar: self.scalar_of(operand)?,
+            value: value.typed,
+            literal: match operand {
+                Operand::Constant(_, bits) => Some(bits),
+                _ => None,
+            },
+        })
+    }
+
+    fn operate(
+        &mut self,
+        first: Input<'a>,
+        operator: Operator<'a>,
+        ty: &Type<'a>,
+        variable: Variable<'a>,
+        goal: &str,
+    ) -> Result<Value<'a>, Unsupported> {
+        let (x, to) = (self.exprs, self.as_scalar(ty.head)?);
+        if ty.head == Head::Scalar(Scalar::Char) {
+            return self.make_char(first, operator, ty, variable);
+        }
+
+        let it = self.applied(first, operator, to);
+        let computed = self.operator_result(first, operator, to);
+        let is_defined = if has_condition(operator, first.scalar, to) {
+            let condition = self.operator_condition(first, operator, to, computed);
+            match operator {
+                Operator::Binary(BinaryOp::Div | BinaryOp::Rem, divisor) if is_signed(to) => {
+                    self.can_divide(goal, to, first, divisor)
+                }
+                _
+                    if goal.is_empty()
+                        && let Some(proof) = self.holds_of_tag(first, operator, to) =>
+                    condition.backward(x, proof),
+                Operator::Cast if let Some(proof) = self.holds_of_raw_tag(first, to, computed) =>
+                    condition.backward(x, proof),
+                _ => match self.holds_of_literal(first, operator) {
+                    Some(proof) => proof,
+                    None => self.ask_of_operator(goal, condition),
+                },
+            }
+        } else {
+            x.unit()
+        };
+
+        self.setting_step("operate", variable, ty, &[it.operator, it.arguments]);
+        self.show(is_defined);
+        Ok(self.result_of(ty, computed, variable))
+    }
+
+    fn operator_result(&self, first: Input<'a>, operator: Operator<'a>, to: Scalar) -> Typed<'a> {
+        let partial = self.applied(first, operator, to).partial;
+        self.written_result(first, operator)
+            .or(self.written_conversion(first, operator, to))
+            .or(self.written_on_bits(first, operator, to))
+            .unwrap_or(partial.field(self.exprs, "result"))
+    }
+
+    fn operator_condition(
+        &self,
+        first: Input<'a>,
+        operator: Operator<'a>,
+        to: Scalar,
+        computed: Typed<'a>,
+    ) -> Typed<'a> {
+        let partial = self.applied(first, operator, to).partial;
+        self.written_condition(first, operator, to, computed)
+            .unwrap_or(partial.field(self.exprs, "Defined"))
+    }
+
+    /// Any `u8` is a `char`, so there is no goal.
+    fn make_char(
+        &mut self,
+        first: Input<'a>,
+        operator: Operator<'a>,
+        ty: &Type<'a>,
+        variable: Variable<'a>,
+    ) -> Result<Value<'a>, Unsupported> {
+        let (x, truncates) = (self.exprs, matches!(operator, Operator::TruncatingCast));
+        if first.scalar != Scalar::Int(IntTy::U8)
+            || !(truncates || matches!(operator, Operator::Cast))
+        {
+            return self.unsupported("a `char` that is computed from anything but a `u8`");
+        }
+
+        let parts = [
+            x.call("byte_as_char", &[x.truth(truncates)]),
+            x.list(&[first.argument]),
+        ];
+        self.setting_step("operate", variable, ty, &parts);
+        self.show(x.unit());
+        Ok(self.result_of(ty, first.value, variable))
+    }
+
+    /// Goals get a name for a source variable's value. They see a temporary's as its expression.
+    fn result_of(
+        &mut self,
+        ty: &Type<'a>,
+        computed: Typed<'a>,
+        variable: Variable<'a>,
+    ) -> Value<'a> {
+        let (model, fact) = (self.assume("result"), self.assume("is"));
+        self.result_by(ty, computed, variable, model, fact)
+    }
+
+    /// `fact` says that the model decodes to what is computed.
+    fn result_by(
+        &mut self,
+        ty: &Type<'a>,
+        computed: Typed<'a>,
+        variable: Variable<'a>,
+        model: Expr<'a>,
+        fact: Expr<'a>,
+    ) -> Value<'a> {
+        let name = self.name_for_goals(variable);
+        if name.is_empty() {
+            let typed = self.as_computed(ty, computed, model, fact);
+            return Value { model, typed };
+        }
+        self.named_result(name, ty, computed, variable, model, fact)
+    }
+
+    fn named_result(
+        &mut self,
+        name: &str,
+        ty: &Type<'a>,
+        computed: Typed<'a>,
+        variable: Variable<'a>,
+        model: Expr<'a>,
+        fact: Expr<'a>,
+    ) -> Value<'a> {
+        let entry = self.begin_entry(name);
+        let value = self.add_unknown(entry, "result", ty, model);
+        let claim = self.equation(self.value_type(ty), value.typed, computed);
+        self.add_fact(entry, "is", claim, fact);
+        self.note_facts(entry, "range", variable, ty, value);
+        value
+    }
+
+    fn as_computed(
+        &self,
+        ty: &Type<'a>,
+        computed: Typed<'a>,
+        model: Expr<'a>,
+        fact: Expr<'a>,
+    ) -> Typed<'a> {
+        let (x, decoded) = (self.exprs, Typed::fixed(self.decode(ty, model)));
+        let claim = self.equation(self.value_type(ty), decoded, computed);
+        Typed {
+            term: computed.term,
+            path: x.on(claim.forward(x, fact)),
+        }
+    }
+
+    fn applied(&self, first: Input<'a>, operator: Operator<'a>, to: Scalar) -> Applied<'a> {
+        let (x, strict) = (self.exprs, self.exprs.library("mode_strict"));
+        let (unary, cast) = (
+            (x.library("unary_on"), x.library("on_one")),
+            (x.library("cast_on"), x.library("converted")),
+        );
+        let arithmetic = (x.library("arithmetic_on"), x.library("arithmetic"));
+
+        let ((rule, meaning), op, other_type) = match operator {
+            Operator::Binary(op, _) if is_comparison(op) => (
+                (x.library("comparison_on"), x.library("comparison")),
+                mir_operator(x, op, strict),
+                None,
+            ),
+            Operator::Binary(op, amount) if matches!(op, BinaryOp::Shl | BinaryOp::Shr) => (
+                (x.library("shift_on"), x.library("shifted")),
+                mir_operator(x, op, strict),
+                Some(amount.scalar),
+            ),
+            Operator::Binary(op, _) => (arithmetic, mir_operator(x, op, strict), None),
+            Operator::Wrapping(op, _) => (
+                arithmetic,
+                mir_operator(x, op, x.library("mode_wrapping")),
+                None,
+            ),
+            Operator::Total(op, _) | Operator::Extreme(op, _) => (arithmetic, op, None),
+            Operator::Shift(op, amount) => (
+                (x.library("shift_on"), x.library("shifted")),
+                op,
+                Some(amount.scalar),
+            ),
+            Operator::OnBits(op) => (unary, op, None),
+            Operator::Unary(UnaryOp::Neg) => (unary, x.library("op_neg"), None),
+            Operator::Unary(UnaryOp::Not) => (unary, x.library("op_not"), None),
+            Operator::Abs => (unary, x.call("op_abs", &[strict]), None),
+            Operator::Sqrt => (unary, x.call("op_sqrt", &[strict]), None),
+            Operator::ToWhole(way) => (unary, x.call("op_to_whole", &[strict, way]), None),
+            Operator::Cast => (cast, x.library("exactly"), Some(to)),
+            Operator::TruncatingCast => (cast, x.library("truncating"), Some(to)),
+            Operator::SaturatingCast => (cast, x.library("clamping"), Some(to)),
+            Operator::RoundingCast => (cast, x.library("rounding"), Some(to)),
+            Operator::BitCast => (cast, x.library("by_bits"), Some(to)),
+        };
+
+        let (mut types, mut values, mut arguments) = (
+            vec![op, self.scalar_ty(first.scalar)],
+            vec![Typed::fixed(op), self.sort(first.scalar)],
+            vec![first.argument],
+        );
+        if let Some(scalar) = other_type {
+            types.push(self.scalar_ty(scalar));
+            values.push(self.sort(scalar));
+        }
+        values.push(first.value);
+        if let Operator::Binary(_, second)
+        | Operator::Wrapping(_, second)
+        | Operator::Total(_, second)
+        | Operator::Extreme(_, second)
+        | Operator::Shift(_, second) = operator
+        {
+            values.push(second.value);
+            arguments.push(second.argument);
+        }
+        Applied {
+            operator: x.apply(rule, &types),
+            arguments: x.list(&arguments),
+            partial: Typed::apply(x, meaning, &values),
+        }
+    }
+
+    fn written_result(&self, first: Input<'a>, operator: Operator<'a>) -> Option<Typed<'a>> {
+        let x = self.exprs;
+        let function = match (operator, first.scalar) {
+            (Operator::Binary(op, second), _) => return self.written_binary(op, first, second),
+            (Operator::Unary(UnaryOp::Neg), Scalar::Int(_)) => x.library("integer_neg"),
+            (Operator::Unary(UnaryOp::Not), Scalar::Bool) => x.library("negation"),
+            (Operator::Sqrt, Scalar::Float(format) | Scalar::MaybeNan(format)) => x.call(
+                "float_sqrt",
+                &[self.format(format)],
+            ),
+            _ => return None,
+        };
+        Some(Typed::apply(x, function, &[first.value]))
+    }
+
+    fn written_binary(
+        &self,
+        op: BinaryOp,
+        first: Input<'a>,
+        second: Input<'a>,
+    ) -> Option<Typed<'a>> {
+        let x = self.exprs;
+        match (op, first.scalar) {
+            (BinaryOp::Gt, _) => self.library_binary(BinaryOp::Lt, second, first),
+            (BinaryOp::Ge, _) => self.library_binary(BinaryOp::Le, second, first),
+            (BinaryOp::Ne | BinaryOp::BitXor, Scalar::Bool) => {
+                // Tactics can't unfold `xor`.
+                let (a, b) = (first.value, second.value);
+                Some(Typed {
+                    term: x.call("negation", &[x.call("boolean_eq", &[a.term, b.term])]),
+                    path: x.on(x.call("xor_is", &[a.path, b.path])),
+                })
+            }
+            (BinaryOp::Ne, _) => {
+                let is_equal = self.library_binary(BinaryOp::Eq, first, second)?;
+                Some(Typed::apply(x, x.library("negation"), &[is_equal]))
+            }
+            _ => self.library_binary(op, first, second),
+        }
+    }
+
+    /// Of an operator that has a function of its own.
+    fn library_binary(
+        &self,
+        op: BinaryOp,
+        first: Input<'a>,
+        second: Input<'a>,
+    ) -> Option<Typed<'a>> {
+        let x = self.exprs;
+        let function = match (op, first.scalar) {
+            (BinaryOp::Eq, Scalar::Bool) => x.library("boolean_eq"),
+            (BinaryOp::BitAnd, Scalar::Bool) => x.library("boolean_and"),
+            (BinaryOp::BitOr, Scalar::Bool) => x.library("boolean_or"),
+            (_, Scalar::Int(int)) if int.is_signed() => on_integers(x, op)?,
+            (_, Scalar::Int(_)) => on_naturals(x, op)?,
+            (_, Scalar::Float(format) | Scalar::MaybeNan(format)) => on_floats(
+                x,
+                op,
+                self.format(format),
+            )?,
+            _ => return None,
+        };
+        Some(Typed::apply(x, function, &[first.value, second.value]))
+    }
+
+    /// Of an exact cast between integers.
+    fn written_conversion(
+        &self,
+        first: Input<'a>,
+        operator: Operator<'a>,
+        to: Scalar,
+    ) -> Option<Typed<'a>> {
+        let (x, value) = (self.exprs, first.value);
+        let (Scalar::Int(from), Scalar::Int(to)) = (first.scalar, to) else {
+            return None;
+        };
+
+        match (operator, from.is_signed(), to.is_signed()) {
+            (Operator::Cast, false, true) => Some(Typed::apply(
+                x,
+                x.library("integer_of_natural"),
+                &[value],
+            )),
+            (Operator::Cast, true, false) => Some(Typed::apply(
+                x,
+                x.library("positive_part"),
+                &[value],
+            )),
+            (Operator::Cast, _, _) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// A literal divisor that isn't zero needs no goal, nor does a literal shift by less than a fixed width.
+    /// Nor does a pattern's index from the end.
+    fn holds_of_literal(&self, first: Input<'a>, operator: Operator<'a>) -> Option<Expr<'a>> {
+        let (Scalar::Int(int), Operator::Binary(op, second)) = (first.scalar, operator) else {
+            return None;
+        };
+
+        let (x, bits) = (self.exprs, second.literal?);
+        let number = x.add(Node::Number(bits));
+        match op {
+            BinaryOp::Sub => self.may_count_back(first.value, bits),
+            BinaryOp::Div | BinaryOp::Rem if bits != 0 => Some(x.call(
+                "literal_below",
+                &[x.number(0), number, x.refl()],
+            )),
+            BinaryOp::Shl | BinaryOp::Shr if bits < u64::from(fixed_width(int)?) => {
+                let lemma = if is_signed(second.scalar) {
+                    x.library("signed_literal_below")
+                } else {
+                    x.library("literal_below")
+                };
+                Some(x.apply(lemma, &[number, x.number(fixed_width(int)?), x.refl()]))
+            }
+            _ => None,
+        }
+    }
+
+    /// A signed division has a second goal, since the least number over -1 overflows.
+    fn can_divide(
+        &mut self,
+        goal: &str,
+        scalar: Scalar,
+        first: Input<'a>,
+        second: Input<'a>,
+    ) -> Expr<'a> {
+        let (x, divisor) = (self.exprs, second.value);
+        let zero = Typed::fixed(x.call("integer_of_natural", &[x.number(0)]));
+        let claim = Typed::apply(
+            x,
+            x.call("Unequal", &[x.library("Integer")]),
+            &[divisor, zero],
+        );
+        let is_nonzero = match second.literal {
+            Some(bits) if bits != 0 => claim.backward(
+                x,
+                x.call("literal_is_nonzero", &[divisor.term, x.refl()]),
+            ),
+            _ => self.ask_of_operator(goal, claim),
+        };
+
+        let name = format!("overflow_{}", goal.strip_prefix("nonzero_").unwrap_or(goal));
+        let quotient = Typed::apply(x, x.library("integer_div"), &[first.value, divisor]);
+        let fits = self.in_range(scalar, quotient);
+        x.pair(is_nonzero, self.ask_of_operator(&name, fits))
+    }
+
+    fn written_condition(
+        &self,
+        first: Input<'a>,
+        operator: Operator<'a>,
+        to: Scalar,
+        computed: Typed<'a>,
+    ) -> Option<Typed<'a>> {
+        let x = self.exprs;
+        match (operator, to) {
+            (Operator::Cast, Scalar::Int(int))
+                if matches!(first.scalar, Scalar::Int(from) if int.is_signed() || !from.is_signed()) =>
+                { Some(self.in_range(to, computed)) }
+            (Operator::Cast, Scalar::Int(_)) if is_signed(first.scalar) => {
+                Some(Typed::apply(x, x.library("FitsUnsigned"), &[self.sort(to), first.value]))
+            }
+            (Operator::Binary(BinaryOp::Shl | BinaryOp::Shr, amount), Scalar::Int(int)) => Some(
+                self.may_shift(int, amount),
+            ),
+            (Operator::Binary(..) | Operator::Sqrt, Scalar::Float(_)) => Some(Typed::apply(
+                x,
+                x.library("NotNan"),
+                &[computed],
+            )),
+            (Operator::Binary(BinaryOp::Add | BinaryOp::Mul, _), _) => Some(self.in_range(
+                to, computed,
+            )),
+            (Operator::Binary(BinaryOp::Sub, _), Scalar::Int(int)) if int.is_signed() => Some(
+                self.in_range(to, computed),
+            ),
+            (Operator::Binary(BinaryOp::Sub, second), _) => Some(Typed::apply(
+                x,
+                x.library("NaturalAtMost"),
+                &[second.value, first.value],
+            )),
+            (Operator::Binary(BinaryOp::Div | BinaryOp::Rem, divisor), Scalar::Int(int))
+                if !int.is_signed() => {
+                Some(Typed::apply(
+                    x,
+                    x.library("NaturalLess"),
+                    &[Typed::fixed(x.number(0)), divisor.value],
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    fn choose_bits(
+        &mut self,
+        operand: Operand<'a>,
+        ty: &Type<'a>,
+        variable: Variable<'a>,
+        name: &str,
+    ) -> Result<Value<'a>, Unsupported> {
+        let (x, Scalar::MaybeNan(format)) = (self.exprs, self.scalar_of(operand)?) else {
+            return self.unsupported("`choose_bits` of this type");
+        };
+        let (argument, Value { typed: before, .. }) = self.argument(operand)?;
+        self.setting_step(
+            "operate",
+            variable,
+            ty,
+            &[
+                x.call("bits_for", &[self.format(format)]),
+                x.list(&[argument]),
+            ],
+        );
+        self.show(x.unit());
+
+        let (model, fact, entry) = (
+            self.assume("result"),
+            self.assume("is"),
+            self.begin_entry(name),
+        );
+        let value = self.add_unknown(entry, "result", ty, model);
+        let without_bits = Typed::apply(x, x.library("canonicalize"), &[value.typed]);
+        let claim = self.equation(self.value_type(ty), without_bits, before);
+        self.add_ensured(entry, &[], claim, fact);
+
+        self.note_facts(entry, "range", variable, ty, value);
+        Ok(value)
+    }
+}

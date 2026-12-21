@@ -1,0 +1,697 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `field (reify atoms) tt h` proves an identity in a field of characteristic 0 by clearing the denominators. `h` proves that they are not 𝟘:
+-- it is a tuple with one part for each factor of a denominator that is no number, and `search` finds it among hypotheses.
+-- `any_field` does so in any characteristic, where a numeral in a denominator has its part too.
+use Prim.Native.Nat as N
+from Prim.Native.Nat use suc, ℕ
+from solver.Algebra use Cast, Field, Holds, IsEq, Numbers, Semiring, semifield
+from solver.Exponent use by_order_ind, cond_ind, exp, exp-mul, exps
+use solver.FieldLaws
+use solver.Laws
+use solver.Numbers.Q
+use solver.Numbers.Z
+from solver.Numbers.Z use Z, neg_suc, pos
+use solver.Poly
+from solver.Poly use Base, Exp, Exps, Mono, Poly, atom, by_order, factor, nil, sum, term, then, unit
+from solver.Ring use
+    Alike, Expr, NatExpr, Read, Setting, add, cast, cvar, div, exps-norm, mul, neg, nlit, norm,
+    norm_nat, nsmul, of_alike, pow, recip, run, sub, value-norm, var
+use solver.RingLaws
+use solver.SemifieldLaws
+from solver.Settings use of_any_field, of_field
+use solver.Value
+from solver.Value use base, mono, value
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- A field in which no numeral but 0 is 𝟘.
+pub record CharZero {ℓ} (R : Type ℓ) : Type ℓ where
+  pub field : Field R
+  pub nat-ne-zero : (n : ℕ) → field.ring.semiring.nat (suc n) ≢ field.ring.semiring.𝟘
+
+abbrev pub setting {ℓ} : {R : Type ℓ} → CharZero R → Setting R
+setting F = of_field F.field F.nat-ne-zero
+
+-- A field of any characteristic.
+pub record Nontrivial {ℓ} (R : Type ℓ) : Type ℓ where
+  pub field : Field R
+  pub one-ne-zero : field.ring.semiring.𝟙 ≢ field.ring.semiring.𝟘
+
+-- A setting whose carrier is a field.
+pub record Fractions {ℓ} (R : Type ℓ) : Type (ℓ ⊔ 1) where
+  pub T : Setting R
+  pub add-neg : (x : R) → T.S.◌+◌ x (T.neg x) ≡ T.S.𝟘
+  pub mul-recip : (x : R) → x ≢ T.S.𝟘 → T.S.◌*◌ x (T.S.recip x) ≡ T.S.𝟙
+  pub recip-zero : T.S.recip T.S.𝟘 ≡ T.S.𝟘
+  pub recip-mul : (x y : R) → T.S.recip (T.S.◌*◌ x y) ≡ T.S.◌*◌ (T.S.recip x) (T.S.recip y)
+  pub recip-recip : (x : R) → T.S.recip (T.S.recip x) ≡ x
+
+abbrev pub field_of {ℓ} : {R : Type ℓ} → Fractions R → Field R
+field_of D = record {
+  ring = record {
+    semiring = D.T.S;
+    neg = D.T.neg;
+    ◌-◌ = D.T.sub;
+    add-neg = D.add-neg;
+    sub-eq = D.T.sub-eq;
+  };
+  ◌/◌ = D.T.div;
+  div-eq = D.T.div-eq;
+  mul-recip = D.mul-recip;
+  recip-zero = D.recip-zero;
+  recip-mul = D.recip-mul;
+  recip-recip = D.recip-recip;
+}
+
+abbrev pub rational {ℓ} : {R : Type ℓ} → CharZero R → Fractions R
+rational F = record {
+  T = setting F;
+  add-neg = F.field.ring.add-neg;
+  mul-recip = F.field.mul-recip;
+  recip-zero = F.field.recip-zero;
+  recip-mul = F.field.recip-mul;
+  recip-recip = F.field.recip-recip;
+}
+
+abbrev pub integral {ℓ} : {R : Type ℓ} → Nontrivial R → Fractions R
+integral F = record {
+  T = of_any_field F.field F.one-ne-zero;
+  add-neg = F.field.ring.add-neg;
+  mul-recip = F.field.mul-recip;
+  recip-zero = F.field.recip-zero;
+  recip-mul = F.field.recip-mul;
+  recip-recip = F.field.recip-recip;
+}
+
+-- The denominator stays a product of factors.
+pub record Fraction (C : Type 0) : Type 0 where
+  pub num : Poly C
+  pub den : Mono C
+
+-- A term stands in a numerator or in a denominator. Under a power with variables no number is taken out of a sum.
+pub data Side : Type 0 where
+  above : Side
+  below : Bool → Side
+
+abbrev pub other : Side → Side
+other above = below true
+other (below k) = above
+
+abbrev pub under_power : Side → NatExpr → Side
+under_power above n = above
+under_power (below k) (nlit n) = below k
+under_power (below k) n = below false
+
+-- What is asked of the factors of a denominator: that they are not 𝟘, or that they are positive.
+-- `lead c` is the number to take out of a sum that begins with c, and `flip c` is 1 / c if c is good.
+pub record Kind {ℓ κ} {R : Type ℓ} {C : Type 0} {S : Semiring R} {K : Numbers C} (φ : Cast S K)
+    : Type (ℓ ⊔ (κ + 1)) where
+  pub Good : R → Type κ
+  pub lead : C → C
+  pub flip : C → C
+  pub is_good : C → Bool
+  pub ne-zero : (x : R) → Good x → x ≢ S.𝟘
+  pub good-mul : (x y : R) → Good x → Good y → Good (S.◌*◌ x y)
+  pub good-recip : (x : R) → Good x → Good (S.recip x)
+  pub good-cast : (c : C) → Holds (is_good c) → Good (φ.cast c)
+  pub good-one : Good S.𝟙
+  pub cast-flip : (c : C) → Holds (is_good c) → φ.cast (flip c) ≡ S.recip (φ.cast c)
+
+pub denied : (b : Bool) → Holds (cond b false true) → ¬ Holds b
+denied true t = absurd t
+denied false t = λ u. u
+
+abbrev pub nonzero {ℓ} : {R : Type ℓ} (F : CharZero R) → Kind {ℓ, ℓ} (setting F).φ
+nonzero F = record {
+  Good = λ x. x ≢ F.field.ring.semiring.𝟘;
+  lead = λ c. c;
+  flip = Q.inv;
+  is_good = λ c. cond (Q.is_zero c) false true;
+  ne-zero = λ x h. h;
+  good-mul = λ x y. SemifieldLaws.mul-ne-zero (semifield F.field);
+  good-recip = λ x. SemifieldLaws.recip-ne-zero (semifield F.field);
+  good-cast = λ c t. Q.cast-ne-zero F.field F.nat-ne-zero c (denied (Q.is_zero c) t);
+  good-one = λ e. F.nat-ne-zero 0 (Laws.nat-one F.field.ring.semiring ∙ e);
+  cast-flip = λ c t. Q.cast-inv F.field F.nat-ne-zero c;
+}
+
+abbrev pub is_unit : Z → Bool
+is_unit (pos (suc N.zero)) = true
+is_unit (neg_suc N.zero) = true
+is_unit c = false
+
+abbrev pub sign : Z → Z
+sign (pos n) = Z.one
+sign (neg_suc n) = Z.minus_one
+
+mod _ {ℓ} {R : Type ℓ} (F : Nontrivial R) where
+  open F.field.ring use neg as minus, semiring.{𝟘, nat, recip as inv}
+  from FieldLaws F.field use mul-ne-zero, recip-ne-zero, recip-neg, recip-one
+  from Laws F.field.ring.semiring use nat-one
+
+  pub unit-ne-zero : (c : Z) → Holds (is_unit c) → Z.cast F.field.ring c ≢ 𝟘
+  unit-ne-zero (pos (suc N.zero)) t = λ e. F.one-ne-zero (sym nat-one ∙ e)
+  unit-ne-zero (neg_suc N.zero) t =
+      RingLaws.neg-ne-zero F.field.ring λ e. F.one-ne-zero (sym nat-one ∙ e)
+  unit-ne-zero c t = absurd t
+
+  pub recip-unit : (c : Z) → Holds (is_unit c) → Z.cast F.field.ring c ≡ inv (Z.cast F.field.ring c)
+  recip-unit (pos (suc N.zero)) t = nat-one ∙ sym (ap inv nat-one ∙ recip-one)
+  recip-unit (neg_suc N.zero) t =
+      ap minus (nat-one ∙ sym (ap inv nat-one ∙ recip-one)) ∙ sym (recip-neg F.one-ne-zero (nat 1))
+  recip-unit c t = absurd t
+
+  -- of the numbers only 1 and −1 are known not to be 𝟘
+  abbrev pub any_nonzero : Kind {ℓ, ℓ} (integral F).T.φ
+  any_nonzero = record {
+    Good = λ x. x ≢ 𝟘;
+    lead = sign;
+    flip = λ c. c;
+    is_good = is_unit;
+    ne-zero = λ x h. h;
+    good-mul = λ x y. mul-ne-zero;
+    good-recip = λ x. recip-ne-zero;
+    good-cast = unit-ne-zero;
+    good-one = F.one-ne-zero;
+    cast-flip = recip-unit;
+  }
+
+mod _ {ℓ κ} {R : Type ℓ} (D : Fractions R) (K : Kind {ℓ, κ} D.T.φ) where
+  infixl 65 ◌+◌
+  infixl 70 ◌*◌
+  infixr 75 ◌^◌
+  open D use
+      T, mul-recip, recip-mul, recip-recip,
+      T.{
+        S.{
+          𝟙, ◌+◌, ◌*◌, ◌^◌, add-zero, mul-one, mul_assoc, mul_comm, pow-zero, pow-suc, recip as inv,
+        },
+      }
+  open K use
+      Good, lead, flip, is_good, ne-zero, good-mul, good-recip, good-cast, good-one, cast-flip
+  from FieldLaws (field_of D) use recip-mul_cancel, recip-neg, recip-pow
+  from Laws D.T.S use add-mul, mul-mul-mul_comm, mul-pow, one-mul, pow-add, pow-mul, pow-one
+  from RingLaws (field_of D).ring use neg-mul
+
+  abbrev pub whole : Poly T.C → Fraction T.C
+  whole p = record { num = p; den = unit }
+
+  -- 1 / b
+  abbrev pub under : Base T.C → Fraction T.C
+  under b = record { num = Poly.constant T.K T.K.one; den = factor b [] 0 unit }
+
+  abbrev pub as_poly : Base T.C → Poly T.C
+  as_poly (sum p) = p
+  as_poly b = Poly.of_base T.K b [] 0
+
+  abbrev pub expand : Mono T.C → Poly T.C
+  expand unit = Poly.constant T.K T.K.one
+  expand (factor b e k m) = Poly.mul T.K (Poly.poly_to T.K (as_poly b) e k) (expand m)
+
+  -- how often a ^ e is a factor
+  abbrev pub count : Base T.C → Exp → Mono T.C → ℕ
+  count a e unit = 0
+  count a e (factor b f l n) =
+      let rest = count a e n in
+      by_order (then (Poly.order_base T.K a b) (Poly.order_exp e f)) rest (suc l) rest
+
+  abbrev pub raised : Base T.C → Exp → ℕ → Mono T.C → Mono T.C
+  raised a e N.zero m = m
+  raised a e (suc k) m = factor a e k m
+
+  -- the factors of m that n lacks
+  abbrev pub beyond : Mono T.C → Mono T.C → Mono T.C
+  beyond unit n = unit
+  beyond (factor a e k m) n = raised a e (suc k N.- count a e n) (beyond m n)
+
+  abbrev pub widened : Fraction T.C → Mono T.C → Fraction T.C
+  widened a m = record { num = Poly.mul T.K a.num (expand m); den = Poly.mul_mono T.K a.den m }
+
+  -- the first over a denominator of both, the least if the test agrees, and the second's numerator over it
+  abbrev pub common : Fraction T.C → Fraction T.C → Fraction T.C × Poly T.C
+  common a b =
+      let x = widened a (beyond b.den a.den) in
+      let y = widened b (beyond a.den b.den) in
+      let across : Fraction T.C × Poly T.C = (widened a b.den, (widened b a.den).num) in
+      by_order (Poly.order T.K x.den y.den) across (x, y.num) across
+
+  abbrev pub plus : Fraction T.C → Fraction T.C → Fraction T.C
+  plus a b = let c = common a b in record { num = Poly.add T.K c.0.num c.1; den = c.0.den }
+
+  abbrev pub times : Fraction T.C → Fraction T.C → Fraction T.C
+  times a b = record { num = Poly.mul T.K a.num b.num; den = Poly.mul_mono T.K a.den b.den }
+
+  abbrev pub mono_pow : Mono T.C → Exps → Mono T.C
+  mono_pow m [] = unit
+  mono_pow m (x ∷ s) = Poly.mul_mono T.K (Poly.mono_to T.K m x.1 x.0) (mono_pow m s)
+
+  abbrev pub power : Fraction T.C → Exps → Fraction T.C
+  power a s = record { num = Poly.pow T.K a.num s; den = mono_pow a.den s }
+
+  -- 1 / p with the number c taken out
+  abbrev pub without : T.C → Poly T.C → Fraction T.C
+  without c p =
+      times (whole (Poly.constant T.K (flip c))) (under (sum (Poly.times T.K (flip c) unit p)))
+
+  abbrev pub negated : Fraction T.C → Fraction T.C
+  negated a = record { num = T.minus a.num; den = a.den }
+
+  -- 1 / p
+  abbrev pub flipped : Bool → Poly T.C → Fraction T.C
+  flipped true (term c unit nil) =
+      cond (is_good c) (whole (Poly.constant T.K (flip c))) (under (sum (term c unit nil)))
+  flipped true (term c m p) =
+      cond (is_good (lead c)) (without (lead c) (term c m p)) (under (sum (term c m p)))
+  flipped k p = under (sum p)
+
+  abbrev pub turned : Bool → Fraction T.C → Fraction T.C
+  turned k a = times (whole (expand a.den)) (flipped k a.num)
+
+  abbrev pub at_side : Side → Fraction T.C → Fraction T.C
+  at_side above a = a
+  at_side (below k) a = turned k a
+
+  -- the term, or its inverse
+  abbrev pub fraction : Side → Expr → Fraction T.C
+  fraction s (add a b) = at_side s (plus (fraction above a) (fraction above b))
+  fraction s (sub a b) = at_side s (plus (fraction above a) (negated (fraction above b)))
+  fraction s (mul a b) = times (fraction s a) (fraction s b)
+  fraction s (div a b) = times (fraction s a) (fraction (other s) b)
+  fraction s (pow a n) = power (fraction (under_power s n) a) (norm_nat n)
+  fraction s (neg a) = negated (fraction s a)
+  fraction s (recip a) = fraction (other s) a
+  fraction s (nsmul n a) = times (at_side s (whole (norm T (cast n)))) (fraction s a)
+  fraction (below k) (var i) = under (atom i)
+  fraction (below k) (cast (cvar i)) = under (Poly.cast i)
+  fraction s a = at_side s (whole (norm T a))
+
+  abbrev pub is_number : Poly T.C → Bool
+  is_number (term c unit nil) = is_good c
+  is_number p = false
+
+  abbrev pub member : Expr → List Expr → Bool
+  member a [] = false
+  member a (b ∷ l) =
+      let rest = member a l in by_order (Poly.order_poly T.K (norm T a) (norm T b)) rest true rest
+
+  abbrev pub insert : Side → Expr → List Expr → List Expr
+  insert above a l = l
+  insert (below k) a l = cond (is_number (norm T a)) l (cond (member a l) l (a ∷ l))
+
+  -- the factors of the denominators, each once, before the list
+  abbrev pub factors : Side → Expr → List Expr → List Expr
+  factors s (add a b) l = factors above a (factors above b (insert s (add a b) l))
+  factors s (sub a b) l = factors above a (factors above b (insert s (sub a b) l))
+  factors s (mul a b) l = factors s a (factors s b l)
+  factors s (div a b) l = factors s a (factors (other s) b l)
+  factors s (pow a n) l = factors (under_power s n) a l
+  factors s (neg a) l = factors s a l
+  factors s (recip a) l = factors (other s) a l
+  factors s (nsmul n a) l = factors s a (insert s (cast n) l)
+  factors s a l = insert s a l
+
+  good-pow : (x : R) (n : ℕ) → Good x → Good (x ^ n)
+  good-pow x N.zero h = subst⁻¹ Good (pow-zero x) good-one
+  good-pow x (suc n) h = subst⁻¹ Good (pow-suc x n) (good-mul _ x (good-pow x n h) h)
+
+  abbrev side : Side → R → R
+  side above x = x
+  side (below k) x = inv x
+
+  side-mul : (s : Side) (x y : R) → side s x * side s y ≡ side s (x * y)
+  side-mul above x y = refl
+  side-mul (below k) x y = sym (recip-mul x y)
+
+  side-recip : (s : Side) (x : R) → side (other s) x ≡ side s (inv x)
+  side-recip above x = refl
+  side-recip (below k) x = sym (recip-recip x)
+
+  side-neg : (s : Side) (x : R) → T.neg (side s x) ≡ side s (T.neg x)
+  side-neg above x = refl
+  side-neg (below k) x = sym (recip-neg (ne-zero 𝟙 good-one) x)
+
+  side-pow :
+      (s : Side) (n : NatExpr) (x : R) (k : ℕ) → side (under_power s n) x ^ k ≡ side s (x ^ k)
+  side-pow above n x k = refl
+  side-pow (below j) (nlit n) x k = sym (recip-pow x k)
+  side-pow (below j) n x k = sym (recip-pow x k)
+
+  mod _ (ρ : List R) (σ : List ℕ) where
+    abbrev pub All : List Expr → Type κ
+    All [] = Unit
+    All (a ∷ l) = Good (run T ρ σ a) × All l
+
+    abbrev v : Poly T.C → R
+    v = value T.φ ρ σ
+
+    abbrev w : Mono T.C → R
+    w = mono T.φ ρ σ
+
+    of_norm :
+        (a b : Expr) → IsEq (Poly.order_poly T.K (norm T a) (norm T b)) → run T ρ σ b ≡ run T ρ σ a
+    of_norm a b t =
+        sym (value-norm T ρ σ b)
+        ∙ sym (Value.of_order_poly T.φ ρ σ (norm T a) (norm T b) t)
+        ∙ value-norm T ρ σ a
+
+    of_member : (a : Expr) (l : List Expr) → All l → Holds (member a l) → Good (run T ρ σ a)
+    of_member a [] h = absurd
+    of_member a (b ∷ l) h =
+        by_order_ind (λ r. Holds r → Good (run T ρ σ a)) (Poly.order_poly T.K (norm T a) (norm T b))
+          (of_member a l h.1) (λ e _. subst Good (of_norm a b e) h.0) (of_member a l h.1)
+
+    of_number : (p : Poly T.C) → Holds (is_number p) → Good (v p)
+    of_number (term c unit nil) t = subst⁻¹ Good (add-zero _ ∙ mul-one _) (good-cast c t)
+    of_number p t = absurd t
+
+    of_insert : (k : Bool) (a : Expr) (l : List Expr)
+        → All (insert (below k) a l)
+        → Good (run T ρ σ a) × All l
+    of_insert k a l =
+        go (is_number (norm T a)) (member a l)
+          (λ t. subst Good (value-norm T ρ σ a) (of_number (norm T a) t)) (of_member a l)
+      where
+        go : (x y : Bool)
+            → (Holds x → Good (run T ρ σ a))
+            → (All l → Holds y → Good (run T ρ σ a))
+            → All (cond x l (cond y l (a ∷ l)))
+            → Good (run T ρ σ a) × All l
+        go true y f g h = (f tt, h)
+        go false true f g h = (g h tt, h)
+        go false false f g h = h
+
+    abbrev pub Goods : Mono T.C → Type κ
+    Goods unit = Unit
+    Goods (factor b e k m) = Good (base T.φ ρ σ b ^ exp σ e) × Goods m
+
+    good-mono : (m : Mono T.C) → Goods m → Good (w m)
+    good-mono unit h = good-one
+    good-mono (factor b e k m) h = good-mul _ _ (good-pow _ (suc k) h.0) (good-mono m h.1)
+
+    goods-merge : (a : Base T.C) (e : Exp) (k : ℕ) (rest : Mono T.C → Mono T.C)
+        → Good (base T.φ ρ σ a ^ exp σ e)
+        → ((n : Mono T.C) → Goods n → Goods (rest n))
+        → (n : Mono T.C) → Goods n
+        → Goods (Poly.merge_mono T.K a e k rest n)
+    goods-merge a e k rest h r unit g = (h, r unit g)
+    goods-merge a e k rest h r (factor b f l n) g =
+        by_order_ind Goods (then (Poly.order_base T.K a b) (Poly.order_exp e f))
+          (g.0, goods-merge a e k rest h r n g.1) (λ _. (h, r n g.1)) (h, r (factor b f l n) g)
+
+    goods-mul : (m : Mono T.C) → Goods m → (n : Mono T.C) → Goods n → Goods (Poly.mul_mono T.K m n)
+    goods-mul unit h = λ n g. g
+    goods-mul (factor a e k m) h = goods-merge a e k (Poly.mul_mono T.K m) h.0 (goods-mul m h.1)
+
+    goods-to : (m : Mono T.C) (e : Exp) (k : ℕ) → Goods m → Goods (Poly.mono_to T.K m e k)
+    goods-to unit e k h = tt
+    goods-to (factor b f l m) e k h =
+        let x = base T.φ ρ σ b in
+        goods-mul (factor b (Poly.mul_exp f e) (l N.* k N.+ l N.+ k) unit)
+          (subst⁻¹ Good (ap (x ^◌) (exp-mul σ f e) ∙ pow-mul x _ _) (good-pow _ (exp σ e) h.0), tt)
+          (Poly.mono_to T.K m e k) (goods-to m e k h.1)
+
+    goods-pow : (m : Mono T.C) (s : Exps) → Goods m → Goods (mono_pow m s)
+    goods-pow m [] h = tt
+    goods-pow m (x ∷ s) h =
+        goods-mul (Poly.mono_to T.K m x.1 x.0) (goods-to m x.1 x.0 h) (mono_pow m s)
+          (goods-pow m s h)
+
+    goods-raised : (a : Base T.C) (e : Exp) (j : ℕ) (m : Mono T.C)
+        → Good (base T.φ ρ σ a ^ exp σ e)
+        → Goods m
+        → Goods (raised a e j m)
+    goods-raised a e N.zero m h g = g
+    goods-raised a e (suc j) m h g = (h, g)
+
+    goods-beyond : (m n : Mono T.C) → Goods m → Goods (beyond m n)
+    goods-beyond unit n h = tt
+    goods-beyond (factor a e k m) n h =
+        goods-raised a e (suc k N.- count a e n) (beyond m n) h.0 (goods-beyond m n h.1)
+
+    value-one : v (Poly.constant T.K T.K.one) ≡ 𝟙
+    value-one = Value.value-constant T.φ ρ σ T.K.one ∙ T.φ.cast-one
+
+    value-as_poly : (b : Base T.C) → v (as_poly b) ≡ base T.φ ρ σ b
+    value-as_poly (sum p) = refl
+    value-as_poly b = Value.value-atom T.φ ρ σ b
+
+    value-expand : (m : Mono T.C) → v (expand m) ≡ w m
+    value-expand unit = value-one
+    value-expand (factor b e k m) =
+        Value.value-mul T.φ ρ σ (Poly.poly_to T.K (as_poly b) e k) (expand m)
+        ∙ ap₂ ◌*◌
+            (Value.poly-to T.φ ρ σ (as_poly b) e k
+              ∙ ap (λ x. (x ^ exp σ e) ^ suc k) (value-as_poly b))
+            (value-expand m)
+
+    mono-pow : (m : Mono T.C) (s : Exps) → w (mono_pow m s) ≡ w m ^ exps σ s
+    mono-pow m [] = sym (pow-zero _)
+    mono-pow m (x ∷ s) =
+        Value.mono-mul T.φ ρ σ (Poly.mono_to T.K m x.1 x.0) (mono_pow m s)
+        ∙ ap₂ ◌*◌ (Value.mono-to T.φ ρ σ m x.1 x.0 ∙ sym (pow-mul _ _ _)) (mono-pow m s)
+        ∙ sym (pow-add _ _ _)
+
+    -- x is the fraction
+    abbrev pub Is : R → Fraction T.C → Type (ℓ ⊔ κ)
+    Is x f = (x * mono T.φ ρ σ f.den ≡ value T.φ ρ σ f.num) × Goods f.den
+
+    is-equal : {x y : R} (a : Fraction T.C) → x ≡ y → Is x a → Is y a
+    is-equal a e = subst (λ z. Is z a) e
+
+    is-whole : (p : Poly T.C) → Is (v p) (whole p)
+    is-whole p = (mul-one _, tt)
+
+    is-widened : {x : R} (a : Fraction T.C) (m : Mono T.C) → Is x a → Goods m → Is x (widened a m)
+    is-widened {x} a m (e, h) k =
+        (ap (x *◌) (Value.mono-mul T.φ ρ σ a.den m)
+            ∙ sym (mul_assoc x _ _)
+            ∙ ap₂ ◌*◌ e (sym (value-expand m))
+            ∙ sym (Value.value-mul T.φ ρ σ a.num (expand m)),
+          goods-mul a.den h m k)
+
+    is-common : {x y : R} (a b : Fraction T.C)
+        → Is x a
+        → Is y b
+        → Is x (common a b).0 × (y * w (common a b).0.den ≡ v (common a b).1)
+    is-common {x} {y} a b h k =
+        let P : Fraction T.C × Poly T.C → Type (ℓ ⊔ κ) = λ c. Is x c.0 × (y * w c.0.den ≡ v c.1) in
+        let across : P (widened a b.den, (widened b a.den).num) = (is-widened a b.den h k.1,
+          ap (y *◌) (
+              Value.mono-mul T.φ ρ σ a.den b.den
+              ∙ mul_comm _ _
+              ∙ sym (Value.mono-mul T.φ ρ σ b.den a.den))
+            ∙ (is-widened b a.den k h.1).0) in
+        let m = beyond b.den a.den in
+        let n = beyond a.den b.den in
+        by_order_ind P (Poly.order T.K (widened a m).den (widened b n).den) across
+          (λ t. (is-widened a m h (goods-beyond b.den a.den k.1),
+            ap (y *◌) (Value.of_order T.φ ρ σ (widened a m).den (widened b n).den t)
+              ∙ (is-widened b n k (goods-beyond a.den b.den h.1)).0))
+          across
+
+    is-plus : {x y : R} (a b : Fraction T.C) → Is x a → Is y b → Is (x + y) (plus a b)
+    is-plus {x} {y} a b h k =
+        let ((e, g), f) = is-common a b h k in
+        (add-mul x y _
+            ∙ ap₂ ◌+◌ e f
+            ∙ sym (Value.value-add T.φ ρ σ (common a b).0.num (common a b).1),
+          g)
+
+    is-times : {x y : R} (a b : Fraction T.C) → Is x a → Is y b → Is (x * y) (times a b)
+    is-times {x} {y} a b (e, h) (f, k) =
+        (ap (x * y *◌) (Value.mono-mul T.φ ρ σ a.den b.den)
+            ∙ mul-mul-mul_comm x y _ _
+            ∙ ap₂ ◌*◌ e f
+            ∙ sym (Value.value-mul T.φ ρ σ a.num b.num),
+          goods-mul a.den h b.den k)
+
+    is-negated : {x : R} (a : Fraction T.C) → Is x a → Is (T.neg x) (negated a)
+    is-negated {x} a (e, h) = (neg-mul x _ ∙ ap T.neg e ∙ sym (T.value-minus ρ σ a.num), h)
+
+    is-power : {x : R} (a : Fraction T.C) (s : Exps) → Is x a → Is (x ^ exps σ s) (power a s)
+    is-power {x} a s (e, h) =
+        (ap (x ^ exps σ s *◌) (mono-pow a.den s)
+            ∙ sym (mul-pow _ _ _)
+            ∙ ap (◌^ exps σ s) e
+            ∙ sym (Value.value-pow T.φ ρ σ a.num s),
+          goods-pow a.den s h)
+
+    is-under : (b : Base T.C) → Good (base T.φ ρ σ b) → Is (inv (base T.φ ρ σ b)) (under b)
+    is-under b h =
+        let x = base T.φ ρ σ b in
+        (ap (inv x *◌) (mul-one _ ∙ pow-one _ ∙ pow-one x)
+            ∙ recip-mul_cancel x (ne-zero x h)
+            ∙ sym value-one,
+          (subst⁻¹ Good (pow-one x) h, tt))
+
+    is-inverse :
+        (c : T.C) → Holds (is_good c) → Is (inv (T.φ.cast c)) (whole (Poly.constant T.K (flip c)))
+    is-inverse c t =
+        is-equal (whole (Poly.constant T.K (flip c)))
+          (Value.value-constant T.φ ρ σ (flip c) ∙ cast-flip c t)
+          (is-whole (Poly.constant T.K (flip c)))
+
+    is-without :
+        (c : T.C) (p : Poly T.C) → Holds (is_good c) → Good (v p) → Is (inv (v p)) (without c p)
+    is-without c p t k =
+        let x = T.φ.cast c in
+        let h = good-cast c t in
+        let q = Poly.times T.K (flip c) unit p in
+        let e : v q ≡ inv x * v p =
+          Value.value-times T.φ ρ σ (flip c) unit p ∙ ap (◌* v p) (mul-one _ ∙ cast-flip c t) in
+        is-equal (without c p)
+          (ap (inv x *◌) (ap inv e ∙ recip-mul (inv x) (v p) ∙ ap (◌* inv (v p)) (recip-recip x))
+            ∙ sym (mul_assoc _ _ _)
+            ∙ ap (◌* inv (v p)) (recip-mul_cancel x (ne-zero x h))
+            ∙ one-mul _)
+          (is-times (whole (Poly.constant T.K (flip c))) (under (sum q)) (is-inverse c t)
+            (is-under (sum q) (subst⁻¹ Good e (good-mul _ _ (good-recip x h) k))))
+
+    is-led : (c : T.C) (p : Poly T.C)
+        → Good (v p)
+        → Is (inv (v p)) (cond (is_good (lead c)) (without (lead c) p) (under (sum p)))
+    is-led c p h =
+        cond_ind (Is (inv (v p))) (is_good (lead c)) (λ t. is-without (lead c) p t h)
+          (is-under (sum p) h)
+
+    is-flipped : (k : Bool) (p : Poly T.C) → Good (v p) → Is (inv (v p)) (flipped k p)
+    is-flipped true (term c unit nil) h =
+        cond_ind (Is (inv (v (term c unit nil)))) (is_good c)
+          (λ t.
+            is-equal (whole (Poly.constant T.K (flip c))) (ap inv (sym (add-zero _ ∙ mul-one _)))
+              (is-inverse c t))
+          (is-under (sum (term c unit nil)) h)
+    is-flipped true (term c m p) h = is-led c (term c m p) h
+    is-flipped k p h = is-under (sum p) h
+
+    is-turned : {x : R} (k : Bool) (a : Fraction T.C) → Good x → Is x a → Is (inv x) (turned k a)
+    is-turned {x} k a g (e, h) =
+        let d = good-mono a.den h in
+        is-equal (turned k a)
+          (ap₂ ◌*◌ (value-expand a.den) (ap inv (sym e) ∙ recip-mul x _ ∙ mul_comm _ _)
+            ∙ sym (mul_assoc _ _ _)
+            ∙ ap (◌* inv x) (mul-recip _ (ne-zero _ d))
+            ∙ one-mul _)
+          (is-times (whole (expand a.den)) (flipped k a.num) (is-whole (expand a.den))
+            (is-flipped k a.num (subst Good e (good-mul _ _ g d))))
+
+    is-at_side : (s : Side) (a : Expr) (f : Fraction T.C) (l : List Expr)
+        → Is (run T ρ σ a) f
+        → All (insert s a l)
+        → Is (side s (run T ρ σ a)) (at_side s f) × All l
+    is-at_side above a f l x h = (x, h)
+    is-at_side (below k) a f l x h = let (g, r) = of_insert k a l h in (is-turned k f g x, r)
+
+    is-fraction : (s : Side) (a : Expr) (l : List Expr)
+        → All (factors s a l)
+        → Is (side s (run T ρ σ a)) (fraction s a) × All l
+    is-fraction s (add a b) l h =
+        let (x, k) = is-fraction above a _ h in
+        let (y, r) = is-fraction above b _ k in
+        is-at_side s (add a b) _ l (is-plus (fraction above a) (fraction above b) x y) r
+    is-fraction s (sub a b) l h =
+        let (x, k) = is-fraction above a _ h in
+        let (y, r) = is-fraction above b _ k in
+        let f = plus (fraction above a) (negated (fraction above b)) in
+        is-at_side s (sub a b) f l
+          (is-equal f (sym (T.sub-eq _ _)) (
+            is-plus (fraction above a) (negated (fraction above b)) x
+              (is-negated (fraction above b) y)))
+          r
+    is-fraction s (mul a b) l h =
+        let (x, k) = is-fraction s a _ h in
+        let (y, r) = is-fraction s b l k in
+        (is-equal (fraction s (mul a b)) (side-mul s _ _)
+            (is-times (fraction s a) (fraction s b) x y),
+          r)
+    is-fraction s (div a b) l h =
+        let (x, k) = is-fraction s a _ h in
+        let (y, r) = is-fraction (other s) b l k in
+        (is-equal (fraction s (div a b))
+            (ap (side s (run T ρ σ a) *◌) (side-recip s _)
+              ∙ side-mul s _ _
+              ∙ ap (side s) (sym (T.div-eq _ _)))
+            (is-times (fraction s a) (fraction (other s) b) x y),
+          r)
+    is-fraction s (pow a n) l h =
+        let (x, r) = is-fraction (under_power s n) a l h in
+        (is-equal (fraction s (pow a n))
+            (ap (side (under_power s n) (run T ρ σ a) ^◌) (exps-norm σ n) ∙ side-pow s n _ _)
+            (is-power (fraction (under_power s n) a) (norm_nat n) x),
+          r)
+    is-fraction s (neg a) l h =
+        let (x, r) = is-fraction s a l h in
+        (is-equal (fraction s (neg a)) (side-neg s _) (is-negated (fraction s a) x), r)
+    is-fraction s (recip a) l h =
+        let (x, r) = is-fraction (other s) a l h in
+        (is-equal (fraction (other s) a) (side-recip s _) x, r)
+    is-fraction s (nsmul n a) l h =
+        let p = norm T (cast n) in
+        let (y, k) = is-fraction s a _ h in
+        let (x, r) =
+          is-at_side s (cast n) (whole p) l
+            (is-equal (whole p) (value-norm T ρ σ (cast n)) (is-whole p)) k in
+        (is-equal (fraction s (nsmul n a)) (side-mul s _ _ ∙ ap (side s) (sym (T.nsmul-eq _ _)))
+            (is-times (at_side s (whole p)) (fraction s a) x y),
+          r)
+    is-fraction (below k) (var i) l h =
+        let (g, r) = of_insert k (var i) l h in (is-under (atom i) g, r)
+    is-fraction (below k) (cast (cvar i)) l h =
+        let (g, r) = of_insert k (cast (cvar i)) l h in (is-under (Poly.cast i) g, r)
+    is-fraction s a l h =
+        is-at_side s a (whole (norm T a)) l
+          (is-equal (whole (norm T a)) (value-norm T ρ σ a) (is-whole (norm T a))) h
+
+  -- the two terms times a common denominator
+  abbrev pub cleared : Expr → Expr → Poly T.C × Poly T.C
+  cleared a b = let c = common (fraction above a) (fraction above b) in (c.0.num, c.1)
+
+  -- what is asked of the factors of the denominators
+  abbrev pub Defined : {s t : R} → Read T s t → Type κ
+  Defined q = All q.0 q.1 (factors above q.2 (factors above q.3 []))
+
+  pub is-cleared : {s t : R} (q : Read T s t)
+      → Defined q
+      → (d : R) × Good d
+        × (s * d ≡ value T.φ q.0 q.1 (cleared q.2 q.3).0)
+        × (t * d ≡ value T.φ q.0 q.1 (cleared q.2 q.3).1)
+  is-cleared (ρ, σ, a, b, e, f) h =
+      let (x, k) = is-fraction ρ σ above a _ h in
+      let (y, _) = is-fraction ρ σ above b [] k in
+      let ((p, g), q) = is-common ρ σ (fraction above a) (fraction above b) x y in
+      let m = (common (fraction above a) (fraction above b)).0.den in
+      (mono T.φ ρ σ m, good-mono ρ σ m g, ap (◌* mono T.φ ρ σ m) (sym e) ∙ p,
+        ap (◌* mono T.φ ρ σ m) (sym f) ∙ q)
+
+  -- in any setting of a field, such as one that reads multiples
+  pub field_in : {s t : R} (q : Read T s t)
+      → Alike T (cleared q.2 q.3).0 (cleared q.2 q.3).1
+      → Defined q
+      → s ≡ t
+  field_in q t h =
+      let (d, g, e, f) = is-cleared q h in
+      let c = cleared q.2 q.3 in
+      SemifieldLaws.mul_right_cancel (semifield (field_of D)) d (ne-zero d g)
+        (e ∙ of_alike T q.0 q.1 c.0 c.1 t ∙ sym f)
+
+pub field {ℓ} : {R : Type ℓ} ⦃F : CharZero R⦄ {s t : R} (q : Read (setting F) s t)
+    → Alike
+        (setting F)
+        (cleared (rational F) (nonzero F) q.2 q.3).0
+        (cleared (rational F) (nonzero F) q.2 q.3).1
+    → Defined (rational F) (nonzero F) q
+    → s ≡ t
+field ⦃F⦄ = field_in (rational F) (nonzero F)
+
+pub any_field {ℓ} : {R : Type ℓ} ⦃F : Nontrivial R⦄ {s t : R} (q : Read (integral F).T s t)
+    → Alike
+        (integral F).T
+        (cleared (integral F) (any_nonzero F) q.2 q.3).0
+        (cleared (integral F) (any_nonzero F) q.2 q.3).1
+    → Defined (integral F) (any_nonzero F) q
+    → s ≡ t
+any_field ⦃F⦄ = field_in (integral F) (any_nonzero F)

@@ -1,0 +1,58 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Copies between the kernel and a buffer that may fault. `pinRead` and `copyOut` in `Monad` are
+-- undefined unless the whole buffer is promised. `copyFromUser` and `copyToUser` fail with EFAULT
+-- instead if a page of it is sure to fault.
+use X86.Base.Address.{pageBytes}
+use X86.Base.Bits
+use X86.Base.Bits.{Byte}
+use X86.Init.{
+  List, Nat, addNat, divNat, max, min, mulNat, subNat, !◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌,
+}
+use X86.State.Translation.{AccessKind, eqAccessKind}
+use X86.Std.List
+use X86User.Abi.Errno.{EFAULT}
+use X86User.Linux.Interface.{Chance}
+use X86User.Linux.Mm.PageRange.{pagesFor}
+use X86User.Linux.Mm.Pages.{MmState-bufferMustFault}
+use X86User.Linux.Mm.Stack.{growToRefused}
+use X86User.Linux.Monad.{M, chance, copyOut, demand, fail, forM, getMm, havocAll, pinRead, when}
+use X86User.Machine.AddressSpace.{Buffer, Buffer-forStore}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{request}
+use X86User.Machine.KernelProg.{KernelReq, ◌>>=◌, ◌>>◌}
+
+-- The parts of a range within each page.
+unfoldable pub splitByPage : (r : Buffer) → List Buffer
+splitByPage r =
+    let a = Bits.toNat r.start in
+    List.map
+      (λ page.
+        let start = max a (page * pageBytes) in
+        record {
+          start = Bits.ofNat 64 start;
+          size = min (a + r.size) ((page + 1) * pageBytes) - start;
+          kind = r.kind;
+        })
+      (List.range' (a / pageBytes) (pagesFor (a + r.size) - a / pageBytes))
+
+-- Fail with EFAULT if a page is sure to fault. It must stay so while Linux uses the others.
+unfoldable pub failIfFaults : (r : Buffer) → M Unit
+failIfFaults r = do
+  x ← getMm
+  let refused = List.filter (MmState-bufferMustFault x) (splitByPage r)
+  let usable = List.filter (λ y. ! MmState-bufferMustFault x y) (splitByPage r)
+  when (! List.isEmpty refused) do
+    growToRefused x refused
+    forM (λ y. request (KernelReq.pin y)) usable
+    when (r.kind == AccessKind.write && (← chance Chance.partialWrite)) (havocAll usable)
+    demand (List.all refused (MmState-bufferMustFault (← getMm)))
+    fail EFAULT
+
+unfoldable pub copyFromUser : (a : U64) (size : Nat) → M (List Byte)
+copyFromUser a size = do
+  failIfFaults (record { start = a; size = size; kind = AccessKind.read })
+  pinRead a size
+
+unfoldable pub copyToUser : (a : U64) (bytes : List Byte) → M Unit
+copyToUser a bytes = do failIfFaults (Buffer-forStore a bytes); copyOut a bytes

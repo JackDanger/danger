@@ -1,0 +1,225 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! What a macro wrote, from its check until it is all in the output.
+
+ghost { from Rattle.syntax.specs.Input use KeepsToken };
+
+use super::marks::{has_contract_in_inner_item, has_partial};
+use super::{Setting, called_path, copy_of, statements};
+use crate::antt_text::span_at;
+use crate::contracts::{Binding, Written, picks_dialect};
+use crate::erase::erase_in_expansion;
+use crate::trace::Traces;
+use crate::{Conditions, Error};
+use base::Name;
+use limits::Limit;
+use syntax::{Call, Input, Nonterminal, Origin, Token, TokenBuf, TokenKind};
+
+/// What a macro wrote, while it is being appended to the output.
+#[derive(Drop)]
+pub(super) struct Expansion {
+    pub(super) written: Written,
+    /// How much of it has been appended or replaced.
+    done: usize,
+    pub(super) setting: Setting,
+    /// The calls in it that are still to be replaced, from the last to the first.
+    calls: Vec<InnerCall>,
+    /// What follows the last of them, if it had any.
+    rest: Option<TokenBuf>,
+}
+
+/// A call in an expansion. It has copies, since a parsed call would borrow the expansion.
+#[derive(Drop)]
+pub(super) struct InnerCall {
+    pub(super) setting: Setting,
+    pub(super) path: Vec<(Name, Origin)>,
+    pub(super) before: TokenBuf,
+    pub(super) itself: TokenBuf,
+    pub(super) arguments: TokenBuf,
+}
+
+impl InnerCall {
+    fn new(call: &Call<'_>, traces: &mut Traces) -> Self {
+        InnerCall {
+            setting: Setting::of(call, traces.for_call(call.written)),
+            path: called_path(call.path),
+            before: copy_of(call.before),
+            itself: copy_of(call.written),
+            arguments: copy_of(call.arguments),
+        }
+    }
+}
+
+impl Expansion {
+    /// Checks what a macro wrote, and opens a bracket if it needs one. `room` is how many more
+    /// expansions may nest here, counting this one.
+    pub(super) fn start(
+        conditions: Conditions<'_>,
+        setting: Setting,
+        written: Written,
+        is_partial: bool,
+        room: usize,
+        is_late: bool,
+        traces: &mut Traces,
+        out: &mut TokenBuf,
+    ) -> Result<Self, Error>
+        ensures { KeepsToken out.old out.new }
+    {
+        let written = without_last_semicolon(setting.position, written);
+        let mut written = erase_in_expansion(conditions, setting.position, written)?;
+        if conditions.allows_any {
+            written.tokens = super::rewrite_expanded_unions(written.tokens);
+        }
+        if setting.may_be_followed
+            && let Some(ended) = statements::ended(written.input(), setting.trace)
+        {
+            written.tokens = ended;
+        }
+        if conditions.allows_any && picks_dialect(written.input()) {
+            return Err(Error::WritesContract);
+        }
+        if let Some((fragment, bracket)) = setting.brackets(written.input()) {
+            out.push(&Token::open(fragment, bracket).with_trace(setting.trace));
+        }
+        let (calls, rest) = checked_calls(setting.position, &written, is_partial, is_late, traces)?;
+        if room == 0 {
+            return Err(Error::Reached(Limit::MacroDepth));
+        }
+        Ok(Expansion {
+            written,
+            done: 0,
+            setting,
+            calls,
+            rest,
+        })
+    }
+
+    /// What follows this expansion also follows a call at its end.
+    pub(super) fn next_call(&mut self) -> Option<InnerCall> {
+        let mut call = self.calls.pop()?;
+        if self.calls.is_empty()
+            && matches!(&self.rest, Some(rest) if rest.input().kind_after(0) == TokenKind::End)
+        {
+            call.setting.may_be_followed = self.setting.may_be_followed;
+        }
+        Some(call)
+    }
+
+    /// Call this just before its next part is appended.
+    pub(super) fn pass(
+        &mut self,
+        part: Input<'_>,
+        out: &TokenBuf,
+        bindings: &mut Vec<Binding>,
+    ) -> Result<(), Error> {
+        self.move_bindings(part.as_str().len(), out, bindings)?;
+        self.skip(part);
+        Ok(())
+    }
+
+    pub(super) fn skip(&mut self, part: Input<'_>) {
+        self.done = self.done.saturating_add(part.as_str().len());
+    }
+
+    /// Adds those of its next `len` bytes, at the places that they get when appended.
+    fn move_bindings(
+        &self,
+        len: usize,
+        out: &TokenBuf,
+        bindings: &mut Vec<Binding>,
+    ) -> Result<(), Error> {
+        for binding in &self.written.bindings {
+            if let Some(offset) = (binding.span.start() as usize).checked_sub(self.done)
+                && offset < len
+            {
+                let start = out.input().as_str().len().saturating_add(offset);
+                let mut moved = binding.clone();
+                moved.span = span_at(start, binding.span.len() as usize)?;
+                bindings.push(moved);
+            }
+        }
+        Ok(())
+    }
+
+    /// Appends what follows its last call, and closes its bracket if it has one.
+    pub(super) fn append_rest(
+        &self,
+        out: &mut TokenBuf,
+        bindings: &mut Vec<Binding>,
+    ) -> Result<(), Error>
+        ensures { KeepsToken out.old out.new }
+    {
+        let input = self.written.input();
+        self.move_bindings(usize::MAX, out, bindings)?;
+        match &self.rest {
+            Some(rest) => out.append(rest.input()),
+            None => out.append(input),
+        }
+        if let Some((_, bracket)) = self.setting.brackets(input) {
+            out.push(&Token::close(bracket).with_trace(self.setting.trace));
+        }
+        Ok(())
+    }
+}
+
+/// One `;` may follow an expression, and counts for nothing.
+fn without_last_semicolon(position: Nonterminal, mut written: Written) -> Written {
+    let input = written.input();
+    if position == Nonterminal::Expression
+        && let Some(before) = input.as_str().strip_suffix(";")
+        && let Some(expression) = input.between(0, before.len())
+    {
+        written.tokens = copy_of(expression);
+    }
+    written
+}
+
+/// Refuses what a macro may not write, and gives the calls in it from the last to the first, and what
+/// follows them.
+fn checked_calls(
+    position: Nonterminal,
+    whole: &Written,
+    is_partial: bool,
+    is_late: bool,
+    traces: &mut Traces,
+) -> Result<(Vec<InnerCall>, Option<TokenBuf>), Error> {
+    let is_plain = match whole.plain_form {
+        Some(Nonterminal::Expression) if position == Nonterminal::Statements => true,
+        form => form == Some(position),
+    };
+    if is_plain {
+        return Ok((Vec::new(), None));
+    }
+
+    let written = whole.input();
+    let piece = match syntax::parse_piece(position, written) {
+        Ok(piece) => piece,
+        Err((_, syntax::Error::AnttInMacro)) => return Err(Error::WritesContract),
+        Err((_, error)) => return Err(Error::Syntax(error)),
+    };
+    if written.kind_after(piece.end() as usize) != TokenKind::End {
+        return Err(Error::Syntax(syntax::Error::Expected(TokenKind::End)));
+    }
+    let is_refused = if !whole.texts.is_empty() || piece.has_contract(is_partial) {
+        !whole.owns_its_contracts(&piece, is_partial)
+    } else {
+        !is_partial && has_partial(written)?
+    };
+    if is_refused || has_contract_in_inner_item(&piece) {
+        return Err(Error::WritesContract);
+    }
+    if is_late && piece.has_item_statement() {
+        return Err(Error::ItemInBody);
+    }
+
+    let (mut calls, mut rest) = (Vec::new(), None);
+    for call in piece.calls().iter().rev() {
+        if rest.is_none() {
+            rest = Some(copy_of(call.after));
+        }
+        calls.push(InnerCall::new(call, traces));
+    }
+    Ok((calls, rest))
+}

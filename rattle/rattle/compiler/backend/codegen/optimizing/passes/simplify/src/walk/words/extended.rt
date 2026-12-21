@@ -1,0 +1,154 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Rules for what reads only the low bits of a word: extensions that it need not wait for.
+
+ghost { from Rattle.mid.types use Operand };
+ghost { from Rattle.simplify.specs.Variants use a_inst_sext };
+ghost { from Rattle.simplify.specs.Walk.Reading use KeepsLow, SameLow };
+ghost {
+  from Rattle.simplify.specs.Walk.Told use
+    Aimed, Holding, Live, Valued, WalkOk, inst_word, no_reg, out_of
+};
+ghost { from RattleLemmas.Tests use Passes as T };
+
+use crate::values::known;
+use crate::walk::arith::{out_of_order, plain, zext};
+use crate::walk::deciding::conditions::unextended;
+use crate::walk::deciding::gaps::Question;
+use crate::walk::deciding::reach::unsigned_most;
+use crate::walk::state::{Dest, Stage, Walk, in_reg};
+use crate::walk::tables::value_table::Expr;
+use crate::walk::tables::values::def;
+use crate::walk::words::exact;
+use machine::{Size, Width};
+use mid::{BinOp, Inst, Operand, Reg};
+use mid_func::operand::{reg, same};
+use support::word;
+
+/// Whether the low bits of the result depend on the low bits of the operands alone.
+fn keeps_low(op: BinOp) -> bool
+    ensures { T result → KeepsLow op }
+{
+    match op {
+        BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor => true,
+        BinOp::MulHigh
+        | BinOp::Shl
+        | BinOp::Shr
+        | BinOp::Sar
+        | BinOp::Rol
+        | BinOp::Deposit
+        | BinOp::Extract
+        | BinOp::MulHighSigned
+        | BinOp::ClmulLow
+        | BinOp::ClmulHigh => false,
+    }
+}
+
+/// An operand with the low `width` bits of `a`. In the last walk an operation on 32 bits is made
+/// again of its operands without their zero extensions. Before it, `vector` reads them.
+pub fn low_bits(w: &mut Walk, width: Width, a: Operand) -> Operand
+    requires { WalkOk w.old × Live (out_of w.old) a }
+    ensures { SameLow w.old w.new width a result }
+{
+    if let Some(n) = exact::narrowed(w, width, a) {
+        return n.emit(w, Dest::Fresh);
+    }
+    let Inst::Bin {
+        op,
+        s: Size::S32,
+        lhs,
+        rhs,
+        ..
+    } = def(w.out, &w.t.values, a)
+    else {
+        return a;
+    };
+    if w.stage != Stage::Last || word::bits(width) >= 32 || !keeps_low(op) {
+        return a;
+    }
+    let x = unextended(w.out, &w.t.values, width, lhs);
+    let y = unextended(w.out, &w.t.values, width, rhs);
+    if same(x, lhs) && same(y, rhs) {
+        a
+    } else if op != BinOp::Sub && out_of_order(x, y) {
+        plain(w, Dest::Fresh, op, Size::S32, y, x)
+    } else {
+        plain(w, Dest::Fresh, op, Size::S32, x, y)
+    }
+}
+
+pub fn emit(w: &mut Walk, dest: Dest, from: Width, to: Size, src: Reg) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) (Operand.Reg src) }
+    ensures {
+        Valued w.old w.new dest
+          (Holding (Operand.Reg src))
+          (inst_word (a_inst_sext from to no_reg src))
+          result
+    }
+{
+    let k = known::sign_extended(from, to, w.t.values.known_of(reg(src)));
+    if k.is_exact() {
+        return w.value(dest, Expr::Sext { from, to, src }, k);
+    }
+    let q = Question {
+        out: w.out,
+        t: w.t,
+        dom: &w.analyses.dom,
+        at: w.block,
+    };
+    match unsigned_most(&q, from, reg(src)) {
+        Some(top) => w.value(dest, Expr::Sext { from, to, src }, known::range(0, top)),
+        None => w.value(dest, Expr::Sext { from, to, src }, k),
+    }
+}
+
+/// Whether the word is a counter, or is made of one and a number, as an index beside it is.
+fn follows_counter(w: &Walk, a: Operand) -> bool
+    requires { WalkOk w.now × Live (out_of w.now) a }
+{
+    match def(w.out, &w.t.values, a) {
+        Inst::Bin {
+            lhs,
+            rhs: Operand::Imm { .. },
+            ..
+        } => w.t.is_counter(lhs),
+        _ => w.t.is_counter(a),
+    }
+}
+
+/// A number that is not negative is extended with zeros, and two extensions of the sign are one.
+pub fn sext(w: &mut Walk, dest: Dest, from: Width, to: Size, src: Reg) -> Operand
+    requires { WalkOk w.old × Aimed (out_of w.old) dest × Live (out_of w.old) (Operand.Reg src) }
+    ensures {
+        Valued w.old w.new dest
+          (Holding (Operand.Reg src))
+          (inst_word (a_inst_sext from to no_reg src))
+          result
+    }
+{
+    if word::bits(from) >= word::bits(word::width_of(to)) {
+        return emit(w, dest, from, to, src);
+    }
+    let is_due = w.stage == Stage::Last || follows_counter(w, reg(src));
+    if is_due && known::is_not_negative(from, w.t.values.known_of(reg(src))) {
+        return zext(w, dest, from, reg(src));
+    }
+    let bare = unextended(w.out, &w.t.values, from, reg(src));
+    if let Inst::Sext {
+        from: inner,
+        to: size,
+        src: first,
+        ..
+    } = def(w.out, &w.t.values, bare)
+    {
+        let bits = word::bits(from);
+        if word::bits(inner) <= bits && bits <= word::bits(word::width_of(size)) {
+            return emit(w, dest, inner, to, first);
+        }
+    }
+    let low = low_bits(w, from, bare);
+    let low = in_reg(w, Dest::Fresh, low);
+    emit(w, dest, from, to, low)
+}

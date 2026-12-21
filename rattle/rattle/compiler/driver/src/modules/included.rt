@@ -1,0 +1,201 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The files that a source includes. They are read with it, before any macro is expanded.
+
+use super::paths::{folder_of, within};
+use super::read_source;
+use base::SourceFile;
+use files::Files;
+use resolve::Surroundings;
+use syntax::TokenKind::{self, Bang, CloseBrace, CloseBracket, CloseParen, ColonColon, End, Identifier, OpenBrace, OpenBracket, OpenParen, Semicolon};
+use syntax::{escapes, first_token, token_after, trivia_len};
+
+/// Expands `include!("path.rs")` invocations in a `.rs` file after `#[cfg]` erasure.
+pub(super) fn expand_includes<F: Files>(
+    files: &F,
+    top: &str,
+    path: &str,
+    source: SourceFile,
+) -> SourceFile {
+    if !source.as_str().contains("include") {
+        return source;
+    }
+    let Some(expanded) = expand_text(files, top, path, source.as_str(), 0) else {
+        return source;
+    };
+    SourceFile::new(expanded).unwrap_or(source)
+}
+
+fn expand_text<F: Files>(
+    files: &F,
+    top: &str,
+    path: &str,
+    text: &str,
+    depth: usize,
+) -> Option<String> {
+    if depth >= 16 || !text.contains("include") {
+        return None;
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut copied = 0usize;
+    let mut pos = 0usize;
+    let mut changed = false;
+
+    while pos < bytes.len() {
+        let start = pos.saturating_add(trivia_len(&bytes[pos..]));
+        let (kind, len) = first_token(&bytes[start..]);
+        if kind == End {
+            break;
+        }
+        let end = start.saturating_add(len);
+        let spelling = text.get(start..end).unwrap_or("");
+
+        // Match `include!(...)`, `core::include!(...)`, `std::include!(...)`, `::core::include!(...)`.
+        let mut call_start = start;
+        let mut name_end = end;
+        let mut is_include = kind == Identifier && spelling == "include";
+        if !is_include && (kind == ColonColon || (kind == Identifier && matches!(spelling, "core" | "std"))) {
+            let mut scan = start;
+            if kind == ColonColon {
+                scan = end.saturating_add(trivia_len(&bytes[end..]));
+                let (k1, l1) = first_token(&bytes[scan..]);
+                if k1 == Identifier && matches!(text.get(scan..scan + l1), Some("core" | "std")) {
+                    scan = scan + l1;
+                } else {
+                    pos = end;
+                    continue;
+                }
+            } else {
+                scan = end;
+            }
+            let s2 = scan.saturating_add(trivia_len(&bytes[scan..]));
+            let (k2, l2) = first_token(&bytes[s2..]);
+            if k2 == ColonColon {
+                let s3 = (s2 + l2).saturating_add(trivia_len(&bytes[s2 + l2..]));
+                let (k3, l3) = first_token(&bytes[s3..]);
+                if k3 == Identifier && text.get(s3..s3 + l3) == Some("include") {
+                    is_include = true;
+                    call_start = start;
+                    name_end = s3 + l3;
+                }
+            }
+        }
+
+        if is_include {
+            let bang_at = name_end.saturating_add(trivia_len(&bytes[name_end..]));
+            let (bk, bl) = first_token(&bytes[bang_at..]);
+            if bk == Bang {
+                let open_at = (bang_at + bl).saturating_add(trivia_len(&bytes[bang_at + bl..]));
+                let (ok, ol) = first_token(&bytes[open_at..]);
+                let close_kind = match ok {
+                    OpenParen => Some(CloseParen),
+                    OpenBracket => Some(CloseBracket),
+                    OpenBrace => Some(CloseBrace),
+                    _ => None,
+                };
+                if let Some(expected_close) = close_kind {
+                    let arg_at = (open_at + ol).saturating_add(trivia_len(&bytes[open_at + ol..]));
+                    let (ak, al) = first_token(&bytes[arg_at..]);
+                    let arg_str = text.get(arg_at..arg_at + al).unwrap_or("");
+                    let after_arg = (arg_at + al).saturating_add(trivia_len(&bytes[arg_at + al..]));
+                    let (ck, cl) = first_token(&bytes[after_arg..]);
+                    if ak == TokenKind::Quoted
+                        && ck == expected_close
+                        && let Some(written) = escapes::string_of(arg_str)
+                        && let Some(full) = within(top, folder_of(path), written.as_str())
+                            .or_else(|| within(folder_of(top), folder_of(path), written.as_str()))
+                        && let Ok(included_src) = read_source(files, full.as_str())
+                    {
+                        let nested = expand_text(files, top, full.as_str(), included_src.as_str(), depth + 1);
+                        let body_str = match nested {
+                            Some(ref body) => body.as_str(),
+                            None => included_src.as_str(),
+                        };
+                        let mut call_end = after_arg + cl;
+                        // Consume trailing `;` for item-level `include!("...");` (not `const X = include!("val.rs");`).
+                        let trimmed_body = body_str.trim_end();
+                        if trimmed_body.is_empty() || trimmed_body.ends_with(';') || trimmed_body.ends_with('}') {
+                            let semi_at = call_end.saturating_add(trivia_len(&bytes[call_end..]));
+                            let (sk, sl) = first_token(&bytes[semi_at..]);
+                            if sk == Semicolon {
+                                call_end = semi_at + sl;
+                            }
+                        }
+                        out.push_str(text.get(copied..call_start).unwrap_or(""));
+                        out.push_str(body_str);
+                        out.push('\n');
+                        copied = call_end;
+                        pos = call_end;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        pos = end;
+    }
+
+    if !changed {
+        return None;
+    }
+    out.push_str(text.get(copied..).unwrap_or(""));
+    Some(out)
+}
+
+/// `top` is the folder of the crate's root. A file that can't be read is left out, since only a call that
+/// is expanded needs its file.
+pub(super) fn surroundings<F: Files>(files: &F, top: &str, path: &str, text: &str) -> Surroundings {
+    let (mut included, mut included_bytes, mut included_paths) = (Vec::new(), Vec::new(), Vec::new());
+    let mut rest = text;
+    while let Some((before, after)) = rest.split_once('!') {
+        let macro_name = before.trim_end();
+        if (macro_name.ends_with("include_str") || macro_name.ends_with("include_bytes"))
+            && let Some(written) = literal_argument(after)
+            && let Some(full) = within(top, folder_of(path), written.as_str())
+        {
+            if macro_name.ends_with("include_str")
+                && let Ok(source) = &read_source(files, full.as_str())
+            {
+                included.push((written.clone(), String::from(source.as_str())));
+                included_paths.push(full.clone());
+            } else if macro_name.ends_with("include_bytes")
+                && let Ok(bytes) = files.read(full.as_str())
+            {
+                included_bytes.push((written.clone(), escaped_bytes(&bytes)));
+                included_paths.push(full.clone());
+            }
+        }
+        rest = after;
+    }
+    Surroundings {
+        path: String::from(path),
+        included,
+        included_bytes,
+        included_paths,
+    }
+}
+
+/// Each byte as `\xNN`, so that a byte string with this body holds exactly these bytes.
+fn escaped_bytes(bytes: &[u8]) -> String {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    let mut text = String::with_capacity(bytes.len().saturating_mul(4));
+    for &byte in bytes {
+        text.push('\\');
+        text.push('x');
+        text.push(char::from(DIGITS[usize::from(byte >> 4)]));
+        text.push(char::from(DIGITS[usize::from(byte & 15)]));
+    }
+    text
+}
+
+/// `call` follows the `!`.
+fn literal_argument(call: &str) -> Option<String> {
+    let (start, Some((OpenBrace | OpenBracket | OpenParen, _))) = token_after(call, 0) else {
+        return None;
+    };
+    let (_, argument) = token_after(call, start.saturating_add(1)).1?;
+    escapes::string_of(argument)
+}

@@ -1,0 +1,194 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The slots that a thunk reads and writes.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use load_unchanged, stored_writes
+from Rattle.assembler.specs.Machine use
+    Core, load, push, register_number, set_flags, set_register, unknown_flags, xmm_number
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Signature, Slot, Taken, after_argument, after_arguments, float_register, float_slot,
+    in_float, in_two_words, in_word, next_slot, next_word, not_passed, slot_word, stack_slot,
+    take_next, take_slot, type_of, word_passing, word_register, word_slot
+from Rattle.x64_refinement.specs.Instructions use R10, Rax, Rsp, Xmm
+from Rattle.x64_refinement.specs.Internal.Thunk use words_taken
+from Rattle.x64_refinement.specs.Lemmas.Invariant use kept
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Opening use incoming
+from RattleFunction.Processor use Setting
+from RattleLanguage.Syntax use Ty, u128
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value
+from RattleLists.Cases use of_cond
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub words_taken_is : (count : ℕ)
+    → ((words_taken count).words ≡ min count 6) × ((words_taken count).stack ≡ count - 6)
+words_taken_is zero = (refl, refl)
+words_taken_is (suc count) = by_room (words_taken count) (words_taken_is count) _ refl
+  where
+    by_room : (taken : Taken)
+        → (taken.words ≡ min count 6) × (taken.stack ≡ count - 6)
+        → (b : Bool) → ltb taken.words 6 ≡ b
+        → let after = take_slot (cond b (word_slot taken.words) (stack_slot taken.stack)) taken in
+          (after.words ≡ min (suc count) 6) × (after.stack ≡ suc count - 6)
+    by_room taken before true holds = grind_qf only (before, holds)
+    by_room taken before false holds = grind_qf only (before, holds)
+
+abbrev pub IsTaken : Taken → Slot → Type 0
+IsTaken taken (word_slot index) = index < taken.words × index < 6
+IsTaken taken (float_slot index) = index < taken.floats × index < 8
+IsTaken taken (stack_slot index) = index < taken.stack
+
+abbrev pub IsNext : Taken → Slot → Type 0
+IsNext taken (word_slot index) = (index ≡ taken.words) × index < 6
+IsNext taken (float_slot index) = (index ≡ taken.floats) × index < 8
+IsNext taken (stack_slot index) = index ≡ taken.stack
+
+pub word_is_next : (taken : Taken) → IsNext taken (next_word taken)
+word_is_next taken =
+    of_cond (IsNext taken) (ltb taken.words 6) _ _ (λ holds. (refl, grind_qf only holds)) λ _. refl
+
+pub slot_is_next : (passing : Passing) (taken : Taken) → IsNext taken (next_slot passing taken)
+slot_is_next in_float taken =
+    of_cond (IsNext taken) (ltb taken.floats 8) (float_slot taken.floats) (next_word taken)
+      (λ holds. (refl, grind_qf only holds)) λ _. word_is_next taken
+slot_is_next _ taken = word_is_next taken
+
+pub record TakesMore (old new : Taken) (most : ℕ) : Type 0 where
+  pub counts :
+      old.words ≤ new.words
+      × old.floats ≤ new.floats
+      × old.stack ≤ new.stack
+      × new.stack ≤ old.stack + most
+
+pub taking : (slot : Slot) (taken : Taken)
+    → IsNext taken slot
+    → TakesMore taken (take_slot slot taken) 1 × IsTaken (take_slot slot taken) slot
+taking (word_slot _) taken is_next = omega only is_next
+taking _ taken is_next = omega only is_next
+
+pub still_taken : {old new : Taken} {most : ℕ}
+    → TakesMore old new most
+    → (slot : Slot) → IsTaken old slot
+    → IsTaken new slot
+still_taken more (word_slot _) before = omega only (more.counts, before)
+still_taken more _ before = omega only (more.counts, before)
+
+pub argument_takes :
+    (passing : Passing) (taken : Taken) → TakesMore taken (after_argument passing taken) 2
+argument_takes not_passed _ = omega
+argument_takes in_two_words taken =
+    let middle = take_next in_word taken in
+    omega only ((taking _ taken (word_is_next taken)).0.counts,
+      (taking _ middle (word_is_next middle)).0.counts)
+argument_takes passing taken =
+    omega only (taking (next_slot passing taken) taken (slot_is_next passing taken)).0.counts
+
+pub arguments_take : (passing : Ty → Passing) (types : List Ty) (taken : Taken)
+    → (after_arguments (map passing types) taken).stack ≤ taken.stack + 2 * length types
+arguments_take _ [] _ = omega
+arguments_take passing (ty ∷ rest) taken =
+    omega only (arguments_take passing rest (after_argument (passing ty) taken),
+      (argument_takes (passing ty) taken).counts)
+
+pub takes_a_word : (ty : Concrete) (taken : Taken)
+    → after_argument (word_passing ty) taken ≡ take_next in_word taken
+takes_a_word (Concrete.scalar (Ty.int u128)) _ = refl
+takes_a_word _ _ = refl
+
+pub take_words : (values : List Value) (first total : ℕ)
+    → first + length values ≡ total
+    → after_arguments (map (λ value. word_passing (type_of value)) values) (words_taken first)
+      ≡ words_taken total
+take_words [] first total sum = let same : first ≡ total = omega only sum in ap words_taken same
+take_words (value ∷ rest) first total sum =
+    ap (after_arguments (map (λ it. word_passing (type_of it)) rest))
+      (takes_a_word (type_of value) (words_taken first))
+    ∙ take_words rest (suc first) total (omega only sum)
+
+-- What a call from this core would pass, if `rsp` is `bottom`.
+abbrev pub outgoing_word : (bottom : ℕ) → Core → Slot → ℕ
+outgoing_word _ s (word_slot index) = s.register (word_register index)
+outgoing_word _ s (float_slot index) = s.xmm (float_register index)
+outgoing_word bottom s (stack_slot index) = load 8 (bottom + 8 * index) s.bytes
+
+abbrev pub argument_registers : Core → List ℕ × (Xmm → ℕ)
+argument_registers s = ((incoming s).words, s.xmm)
+
+abbrev nth_word : List ℕ → ℕ → ℕ
+nth_word [] _ = 0
+nth_word (first ∷ _) zero = first
+nth_word [ first ] (suc _) = first
+nth_word (_ ∷ second ∷ rest) (suc index) = nth_word (second ∷ rest) index
+
+register_is_listed :
+    (s : Core) (index : ℕ) → s.register (word_register index) ≡ nth_word (incoming s).words index
+register_is_listed _ (suc (suc (suc (suc (suc (suc _)))))) = refl
+register_is_listed _ _ = refl
+
+pub same_word_register : (s t : Core)
+    → (incoming t).words ≡ (incoming s).words
+    → (index : ℕ) → t.register (word_register index) ≡ s.register (word_register index)
+same_word_register s t same index =
+    register_is_listed t index
+    ∙ ap (λ all. nth_word all index) same
+    ∙ sym (register_is_listed s index)
+
+pub same_outgoing : (bottom : ℕ) (s t : Core)
+    → argument_registers t ≡ argument_registers s
+    → t.bytes ≡ s.bytes
+    → (slot : Slot) → outgoing_word bottom t slot ≡ outgoing_word bottom s slot
+same_outgoing _ s t same _ (word_slot index) = same_word_register s t (λ i. (same i).0) index
+same_outgoing _ _ _ same _ (float_slot index) = λ i. (same i).1 (float_register index)
+same_outgoing bottom _ _ _ same (stack_slot index) = ap (load 8 (bottom + 8 * index)) same
+
+pub after_the_call :
+    (setting : Setting) (signature : Signature) (bottom back descriptor junk : ℕ) (s : Core)
+    → (s.register Rsp ≡ bottom) × (8 ≤ bottom)
+    → (slot : Slot)
+    → slot_word setting signature
+        (set_flags unknown_flags
+          (push back (set_register Rax junk (set_register R10 descriptor s))))
+        slot
+      ≡ outgoing_word bottom s slot
+after_the_call _ _ _ back descriptor junk s _ (word_slot index) =
+    same_word_register s (push back (set_register Rax junk (set_register R10 descriptor s))) refl
+      index
+after_the_call _ _ _ _ _ _ _ _ (float_slot _) = refl
+after_the_call _ _ bottom back _ _ s has_rsp (stack_slot index) =
+    let same : s.register Rsp - 8 + 8 + 8 * index ≡ bottom + 8 * index = omega only has_rsp in
+    load_unchanged 8 _ (stored_writes 8 (s.register Rsp - 8) back s.bytes)
+      (inr (omega only has_rsp))
+    ∙ ap (λ a. load 8 a s.bytes) same
+
+pub word_register_is_free :
+    (index word : ℕ) (s : Core) → kept (set_register (word_register index) word s) ≡ kept s
+word_register_is_free (suc (suc (suc (suc (suc _))))) _ _ = refl
+word_register_is_free _ _ _ = refl
+
+are_apart :
+    (back : ℕ → ℕ) (m n a b x y : ℕ) → back m ≡ a → back n ≡ b → a < b → cond (eqb m n) x y ≡ y
+are_apart back m n a b x y first second order = grind_qf
+
+pub word_registers_differ : (a b x y : ℕ)
+    → a < b × b < 6
+    → cond (eqb (register_number (word_register a)) (register_number (word_register b))) x y ≡ y
+word_registers_differ a b x y order =
+    let back : ℕ → ℕ = λ n. native.List.get_or [ 0, 3, 2, 0, 0, 0, 1, 0, 4, 5 ] n 0 in
+    let inverts =
+      native.Bool.eq_of_all_below 6 (λ i. back (register_number (word_register i))) (λ i. i) refl in
+    are_apart back _ _ a b x y (inverts a (omega only order)) (inverts b order.1) order.0
+
+pub float_registers_differ : (a b x y : ℕ)
+    → a < b × b < 8
+    → cond (eqb (xmm_number (float_register a)) (xmm_number (float_register b))) x y ≡ y
+float_registers_differ a b x y order =
+    let inverts =
+      native.Bool.eq_of_all_below 8 (λ i. xmm_number (float_register i)) (λ i. i) refl in
+    are_apart (λ n. n) _ _ a b x y (inverts a (omega only order)) (inverts b order.1) order.0

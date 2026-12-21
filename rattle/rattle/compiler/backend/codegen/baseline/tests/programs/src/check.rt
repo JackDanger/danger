@@ -1,0 +1,253 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Makes a program check itself. It hashes what it would print, and after the last record it prints
+//! `y` if the hash is the interpreter's. It returns 0 if `main` gives the interpreter's status.
+
+use crate::build::Unbuilt;
+use crate::deep::{Descent, recursion};
+use crate::generator::{Generator, WORD};
+use crate::items::generate;
+use crate::orderings::folded_orderings;
+use crate::program::{Fixed, Program};
+use base::ItemId;
+use interpreter::{Options, Outcome, Run};
+use mir::BinaryOp::{Add, BitXor, Eq, Ge};
+use mir::Mode::Wrapping;
+use mir::Operand::{Constant, Copy};
+use mir::{
+    Declaration, FunctionRef, IntTy, Intrinsic, List, Operand, PackedDeclaration, Rvalue, Static,
+    SystemCall, Ty,
+};
+
+const BYTE: Ty = Ty::Int(IntTy::U8);
+
+const LINE: Ty = Ty::Int(IntTy::U16);
+
+/// A letter and a line break, in the order of their addresses.
+const YES: u64 = 0x0A79;
+
+const NO: u64 = 0x0A6E;
+
+/// A seed beyond this many isn't tried.
+const MOST_SEEDS: u64 = 200;
+
+/// Ids that the generator leaves free.
+const HASH: u64 = 900;
+
+const COUNT: u64 = 901;
+
+const OLD_MAIN: u64 = 902;
+
+#[derive(Drop)]
+pub struct Sample {
+    /// `returns-0`, `traps-0` and so on.
+    pub name: String,
+    pub seed: u64,
+    pub program: Program,
+}
+
+#[derive(Clone, Copy)]
+struct Expected {
+    records: u64,
+    hash: u64,
+    /// `None` if it aborts.
+    status: Option<u64>,
+}
+
+/// The first programs from this seed on that return, and then the first that abort.
+pub fn samples(first_seed: u64, returning: usize, trapping: usize) -> Vec<Sample> {
+    let (mut returns, mut traps) = (Vec::new(), Vec::new());
+    for seed in first_seed..first_seed + MOST_SEEDS {
+        if returns.len() == returning && traps.len() == trapping {
+            break;
+        }
+        let mut program = generate(seed);
+        let Some(expected) = expected_of(&interpret(&program, &Options::new())) else {
+            eprintln!("seed {} faults or prints nothing", seed);
+            break;
+        };
+
+        let (kind, found, wanted) = match expected.status {
+            Some(_) => ("returns", &mut returns, returning),
+            None => ("traps", &mut traps, trapping),
+        };
+        if found.len() < wanted {
+            add_checks(&mut program, expected);
+            found.push(Sample {
+                name: format!("{}-{}", kind, found.len()),
+                seed,
+                program,
+            });
+        }
+    }
+    returns.append(&mut traps);
+    returns
+}
+
+/// A recursion that runs out of stack if its frame has more than this many bytes.
+pub fn descent(shape: Descent, most_frame_bytes: u64) -> Option<Program> {
+    let (mut program, mut options) = (recursion(shape, most_frame_bytes), Options::new());
+    options.limits.max_interpreted_call_depth = usize::MAX;
+    let expected = expected_of(&interpret(&program, &options))?;
+    add_checks(&mut program, expected);
+    Some(program)
+}
+
+/// A fold that only an unproved build compiles.
+pub fn orderings() -> Option<Program> {
+    let mut program = folded_orderings();
+    let expected = expected_of(&interpret(&program, &Options::new()))?;
+    add_checks(&mut program, expected);
+    Some(program)
+}
+
+/// Writes into the folder that the first argument names, and prints whether it did.
+pub fn save(name: &str, file: Result<Vec<u8>, Unbuilt>) {
+    let is_written = match (std::env::args().nth(1), file) {
+        (Some(folder), Ok(bytes)) =>
+            std::fs::write(&format!("{}/{}", folder, name), &bytes).is_ok(),
+        (None, _) => false,
+        (_, Err(reason)) => {
+            eprintln!("{}: {:?}", name, reason);
+            false
+        }
+    };
+    println!("{}: {}", name, is_written);
+}
+
+/// The checks themselves are left to the simplest backend.
+pub fn is_tested(id: ItemId) -> bool {
+    id != Fixed::Print.id() && id != Fixed::Main.id()
+}
+
+pub fn interpret(program: &Program, options: &Options) -> Run {
+    let mut loaded = interpreter::Program::new(limits::CompilationConfig::default());
+    loaded.set_any_trait(Fixed::Sample.id());
+    for (id, declaration) in &program.declarations {
+        loaded.add_declaration(*id, declaration.clone());
+    }
+    for (id, function) in &program.functions {
+        let name = format!("{}", id.to_bits());
+        if *id == Fixed::Abort.id() {
+            loaded.add_function(Fixed::Overflow.id(), &name, function.clone());
+        } else if *id != Fixed::Overflow.id() {
+            loaded.add_function(*id, &name, function.clone());
+        }
+    }
+    loaded.run(Fixed::Main.id(), &[], options)
+}
+
+fn expected_of(run: &Run) -> Option<Expected> {
+    let status = match run.outcome() {
+        Outcome::Returned(status) => Some(status as u64),
+        Outcome::Aborted(_) => None,
+        _ => return None,
+    };
+    if run.stdout().is_empty() {
+        return None;
+    }
+    Some(Expected {
+        records: run.stdout().len() as u64 / 16,
+        hash: hash_of(run.stdout()),
+        status,
+    })
+}
+
+/// As `Generator::mix` does, a word at a time.
+fn hash_of(output: &[u8]) -> u64 {
+    let mut hash = 0u64;
+    for bytes in output.chunks(8) {
+        let mut word = 0u64;
+        for &byte in bytes.iter().rev() {
+            word = word << 8 | byte as u64;
+        }
+        hash = hash
+            .rotate_left(23)
+            .wrapping_add(word)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+    hash
+}
+
+fn add_checks(program: &mut Program, expected: Expected) {
+    program.functions.retain(|it| it.0 != Fixed::Print.id());
+    for it in &mut program.functions {
+        if it.0 == Fixed::Main.id() {
+            it.0 = ItemId::from_bits(OLD_MAIN);
+        }
+    }
+
+    let mut generator = Generator::new(0);
+    generator.checking_print(expected);
+    generator.checking_main(expected);
+    program.functions.append(&mut generator.program.functions);
+    program.declarations.push(zero(HASH));
+    program.declarations.push(zero(COUNT));
+}
+
+fn zero(id: u64) -> (ItemId, PackedDeclaration) {
+    let item = Static {
+        id: ItemId::from_bits(id),
+        terms: List::new(&[]),
+        ty: WORD,
+        initial: mir::Constant::Scalar(WORD, 0),
+        writable: true,
+    };
+    (item.id, PackedDeclaration::new(&Declaration::Static(item)))
+}
+
+impl Generator {
+    fn checking_print(&mut self, expected: Expected) {
+        let (unit, word) = (self.scalar(Ty::Unit), self.scalar(WORD));
+        self.begin_item(0, 0);
+        self.begin_body(&[word, word], unit);
+
+        let (hash_at, old) = self.word_in(HASH);
+        let with_site = self.mix(old, Copy(0));
+        let hash = self.mix(with_site, Copy(1));
+        self.store(hash_at, WORD, hash);
+
+        let (count_at, old) = self.word_in(COUNT);
+        let count = self.binary(Add(Wrapping), WORD, old, Constant(WORD, 1));
+        self.store(count_at, WORD, count);
+
+        let is_last = self.binary(Ge, WORD, count, Constant(WORD, expected.records));
+        let is_same = self.binary(Eq, WORD, hash, Constant(WORD, expected.hash));
+        self.open();
+        self.write_verdict(is_same);
+        self.close_if(is_last);
+        self.end_body(Fixed::Print.id(), Constant(Ty::Unit, 0));
+    }
+
+    fn word_in(&mut self, id: u64) -> (Operand, Operand) {
+        let pointer = self.compute(Ty::NonNull, Rvalue::StaticPointer(ItemId::from_bits(id)));
+        (pointer, self.load(pointer, WORD))
+    }
+
+    fn write_verdict(&mut self, is_same: Operand) {
+        let line = self.open_storage();
+        self.store(Copy(line), LINE, Constant(LINE, NO));
+        self.open();
+        self.store(Copy(line), LINE, Constant(LINE, YES));
+        self.close_if(is_same);
+        self.intrinsic(
+            Ty::Isize,
+            Intrinsic::SystemCall(SystemCall::new(b"write")),
+            &[Constant(Ty::Usize, 1), Copy(line), Constant(Ty::Usize, 2)],
+        );
+        self.close_storage(line, LINE);
+    }
+
+    fn checking_main(&mut self, expected: Expected) {
+        let byte = self.scalar(BYTE);
+        self.begin_item(0, 0);
+        self.begin_body(&[], byte);
+
+        let callee = FunctionRef::Function(ItemId::from_bits(OLD_MAIN), List::new(&[]));
+        let status = self.call(BYTE, callee, &[]);
+        let wanted = Constant(BYTE, expected.status.unwrap_or(0));
+        let difference = self.binary(BitXor, BYTE, status, wanted);
+        self.end_body(Fixed::Main.id(), difference);
+    }
+}

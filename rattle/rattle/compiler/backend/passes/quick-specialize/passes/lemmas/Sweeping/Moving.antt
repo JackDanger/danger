@@ -1,0 +1,212 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A kept instruction spells the same statement, under the new names.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer_passes.specs.Compacts use IsAtHand, Moves, new_c, renumbered
+from Rattle.specializer_passes.specs.Lemmas.Selecting use by_cases, rank_is_less
+from Rattle.specializer_passes.specs.Lemmas.Sweeping.Setup use
+    Sweep, at_new, kept, local_is_tracked, moving, name, names_local, new, number, renaming,
+    used_is_kept
+from Rattle.specializer_rules.specs.Building use has_list
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Operand, Place
+use RattleMirOptimizer.Matching as M
+from RattleMirOptimizer.Matching use Pairs, SamePlace, next_pair, no_pairs
+from RattleMirOptimizer.Propagate use type_of_element, type_of_field, type_of_place
+from RattleMirOptimizer.Renaming use SameOperand, matching, same_constant, same_copy
+from RattleSpecializer.Code use Constant, Instruction, Op, constant_at, reads_a, reads_b, slice
+from RattleSpecializer.Meaning use
+    AreOperands, Each, IsOperand, PointsTo, Reaches, Steps, at, by_folding, by_pointer, of_constant,
+    of_position, to_element, to_field, to_further
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none-ne-some, some
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+mod _ (s : Sweep) where
+  abbrev pub renamed : Operand → Operand
+  renamed (Mir.copy x) = Mir.copy (name s x)
+  renamed a = a
+
+  abbrev pub renamed_place : Place → Place
+  renamed_place (Mir.deref a ty) = Mir.deref (renamed a) ty
+  renamed_place (Mir.field_of place variant index) =
+      Mir.field_of (renamed_place place) variant index
+  renamed_place (Mir.element_of place a) = Mir.element_of (renamed_place place) (renamed a)
+  renamed_place (Mir.further place a) = Mir.further (renamed_place place) (renamed a)
+  renamed_place (Mir.unaligned place) = Mir.unaligned (renamed_place place)
+
+  same_place_type : (place : Place)
+      → type_of_place s.old.context (renamed_place place) ≡ type_of_place s.old.context place
+  same_place_type (Mir.deref _ _) = refl
+  same_place_type (Mir.field_of place variant index) =
+      λ i. bind (same_place_type place i) (type_of_field s.old.context variant index)
+  same_place_type (Mir.element_of place _) = λ i. bind (same_place_type place i) type_of_element
+  same_place_type (Mir.further place _) = same_place_type place
+  same_place_type (Mir.unaligned place) = same_place_type place
+
+  pub still_reaches : (place : Place) (term : ℕ)
+      → Reaches s.old place term
+      → Reaches (new s) (renamed_place place) term
+  still_reaches place _ (inl (own, is, laid_out, same)) =
+      inl (own, is, laid_out, λ found p. same found (sym (same_place_type place) ∙ p))
+  still_reaches place _ (inr (is_open, is, laid_out)) =
+      inr (is_open, is, λ found p. laid_out found (sym (same_place_type place) ∙ p))
+
+  abbrev pub AtHand : (here value : ℕ) → Type 0
+  AtHand = IsAtHand s.old.store s.old.listing s.plan
+
+  abbrev pub IsMoved : (here : ℕ) → Instruction → Type 0
+  IsMoved = Moves s.old.store s.old.listing s.plan s.lists
+
+  abbrev pub anew : ℕ → ℕ
+  anew = renumbered s.old.store s.old.listing s.plan
+
+  abbrev pub IsTracked : Operand → Type 0
+  IsTracked a = (here : ℕ) → SameOperand (renaming s here) a (renamed a)
+
+  abbrev pub IsTrackedPlace : Place → Type 0
+  IsTrackedPlace place =
+      (here : ℕ) → SamePlace (matching (renaming s here)) place (renamed_place place)
+
+  anew_position : (value : ℕ) → value < 2 ^ 31 → anew value ≡ number s value
+  anew_position value small = let p : ltb value (2 ^ 31) ≡ true = grind_qf only small in rw p
+
+  is_constant :
+      (value : ℕ) (own : Constant) → constant_at s.old.store value ≡ some own → anew value ≡ value
+  is_constant value own found =
+      by_cases (ltb value (2 ^ 31)) (λ p. absurd (none-ne-some own (rw p at found))) λ p. rw p
+
+  pub moved_operand : {here value : ℕ} {a : Operand}
+      → here < length s.old.listing
+      → AtHand here value
+      → IsOperand s.old value a
+      → IsOperand (new s) (anew value) (renamed a) × IsTracked a
+  moved_operand {value} inside has (of_position small plain) =
+      let (earlier, used) = has small in
+      let there = at_new s value (used_is_kept s value used) (omega (earlier, inside)) in
+      (rw (anew_position value small, names_local s value)
+          (of_position (omega (small, rank_is_less (kept s) value))
+            (ap (λ (it : Instruction). it.folds) there ∙ plain)),
+        λ here. same_copy (rw (local_is_tracked s here value, used)))
+  moved_operand {value} _ _ (of_constant own ty found typed) =
+      (rw (is_constant value own found) (of_constant own ty found typed), λ _. same_constant refl)
+
+  mod _ {here : ℕ} {it : Instruction} {op : Op} (inside : here < length s.old.listing)
+      (is : it.op ≡ op) (has : IsMoved here it) where
+    pub moved_first : {a : Operand}
+        → reads_a op ≡ true
+        → IsOperand s.old it.a a
+        → IsOperand (new s) (moving s it).a (renamed a) × IsTracked a
+    moved_first reads given =
+        let p : reads_a it.op ≡ true = ap reads_a is ∙ reads in
+        rw p (moved_operand inside (has.first p) given)
+
+    moved_second : {a : Operand}
+        → reads_b op ≡ true
+        → IsOperand s.old it.b a
+        → IsOperand (new s) (moving s it).b (renamed a) × IsTracked a
+    moved_second reads given =
+        let p : reads_b it.op ≡ true = ap reads_b is ∙ reads in
+        rw p (moved_operand inside (has.second p) given)
+
+  moved_each : {here : ℕ} (count start : ℕ) (operands : List Operand)
+      → here < length s.old.listing
+      → ((index : ℕ)
+          → start ≤ index
+          → index < start + count
+          → AtHand here (get_or s.old.store.lists index 0)
+            × (get_or s.lists index 0 ≡ anew (get_or s.old.store.lists index 0)))
+      → Each (IsOperand s.old) (slice s.old.store.lists start count) operands
+      → Each (IsOperand (new s)) (slice s.lists start count) (map renamed operands)
+        × ((at : ℕ) → Pairs (SameOperand (renaming s at)) operands (map renamed operands))
+  moved_each zero _ [] _ _ _ = (tt, λ _. no_pairs)
+  moved_each (suc count) start (a ∷ rest) inside each given =
+      let (has, same) = each start omega omega in
+      let (first, tracked) = moved_operand inside has given.0 in
+      let (others, all_tracked) =
+        moved_each count (suc start) rest inside (λ index p q. each index (omega p) (omega q))
+          given.1 in
+      ((rw same first, others), λ at. next_pair (tracked at) (all_tracked at))
+  moved_each _ _ _ _ _ never = absurd never
+
+  pub moved_list : {here : ℕ} {it : Instruction} {op : Op} {operands : List Operand}
+      → here < length s.old.listing
+      → it.op ≡ op
+      → IsMoved here it
+      → has_list op ≡ true
+      → AreOperands s.old it.a it.b operands
+      → AreOperands (new s) it.a it.b (map renamed operands)
+        × ((at : ℕ) → Pairs (SameOperand (renaming s at)) operands (map renamed operands))
+  moved_list {it} {operands} inside is has listed (fits, given) =
+      let (each, tracked) =
+        moved_each it.b it.a operands inside (has.listed (ap has_list is ∙ listed)) given in
+      ((omega (fits, s.more_lists), each), tracked)
+
+  mutual
+    pub moved_pointer : {here value term : ℕ} {place : Place}
+        → here < length s.old.listing
+        → AtHand here value
+        → PointsTo s.old value term place
+        → PointsTo (new s) (anew value) term (renamed_place place) × IsTrackedPlace place
+    moved_pointer inside has (by_pointer given typed) =
+        let (first, tracked) = moved_operand inside has given in
+        (by_pointer first typed, λ at. M.same_deref (tracked at) refl)
+    moved_pointer {value} inside has (by_folding {place} small folds step reaches) =
+        let (earlier, used) = has small in
+        let within : value < length s.old.listing = omega (earlier, inside) in
+        let stays = used_is_kept s value used in
+        let there = at_new s value stays within in
+        let (next_step, tracked) = moved_step within ((s.checked value within).moves stays) step in
+        let points : PointsTo (new s) (number s value) (at (new s) (number s value)).ty
+            (renamed_place place) =
+          by_folding (omega (small, rank_is_less (kept s) value))
+            (ap (λ (it : Instruction). it.folds) there ∙ folds)
+            (subst (λ it. Steps (new s) it (renamed_place place)) (sym there) next_step)
+            (subst (λ (it : Instruction). Reaches (new s) (renamed_place place) it.ty) (sym there)
+              (still_reaches place (at s.old value).ty reaches)) in
+        (subst₂ (λ v t. PointsTo (new s) v t (renamed_place place))
+            (sym (anew_position value small)) (ap (λ (it : Instruction). it.ty) there) points,
+          tracked)
+
+    pub moved_step : {here : ℕ} {it : Instruction} {place : Place}
+        → here < length s.old.listing
+        → IsMoved here it
+        → Steps s.old it place
+        → Steps (new s) (moving s it) (renamed_place place) × IsTrackedPlace place
+    moved_step {it} inside has (to_field {place} is points) =
+        let (base, tracked) = moved_pointer inside (has.first (ap reads_a is)) points in
+        let same : (moving s it).b ≡ it.b = rw is in
+        (subst
+            (λ b.
+              Steps (new s) (moving s it)
+                (Mir.field_of (renamed_place place) (b / 2 ^ 16) (b % 2 ^ 16)))
+            same (to_field is (rw is base)),
+          λ at. M.same_field (tracked at))
+    moved_step inside has (to_element is points index) =
+        let (base, tracked) = moved_pointer inside (has.first (ap reads_a is)) points in
+        let (second, known) = moved_second inside is has refl index in
+        (to_element is (rw is base) second, λ at. M.same_element (tracked at) (known at))
+    moved_step inside has (to_further is points count) =
+        let (base, tracked) = moved_pointer inside (has.first (ap reads_a is)) points in
+        let (second, known) = moved_second inside is has refl count in
+        (to_further is (rw is base) second, λ at. M.same_further (tracked at) (known at))
+
+  mod _ {here : ℕ} {it : Instruction} {op : Op} (inside : here < length s.old.listing)
+      (is : it.op ≡ op) (has : IsMoved here it) where
+    pub moved_place : {place : Place}
+        → (reads_a op ≡ true) × (new_c s.old.store s.old.listing s.plan op it.c ≡ it.c)
+        → PointsTo s.old it.a it.c place
+        → PointsTo (new s) (moving s it).a (moving s it).c (renamed_place place)
+          × IsTrackedPlace place
+    moved_place (reads, same) points =
+        let p : reads_a it.op ≡ true = ap reads_a is ∙ reads in
+        let q : (moving s it).c ≡ it.c =
+          ap (λ o. new_c s.old.store s.old.listing s.plan o it.c) is ∙ same in
+        rw (p, q) (moved_pointer inside (has.first p) points)

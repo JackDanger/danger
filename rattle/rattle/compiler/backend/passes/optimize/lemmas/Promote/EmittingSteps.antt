@@ -1,0 +1,181 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Lemmas for the steps of `gather` and `scatter` that hold either way.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.mir.types use ty-Ty as Written
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Scoping use after_assignment
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Taming use tame_after_one
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Typing use typed_after_assignment, types_pushed
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Writing use writes_both
+from Rattle.mir_optimizer.specs.Lemmas.Promote.Emitting use declares_pushed, no_arms, part_pushed
+from Rattle.mir_optimizer.specs.Promote.Emitting use HasRoom
+from Rattle.mir_optimizer.specs.Promote.EmittingSteps use
+    MatchedSoFar, Moved, MovesPart, MovesVariant, Output, PartCode, VariantCode, with_match
+from Rattle.mir_optimizer.specs.Promote.Plans use Has, IfPartsIn, part_in, plan_of
+from Rattle.mir_optimizer.specs.Terms use IsTypeBelow
+from Rattle.mir_optimizer.specs.Traversal.Bodies.Typing use RvalueIn
+from Rattle.mir_optimizer.specs.Traversal.Scoping use RvalueNames, below
+from Rattle.mir_optimizer.specs.Traversal.Writing use Writes, text
+from Rattle.mir_optimizer.specs.Types.Promoting.PassesPromoteEmitMover use Mover
+from Rattle.mir_optimizer.specs.Types.Promoting.PassesPromotePlan use Plan as Table
+from Rattle.mir_optimizer.types use
+    passes-promote-emit-Match as Match, passes-promote-emit-Way as Way, writer-Writer as Writer
+from RattleDenotation.Coroutine use append
+from RattleLanguage.Syntax use Body, Local, Rvalue, assign, copy, skip, switch, ◌⨾◌
+from RattleMirOptimizer.Promote.Parts use NewLocals
+from RattlePlans.Plan use pieces
+from RattlePlans.Proofs.Emission use
+    counted_arms, gathered_enum, gathered_lower, gathered_struct, scattered_enum, scattered_lower,
+    scattered_struct
+from native.List use get_elem?, length
+from std.List use List as Items, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use refl, ◌≡◌
+
+abbrev pub having : Mover → Output → Mover
+having it new = record it {
+  locals = record it.locals { old = new.0 };
+  out = record it.out { old = new.1 };
+}
+
+mod _ (plan : Table) where
+  pub moved_so : (way : Way) (old new : Output) (P Q : NewLocals → Body → Type 0)
+      → Moved plan way old new P
+      → ((frame : NewLocals) (code : Body) → P frame code → Q frame code)
+      → Moved plan way old new Q
+  moved_so _ _ _ _ _ it so = record {
+    emits =
+        let (code, written, (grown, shows)) = it.emits in
+        (code, written, (grown,
+          λ frame declares. let own = shows frame declares in (own.0, so frame code own.1)));
+    laid = it.laid;
+    scoped = it.scoped;
+    tame = it.tame;
+    types = it.types;
+    typed = it.typed;
+  }
+
+  pub moved_to :
+      {way : Way} {old new : Output} {P : NewLocals → Body → Type 0} {locals : Items Written}
+      {out : Writer}
+      → Moved plan way old new P
+      → locals ≡ new.0
+      → out ≡ new.1
+      → Moved plan way old (locals, out) P
+  moved_to it same_locals same_out = rw (same_locals, same_out) it
+
+  -- One assignment, and no new local.
+  pub assigned :
+      (target : Local) (value : Rvalue) (locals : Items Written) (old new : Writer)
+      (P : NewLocals → Body → Type 0)
+      → Writes old new (assign target value ⨾ skip)
+      → ((count : ℕ) → HasRoom plan count → RvalueNames (below count) value)
+      → ((count : ℕ) → RvalueIn count value)
+      → ((frame : NewLocals) → P frame (assign target value ⨾ skip))
+      → Moved plan (Way.Gather target) (locals, old) (locals, new) P
+  assigned target value _ old _ _ writes names typed code = record {
+    emits = (assign target value ⨾ skip, writes, (omega, λ frame declares. (declares, code frame)));
+    laid = λ it. it;
+    scoped = λ count room _ own.
+        after_assignment count target value (text old) writes (names count room) own;
+    tame = λ depth. tame_after_one depth _ _ writes tt;
+    types = λ _ _ it. it;
+    typed = λ count _ _. typed_after_assignment count target value (text old) writes (typed count);
+  }
+
+  -- A new local gets a part's value, and then the target is computed from it.
+  pub assigned_from :
+      (target own id : ℕ) (value : Rvalue) (old now : Output) (middle : Items Written)
+      (new : Writer) (P Q : NewLocals → Body → Type 0)
+      → Has plan id
+      → middle ≡ old.0 ++ [ (part_in plan id).ty ]
+      → own ≡ length old.0
+      → IfPartsIn plan (λ count. IsTypeBelow count (part_in plan id).ty)
+      → Moved plan (Way.Gather own) (middle, old.1) now P
+      → Writes now.1 new (assign target value ⨾ skip)
+      → ((count : ℕ) → own < count → RvalueNames (below count) value)
+      → ((count : ℕ) → RvalueIn count value)
+      → ((frame : NewLocals) (first : Body)
+          → get_elem? frame.types own ≡ some ((plan_of plan).type id)
+          → P frame first
+          → Q frame (append first (assign target value ⨾ skip)))
+      → Moved plan (Way.Gather target) old (now.0, new) Q
+  assigned_from target own id value old now _ _ _ _ exists pushed index has_terms moved writes names
+        typed code =
+      let ty = (part_in plan id).ty in
+      let (longer, declared) = declares_pushed old.0 ty pushed index in
+      let (first, written, (grown, shows)) = moved.emits in
+      let last = assign target value ⨾ skip in
+      record {
+        emits = (append first last, writes_both (text old.1) first last written writes,
+            (omega only (index, longer, grown),
+            λ frame declares.
+              let (between, it) = shows frame declares in
+              let (earlier, has_type) = declared frame between in
+              (earlier, code frame first has_type it)));
+        laid = λ laid.
+            moved.laid (part_pushed plan old.0 id (part_in plan id) exists refl pushed laid);
+        scoped = λ count room enough allowed before.
+            let inside : own < count = omega only (enough, longer, grown) in
+            after_assignment count target value (text now.1) writes (names count inside) allowed
+              (moved.scoped count room enough inside before);
+        tame = λ depth before. tame_after_one depth _ _ writes tt (moved.tame depth before);
+        types = λ count parts all.
+            moved.types count parts
+              (types_pushed count old.0 ty pushed (has_terms count parts) all);
+        typed = λ count parts _ before.
+            typed_after_assignment count target value (text now.1) writes (typed count)
+              (moved.typed count parts tt before);
+      }
+
+  pub variant_lower : (way : Way) (id variant floor lower : ℕ) (frame : NewLocals) (code : Body)
+      → lower ≤ floor
+      → VariantCode plan way id floor frame variant code
+      → VariantCode plan way id lower frame variant code
+  variant_lower (Way.Gather _) _ _ _ lower _ _ less it = gathered_lower lower it less
+  variant_lower (Way.Scatter _) _ _ _ lower _ _ less it = scattered_lower lower it less
+
+  struct_code : (way : Way) (id floor : ℕ) (frame : NewLocals) (code : Body)
+      → pieces (plan_of plan) id ≡ 1
+      → VariantCode plan way id floor frame 0 code
+      → PartCode plan way id floor frame code
+  struct_code (Way.Gather _) _ _ _ _ one it = gathered_struct one it
+  struct_code (Way.Scatter _) _ _ _ _ one it = scattered_struct one it
+
+  pub struct_moved : (way : Way) (id : ℕ) (old new : Output)
+      → pieces (plan_of plan) id ≡ 1
+      → MovesVariant plan way id 0 old new tt
+      → MovesPart plan way id old new tt
+  struct_moved way id old new one it =
+      moved_so way old new (λ frame. VariantCode plan way id (length old.0) frame 0)
+        (PartCode plan way id (length old.0)) it
+        λ frame code. struct_code way id (length old.0) frame code one
+
+  pub enum_code : (way : Way) (id floor : ℕ) (frame : NewLocals) (arms : Items Body) (last : Body)
+      → 1 < pieces (plan_of plan) id
+      → (plan_of plan).variants id ≤ length arms
+      → ((variant : ℕ) (code : Body)
+          → get_elem? arms variant ≡ some code
+          → VariantCode plan way id floor frame variant code)
+      → PartCode plan way id floor frame (
+          with_match plan way id
+            (switch (copy ((plan_of plan).locals + id)) (counted_arms 0 arms last) ⨾ skip))
+  enum_code (Way.Gather _) _ _ _ arms last several all each =
+      gathered_enum arms last several all each
+  enum_code (Way.Scatter _) _ _ _ arms last several all each =
+      scattered_enum arms last several all each
+
+  pub nothing_matched : (it : Match) (locals : Items Written)
+      → it.arms ≡ []
+      → it.next ≡ 0
+      → MatchedSoFar plan it locals locals
+  nothing_matched it locals empty first = record {
+    emits = rw (empty, first) (no_arms locals (VariantCode plan it.way it.id (length locals)));
+    laid = λ laid. laid;
+    scoped = λ _ _ _ _. rw empty tt;
+    tame = λ _. rw empty tt;
+    types = λ _ _ typed. typed;
+    typed = λ _ _ _. rw empty tt;
+  }

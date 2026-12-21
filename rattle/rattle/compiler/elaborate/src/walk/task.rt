@@ -1,0 +1,782 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The steps of a walk that wait for others.
+
+ghost { from Rattle.elaborate.specs.Internal.Parts use part_of };
+ghost { from Rattle.elaborate.specs.Internal.Scheduling use CanPerform, Settles };
+
+use crate::decisions::{Cases, LeafId, Node, Plan};
+use crate::draft::{Cleanup, Depth, ScopeId};
+use crate::op::{Callee, Name, Op, Rvalue, Value};
+use crate::place::{Place, Step};
+use crate::walk::arguments::Arguments;
+use crate::walk::calls::Awaiting;
+use crate::walk::exprs::numbered;
+use crate::walk::guards::{Choice, Guarded};
+use crate::walk::lets::Block;
+use crate::walk::matches::Keys;
+use crate::walk::nested::{Following, Matching};
+use crate::walk::patterns::{FirstOf, Mismatch};
+use crate::walk::tasks::Tasks;
+use crate::walk::turns::{Group, Trying, Turn};
+use crate::walk::{Delivery, Destination, Need, Walk, Way};
+use base::Span;
+use body::{BinaryOp, UnaryOp};
+use std::sync::Arc;
+use typeck::{Arm, Expr, Origin, Pattern, Run, Statement, Variable};
+use types::{Access, LangItem, Ty};
+
+/// A call that is made later. `perform` names the fields, and says what each one takes from the
+/// tasks before it.
+#[derive(Drop)]
+pub(crate) enum Task<'a> {
+    // Statements of the draft
+    Push(Span, Op),
+    Otherwise(Span),
+    Close(Span),
+    Exit(Span, Depth),
+
+    // Leaving scopes
+    CloseScope(Span),
+    Jump(Span, Depth),
+    LeaveFrom(Span, Depth, Way),
+    RunCleanups(Span, ScopeId, Option<Cleanup>),
+    RunFinally(Expr),
+    RestoreFloor(Depth),
+
+    // Functions and closures
+    Parameter(ScopeId, Pattern, Place, Place),
+    ClosureParameter(ScopeId, Pattern, Place, u32),
+    ClosureValue(Span, Expr),
+
+    // Blocks
+    Statements(Block, ScopeId, &'a [Statement]),
+    FinishLet(ScopeId, Pattern, Option<Expr>, usize),
+    MatchPlace(Span, Pattern, Option<Ty>, Option<Depth>),
+
+    // Conditions and jumps
+    Branch(Destination, Span, Name, Expr, Expr),
+    Condition(Expr, Depth),
+    LetCondition(Pattern, Expr, Depth),
+    GoOnIf(Span, Name, Option<Depth>),
+    ReturnValue(Span, Expr),
+    Return(Span, Ty),
+
+    // Expressions
+    Scoped(Destination, Expr),
+    Expr(Destination, Expr),
+    DiscardUnlessWanted(Destination, Place),
+    Unpack(Span),
+    ForgetName,
+    Store(Span, bool),
+    StoreLiteral(Span, Expr, u32, &'a [(u32, Expr)]),
+    CompoundAssignment(Span, typeck::BinaryOp, Expr, Expr),
+    ReserveTarget(Span, typeck::BinaryOp, Expr, Expr, Expr),
+
+    // Operands
+    Operand(Expr),
+    LastOperand(Expr),
+    Give(Value),
+    Ignore,
+    Pending(Place),
+    Consume(Span),
+    CopyLent(Span),
+    EndLoan(Span),
+    Borrowed(Span, Access),
+
+    // Values that are made of operands or places
+    Deliver(Delivery),
+    Borrow(Delivery, Access),
+    Address(Delivery, bool),
+    Unary(Delivery, UnaryOp),
+    RightOperand(Delivery, BinaryOp, Expr),
+    Binary(Delivery, BinaryOp, Value),
+    BinaryOfBoth(Delivery, BinaryOp),
+    CheckedBinary(Delivery, LangItem, Ty),
+    Cast(Delivery),
+    Ascribed(Delivery, Place, Ty),
+    Repeat(Delivery, Expr, Ty),
+    ToSlice(Delivery, Ty),
+    Literal(Delivery, u32, &'a [(u32, Expr)]),
+    UpdateBase(Delivery, &'a [(u32, Expr)], Expr),
+    Update(Delivery, Span, Vec<(u32, Value)>, Vec<(u32, Ty)>),
+
+    // Calls
+    CallPointer(Delivery, &'a [Expr]),
+    Arguments(Arguments, &'a [Expr]),
+    Reserve(Arguments, Expr, &'a [Expr]),
+    Packed(Span, Ty, &'a [Expr]),
+    Pack(Span, Ty, usize),
+    FinishCall(Delivery, Callee, usize),
+    PushCall(Span, Place, Callee, usize),
+    CallNewClosure(Delivery, Expr, &'a [Expr]),
+    CallWaiting(Delivery, Callee, Option<Access>, Place),
+    Await(Delivery, Awaiting),
+
+    // Places
+    Place(Expr, Need),
+    PlaceForFields(Expr, Need),
+    Field(u32, Ty),
+    Deref(Ty),
+    Index(Span, Expr, Expr, Ty),
+    Element(Place, Ty),
+    CheckIndex(Span),
+    CheckRowsAgain(Span, Place, Expr),
+    Thaw(Span, Vec<Place>),
+    Temporary(ScopeId, Place),
+    Holder(Place),
+    Opened(Place, Place, ScopeId, Ty),
+    Unboxed(ScopeId, Place, Expr),
+    EmptyBox(Expr, Expr, Variable),
+    NoteEmptied(Place, Place, ScopeId),
+
+    // Slices and `dyn` pointers
+    Lend(Place, Expr),
+    LendArray(Span, Place, Ty),
+    Subslice(Span, Place, Ty, Ty),
+    Reborrow(Span, Place, Access),
+
+    // Arms
+    ChooseArm(
+        Destination,
+        Span,
+        Origin,
+        Expr,
+        &'a [Arm],
+        Option<Vec<(Arm, Keys)>>,
+    ),
+    SwitchArms(Matching, Vec<(Arm, Keys)>, usize),
+    KeepReachable(Span, Option<Depth>),
+    BindOrConsume(Pattern, Place, bool),
+    ArmBody(Destination, ScopeId, Arm),
+    FinishRow(Span, Option<Depth>),
+
+    // Arms in turn
+    Turns(Arc<Trying<'a>>, Vec<Turn>),
+    Groups(Arc<Trying<'a>>, Vec<Group>),
+    Probes(Arc<Trying<'a>>, Turn, Option<Depth>),
+
+    // Plans
+    FollowAlternatives(Box<Plan>, Span, Place, bool, Option<Depth>),
+    Decision(Arc<Following<'a>>, Node),
+    Cases(Arc<Following<'a>>, Cases),
+    TestOthers(Arc<Following<'a>>, LeafId, usize, Option<Depth>),
+
+    // Guards
+    Guard(Guarded<'a>, Depth),
+    GuardAndBind(Guarded<'a>, Depth),
+    GuardChoice(Guarded<'a>, Choice, Depth),
+    FinishGuard(Span, Pattern, Place, Vec<Place>),
+    SetVariables(Vec<(Variable, Place)>),
+    RestoreChosen(Choice),
+    RestoreWatched(Option<Vec<usize>>),
+
+    // Testing patterns
+    Test(Pattern, Place, Option<Depth>),
+    TestFields(Span, Place, u32, &'a [(u32, Pattern)], Option<Depth>),
+    TestElements(Place, &'a [(u32, Pattern)], Option<u32>, Option<Depth>),
+    Compare(Span, Place, BinaryOp, Option<Depth>),
+    CallEquals(Span, Place, Callee, Place),
+    Alternatives(FirstOf, &'a [(u32, Pattern)]),
+
+    // Binding patterns
+    DeclareBindings(ScopeId, Pattern),
+    ReleaseBindingsLater(ScopeId, Pattern),
+    Bind(Pattern, Place),
+    BindTested(Pattern, Place, Mismatch),
+    BindVariable(Span, Variable, Option<Access>, Place),
+    BindFields(Span, Place, u32, &'a [(u32, Pattern)], bool),
+    BindInPlace(Place, &'a [(u32, Pattern)], Option<u32>, bool),
+    BindApart(Span, Run, Option<u32>, Place),
+    BindElements(&'a [(u32, Pattern)], Option<u32>, bool),
+}
+
+impl<'a> Walk<'a> {
+    /// It is in parts, since a proof's size grows quickly with a function's length.
+    #[inline(always)]
+    pub(crate) fn perform(&mut self, todo: &mut Tasks<'a>, task: Task<'a>)
+        requires { CanPerform self.old todo.old task }
+        ensures { Settles self.old self.new todo.new }
+    {
+        match task {
+            Task::Push(..)
+            | Task::Otherwise(..)
+            | Task::Close(..)
+            | Task::Exit(..)
+            | Task::CloseScope(..)
+            | Task::Jump(..)
+            | Task::LeaveFrom(..)
+            | Task::RunCleanups(..)
+            | Task::RunFinally(..)
+            | Task::RestoreFloor(..)
+            | Task::Parameter(..)
+            | Task::ClosureParameter(..)
+            | Task::ClosureValue(..)
+            | Task::Statements(..)
+            | Task::FinishLet(..)
+            | Task::MatchPlace(..) => self.perform_statement(todo, task),
+
+            Task::Branch(..)
+            | Task::Condition(..)
+            | Task::LetCondition(..)
+            | Task::GoOnIf(..)
+            | Task::ReturnValue(..)
+            | Task::Return(..)
+            | Task::Scoped(..)
+            | Task::Expr(..)
+            | Task::DiscardUnlessWanted(..)
+            | Task::Unpack(..)
+            | Task::ForgetName
+            | Task::Store(..)
+            | Task::StoreLiteral(..)
+            | Task::CompoundAssignment(..)
+            | Task::ReserveTarget(..) => self.perform_control(todo, task),
+
+            Task::Operand(..)
+            | Task::LastOperand(..)
+            | Task::Give(..)
+            | Task::Ignore
+            | Task::Pending(..)
+            | Task::Consume(..)
+            | Task::CopyLent(..)
+            | Task::EndLoan(..)
+            | Task::Borrowed(..)
+            | Task::Deliver(..)
+            | Task::Borrow(..)
+            | Task::Address(..)
+            | Task::Unary(..)
+            | Task::RightOperand(..)
+            | Task::Binary(..)
+            | Task::BinaryOfBoth(..)
+            | Task::CheckedBinary(..)
+            | Task::Cast(..)
+            | Task::Ascribed(..)
+            | Task::Repeat(..)
+            | Task::ToSlice(..)
+            | Task::Literal(..)
+            | Task::UpdateBase(..)
+            | Task::Update(..) => self.perform_operand(todo, task),
+
+            Task::CallPointer(..)
+            | Task::Arguments(..)
+            | Task::Reserve(..)
+            | Task::Packed(..)
+            | Task::Pack(..)
+            | Task::FinishCall(..)
+            | Task::PushCall(..)
+            | Task::CallNewClosure(..)
+            | Task::CallWaiting(..)
+            | Task::Await(..) => self.perform_call(todo, task),
+
+            Task::Place(..)
+            | Task::PlaceForFields(..)
+            | Task::Field(..)
+            | Task::Deref(..)
+            | Task::Index(..)
+            | Task::Element(..)
+            | Task::CheckIndex(..)
+            | Task::CheckRowsAgain(..)
+            | Task::Thaw(..)
+            | Task::Temporary(..)
+            | Task::Holder(..)
+            | Task::Opened(..)
+            | Task::Unboxed(..)
+            | Task::EmptyBox(..)
+            | Task::NoteEmptied(..) => self.perform_place(todo, task),
+
+            Task::Lend(..) | Task::LendArray(..) | Task::Subslice(..) | Task::Reborrow(..) => {
+                self.perform_lending(todo, task)
+            }
+
+            Task::ChooseArm(..)
+            | Task::SwitchArms(..)
+            | Task::KeepReachable(..)
+            | Task::BindOrConsume(..)
+            | Task::ArmBody(..)
+            | Task::FinishRow(..)
+            | Task::Turns(..)
+            | Task::Groups(..)
+            | Task::Probes(..)
+            | Task::FollowAlternatives(..)
+            | Task::Decision(..)
+            | Task::Cases(..)
+            | Task::TestOthers(..) => self.perform_matching(todo, task),
+
+            Task::Guard(..)
+            | Task::GuardAndBind(..)
+            | Task::GuardChoice(..)
+            | Task::FinishGuard(..)
+            | Task::SetVariables(..)
+            | Task::RestoreChosen(..)
+            | Task::RestoreWatched(..) => self.perform_guard(todo, task),
+
+            Task::Test(..)
+            | Task::TestFields(..)
+            | Task::TestElements(..)
+            | Task::Compare(..)
+            | Task::CallEquals(..)
+            | Task::Alternatives(..)
+            | Task::DeclareBindings(..)
+            | Task::ReleaseBindingsLater(..)
+            | Task::Bind(..)
+            | Task::BindTested(..)
+            | Task::BindVariable(..)
+            | Task::BindFields(..)
+            | Task::BindInPlace(..)
+            | Task::BindApart(..)
+            | Task::BindElements(..) => self.perform_pattern(todo, task),
+        }
+    }
+
+    #[inline(always)]
+    fn perform_statement(&mut self, todo: &mut Tasks<'a>, task: Task<'a>)
+        requires can { CanPerform self.old todo.old task }
+        requires own { part_of task ≡ 0 }
+        ensures { Settles self.old self.new todo.new }
+    {
+        match task {
+            Task::Push(span, op) => self.push(span, op),
+            Task::Otherwise(span) => self.open.draft.otherwise(span),
+            Task::Close(span) => self.open.draft.close(span),
+            Task::Exit(span, target) => self.open.draft.exit(span, target),
+
+            Task::CloseScope(span) => self.close_scope(todo, span),
+            Task::Jump(span, target) => self.jump(todo, span, target),
+            Task::LeaveFrom(span, inner, way) => self.leave_from(todo, span, inner, way),
+            Task::RunCleanups(span, scope, end) => self.run_cleanups(todo, span, scope, end),
+            Task::RunFinally(block) => self.run_finally(todo, block),
+            Task::RestoreFloor(floor) => self.open.floor = floor,
+
+            Task::Parameter(scope, pattern, parameter, value) => {
+                self.start_parameter(todo, scope, pattern, parameter, value)
+            }
+            Task::ClosureParameter(scope, pattern, arguments, index) => {
+                self.closure_parameter(todo, scope, pattern, arguments, index)
+            }
+            Task::ClosureValue(span, body) => self.closure_value(todo, span, body),
+
+            Task::Statements(block, scope, left) => self.statements(todo, block, scope, left),
+            Task::FinishLet(scope, pattern, value, extended) => {
+                self.finish_let(scope, pattern, value, extended)
+            }
+            Task::MatchPlace(span, pattern, written, otherwise) => {
+                let place = todo.take_place(self);
+                self.match_place(todo, span, pattern, written, place, otherwise);
+            }
+
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    fn perform_control(&mut self, todo: &mut Tasks<'a>, task: Task<'a>)
+        requires can { CanPerform self.old todo.old task }
+        requires own { part_of task ≡ 1 }
+        ensures { Settles self.old self.new todo.new }
+    {
+        match task {
+            Task::Branch(destination, span, name, on_true, on_false) => {
+                let value = todo.take_value(self);
+                self.branch(todo, destination, span, name, value, on_true, on_false);
+            }
+            Task::Condition(condition, otherwise) => self.condition(todo, condition, otherwise),
+            Task::LetCondition(pattern, scrutinee, otherwise) => {
+                let place = todo.take_place(self);
+                self.let_condition(todo, pattern, scrutinee, place, otherwise);
+            }
+            Task::GoOnIf(span, name, otherwise) => {
+                let value = todo.take_value(self);
+                self.go_on_if(todo, span, name, value, otherwise);
+            }
+            Task::ReturnValue(span, value) => self.return_value(todo, span, value),
+            Task::Return(span, ty) => {
+                let value = todo.take_value(self);
+                self.finish_return(todo, span, ty, value);
+            }
+
+            Task::Scoped(destination, expr) => self.scoped(todo, destination, expr),
+            Task::Expr(destination, expr) => self.expr(todo, destination, expr),
+            Task::DiscardUnlessWanted(destination, place) => {
+                self.discard_unless_wanted(destination, place)
+            }
+            Task::Unpack(span) => {
+                let place = todo.take_place(self);
+                if self.cx.lang_of(self.ty_of(place)) != Some(LangItem::ManuallyDrop) {
+                    self.unpack_dropped(span, place);
+                }
+            }
+            Task::ForgetName => self.bound_to = Name::None,
+            Task::Store(span, is_trivial) => {
+                let (place, value) = (todo.take_place(self), todo.take_value(self));
+                self.store(span, is_trivial, place, value);
+            }
+            Task::StoreLiteral(span, target, variant, written) => {
+                let place = todo.take_place(self);
+                let values = todo.take_values(self, written.len());
+                self.store_literal(
+                    span,
+                    target,
+                    variant,
+                    numbered(written, values.as_slice()),
+                    place,
+                );
+            }
+            Task::CompoundAssignment(span, op, target, source) => {
+                let (place, value) = (todo.take_place(self), todo.take_value(self));
+                self.compound_assignment(span, op, target, place, source, value);
+            }
+            Task::ReserveTarget(span, op, target, borrow, source) => {
+                let place = todo.take_place(self);
+                self.reserve_target(todo, span, op, target, borrow, source, place);
+            }
+
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    fn perform_operand(&mut self, todo: &mut Tasks<'a>, task: Task<'a>)
+        requires can { CanPerform self.old todo.old task }
+        requires own { part_of task ≡ 2 }
+        ensures { Settles self.old self.new todo.new }
+    {
+        match task {
+            Task::Operand(expr) => self.operand(todo, expr),
+            Task::LastOperand(expr) => self.last_operand(todo, expr),
+            Task::Give(value) => todo.give_value(self, value),
+            Task::Ignore => {
+                todo.take_value(self);
+            }
+            Task::Pending(temporary) => {
+                let result = self.pending(temporary);
+                todo.give_value(self, result);
+            }
+            Task::Consume(span) => {
+                let place = todo.take_place(self);
+                let result = self.consume(span, place);
+                todo.give_value(self, result);
+            }
+            Task::CopyLent(span) => {
+                let place = todo.take_place(self);
+                todo.give_place(self, place);
+                let copy = self.computed(
+                    span,
+                    self.ty_of(place),
+                    Rvalue::Value(Value::Copy(place)),
+                );
+                todo.give_value(self, copy);
+            }
+            Task::EndLoan(span) => {
+                let place = todo.take_place(self);
+                self.push(span, Op::Mention(place));
+            }
+            Task::Borrowed(span, access) => {
+                let place = todo.take_place(self);
+                let result = self.borrowed(span, access, place);
+                todo.give_value(self, result);
+            }
+
+            Task::Deliver(to) => self.deliver_value(to, todo.take_value(self)),
+            Task::Borrow(to, access) => self.deliver_borrow(to, access, todo.take_place(self)),
+            Task::Address(to, is_mutable) => {
+                self.deliver(to, Rvalue::Address(is_mutable, todo.take_place(self)))
+            }
+            Task::Unary(to, op) => self.deliver(to, Rvalue::Unary(op, todo.take_value(self))),
+            Task::RightOperand(to, op, right) => {
+                let value = todo.take_value(self);
+                self.right_operand(todo, to, op, value, right);
+            }
+            Task::Binary(to, op, left) => {
+                self.deliver(to, Rvalue::Binary(op, left, todo.take_value(self)))
+            }
+            Task::BinaryOfBoth(to, op) => {
+                let (right, left) = (todo.take_value(self), todo.take_value(self));
+                self.deliver(to, Rvalue::Binary(op, left, right));
+            }
+            Task::CheckedBinary(to, lang, right_ty) => {
+                let (right, left) = (todo.take_value(self), todo.take_value(self));
+                self.checked_binary(todo, to, lang, left, (right_ty, right));
+            }
+            Task::Cast(to) => self.deliver_cast(to, todo.take_value(self)),
+            Task::Ascribed(to, value, written) => self.ascribed(to, value, written),
+            Task::Repeat(to, element, count) => {
+                let rvalue = self.repeated(element, count, todo.take_value(self));
+                self.deliver(to, rvalue);
+            }
+            Task::ToSlice(to, count) => self.to_slice(to, count, todo.take_value(self)),
+            Task::Literal(to, variant, written) => {
+                let values = todo.take_values(self, written.len());
+                self.finish_literal(to, variant, written, values.as_slice());
+            }
+            Task::UpdateBase(to, written, base) => {
+                let values = todo.take_values(self, written.len());
+                self.update_base(todo, to, numbered(written, values.as_slice()), base);
+            }
+            Task::Update(to, span, given, all) => {
+                self.finish_update(to, span, &given, &all, todo.take_place(self))
+            }
+
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    fn perform_call(&mut self, todo: &mut Tasks<'a>, task: Task<'a>)
+        requires can { CanPerform self.old todo.old task }
+        requires own { part_of task ≡ 3 }
+        ensures { Settles self.old self.new todo.new }
+    {
+        match task {
+            Task::CallPointer(to, arguments) => {
+                let value = todo.take_value(self);
+                self.call_with(todo, to, Callee::Pointer(value), arguments);
+            }
+            Task::Arguments(earlier, left) => self.arguments(todo, earlier, left),
+            Task::Reserve(earlier, expr, later) => {
+                let place = todo.take_place(self);
+                self.reserve_and_go_on(todo, earlier, expr, place, later);
+            }
+            Task::Packed(span, tuple, arguments) => self.packed(todo, span, tuple, arguments),
+            Task::Pack(span, tuple, count) => {
+                let values = todo.take_values(self, count);
+                let rvalue = self.construct_nested(span, tuple, 0, values.as_slice());
+                let value = self.computed(span, tuple, rvalue);
+                todo.give_value(self, value);
+            }
+            Task::FinishCall(to, callee, count) => {
+                self.finish_call(to, callee, todo.take_values(self, count).as_slice())
+            }
+            Task::PushCall(span, destination, callee, count) => self.push_call(
+                span,
+                destination,
+                callee,
+                todo.take_values(self, count).as_slice(),
+            ),
+            Task::CallNewClosure(to, function, arguments) => {
+                let place = todo.take_place(self);
+                self.call_new_closure(todo, to, function, place, arguments);
+            }
+            Task::CallWaiting(to, callee, passing, waiting) => {
+                self.call_waiting(to, callee, passing, waiting, todo.take_value(self))
+            }
+            Task::Await(to, awaiting) => {
+                let value = todo.take_value(self);
+                self.await_value(todo, to, awaiting, value);
+            }
+
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    fn perform_place(&mut self, todo: &mut Tasks<'a>, task: Task<'a>)
+        requires can { CanPerform self.old todo.old task }
+        requires own { part_of task ≡ 4 }
+        ensures { Settles self.old self.new todo.new }
+    {
+        match task {
+            Task::Place(expr, need) => self.place(todo, expr, need),
+            Task::PlaceForFields(expr, need) => self.place_for_fields(todo, expr, need),
+            Task::Field(index, ty) => {
+                let place = todo.take_place(self);
+                let result = self.field(place, 0, index, ty);
+                todo.give_place(self, result);
+            }
+            Task::Deref(ty) => {
+                let place = todo.take_place(self);
+                let result = self.step(place, Step::Deref, ty);
+                todo.give_place(self, result);
+            }
+            Task::Index(span, base, index, ty) => {
+                let place = todo.take_place(self);
+                self.indexed(todo, span, base, place, index, ty);
+            }
+            Task::Element(position, ty) => {
+                let found = todo.take_place(self);
+                let whole = self.array_or_contents(found);
+                self.pending(position);
+                let element = self.new_step(whole, Step::Element(position), ty);
+                todo.give_place(self, element);
+            }
+            Task::CheckIndex(span) => {
+                let element = todo.take_place(self);
+                self.check_index(span, element);
+                todo.give_place(self, element);
+            }
+            Task::CheckRowsAgain(span, whole, index) => self.check_rows_again(span, whole, index),
+            Task::Thaw(span, holders) => self.thaw(span, &holders),
+            Task::Temporary(scope, place) => {
+                self.release_later(scope, place);
+                todo.give_place(self, place);
+            }
+            Task::Holder(holder) => {
+                self.pending(holder);
+                todo.give_place(self, holder);
+            }
+            Task::Opened(boxed, holder, scope, ty) => {
+                let content = self.note_opened(boxed, holder, scope, ty);
+                todo.give_place(self, content);
+            }
+            Task::Unboxed(scope, content, base) => {
+                self.unboxed(scope, content, base);
+                todo.give_place(self, content);
+            }
+            Task::EmptyBox(expr, boxed, variable) => {
+                let place = todo.take_place(self);
+                self.empty_box(todo, expr, boxed, variable, place);
+            }
+            Task::NoteEmptied(boxed, content, scope) => {
+                self.open.draft.note_emptied(boxed, content, scope, true)
+            }
+
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    fn perform_lending(&mut self, todo: &mut Tasks<'a>, task: Task<'a>)
+        requires can { CanPerform self.old todo.old task }
+        requires own { part_of task ≡ 5 }
+        ensures { Settles self.old self.new todo.new }
+    {
+        match task {
+            Task::Lend(destination, source) => self.lend(todo, destination, source),
+            Task::LendArray(span, destination, count) => {
+                self.lend_array(span, destination, count, todo.take_value(self))
+            }
+            Task::Subslice(span, destination, slice, range) => {
+                let (index, whole) = (todo.take_value(self), todo.take_value(self));
+                self.subslice(span, destination, (slice, whole), (range, index));
+            }
+            Task::Reborrow(span, destination, access) => {
+                self.reborrow_from(span, destination, access, todo.take_place(self))
+            }
+
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    fn perform_matching(&mut self, todo: &mut Tasks<'a>, task: Task<'a>)
+        requires can { CanPerform self.old todo.old task }
+        requires own { part_of task ≡ 6 }
+        ensures { Settles self.old self.new todo.new }
+    {
+        match task {
+            Task::ChooseArm(destination, span, origin, scrutinee, arms, switch) => {
+                let place = todo.take_place(self);
+                self.choose_arm(
+                    todo,
+                    destination,
+                    span,
+                    origin,
+                    scrutinee,
+                    place,
+                    arms,
+                    switch,
+                );
+            }
+            Task::SwitchArms(matching, arms, index) => {
+                self.switch_arms(todo, matching, arms, index)
+            }
+            Task::KeepReachable(span, target) => self.keep_reachable(todo, span, target),
+            Task::BindOrConsume(pattern, place, is_used_up) => {
+                self.bind_or_consume(todo, pattern, place, is_used_up)
+            }
+            Task::ArmBody(destination, scope, arm) => self.arm_body(todo, destination, scope, arm),
+            Task::FinishRow(span, end) => self.finish_row(span, end),
+
+            Task::Turns(trying, turns) => self.take_turns(todo, &trying, turns),
+            Task::Groups(trying, groups) => self.write_groups(todo, &trying, groups),
+            Task::Probes(trying, turn, target) => self.pass_probes(todo, &trying, turn, target),
+
+            Task::FollowAlternatives(boxed, span, place, is_used_up, otherwise) => {
+                let plan = Box::into_inner(boxed);
+                self.follow_alternatives(todo, plan, span, place, is_used_up, otherwise)
+            }
+            Task::Decision(following, node) => self.write_decision(todo, &following, node),
+            Task::Cases(following, left) => self.write_cases(todo, &following, left),
+            Task::TestOthers(following, leaf, first, target) => {
+                self.test_others(todo, &following, leaf, first, target)
+            }
+
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    fn perform_guard(&mut self, todo: &mut Tasks<'a>, task: Task<'a>)
+        requires can { CanPerform self.old todo.old task }
+        requires own { part_of task ≡ 7 }
+        ensures { Settles self.old self.new todo.new }
+    {
+        match task {
+            Task::Guard(guarded, otherwise) => self.guard(todo, guarded, otherwise),
+            Task::GuardAndBind(guarded, otherwise) => self.guard_and_bind(todo, guarded, otherwise),
+            Task::GuardChoice(guarded, choice, matched) => {
+                self.guard_choice(todo, guarded, choice, matched)
+            }
+            Task::FinishGuard(span, pattern, place, holders) => {
+                self.finish_guard(span, pattern, place, &holders)
+            }
+            Task::SetVariables(declared) => self.set_variables(&declared),
+            Task::RestoreChosen(outside) => self.chosen = outside,
+            Task::RestoreWatched(outside) => self.watched = outside,
+
+            _ => unreachable!(),
+        }
+    }
+
+    #[inline(always)]
+    fn perform_pattern(&mut self, todo: &mut Tasks<'a>, task: Task<'a>)
+        requires can { CanPerform self.old todo.old task }
+        requires own { part_of task ≡ 8 }
+        ensures { Settles self.old self.new todo.new }
+    {
+        match task {
+            Task::Test(pattern, place, target) => self.test_only(todo, pattern, place, target),
+            Task::TestFields(span, whole, variant, left, target) => {
+                self.test_fields(todo, span, whole, variant, left, target)
+            }
+            Task::TestElements(slice, left, rest, target) => {
+                self.test_elements(todo, slice, left, rest, target)
+            }
+            Task::Compare(span, place, op, target) => {
+                let value = todo.take_value(self);
+                self.compare(todo, span, place, op, value, target);
+            }
+            Task::CallEquals(span, holds, equals, place) => {
+                self.call_equals(span, holds, equals, place, todo.take_place(self))
+            }
+            Task::Alternatives(first_of, left) => self.try_alternatives(todo, first_of, left),
+
+            Task::DeclareBindings(scope, pattern) => self.declare_bindings(scope, pattern),
+            Task::ReleaseBindingsLater(scope, pattern) => {
+                self.release_bindings_later(scope, pattern)
+            }
+            Task::Bind(pattern, place) => self.bind(todo, pattern, place),
+            Task::BindTested(pattern, place, tested) => {
+                self.bind_tested(todo, pattern, place, tested)
+            }
+            Task::BindVariable(span, bound, mode, place) => {
+                self.open.named.pop();
+                self.bind_variable(span, bound, mode, place)
+            }
+            Task::BindFields(span, whole, variant, left, is_open) => {
+                self.bind_each_field(todo, span, whole, variant, left, is_open)
+            }
+            Task::BindInPlace(whole, left, rest, borrows) => {
+                self.bind_in_place(todo, whole, left, rest, borrows)
+            }
+            Task::BindApart(span, parts, rest, whole) => {
+                self.bind_apart(todo, span, parts, rest, whole)
+            }
+            Task::BindElements(left, rest, has_moved) => {
+                self.bind_elements(todo, left, rest, has_moved)
+            }
+
+            _ => unreachable!(),
+        }
+    }
+}

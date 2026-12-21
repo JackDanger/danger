@@ -1,0 +1,204 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The segments of heaps that have ended. They stay here until they are empty, and lend their pages.
+
+mod visits;
+
+use crate::hints::{self, FREED, SLOTS};
+use crate::page::{self, Page};
+use crate::queue::Link;
+use crate::segment::{self, Segment, lending};
+use crate::size::SEGMENT_SHIFT;
+use crate::slots;
+use core::operations;
+use visits::look;
+
+/// Two more stacks are looked at for each this many bytes that are wanted.
+const BYTES_PER_LOOK: usize = 32768;
+
+/// A search for a free page looks at this many stacks that were freed into at a time, and that many times.
+const FREED_PER_LOOK: usize = 4;
+const LOOKS_PER_MISS: usize = 8;
+const LOOKS_PER_MAP: usize = FREED_PER_LOOK * LOOKS_PER_MISS;
+
+const MOST_VISITS: usize = 256;
+const SLOTS_PER_TURN: usize = 32;
+
+/// How often a search passes over a stack that stays marked.
+const PASSES: usize = 4;
+
+/// For a heap that ends.
+pub unsafe fn leave(segment: *mut Segment)
+    requires* { specs.slots.waits segment }
+{
+    hints::count_filled(true);
+    let at = hints::home(unsafe { operations::addr(segment) });
+    unsafe { visits::settle(segment, at) };
+
+    // A free may have looked for it meanwhile.
+    hints::mark(FREED, at, true);
+}
+
+/// For a heap that has no more use for a page with live blocks. It marks the stack if the segment may be on one.
+pub unsafe fn give_up(page: *mut Page, is_left: bool)
+    ghost p: { specs.Page }
+    requires* { specs.fact (page ≡ specs.page_at p) }
+    requires* { specs.known p }
+    requires* { specs.unlinked (specs.page_at p) }
+    requires* { specs.page_in p p.bin }
+{
+    unsafe {
+        let segment = segment::of(page as *mut u8);
+        let has_room = hints::is_worth_marking((*page).used, (*page).reserved);
+        let kind = hints::room_in((*page).bin, (*segment).page_shift == SEGMENT_SHIFT, false);
+        page::set_was_free(page, !has_room);
+        page::set_owner(page, page::NO_OWNER);
+        page::count_out(page);
+        lending::hand_back(page);
+        if is_left {
+            note_free(operations::addr(segment));
+            if has_room {
+                note_room(operations::addr(segment), kind);
+            }
+        }
+    }
+}
+
+/// A page of this bin with this kind of room. This is null if it sees none.
+pub fn lend_room(kind: usize, bin: usize, start: usize) -> *mut Page
+    requires { kind < specs.slots.kinds }
+    ensures* { specs.slots.maybe_lent result bin }
+{
+    let mut left = MOST_VISITS;
+    while left > 0 {
+        let at = hints::marked(kind, start);
+        if at == SLOTS {
+            return 0 as *mut Page;
+        }
+        let found = visits::lend_room(at, kind, bin);
+        if unsafe { operations::addr(found) } != 0 {
+            return found;
+        }
+        left -= 1;
+    }
+    0 as *mut Page
+}
+
+/// Adds free pages, up to `most` from one stack, and says how many.
+pub unsafe fn lend_free(
+    page_count: usize,
+    blank: *mut *mut Link,
+    most: usize,
+    start: usize,
+) -> usize
+    requires* { specs.blanks blank page_count }
+    ensures { result ≤ most }
+    ensures* { specs.blanks blank page_count }
+{
+    let kind = hints::free_in(page_count);
+    let mut left = MOST_VISITS;
+    let mut looks = LOOKS_PER_MISS;
+    while left > 0 {
+        let at = hints::marked(kind, start);
+        if at != SLOTS {
+            let found = unsafe { visits::lend_free(at, page_count, blank, most) };
+            if found != 0 {
+                return found;
+            }
+        } else if looks == 0 {
+            return 0;
+        } else if reclaim_freed(FREED_PER_LOOK, hints::next_start()) {
+            looks -= 1;
+        } else {
+            return 0;
+        }
+        left -= 1;
+    }
+    0
+}
+
+/// For a heap that is about to map a whole segment.
+pub fn reclaim_some() {
+    reclaim_freed(LOOKS_PER_MAP, hints::next_start());
+}
+
+/// For a caller that is about to ask the host for this many bytes.
+pub fn reclaim_for(size: usize) {
+    if hints::is_any_filled() {
+        reclaim_freed(2 + 2 * (size / BYTES_PER_LOOK), 0);
+        reclaim_in_turn();
+    }
+}
+
+/// Looks at up to this many stacks that were freed into, and says whether there were any.
+fn reclaim_freed(most: usize, start: usize) -> bool {
+    let mut left = most;
+    let mut from = start;
+    let mut last = SLOTS;
+    let mut passes = PASSES;
+    while left > 0 && passes > 0 {
+        let at = hints::marked(FREED, from);
+        if at == SLOTS {
+            return left < most;
+        }
+        if at == last {
+            // A free there is held up, or another thread has the stack.
+            hints::mark(FREED, at, true);
+            from = hints::start_after(at);
+            passes -= 1;
+        } else {
+            look(at);
+            last = at;
+            left -= 1;
+        }
+    }
+    left < most
+}
+
+pub fn reclaim_all() {
+    if hints::is_any_filled() {
+        for at in 0..SLOTS {
+            if !slots::is_empty(at) {
+                look(at);
+            }
+        }
+    }
+}
+
+/// After a page of the segment at this address became empty.
+#[inline(never)]
+pub fn reclaim_known(address: usize) {
+    note_free(address);
+    let at = hints::home(address);
+    if !slots::is_empty(at) {
+        look(at);
+    }
+}
+
+/// Marks may be lost, so each stack with a segment has its turn.
+pub fn reclaim_in_turn() {
+    if hints::is_any_filled() {
+        let first = hints::turn();
+        for step in 0..SLOTS_PER_TURN {
+            let at = (first + step) % SLOTS;
+            if !slots::is_empty(at) {
+                hints::set_turn(at + 1);
+                return look(at);
+            }
+        }
+        hints::set_turn(first + SLOTS_PER_TURN);
+    }
+}
+
+pub fn note_free(address: usize) {
+    if hints::is_any_filled() {
+        hints::mark(FREED, hints::home(address), true);
+    }
+}
+
+pub fn note_room(address: usize, kind: usize)
+    requires { kind < specs.slots.kinds }
+{
+    hints::mark(kind, hints::home(address), true);
+}

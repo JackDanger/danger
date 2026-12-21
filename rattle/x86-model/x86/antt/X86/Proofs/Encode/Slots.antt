@@ -1,0 +1,677 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- What a reader and its writer touch.
+use X86.Decode.Line.{When}
+use X86.Encode.Field
+use X86.Encode.Operands.{
+  Need, Operands, RmField, RmField-isMemory as Operands-RmField-isMemory,
+  RmField-isRegister as Operands-RmField-isRegister,
+  RmField-vectorIndex as Operands-RmField-vectorIndex, blank, join as Operands-join, merge,
+}
+use X86.Init.{
+  Bool, DecidableEq, List, Nat, Option, [], addNat, eqBool, eqNat, eqOption, false, inl, inr, none,
+  refl, some, true, !◌, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌++◌, ◌+◌, ◌==◌, ◌||◌, ◌∷◌, ◌≡◌, ◌⊎◌,
+}
+use X86.Proofs.Basics.{
+  all_mono, and_left, and_right, beq_self, by_cases, eq_of_beq, false_of_not, or_true,
+}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.Operand.{Encoding, Rounding, eqEncoding}
+use native.Nat.{add_assoc}
+use std.List.{append-nil, append_assoc}
+use std.Path.{ap, ap₂, sym, ◌∙◌}
+
+pub data Slot : Type 0 where
+  size addr seg rep low reg vvvv rm length rounding mask w lock noTrack : Slot
+  zeroing broadcast nd recorded : Slot
+  imm immFirst modrm operand memory notReg vsib loose low2 even odd low8 low16 : Slot
+  static noLength vexOnly split isReg long fails : Slot
+
+abbrev pub Slot-code : Slot → Nat
+Slot-code = elim [
+  | size ↦ 0
+  | addr ↦ 1
+  | seg ↦ 2
+  | rep ↦ 3
+  | low ↦ 4
+  | reg ↦ 5
+  | vvvv ↦ 6
+  | rm ↦ 7
+  | length ↦ 8
+  | rounding ↦ 9
+  | mask ↦ 10
+  | w ↦ 11
+  | lock ↦ 12
+  | noTrack ↦ 13
+  | zeroing ↦ 14
+  | broadcast ↦ 15
+  | nd ↦ 16
+  | recorded ↦ 17
+  | imm ↦ 18
+  | immFirst ↦ 19
+  | modrm ↦ 20
+  | operand ↦ 21
+  | memory ↦ 22
+  | notReg ↦ 23
+  | vsib ↦ 24
+  | loose ↦ 25
+  | low2 ↦ 26
+  | even ↦ 27
+  | odd ↦ 28
+  | low8 ↦ 29
+  | low16 ↦ 30
+  | static ↦ 31
+  | noLength ↦ 32
+  | vexOnly ↦ 33
+  | split ↦ 34
+  | isReg ↦ 35
+  | long ↦ 36
+  | fails ↦ 37
+]
+
+pub Slot-code_inj : (a b : Slot) → Slot-code a == Slot-code b ≡ true → a ≡ b
+Slot-code_inj a b e = sym (back a) ∙ ap decode (eq_of_beq _ _ e) ∙ back b
+  where
+    decode : Nat → Slot
+    decode n =
+        List.getD [ size, addr, seg, rep, low, reg, vvvv, rm, length, rounding, mask, w, lock,
+            noTrack, zeroing, broadcast, nd, recorded, imm, immFirst, modrm, operand, memory,
+            notReg, vsib, loose, low2, even, odd, low8, low16, static, noLength, vexOnly, split,
+            isReg, long ]
+          n fails
+
+    back : (s : Slot) → decode (Slot-code s) ≡ s
+    back size = refl
+    back _ = refl
+
+-- Numbers keep the terms small.
+instance abbrev pub eqSlot : DecidableEq Slot
+eqSlot = record {
+  beq = λ a b. Slot-code a == Slot-code b;
+  eq_of_beq = Slot-code_inj;
+  beq_self = λ a. beq_self (Slot-code a);
+}
+
+abbrev pub Slots : Type 0
+Slots = List Slot
+
+unfoldable pub fieldSlots : Slots
+fieldSlots = [ Slot.size, Slot.addr, Slot.seg, Slot.rep, Slot.low, Slot.reg, Slot.vvvv, Slot.rm,
+    Slot.length, Slot.rounding, Slot.mask, Slot.w, Slot.lock, Slot.noTrack, Slot.zeroing,
+    Slot.broadcast, Slot.nd, Slot.recorded ]
+
+abbrev pub sizeSlots : Slots
+sizeSlots = [ Slot.size, Slot.w ]
+
+abbrev pub regSlots : Slots
+regSlots = [ Slot.reg, Slot.modrm ]
+
+abbrev pub inRmSlots : Slots
+inRmSlots = [ Slot.rm, Slot.operand, Slot.modrm ]
+
+abbrev pub rmSlots : Slots
+rmSlots = [ Slot.rm, Slot.operand, Slot.modrm, Slot.memory, Slot.seg, Slot.addr ]
+
+abbrev pub memSlots : Slots
+memSlots = Slot.notReg ∷ rmSlots
+
+abbrev pub maskSlots : Slots
+maskSlots = [ Slot.mask, Slot.zeroing ]
+
+abbrev pub immSlots : Slots
+immSlots = [ Slot.imm, Slot.immFirst ]
+
+unfoldable pub keep : {α : Type 0} (T : Slots) (s : Slot) (x empty : α) → α
+keep T s x empty = if List.contains T s then x else empty
+
+-- The fields in `T`.
+unfoldable pub fields : (T : Slots) (o : Operands) → Operands
+fields T o = record {
+  size = keep T Slot.size o.size none;
+  addressSize = keep T Slot.addr o.addressSize none;
+  seg = keep T Slot.seg o.seg none;
+  rep = keep T Slot.rep o.rep none;
+  low = keep T Slot.low o.low 0;
+  reg = keep T Slot.reg o.reg none;
+  vvvv = keep T Slot.vvvv o.vvvv none;
+  rm = keep T Slot.rm o.rm none;
+  length = keep T Slot.length o.length none;
+  rounding = keep T Slot.rounding o.rounding none;
+  mask = keep T Slot.mask o.mask none;
+  w = keep T Slot.w o.w false;
+  lock = keep T Slot.lock o.lock false;
+  noTrack = keep T Slot.noTrack o.noTrack false;
+  zeroing = keep T Slot.zeroing o.zeroing false;
+  broadcast = keep T Slot.broadcast o.broadcast false;
+  nd = keep T Slot.nd o.nd false;
+  recorded = keep T Slot.recorded o.recorded none;
+  imm = [];
+  needs = [];
+}
+
+unfoldable pub lows : (T : Slots) → List Nat
+lows T =
+    if List.contains T Slot.low16 then List.range 16
+    else if List.contains T Slot.low8 then List.range 8
+    else if List.contains T Slot.low2 then [ 0, 1 ]
+    else if List.contains T Slot.odd then [ 1 ]
+    else [ 0 ]
+
+unfoldable pub align : (T : Slots) → Nat
+align T =
+    if List.contains T Slot.low16 then 16
+    else if List.contains T Slot.low8 then 8
+    else if List.contains T Slot.low then 2
+    else 1
+
+unfoldable pub implies : (T : Slots) (s : Slot) (rest : Slots) → Bool
+implies T s rest = ! List.contains T s || List.all rest (List.contains T)
+
+unfoldable pub wellFormed : (T : Slots) → Bool
+wellFormed T =
+    implies T Slot.size [ Slot.w ]
+    && implies T Slot.memory [ Slot.operand, Slot.seg, Slot.addr ]
+    && implies T Slot.operand [ Slot.rm, Slot.modrm ]
+    && implies T Slot.broadcast [ Slot.memory ]
+    && implies T Slot.notReg [ Slot.memory ]
+    && implies T Slot.vsib [ Slot.memory ]
+    && implies T Slot.loose [ Slot.operand ]
+    && implies T Slot.static [ Slot.rounding ]
+    && implies T Slot.immFirst [ Slot.imm ]
+    && List.all [ Slot.low2, Slot.even, Slot.odd, Slot.low8, Slot.low16 ]
+        λ x. implies T x [ Slot.low ]
+
+unfoldable pub RmField-bare : (x : RmField) → Bool
+RmField-bare x = ! Operands-RmField-isRegister x && ! Operands-RmField-isMemory x
+
+unfoldable pub Need-legacy : (a : Need) → Bool
+Need-legacy (Need.encoding Encoding.legacy) = true
+Need-legacy (Need.encoding _) = false
+Need-legacy Need.mmx = true
+Need-legacy _ = false
+
+unfoldable pub Need-never : (a : Need) → Bool
+Need-never Need.impossible = true
+Need-never _ = false
+
+unfoldable pub stable : When → Bool
+stable (When.mandatory _) = false
+stable When.noRep = false
+stable (When.lengthIn _) = false
+stable (When.hasUnless512 _) = false
+stable When.intel = false
+stable _ = true
+
+-- The need does not depend on byte 66 or rounding control, unless marked, nor ask for Intel.
+unfoldable pub Need-steady : (T : Slots) (a : Need) → Bool
+Need-steady _ (Need.holds c) = stable c
+Need-steady T (Need.fails c) = stable c && List.contains T Slot.fails
+Need-steady _ (Need.either c e) = stable c && stable e
+Need-steady T Need.notMmx = List.contains T Slot.split
+Need-steady _ _ = true
+
+unfoldable pub isStatic : (a : Rounding) → Bool
+isStatic (Rounding.static _) = true
+isStatic _ = false
+
+-- What the marks say of operands that can be written.
+unfoldable pub marked : (T : Slots) (o : Operands) → Bool
+marked T o =
+    List.contains (lows T) o.low
+    && List.contains T Slot.operand == Option.any (λ x. ! RmField-bare x) o.rm
+    && (List.contains T Slot.memory || ! Option.any (λ x1. Operands-RmField-isMemory x1) o.rm)
+    && (! List.contains T Slot.notReg || Option.any (λ x2. Operands-RmField-isMemory x2) o.rm)
+    && (List.contains T Slot.vsib
+        || Option.all (λ x3. Option.isNone (Operands-RmField-vectorIndex x3)) o.rm)
+    && (List.contains T Slot.static || ! Option.any isStatic o.rounding)
+    && (! List.contains T Slot.length || Option.isSome o.length || List.any o.needs Need-legacy)
+    && List.all o.needs (Need-steady T)
+    && ! (Option.isSome o.size && o.w)
+
+pub record Only (T : Slots) (o : Operands) : Type 0 where
+  pub formed : wellFormed T ≡ true
+  pub within : (record (fields T o) { imm = keep T Slot.imm o.imm []; needs = o.needs }) ≡ o
+  pub marked : List.any o.needs Need-never || marked T o ≡ true
+
+-- One reader after another.
+unfoldable pub seq : (T U : Slots) → Slots
+seq T U = T ++ (if List.contains T Slot.operand then List.filter (λ x. x != Slot.immFirst) U else U)
+
+unfoldable pub apart : (T U : Slots) → Bool
+apart T U = List.all fieldSlots λ s. ! (List.contains T s && List.contains U s)
+
+unfoldable pub follows : (T U : Slots) → Bool
+unfolding apart
+follows T U = apart T U && ! (List.contains T Slot.immFirst && List.contains U Slot.modrm)
+
+-- What holds for `T` holds for `U`, in a branch with encoding `e`.
+unfoldable pub widens : (e : Option Encoding) (T U : Slots) → Bool
+widens e T U =
+    wellFormed U
+    && List.all T
+        (λ s. List.contains U s || s == Slot.notReg || s == Slot.vexOnly && e == some Encoding.vex)
+    && List.all [ Slot.operand, Slot.notReg, Slot.low, Slot.low2, Slot.odd, Slot.low8, Slot.low16 ]
+        (λ s1. List.contains T s1 || ! List.contains U s1)
+    && (List.contains T Slot.length || ! List.contains U Slot.length || e == some Encoding.legacy)
+    && (List.contains T Slot.broadcast
+        || ! List.contains U Slot.broadcast
+        || ! List.contains T Slot.memory
+        || Option.any (λ x. x != Encoding.evex) e)
+
+pub any_append : {α : Type 0} (xs ys : List α) (p : α → Bool)
+    → List.any (xs ++ ys) p ≡ List.any xs p || List.any ys p
+any_append [] ys p = refl
+any_append (x ∷ xs) ys p = grind_qf (any_append xs ys p)
+
+pub all_append : {α : Type 0} (xs ys : List α) (p : α → Bool)
+    → List.all (xs ++ ys) p ≡ List.all xs p && List.all ys p
+all_append [] ys p = refl
+all_append (x ∷ xs) ys p = grind_qf (all_append xs ys p)
+
+contains_filter : {α : Type 0} ⦃i : DecidableEq α⦄ (p : α → Bool) (l : List α) (a : α)
+    → List.contains (List.filter p l) a ≡ p a && List.contains l a
+contains_filter p [] a = grind_qf
+contains_filter p (x ∷ l) a = grind_qf (contains_filter p l a, eq_of_beq a x)
+
+pub has_seq : (T U : Slots) (s : Slot)
+    → List.contains (seq T U) s
+      ≡ List.contains T s
+        || ! (s == Slot.immFirst && List.contains T Slot.operand) && List.contains U s
+unfolding seq
+has_seq T U s =
+    any_append T _ (λ x. s == x)
+    ∙ ap (List.contains T s ||◌) (grind_qf (contains_filter (λ x. x != immFirst) U s))
+
+or_none : {α : Type 0} (x : Option α) → Option.or x none ≡ x
+or_none x = grind_qf
+
+or_false : (x : Bool) → x || false ≡ x
+or_false x = grind_qf
+
+add_zero : (x : Nat) → x + 0 ≡ x
+add_zero x = omega
+
+zero_add : (x : Nat) → 0 + x ≡ x
+zero_add x = omega
+
+pub merge_blank : (o : Operands) → merge o blank ≡ o
+unfolding merge blank
+merge_blank o = simp (or_none, or_false, add_zero, append-nil)
+
+pub blank_merge : (o : Operands) → merge blank o ≡ o
+unfolding merge blank
+blank_merge o = ap (λ n. record o { low = n }) (zero_add o.low)
+
+or_assoc :
+    {α : Type 0} (a b c : Option α) → Option.or (Option.or a b) c ≡ Option.or a (Option.or b c)
+or_assoc none b c = refl
+or_assoc _ b c = refl
+
+bit_assoc : (a b c : Bool) → (a || b) || c ≡ a || (b || c)
+bit_assoc a b c = grind_qf
+
+pub merge_assoc : (a b c : Operands) → merge (merge a b) c ≡ merge a (merge b c)
+unfolding merge
+merge_assoc a b c = simp (or_assoc, bit_assoc, add_assoc, append_assoc)
+
+pub merge_join :
+    (xs : List Operands) (a : Operands) → List.foldr merge a xs ≡ merge (Operands-join xs) a
+unfolding Operands-join
+merge_join [] a = sym (blank_merge a)
+merge_join (x ∷ xs) a = ap (merge x) (merge_join xs a) ∙ sym (merge_assoc x _ a)
+
+abbrev pub one : Slot → Operands → Operands
+one s = fields [ s ]
+
+pub one_merge : (s : Slot) (a b : Operands) → one s (merge a b) ≡ merge (one s a) (one s b)
+unfolding fields keep merge
+one_merge size a b = refl
+one_merge _ a b = refl
+
+pub one_fields : (T : Slots) (s : Slot) (o : Operands)
+    → one s (fields T o) ≡ (if List.contains T s then one s o else blank)
+unfolding fields keep blank
+one_fields T size o = by_cases (List.contains T size) (λ e. rw e) λ e. rw e
+one_fields T s o = by_cases (List.contains T s) (λ e. rw e) λ e. rw e
+
+pub by_slots :
+    {a b : Operands} → ((s : Slot) → one s a ≡ one s b) → a.imm ≡ b.imm → a.needs ≡ b.needs → a ≡ b
+unfolding fields keep
+by_slots h p q = λ i. record {
+  size = (h size i).size;
+  addressSize = (h addr i).addressSize;
+  seg = (h seg i).seg;
+  rep = (h rep i).rep;
+  low = (h low i).low;
+  reg = (h reg i).reg;
+  vvvv = (h vvvv i).vvvv;
+  rm = (h rm i).rm;
+  length = (h length i).length;
+  rounding = (h rounding i).rounding;
+  mask = (h mask i).mask;
+  w = (h w i).w;
+  lock = (h lock i).lock;
+  noTrack = (h noTrack i).noTrack;
+  zeroing = (h zeroing i).zeroing;
+  broadcast = (h broadcast i).broadcast;
+  nd = (h nd i).nd;
+  recorded = (h recorded i).recorded;
+  imm = p i;
+  needs = q i;
+}
+
+pub Only-out : {T : Slots} {a : Operands} (x : Only T a) (s : Slot)
+    → List.contains T s ≡ false
+    → one s a ≡ blank
+unfolding fields
+Only-out {T} {a} x s e = ap (one s) (sym x.within) ∙ rw e at (one_fields T s a)
+
+pub Only-imm : {T : Slots} {a : Operands} (x : Only T a) → List.contains T imm ≡ false → a.imm ≡ []
+unfolding keep
+Only-imm x e = sym (rw e at (ap (λ o. o.imm) x.within))
+
+within_of : (T : Slots) (a : Operands)
+    → ((s : Slot) → List.contains T s ≡ false → one s a ≡ blank)
+    → (List.contains T imm ≡ false → a.imm ≡ [])
+    → (record (fields T a) { imm = keep T Slot.imm a.imm []; needs = a.needs }) ≡ a
+unfolding fields keep
+within_of T a h k =
+    by_slots
+      (λ s. one_fields T s a ∙ by_cases (List.contains T s) (λ e. rw e) λ e. rw e (sym (h s e)))
+      grind_qf refl
+
+pub Only-blank : Only [] blank
+unfolding blank wellFormed implies fields keep marked lows
+Only-blank = record { formed = refl; within = refl; marked = refl }
+
+pub seq_left :
+    (T U : Slots) (s : Slot) → List.contains T s ≡ true → List.contains (seq T U) s ≡ true
+seq_left T U s e = rw (has_seq T U s, e)
+
+pub seq_right : (T U : Slots) (s : Slot)
+    → s == immFirst ≡ false
+    → List.contains U s ≡ true
+    → List.contains (seq T U) s ≡ true
+seq_right T U s k e = rw (has_seq T U s, k, e) (or_true _)
+
+all_either : {α : Type 0} (p q v no : α → Bool) (l : List α)
+    → ((x : α) → p x ≡ true → v x ≡ true)
+    → ((x : α) → no x ≡ false → q x ≡ true → v x ≡ true)
+    → List.any l no ≡ false
+    → List.all l p || List.all l q ≡ true
+    → List.all l v ≡ true
+all_either p q v n [] f g e k = refl
+all_either p q v n (x ∷ l) f g e k = grind_qf (all_either p q v n l f g, f x, g x)
+
+implies_seq : (T U : Slots) (s : Slot) (r : Slots)
+    → List.any r (◌== immFirst) ≡ false
+    → implies T s r ≡ true
+    → implies U s r ≡ true
+    → implies (seq T U) s r ≡ true
+unfolding implies
+implies_seq T U s r e x y =
+    grind_qf (has_seq T U s, all_either _ _ _ _ r (seq_left T U) (seq_right T U) e)
+
+formed_seq : (T U : Slots) → wellFormed T ≡ true → wellFormed U ≡ true → wellFormed (seq T U) ≡ true
+unfolding wellFormed
+formed_seq T U x y = grind (implies_seq T U)
+
+pub all_has : {α : Type 0} ⦃i : DecidableEq α⦄ (l : List α) (p : α → Bool) (a : α)
+    → List.all l p ≡ true
+    → List.contains l a ≡ true
+    → p a ≡ true
+all_has [] p a k e = cc
+all_has (x ∷ l) p a k e = grind_qf (all_has l p a, eq_of_beq a x)
+
+pub one_mark : (s : Slot) (o : Operands) → List.contains fieldSlots s ≡ false → one s o ≡ blank
+unfolding fieldSlots fields keep blank
+one_mark imm o e = refl
+one_mark _ o e = cc
+
+pub apart_out :
+    {T U : Slots} {a b : Operands} (x : Only T a) (y : Only U b) (k : apart T U ≡ true) (s : Slot)
+    → (List.contains T s ≡ true → one s b ≡ blank) × (List.contains U s ≡ true → one s a ≡ blank)
+unfolding apart
+apart_out {T} {U} {a} {b} x y k s =
+    let e = all_has fieldSlots (λ t. ! (List.contains T t && List.contains U t)) s k in
+    grind_qf (Only-out x s, Only-out y s, one_mark s a, one_mark s b, e)
+
+pub apart_rm : {T U : Slots} {a b : Operands} (x : Only T a) (y : Only U b) (k : apart T U ≡ true)
+    → a.rm ≡ none ⊎ b.rm ≡ none
+unfolding fields keep blank
+apart_rm {T} x y k =
+    by_cases (List.contains T rm) (λ e. inr λ i. ((apart_out x y k rm).0 e i).rm)
+      λ e. inl λ i. (Only-out x rm e i).rm
+
+abbrev isLow : Slot → Bool
+isLow = List.contains [ low, low2, odd, low8, low16 ]
+
+same_lows : (T U : Slots)
+    → ((s : Slot) → isLow s ≡ true → List.contains U s ≡ List.contains T s)
+    → (lows U ≡ lows T) × (align U ≡ align T)
+unfolding lows align
+same_lows T U g = rw (g low16 refl, g low8 refl, g low2 refl, g odd refl, g low refl) (refl, refl)
+
+no_low : (U : Slots) (s : Slot)
+    → wellFormed U ≡ true
+    → List.contains U low ≡ false
+    → isLow s ≡ true
+    → (s == immFirst ≡ false) × (List.contains U s ≡ false)
+unfolding wellFormed implies
+no_low U low y e k = (refl, e)
+no_low U _ y e k = grind_qf
+
+pub lows_out : (T U : Slots)
+    → wellFormed U ≡ true
+    → List.contains U low ≡ false
+    → (lows (seq T U) ≡ lows T)
+      × (lows (seq U T) ≡ lows T)
+      × (align (seq T U) ≡ align T)
+      × (align (seq U T) ≡ align T)
+      × (align U ≡ 1)
+unfolding align
+lows_out T U y e =
+    let n = λ (s : Slot). no_low U s y e in
+    let a = same_lows T (seq T U) λ s k. rw (has_seq T U s, (n s k).0, (n s k).1) (or_false _) in
+    let b = same_lows T (seq U T) λ s k. rw (has_seq U T s, (n s k).0, (n s k).1) in
+    (a.0, b.0, a.1, b.1, (same_lows [] U λ s k. (n s k).1).1)
+
+zip : (a a' b b' c c' : Bool)
+    → (a ≡ true → b ≡ true → c ≡ true)
+    → (a' ≡ true → b' ≡ true → c' ≡ true)
+    → a && a' ≡ true
+    → b && b' ≡ true
+    → c && c' ≡ true
+zip a a' b b' c c' = grind_qf
+
+steady_more : (T U : Slots) (l : List Need)
+    → (List.contains T split ≡ true → List.contains U split ≡ true)
+    → (List.contains T fails ≡ true → List.contains U fails ≡ true)
+    → List.all l (Need-steady T) ≡ true
+    → List.all l (Need-steady U) ≡ true
+unfolding Need-steady
+steady_more T U l k j =
+    all_mono l _ _ (elim [ Need.notMmx ↦ k | Need.fails _ ↦ grind_qf | _ ↦ λ e. e ])
+
+marked_seq : (T U : Slots) (a b : Operands)
+    → a.rm ≡ none ⊎ b.rm ≡ none
+    → a.size ≡ none ⊎ b.w ≡ false
+    → b.size ≡ none ⊎ a.w ≡ false
+    → (List.contains (lows T) a.low ≡ true
+        → List.contains (lows U) b.low ≡ true
+        → List.contains (lows (seq T U)) (a.low + b.low) ≡ true)
+    → marked T a ≡ true
+    → marked U b ≡ true
+    → marked (seq T U) (merge a b) ≡ true
+unfolding marked merge
+marked_seq T U a b r s t l =
+    let p = steady_more T (seq T U) a.needs (seq_left T U split) (seq_left T U fails) in
+    let q = steady_more U (seq T U) b.needs (seq_right T U split refl) (seq_right T U fails refl) in
+    simp (has_seq T U, any_append, all_append)
+      (zip _ _ _ _ _ _
+        (zip _ _ _ _ _ _
+          (zip _ _ _ _ _ _
+            (zip _ _ _ _ _ _
+              (zip _ _ _ _ _ _
+                (zip _ _ _ _ _ _ (zip _ _ _ _ _ _ (zip _ _ _ _ _ _ l grind_qf) grind_qf) grind_qf)
+                grind_qf)
+              grind_qf)
+            grind_qf)
+          (grind_qf (p, q)))
+        grind_qf)
+
+sized : (T : Slots) → wellFormed T ≡ true → List.contains T size ≡ true → List.contains T w ≡ true
+unfolding wellFormed implies
+sized T = grind_qf
+
+pub Only-both : {T U : Slots} {a b : Operands} (x : Only T a) (y : Only U b) (k : apart T U ≡ true)
+    → Only (seq T U) (merge a b)
+unfolding merge fields keep blank
+Only-both {T} {U} {a} {b} x y k = record {
+  formed = formed_seq T U x.formed y.formed;
+  within =
+      within_of _ _ out λ e. ap₂ ◌++◌ (Only-imm x (left imm e)) (Only-imm y (right imm refl e));
+  marked = rw any_append (grind_qf (x.marked, y.marked, marks));
+}
+  where
+    left : (s : Slot) → List.contains (seq T U) s ≡ false → List.contains T s ≡ false
+    left s e = false_of_not _ λ h. cc (seq_left T U s h)
+
+    right : (s : Slot)
+        → s == immFirst ≡ false
+        → List.contains (seq T U) s ≡ false
+        → List.contains U s ≡ false
+    right s n e = false_of_not _ λ h. cc (seq_right T U s n h)
+
+    out : (s : Slot) → List.contains (seq T U) s ≡ false → one s (merge a b) ≡ blank
+    out s e =
+        by_cases (s == immFirst) (λ n. rw (eq_of_beq s immFirst n))
+          λ n. one_merge s a b ∙ ap₂ merge (Only-out x s (left s e)) (Only-out y s (right s n e))
+
+    marks : marked T a ≡ true → marked U b ≡ true → marked (seq T U) (merge a b) ≡ true
+    marks =
+        marked_seq T U a b (apart_rm x y k)
+          (by_cases (List.contains T size)
+            (λ e. inr λ i. ((apart_out x y k w).0 (sized T x.formed e) i).w)
+            λ e. inl λ i. (Only-out x size e i).size)
+          (by_cases (List.contains U size)
+            (λ e. inr λ i. ((apart_out x y k w).1 (sized U y.formed e) i).w)
+            λ e. inl λ i. (Only-out y size e i).size)
+          λ p q.
+            by_cases (List.contains U low)
+              (λ e.
+                let n : List.contains T low ≡ false = unfold apart fieldSlots in grind_qf in
+                let z : a.low ≡ 0 = λ i. (Only-out x low n i).low in
+                rw ((lows_out U T x.formed n).1, z, zero_add) q)
+              λ n.
+                let z : b.low ≡ 0 = λ i. (Only-out y low n i).low in
+                rw ((lows_out T U y.formed n).0, z, add_zero) p
+
+pub Only-merge :
+    {T U : Slots} {a b : Operands} (x : Only T a) (y : Only U b) (k : follows T U ≡ true)
+    → Only (seq T U) (merge a b)
+unfolding follows
+Only-merge {T} {U} x y k = Only-both x y (and_left (apart T U) _ k)
+
+pub widens_has : (e : Option Encoding) (T U : Slots) (s : Slot)
+    → widens e T U ≡ true
+    → List.contains T s ≡ true
+    → List.contains U s || s == notReg || s == vexOnly && e == some Encoding.vex ≡ true
+unfolding widens
+widens_has e T U s k =
+    all_has T (λ s. List.contains U s || s == notReg || s == vexOnly && e == some Encoding.vex) s
+      grind_qf
+
+pub widens_same : (e : Option Encoding) (T U : Slots) (s : Slot)
+    → widens e T U ≡ true
+    → List.contains [ operand, low, low2, odd, low8, low16 ] s ≡ true
+    → List.contains U s ≡ List.contains T s
+unfolding widens
+widens_same e T U low k f = grind_qf (widens_has e T U low k)
+widens_same e T U s k f = grind_qf (widens_has e T U s k)
+
+widens_back : (e : Option Encoding) (T U : Slots)
+    → widens e T U ≡ true
+    → (List.contains T notReg || ! List.contains U notReg ≡ true)
+      × (List.contains T length || ! List.contains U length || e == some Encoding.legacy ≡ true)
+unfolding widens
+widens_back e T U k = (grind_qf, and_right _ _ (and_left _ _ k))
+
+pub widens_lows : (e : Option Encoding) (T U : Slots)
+    → widens e T U ≡ true
+    → (lows U ≡ lows T) × (align U ≡ align T)
+widens_lows e T U k =
+    same_lows T U λ s h. widens_same e T U s k (ap ((s == operand) ||◌) h ∙ or_true _)
+
+marked_widen : (e : Option Encoding) (T U : Slots) (a : Operands)
+    → widens e T U ≡ true
+    → (e == some Encoding.legacy ≡ true → List.any a.needs Need-legacy ≡ true)
+    → marked T a ≡ true
+    → marked T a ≡ true
+    → marked U a ≡ true
+unfolding marked
+marked_widen e T U a k l =
+    let h = λ (s : Slot). widens_has e T U s k in
+    let back = widens_back e T U k in
+    let first = λ (_ x : List.contains (lows T) a.low ≡ true). x in
+    rw ((widens_lows e T U k).0, widens_same e T U operand k refl)
+      (zip _ _ _ _ _ _
+        (zip _ _ _ _ _ _
+          (zip _ _ _ _ _ _
+            (zip _ _ _ _ _ _
+              (zip _ _ _ _ _ _
+                (zip _ _ _ _ _ _
+                  (zip _ _ _ _ _ _ (zip _ _ _ _ _ _ first grind_qf) (grind_qf (h memory)))
+                  (grind_qf back.0))
+                (grind_qf (h vsib)))
+              (grind_qf (h static)))
+            (grind_qf back.1))
+          λ _. steady_more T U a.needs (grind_qf (h split)) (grind_qf (h fails)))
+        grind_qf)
+
+pub widens_field : (e : Option Encoding) (T U : Slots) (s : Slot)
+    → widens e T U ≡ true
+    → List.contains fieldSlots s ≡ true
+    → List.contains T s ≡ true
+    → List.contains U s ≡ true
+unfolding fieldSlots
+widens_field e T U notReg k f t = cc
+widens_field e T U s k f t = grind_qf (widens_has e T U s k t)
+
+pub Only-widen :
+    {T U : Slots} {a : Operands} {e : Option Encoding} (x : Only T a) (k : widens e T U ≡ true)
+    (l : e ≡ some Encoding.legacy → List.any a.needs Need-legacy ≡ true)
+    → Only U a
+Only-widen {T} {U} {a} {e} x k l = record {
+  formed = unfold widens in grind_qf;
+  within =
+      within_of U a (λ s. grind_qf (Only-out x s, one_mark s a, widens_field e T U s k))
+        (grind_qf (Only-imm x, widens_has e T U imm k));
+  marked = grind_qf (x.marked, marked_widen e T U a k λ q. l (eq_of_beq _ _ q));
+}
+
+pub Only-impossible : {T : Slots} (k : wellFormed T ≡ true) → Only T Field.impossible
+unfolding Field.impossible Field.needing blank fields keep Need-never
+Only-impossible {T} k = record {
+  formed = k;
+  within =
+      within_of T _
+        (λ s e. elim s as (λ t. one t Field.impossible ≡ blank) [ size ↦ refl | _ ↦ refl ])
+        λ _. refl;
+  marked = refl;
+}
+
+pub need_merge :
+    (n : Need) (o : Operands) → merge (Field.needing n) o ≡ record o { needs = n ∷ o.needs }
+unfolding merge Field.needing blank
+need_merge n o = ap (λ k. record o { low = k; needs = n ∷ o.needs }) (zero_add o.low)
+
+pub Only-need : {T : Slots} {a : Operands} (n : Need) (x : Only T a) (k : Need-steady T n ≡ true)
+    → Only T (merge (Field.needing n) a)
+unfolding fields marked
+Only-need {a} n x k = rw (need_merge n a) (record {
+  formed = x.formed;
+  within = λ i. record (x.within i) { needs = n ∷ a.needs };
+  marked = grind_qf x.marked;
+})

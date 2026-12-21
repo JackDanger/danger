@@ -1,0 +1,747 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! An arm's guard, which runs after its pattern is tested and before it is bound.
+
+ghost { from Rattle.elaborate.specs.Internal.Bound use bound };
+ghost { from Rattle.elaborate.specs.Internal.Ends use place_end };
+ghost { from Rattle.elaborate.specs.Internal.Scheduling use IsSettled, Settles };
+ghost {
+  from Rattle.elaborate.specs.Internal.Walking use
+    CanGuard, Has, HasAll, HasDeclared, HasExpr, HasPattern, HasRvalue, HasTy, HasVariable, HasView,
+    HasViews, IsReady, Keeps, depth_of, scope_count
+};
+ghost { from Rattle.typeck.specs.Ids use Column, HasRun };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::Error;
+use crate::draft::{Depth, ScopeId};
+use crate::exhaustive::may_overlap;
+use crate::op::{Name, Op, Rvalue};
+use crate::place::{Local, Place, Step, Use};
+use crate::subtrees::{Exprs, Patterns};
+use crate::walk::Walk;
+use crate::walk::array_patterns::margins_of_rest;
+use crate::walk::effects::Effect;
+use crate::walk::slice_patterns::{Margins, Offset, Position};
+use crate::walk::task::Task;
+use crate::walk::tasks::{Tasks, then};
+use base::Span;
+use typeck::{ARRAY_REST, Arm, Expr, ExprKind, Pattern, PatternKind, Run, Variable};
+use types::{Access, LangItem, Ty};
+use walk::{Postorder, Preorder};
+
+/// Some `|` patterns, each with one of its alternatives.
+pub(crate) type Choice = Vec<Pattern>;
+
+/// Whether a value can match a pattern in several ways, and whether a guard can tell them apart.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Ways {
+    One,
+    Alike,
+    Ordered,
+    /// They come from two separate `|`s, and no rule says which of those varies first.
+    Unordered,
+}
+
+/// An arm that has a guard, among all the arms of its `match`.
+#[derive(Clone, Copy)]
+pub(crate) struct Guarded<'a> {
+    pub(crate) arms: &'a [Arm],
+    pub(crate) pattern: Pattern,
+    pub(crate) place: Place,
+    pub(crate) guard: Expr,
+    pub(crate) is_used_up: bool,
+}
+
+/// A pattern that `view` has still to look at.
+#[derive(Clone, Copy)]
+struct View {
+    stage: Stage,
+    pattern: Pattern,
+    place: Place,
+    binds: bool,
+}
+
+#[derive(Clone, Copy)]
+enum Stage {
+    Enter,
+    /// It is for this field of this variant of the place.
+    Field(Span, u32, u32),
+    /// It is for this part of the slice in the place.
+    InSlice(Position),
+    /// It is for the array in the place, without so many elements at each end.
+    ArrayRest(Margins),
+    /// Its parts are done.
+    Leave,
+}
+
+impl View {
+    fn with(self, stage: Stage, pattern: Pattern) -> View
+        ensures { (result.pattern ≡ pattern) × (result.place ≡ self.place) }
+    {
+        View {
+            stage,
+            pattern,
+            ..self
+        }
+    }
+}
+
+impl<'a> Walk<'a> {
+    /// The guard is tried for each choice of alternatives that matches, until it holds.
+    /// That choice binds the pattern's variables, which are declared.
+    pub(crate) fn guard_each_choice(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        it: Guarded<'a>,
+        otherwise: Depth,
+    )
+        requires otherwise { otherwise < depth_of self.old }
+        requires known { IsReady self.old × CanGuard self.old it }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let span = self.tree.pattern_span(it.pattern);
+        let mut choices = self.checked_choices(it.pattern, it.guard);
+        self.share_let(it.guard);
+        let matched = self.open.draft.open(span, Name::None, Op::Block);
+        then!(self, todo, [Task::Jump(span, otherwise), Task::Close(span)]);
+        while let Some(choice) = choices.pop() {
+            todo.push(self, Task::GuardChoice(it, choice, matched));
+        }
+    }
+
+    pub(crate) fn guard_choice(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        it: Guarded<'a>,
+        choice: Choice,
+        matched: Depth,
+    )
+        requires matched { matched < depth_of self.old }
+        requires known { IsReady self.old × CanGuard self.old it }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let span = self.tree.pattern_span(it.pattern);
+        self.clean_up_after_choice(todo, span, it.guard);
+        let outside = std::mem::replace(&mut self.chosen, choice);
+        let next = self.open.draft.open(span, Name::None, Op::Block);
+        then!(self, todo, after self.test_only(todo, it.pattern, it.place, Some(next)), [
+            Task::GuardAndBind(it, next),
+            Task::Exit(span, matched),
+            Task::Close(span),
+            Task::RestoreChosen(outside),
+        ]);
+    }
+
+    /// Reports an error if the guard can't be tried for each.
+    pub(crate) fn checked_choices(&mut self, pattern: Pattern, guard: Expr) -> Vec<Choice>
+        requires known { IsReady self.old × HasPattern self.old pattern × HasExpr self.old guard }
+        ensures { Keeps self.old self.new }
+    {
+        let span = self.tree.pattern_span(pattern);
+        let mut choices = Vec::new();
+        self.add_choices(pattern, &mut choices);
+        if choices.len() > self.cx.types.limits().max_guarded_alternatives {
+            self.cx
+                .report(span, Error::Reached(limits::Limit::GuardedAlternatives));
+        }
+        if self.lets_in(guard).len() > 1 {
+            self.cx.report(span, Error::LetGuardOnAlternatives);
+        }
+        if self.ways_to_match(pattern) == Ways::Unordered {
+            self.cx.report(span, Error::UnorderedAlternatives);
+        }
+        choices
+    }
+
+    /// The pattern has been tested, and its variables declared.
+    pub(crate) fn guard_and_bind(&mut self, todo: &mut Tasks<'a>, it: Guarded<'a>, otherwise: Depth)
+        requires otherwise { otherwise < depth_of self.old }
+        requires known { IsReady self.old × CanGuard self.old it }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let mut declared = Vec::new();
+        for &(variable, _) in self.bindings(it.pattern).as_slice() {
+            declared.push((variable, self.variable(variable)));
+        }
+        then!(self, todo, after self.guard(todo, it, otherwise), [
+            Task::SetVariables(declared),
+            Task::BindOrConsume(it.pattern, it.place, it.is_used_up),
+        ]);
+    }
+
+    pub(crate) fn set_variables(&mut self, declared: &[(Variable, Place)])
+        requires known { IsReady self.old × HasDeclared self.old declared.now }
+        ensures { Keeps self.old self.new }
+    {
+        for &(variable, place) in declared {
+            self.set_variable(variable, place);
+        }
+    }
+
+    /// The first `|` that has no alternative chosen, of those where the choice matters to a guard.
+    pub(crate) fn first_to_choose(&self, pattern: Pattern) -> Option<Run>
+        requires known { IsReady self.now × HasPattern self.now pattern }
+        ensures typed { IfSome result (HasRun self.now.tree.now Column.subpatterns) }
+    {
+        let mut walk = Patterns::new(self.tree, pattern);
+        while let Some((open, alternatives)) = self.next_unchosen(&mut walk) {
+            if self.matters_to_guard(open) {
+                return Some(alternatives);
+            }
+        }
+        None
+    }
+
+    /// Whether the choice matters at any `|` in a pattern that has no alternative chosen.
+    fn matters_to_guard(&self, pattern: Pattern) -> bool
+        requires known { IsReady self.now × HasPattern self.now pattern }
+    {
+        let mut walk = Patterns::new(self.tree, pattern);
+        while let Some((open, alternatives)) = self.next_unchosen(&mut walk) {
+            if !self.bindings(open).is_empty() || may_overlap(&self.cx, self.tree, alternatives) {
+                return true;
+            }
+            walk.enter(alternatives);
+        }
+        false
+    }
+
+    /// The next `|` that has no alternative chosen. The walk doesn't enter it.
+    fn next_unchosen(&self, walk: &mut Patterns<'_>) -> Option<(Pattern, Run)>
+        requires known { IsReady self.now × (walk.old ≡ self.now.tree.now) }
+        ensures same { walk.new ≡ walk.old }
+        ensures typed {
+            IfSome result
+              (λ it. HasPattern self.now it.0 × HasRun self.now.tree.now Column.subpatterns it.1)
+        }
+    {
+        while let Some((pattern, kind)) = walk.next() {
+            match kind {
+                PatternKind::Binding(_, _, Some(inner)) | PatternKind::Deref(inner) => {
+                    walk.push(inner)
+                }
+                PatternKind::Construct(_, parts) | PatternKind::Slice(parts, ..) => {
+                    walk.enter(parts)
+                }
+                PatternKind::Or(all) => match self.chosen_for(all) {
+                    Some(only) => walk.push(only),
+                    None => return Some((pattern, all)),
+                },
+                _ => {}
+            }
+        }
+        None
+    }
+
+    pub(crate) fn chosen_for(&self, alternatives: Run) -> Option<Pattern>
+        requires known {
+            IsReady self.now × HasRun self.now.tree.now Column.subpatterns alternatives
+        }
+        ensures typed { IfSome result (HasPattern self.now) }
+    {
+        for &(_, alternative) in self.tree.subpatterns(alternatives) {
+            if self.chosen.contains(&alternative) {
+                return Some(alternative);
+            }
+        }
+        None
+    }
+
+    /// From left to right. It stops just past the limit.
+    fn add_choices(&mut self, pattern: Pattern, choices: &mut Vec<Choice>)
+        requires known { IsReady self.old × HasPattern self.old pattern }
+        ensures { Keeps self.old self.new }
+    {
+        let outside = self.chosen.len();
+        // Each alternative to try, with how many are chosen before it.
+        let mut waiting = Preorder::empty();
+        while choices.len() <= self.cx.types.limits().max_guarded_alternatives {
+            match self.first_to_choose(pattern) {
+                Some(all) => waiting.enter_with(self.tree.subpatterns(all), self.chosen.len()),
+                None => choices.push(self.chosen.to_vec()),
+            }
+            let Some(((_, alternative), earlier)) = waiting.next() else {
+                break;
+            };
+            self.chosen.truncate(earlier);
+            self.chosen.push(alternative);
+        }
+        self.chosen.truncate(outside);
+    }
+
+    fn ways_to_match(&self, pattern: Pattern) -> Ways
+        requires known { IsReady self.now × HasPattern self.now pattern }
+    {
+        let mut walk = Postorder::new((0, pattern));
+        loop {
+            match walk.step() {
+                walk::Step::Enter(part) => match self.tree.pattern_kind(part.1) {
+                    PatternKind::Binding(_, _, Some(inner)) | PatternKind::Deref(inner) => {
+                        walk.redo((0, inner))
+                    }
+                    PatternKind::Construct(_, parts)
+                    | PatternKind::Slice(parts, ..)
+                    | PatternKind::Or(parts) => walk.open(part, self.tree.subpatterns(parts)),
+                    _ => walk.finish(Ways::One),
+                },
+                walk::Step::Leave(whole) => {
+                    let ways = self.ways_from_parts(whole.1, walk.results());
+                    walk.finish(ways);
+                }
+                walk::Step::Done => return walk.result(),
+            }
+        }
+    }
+
+    fn ways_from_parts(&self, pattern: Pattern, parts: &[Ways]) -> Ways
+        requires known { IsReady self.now × HasPattern self.now pattern }
+    {
+        let mut ways = Ways::One;
+        if let PatternKind::Or(alternatives) = self.tree.pattern_kind(pattern) {
+            if may_overlap(&self.cx, self.tree, alternatives) {
+                ways = if self.bindings(pattern).is_empty() {
+                    Ways::Alike
+                } else {
+                    Ways::Ordered
+                };
+            }
+            for &alternative in parts {
+                ways = ways.max(alternative);
+            }
+            return ways;
+        }
+
+        for &part in parts {
+            ways = match (ways, part) {
+                (Ways::One, other) | (other, Ways::One) => other,
+                (Ways::Alike, Ways::Alike) => Ways::Alike,
+                _ => Ways::Unordered,
+            };
+        }
+        ways
+    }
+
+    /// The pattern of each `let` in a chain.
+    pub(crate) fn lets_in(&self, guard: Expr) -> Vec<Pattern>
+        requires known { IsReady self.now × HasExpr self.now guard }
+        ensures { All (HasPattern self.now) result }
+    {
+        let (mut patterns, mut walk) = (Vec::new(), Exprs::new(self.tree, guard));
+        while let Some(part) = walk.next() {
+            match self.tree.kind(part) {
+                ExprKind::And(left, right) => walk.enter_both(left, right),
+                ExprKind::Let(pattern, _) => patterns.push(pattern),
+                _ => {}
+            }
+        }
+        patterns
+    }
+
+    /// Declares the variables of a guard's `let` once for all of its copies.
+    fn share_let(&mut self, guard: Expr)
+        requires known { IsReady self.old × HasExpr self.old guard }
+        ensures { Keeps self.old self.new }
+    {
+        let Some(pattern) = self.lets_in(guard).pop() else {
+            return;
+        };
+        let scope = self.open.draft.innermost_scope();
+        self.declare_bindings(scope, pattern);
+        self.mark_unassigned(pattern);
+
+        // Only a variable in memory ends when it is released, so that the next copy can bind it again.
+        for &(variable, _) in self.bindings(pattern).as_slice() {
+            let place = self.variable(variable);
+            self.open.draft.mark(place, Use::Shared);
+        }
+        self.open.shared_lets.push(pattern);
+    }
+
+    pub(crate) fn declare_unless_shared(&mut self, scope: ScopeId, pattern: Pattern)
+        requires known { IsReady self.old × HasPattern self.old pattern }
+        requires scope { scope < scope_count self.old }
+        ensures { Keeps self.old self.new }
+    {
+        if !self.open.shared_lets.contains(&pattern) {
+            self.declare_bindings(scope, pattern);
+        }
+    }
+
+    /// What a guard's `let` holds is dropped before the next choice is tried.
+    fn clean_up_after_choice(&self, todo: &mut Tasks<'a>, span: Span, guard: Expr)
+        requires known { IsReady self.now × HasExpr self.now guard }
+        requires todo { IsSettled self.now todo.old }
+        ensures { IsSettled self.now todo.new }
+    {
+        if !self.lets_in(guard).is_empty() {
+            todo.push(
+                self,
+                Task::RunCleanups(span, self.open.draft.innermost_scope(), None),
+            );
+        }
+    }
+
+    /// Nothing is moved until the guard holds, and it can't change what any arm looks at.
+    pub(crate) fn guard(&mut self, todo: &mut Tasks<'a>, it: Guarded<'a>, otherwise: Depth)
+        requires otherwise { otherwise < depth_of self.old }
+        requires known { IsReady self.old × CanGuard self.old it }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let span = self.tree.span(it.guard);
+        let mut frozen = self.view_other_arms(it);
+        let borrowed = self.tree.borrowed_in(it.guard);
+        self.view(it.pattern, it.place, true, &borrowed, &mut frozen);
+        for &tested in &frozen.to_vec() {
+            self.add_pointers_to(tested, &mut frozen);
+        }
+
+        let mut holders = self.freeze(span, &frozen);
+        self.add_temporaries(it.place, &frozen, &mut holders);
+
+        // A later arm can't count on what the guard assigns.
+        let skip = if self.effect_of(it.guard) == Effect::Assigns {
+            Some(otherwise)
+        } else {
+            None
+        };
+        then!(self, todo, after self.keep_reachable(todo, span, skip), [
+            Task::Condition(it.guard, otherwise),
+            Task::FinishGuard(span, it.pattern, it.place, holders)
+        ]);
+    }
+
+    /// A temporary that lends a part of the subject to the guard keeps its loan until the guard ends.
+    fn add_temporaries(&self, subject: Place, frozen: &[Place], holders: &mut Vec<Place>)
+        requires places { Has self.now subject × HasAll self.now frozen.now }
+        requires holders { HasAll self.now holders.old }
+        ensures { HasAll self.now holders.new }
+    {
+        let places = self.open.draft.places();
+        for &place in frozen {
+            if places.root(place) == place && place != places.root(subject) {
+                add_once(holders, place);
+            }
+        }
+    }
+
+    /// Gives the places that they test. An arm that adds none isn't viewed for the later guards.
+    fn view_other_arms(&mut self, it: Guarded<'a>) -> Vec<Place>
+        requires known { IsReady self.old × CanGuard self.old it }
+        ensures keeps { Keeps self.old self.new }
+        ensures frozen { HasAll self.new result }
+    {
+        let earlier = match self.watched.take() {
+            Some(known) => known,
+            None => (0..it.arms.len()).collect(),
+        };
+        let (mut frozen, mut watched) = (Vec::new(), Vec::new());
+        for &index in &earlier {
+            if self.view_other_arm(it, index, &mut frozen) {
+                watched.push(index);
+            }
+        }
+        self.watched = Some(watched);
+        frozen
+    }
+
+    /// Says whether it may add a place. It passes over the guard's own.
+    fn view_other_arm(&mut self, it: Guarded<'a>, index: usize, frozen: &mut Vec<Place>) -> bool
+        requires frozen { HasAll self.old frozen.old }
+        requires known { IsReady self.old × CanGuard self.old it }
+        ensures keeps { Keeps self.old self.new }
+        ensures frozen { HasAll self.new frozen.new }
+    {
+        if index >= it.arms.len() {
+            return false;
+        }
+        let (pattern, before) = (it.arms[index].pattern(), frozen.len());
+        if pattern == it.pattern {
+            return true;
+        }
+        self.view(pattern, it.place, false, &[], frozen);
+        frozen.len() > before
+    }
+
+    pub(crate) fn finish_guard(
+        &mut self,
+        span: Span,
+        pattern: Pattern,
+        place: Place,
+        holders: &[Place],
+    )
+        requires place { Has self.old place }
+        requires holders { HasAll self.old holders.now }
+        requires known { IsReady self.old × HasPattern self.old pattern }
+        ensures { Keeps self.old self.new }
+    {
+        self.thaw(span, holders);
+        // The subject's own loans last through the guard, even if no later arm looks at it again.
+        if !holders.is_empty() {
+            self.push(span, Op::Mention(place));
+        }
+        self.check_mutable_bindings(span, pattern);
+    }
+
+    /// Collects the places that a pattern tests. With `binds`, each by-value variable stands for
+    /// its place for now, and is among them. The guard borrows the `borrowed` variables whole.
+    pub(crate) fn view(
+        &mut self,
+        pattern: Pattern,
+        place: Place,
+        binds: bool,
+        borrowed: &[Variable],
+        frozen: &mut Vec<Place>,
+    )
+        requires place { Has self.old place }
+        requires frozen { HasAll self.old frozen.old }
+        requires known { IsReady self.old × HasPattern self.old pattern }
+        ensures keeps { Keeps self.old self.new }
+        ensures frozen { HasAll self.new frozen.new }
+    {
+        let mut walk = Preorder::new(View {
+            stage: Stage::Enter,
+            pattern,
+            place,
+            binds,
+        });
+        while let Some(it) = walk.next() {
+            match it.stage {
+                Stage::Enter => self.view_parts(it, &mut walk),
+                Stage::Field(span, variant, index) => {
+                    let field = self.part(span, it.place, variant, index, it.pattern);
+                    self.view_parts(View { place: field, ..it }, &mut walk);
+                }
+                Stage::InSlice(Position::Element(offset)) => {
+                    let element = self.element_at(it.place, offset, it.pattern);
+                    self.view_parts(
+                        View {
+                            place: element,
+                            ..it
+                        },
+                        &mut walk,
+                    );
+                }
+                Stage::InSlice(Position::Rest(margins)) => {
+                    self.lend_rest_to_guard(it.place, margins, it.pattern)
+                }
+                Stage::ArrayRest(margins) => {
+                    let rest = self.lend_subarray(it, margins, frozen);
+                    self.view_parts(View { place: rest, ..it }, &mut walk);
+                }
+                Stage::Leave => self.view_whole(it, borrowed, frozen),
+            }
+        }
+    }
+
+    /// The array is frozen too, so that no pointer to it changes.
+    fn lend_subarray(&mut self, it: View, margins: Margins, frozen: &mut Vec<Place>) -> Place
+        requires it { HasView self.old it }
+        requires frozen { HasAll self.old frozen.old }
+        requires known { IsReady self.old }
+        ensures keeps { Keeps self.old self.new }
+        ensures frozen { HasAll self.new frozen.new }
+        ensures has { Has self.new result }
+    {
+        add_once(frozen, it.place);
+        self.shared_subarray(it.place, margins, it.pattern)
+    }
+
+    /// Its parts come next, and then the pattern itself.
+    fn view_parts(&mut self, it: View, walk: &mut Preorder<View>)
+        requires it { HasView self.old it }
+        requires walk { HasViews self.old walk.old }
+        requires known { IsReady self.old }
+        ensures keeps { Keeps self.old self.new }
+        ensures walk { HasViews self.new walk.new }
+    {
+        walk.push(it.with(Stage::Leave, it.pattern));
+        match self.tree.pattern_kind(it.pattern) {
+            PatternKind::Binding(_, _, Some(inner)) => walk.push(it.with(Stage::Enter, inner)),
+            PatternKind::Deref(inner) => {
+                let place = self.step(it.place, Step::Deref, self.tree.pattern_ty(inner));
+                walk.push(View {
+                    place,
+                    ..it.with(Stage::Enter, inner)
+                });
+            }
+            PatternKind::Construct(variant, fields) => {
+                let (span, all) = (
+                    self.tree.pattern_span(it.pattern),
+                    self.tree.subpatterns(fields),
+                );
+                for &(index, inner) in all.iter().rev() {
+                    if index != ARRAY_REST {
+                        walk.push(it.with(Stage::Field(span, variant, index), inner));
+                    } else if it.binds {
+                        walk.push(it.with(Stage::ArrayRest(margins_of_rest(all)), inner));
+                    }
+                }
+            }
+            PatternKind::Slice(parts, rest, _) => self.view_slice(it, parts, rest, walk),
+            PatternKind::Or(alternatives) => {
+                let chosen = self.chosen_for(alternatives);
+                for &(_, alternative) in self.tree.subpatterns(alternatives).iter().rev() {
+                    walk.push(View {
+                        binds: it.binds && chosen == Some(alternative),
+                        ..it.with(Stage::Enter, alternative)
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// A slice that is only tested in another arm may not exist, so this runs nothing on it.
+    fn view_slice(&self, it: View, parts: Run, rest: Option<u32>, walk: &mut Preorder<View>)
+        requires it { HasView self.now it }
+        requires walk { HasViews self.now walk.old }
+        requires known { IsReady self.now × HasRun self.now.tree.now Column.subpatterns parts }
+        ensures { HasViews self.now walk.new }
+    {
+        let is_exclusive = self.cx.is_exclusive(self.ty_of(it.place));
+        let all = self.tree.subpatterns(parts);
+        for back in (0..all.len()).rev() {
+            let (number, part) = all[back];
+            if it.binds && !self.bindings(part).is_empty() {
+                let position = Position::of(number, all.len() - 1 - back, rest);
+                walk.push(it.with(Stage::InSlice(position), part));
+            } else if is_exclusive && Some(number) != rest {
+                // To the borrow checker, all the elements are one place.
+                walk.push(it.with(Stage::InSlice(Position::Element(Offset::Front(0))), part));
+            }
+        }
+    }
+
+    fn view_whole(&mut self, it: View, borrowed: &[Variable], frozen: &mut Vec<Place>)
+        requires it { HasView self.old it }
+        requires frozen { HasAll self.old frozen.old }
+        requires known { IsReady self.old }
+        ensures keeps { Keeps self.old self.new }
+        ensures frozen { HasAll self.new frozen.new }
+    {
+        let place = it.place;
+        if matches!(self.tree.pattern_kind(it.pattern), PatternKind::Binding(..)) {
+            self.add_pointers_to(place, frozen);
+        }
+        let is_frozen = match self.tree.pattern_kind(it.pattern) {
+            PatternKind::Binding(variable, None, _) if it.binds => {
+                self.open.draft.set_variable(variable, place);
+                true
+            }
+            PatternKind::Binding(variable, Some(Access::Unique), _)
+                if it.binds && borrowed.contains(&variable) => {
+                self.share_mutable_with_guard(self.tree.pattern_span(it.pattern), variable, place);
+                false
+            }
+            PatternKind::Binding(variable, ..) if it.binds => {
+                self.share_with_guard(self.tree.pattern_span(it.pattern), variable, place);
+                false
+            }
+            PatternKind::Construct(..) => self.cx.variant_count(self.ty_of(place)) > 1,
+            PatternKind::Slice(..) | PatternKind::Equal(_) | PatternKind::Between(..) => true,
+            _ => false,
+        };
+        if is_frozen {
+            add_once(frozen, place);
+        }
+    }
+
+    /// A `&pin const` keeps its type.
+    fn share_with_guard(&mut self, span: Span, variable: Variable, place: Place)
+        requires place { Has self.old place }
+        requires known { IsReady self.old × HasVariable self.old variable }
+        ensures { Keeps self.old self.new }
+    {
+        let (declared, pointee) = (self.local_for(variable).1, self.ty_of(place));
+        let ty = match self.cx.lang_of(declared) {
+            Some(LangItem::PinRef) => declared,
+            _ => self.cx.types.reference(Access::Shared, pointee),
+        };
+        let shared = self.borrow_as(span, Access::Shared, place, ty);
+        self.lend_to_guard(span, variable, ty, shared);
+    }
+
+    /// A guard that borrows a `ref mut` variable whole needs one of its real type. It gets that behind a
+    /// shared reference, so it can still only read.
+    fn share_mutable_with_guard(&mut self, span: Span, variable: Variable, place: Place)
+        requires place { Has self.old place }
+        requires known { IsReady self.old × HasVariable self.old variable }
+        ensures { Keeps self.old self.new }
+    {
+        let (local, ty) = self.local_for(variable);
+        let loan = self.borrow(span, Access::Unique, place);
+        let mutable = self.declare_for_guard(span, local, ty, loan);
+
+        let shared_ty = self.cx.types.reference(Access::Shared, ty);
+        let shared = self.declare_for_guard(
+            span,
+            local,
+            shared_ty,
+            Rvalue::Borrow(Access::Shared, mutable),
+        );
+        let seen = self.step(shared, Step::Deref, ty);
+        self.open.draft.set_variable(variable, seen);
+    }
+
+    /// Any other variable that binds by reference is a shared one in a guard.
+    pub(crate) fn lend_to_guard(&mut self, span: Span, variable: Variable, ty: Ty, shared: Rvalue)
+        requires shared { HasRvalue self.old shared }
+        requires known { IsReady self.old × HasVariable self.old variable × HasTy self.old ty }
+        ensures { Keeps self.old self.new }
+    {
+        let (local, declared) = self.local_for(variable);
+        let reference = self.declare_for_guard(span, local, ty, shared);
+        if self.cx.is_exclusive(declared) {
+            self.open.draft.mark(reference, Use::StandIn);
+        }
+        self.open.draft.set_variable(variable, reference);
+    }
+
+    fn declare_for_guard(&mut self, span: Span, local: Local, ty: Ty, loan: Rvalue) -> Place
+        requires loan { HasRvalue self.old loan }
+        requires known { IsReady self.old × HasTy self.old ty }
+        ensures keeps { Keeps self.old self.new }
+        ensures has { Has self.new result }
+    {
+        let scope = self.open.draft.innermost_scope();
+        let reference = self.open.draft.declare(scope, local, ty);
+        self.assign(span, reference, loan);
+        if !self.chosen.is_empty() {
+            self.open.draft.mark(reference, Use::Unassigned);
+        }
+        self.release_later(scope, reference);
+        reference
+    }
+
+    /// The guard was given a shared reference for each, which has another type.
+    fn check_mutable_bindings(&mut self, span: Span, pattern: Pattern)
+        requires known { IsReady self.old × HasPattern self.old pattern }
+        ensures { Keeps self.old self.new }
+    {
+        for &(variable, _) in self.bindings(pattern).as_slice() {
+            let (seen, places) = (self.variable(variable), self.open.draft.places());
+            let pointee = places.find(seen, Step::Deref);
+            let is_lent = matches!(pointee, Some(it) if places.is(it, Use::Lent));
+            if places.is(seen, Use::StandIn) && (places.is_passed_on(seen) || is_lent) {
+                self.cx.report(span, Error::GuardUsesMutableBinding);
+            }
+        }
+    }
+}
+
+fn add_once(places: &mut Vec<Place>, place: Place)
+    ensures {
+        bound places.new place_end ≤ max (bound places.old place_end) (place_end place)
+    }
+{
+    if !places.contains(&place) {
+        places.push(place);
+    }
+}

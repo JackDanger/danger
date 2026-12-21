@@ -1,0 +1,384 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What running the source from a point means, and the equations of bodies.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌≤◌
+from RattleDenotation.Context use Context, as_bits, as_bool
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use
+    Flow, after_iteration, and_then, exiting, finish_with, normally, or_fault, reserving, returning,
+    run_arms, run_body, run_statement, write
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Operations use Room, for_tables
+from RattleDenotation.Tables use late_method
+from RattleLanguage.Options use bind, find, is_some
+from RattleLanguage.Syntax use
+    Arms, Body, Local, Statement, Ty, abort, arm, assign, bulk, call, label, loop, otherwise,
+    read_constant, return, skip, store, unreachable, vector, ◌⨾◌
+from RattleLanguage.Value use Value
+from RattleMirOptimizer.Control use
+    Implements, IsAt, IsBranch, Point, adds_block, again, at_end, at_exit, at_start, bodies_of,
+    ends_function, falls, is_cond, is_straight, is_switch, joins, jumps, nowhere, push, start_of,
+    top_of, with_bodies
+from RattleMirOptimizer.Proofs.Refinement use
+    refines_abort, refines_after, refines_fault, refines_pure
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Refines, Setting
+from RattleTrees.Proofs.Tree use
+    bind_assoc, fault-bind, iterate_unfold, node-bind, pure-bind, step-bind
+from RattleTrees.Tree use fault, iterate, node, pure, step, ◌>>=◌
+from native.Bool use eqb, eqb-eq-false_iff, eqb-eq-true_iff
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ⊎_elim, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- A run from a point stops where it leaves its storage.
+pub data Arrival : Type 0 where
+  reaches : Point → Locals → Arrival
+  returns : Value → Arrival
+
+abbrev pub arrival : (next : Point) (exits : ℕ → Point) → Flow → Arrival
+arrival next _ (normally locals) = reaches next locals
+arrival _ exits (exiting depth locals) = reaches (exits depth) locals
+arrival _ _ (returning value) = returns value
+
+abbrev pub storages_of : Point → ℕ
+storages_of (start_of n _ _ _) = n
+storages_of (again it) = storages_of it
+storages_of nowhere = 0
+
+-- No point leads to one inside more storages.
+abbrev pub IsNested : Point → Type 0
+IsNested (start_of n _ next exits) =
+    (storages_of next ≤ n × IsNested next)
+    × ((depth : ℕ) → storages_of (exits depth) ≤ n × IsNested (exits depth))
+IsNested (again it) = IsNested it
+IsNested nowhere = Unit
+
+abbrev pub IsWithin : ℕ → Point → Type 0
+IsWithin n point = storages_of point ≤ n × IsNested point
+
+abbrev pub Lands : (Point → Type 0) → Arrival → Type 0
+Lands P (reaches point _) = P point
+Lands _ (returns _) = Unit
+
+pub each_pushed : (P : Point → Type 0) (first : Point) (rest : ℕ → Point)
+    → P first
+    → ((depth : ℕ) → P (rest depth))
+    → (depth : ℕ) → P (push first rest depth)
+each_pushed _ _ _ here _ zero = here
+each_pushed _ _ _ _ there (suc depth) = there depth
+
+pub starts_within : {n : ℕ} {fall from : Point} {blocks : ℕ → Point} {new : Body}
+    → Implements n fall blocks from new
+    → storages_of fall ≤ n
+    → ((depth : ℕ) → storages_of (blocks depth) ≤ n)
+    → storages_of from ≤ n
+starts_within falls at_fall _ = at_fall
+starts_within (jumps depth) _ at_blocks = at_blocks depth
+starts_within (joins _ _ _ first second) at_fall at_blocks =
+    starts_within first (starts_within second at_fall at_blocks) at_blocks
+starts_within (adds_block {n} {fall} {blocks} inner) at_fall at_blocks =
+    starts_within inner at_fall
+      (each_pushed (λ it. storages_of it ≤ n) fall blocks at_fall at_blocks)
+starts_within _ at_fall _ = omega only at_fall
+
+pub bind_by :
+    {A B C : Type 0} (first : Code A) (f : A → Code B) (g : B → Code C) (both : A → Code C)
+    → ((a : A) → (f a >>= g) ≡ both a)
+    → (first >>= f >>= g) ≡ (first >>= both)
+bind_by first f g _ same = bind_assoc first f g ∙ λ i. first >>= λ a. same a i
+
+pub reserving-bind : {A B : Type 0} (needed : Bool) (room : Room) (t : Code A) (next : A → Code B)
+    → (reserving needed room t >>= next) ≡ reserving needed room (t >>= next)
+reserving-bind true _ _ next = node-bind _ next
+reserving-bind false _ _ _ = refl
+
+abbrev pub on_flow : (Locals → Code Arrival) → (ℕ → Locals → Code Arrival) → Flow → Code Arrival
+on_flow next _ (normally locals) = next locals
+on_flow _ exits (exiting depth locals) = exits depth locals
+on_flow _ _ (returning value) = pure (returns value)
+
+-- What follows one iteration.
+abbrev pub or_again :
+    {A : Type 0} (repeat_from : Locals → Code A) (after : Flow → Code A) → Flow → Code A
+or_again repeat_from after flow =
+    ⊎_elim (λ locals. step (repeat_from locals)) after (after_iteration flow)
+
+-- Every result of the tree has `P`.
+abbrev pub Yields : Setting → (P : Flow → Type 0) → Code Flow → Type 1
+Yields setting P t = Refines setting (λ a b. (a ≡ b) × P a) t t
+
+yields_some :
+    (setting : Setting) (P : Flow → Type 0) {A : Type 0} (option : Option A) (f : A → Flow)
+    → ((a : A) → P (f a))
+    → Yields setting P (or_fault (bind option λ a. some (f a)))
+yields_some _ _ none _ _ = refines_fault
+yields_some _ _ (some a) _ holds = refines_pure _ _ (refl, holds a)
+
+abbrev pub IsNormal : Flow → Type 0
+IsNormal flow = (locals : Locals) × (normally locals ≡ flow)
+
+abbrev pub IsReturn : Flow → Type 0
+IsReturn flow = (value : Value) × (returning value ≡ flow)
+
+mod _ (context : Context) (types : List Ty) where
+  abbrev pub meaning : (n : ℕ) → Point → Locals → Code Arrival
+  meaning n (start_of own body next exits) locals =
+      cond (eqb own n)
+        (run_body context types body locals
+          >>= on_flow (λ it. meaning n next it) λ depth it. meaning n (exits depth) it)
+        (pure (reaches (start_of own body next exits) locals))
+  meaning n (again it) locals =
+      cond (eqb (storages_of it) n) (step (meaning n it locals)) (pure (reaches (again it) locals))
+  meaning _ nowhere locals = pure (reaches nowhere locals)
+
+  abbrev pub go_on : (n : ℕ) → Arrival → Code Arrival
+  go_on n (reaches point locals) = meaning n point locals
+  go_on _ (returns value) = pure (returns value)
+
+  abbrev pub afterwards : (n : ℕ) (next : Point) (exits : ℕ → Point) → Flow → Code Arrival
+  afterwards n next exits flow = go_on n (arrival next exits flow)
+
+  pub meaning-start_of : (n : ℕ) (body : Body) (next : Point) (exits : ℕ → Point) (locals : Locals)
+      → meaning n (start_of n body next exits) locals
+        ≡ (run_body context types body locals >>= afterwards n next exits)
+  meaning-start_of n body next exits locals = λ i.
+      cond ((eqb-eq-true_iff n n).1 refl i)
+        (run_body context types body locals >>= λ flow. by_flow flow i)
+        (pure (reaches (start_of n body next exits) locals))
+    where
+      by_flow : (flow : Flow)
+          → on_flow (λ it. meaning n next it) (λ depth it. meaning n (exits depth) it) flow
+            ≡ afterwards n next exits flow
+      by_flow (normally _) = refl
+      by_flow _ = refl
+
+  pub meaning-top_of : (n : ℕ) (body : Body) (next : Point) (exits : ℕ → Point) (locals : Locals)
+      → meaning n (top_of n body next exits) locals
+        ≡ step (meaning n (start_of n (loop body ⨾ skip) next exits) locals)
+  meaning-top_of n body next exits locals = λ i.
+      cond ((eqb-eq-true_iff n n).1 refl i)
+        (step (meaning n (start_of n (loop body ⨾ skip) next exits) locals))
+        (pure (reaches (top_of n body next exits) locals))
+
+  pub stops_outside : (n : ℕ) (it : Arrival)
+      → Lands (λ point. storages_of point ≤ n) it
+      → go_on (suc n) it ≡ pure it
+  stops_outside n (reaches (start_of own _ _ _) _) outside =
+      rw ((eqb-eq-false_iff own (suc n)).1 λ same. omega only (outside, same))
+  stops_outside n (reaches (again it) _) outside =
+      rw ((eqb-eq-false_iff (storages_of it) (suc n)).1 λ same. omega only (outside, same))
+  stops_outside _ _ _ = refl
+
+  -- A `dyn`'s generic method asks for its tables first.
+  abbrev pub asking : {A : Type 0} → Statement → Locals → Code A → Code A
+  asking it locals = reserving (is_some (late_method it)) for_tables
+
+  pub asking-bind :
+      {A B : Type 0} (it : Statement) (locals : Locals) (t : Code A) (next : A → Code B)
+      → (asking it locals t >>= next) ≡ asking it locals (t >>= next)
+  asking-bind it locals = reserving-bind (is_some (late_method it)) for_tables
+
+  pub run_one : {A : Type 0} (it : Statement) (locals : Locals) (next : Flow → Code A)
+      → (run_body context types (it ⨾ skip) locals >>= next)
+        ≡ asking it locals (run_statement context types it locals >>= next)
+  run_one it locals next =
+      bind_by _ _ next next by_flow
+      ∙ asking-bind it locals (run_statement context types it locals) next
+    where
+      by_flow : (flow : Flow) → (and_then (run_body context types skip) flow >>= next) ≡ next flow
+      by_flow (normally _) = pure-bind _ next
+      by_flow _ = pure-bind _ next
+
+  pub run_append : (first second : Body) (locals : Locals)
+      → run_body context types (append first second) locals
+        ≡ (run_body context types first locals >>= and_then (run_body context types second))
+  run_append skip second locals = sym (pure-bind _ _)
+  run_append (_ ⨾ rest) second locals = sym (bind_by _ _ _ _ (by_flow (run_append rest second)))
+    where
+      by_flow :
+          ((locals : Locals)
+            → run_body context types (append rest second) locals
+              ≡ (run_body context types rest locals >>= and_then (run_body context types second)))
+          → (flow : Flow)
+          → (and_then (run_body context types rest) flow
+              >>= and_then (run_body context types second))
+            ≡ and_then (run_body context types (append rest second)) flow
+      by_flow later (normally locals) = sym (later locals)
+      by_flow _ _ = pure-bind _ _
+
+  pub run_loop : {A : Type 0} (body : Body) (locals : Locals) (next : Flow → Code A)
+      → (run_statement context types (loop body) locals >>= next) ≡ (
+          run_body context types body locals
+          >>= or_again (λ it. run_statement context types (loop body) it >>= next) next)
+  run_loop body locals next =
+      ap (λ t. t >>= next) (iterate_unfold once locals)
+      ∙ bind_by (once locals) _ next _ by_end
+      ∙ bind_by (run_body context types body locals) _ _ _ λ _. pure-bind _ _
+    where
+      once : Locals → Code (Locals ⊎ Flow)
+      once it = run_body context types body it >>= λ flow. pure (after_iteration flow)
+
+      by_end : (x : Locals ⊎ Flow)
+          → (RattleTrees.Proofs.Tree.again once x >>= next)
+            ≡ ⊎_elim (λ it. step (iterate once it >>= next)) next x
+      by_end (inl _) = step-bind _ next
+      by_end (inr _) = pure-bind _ next
+
+  pub same_point : {n : ℕ} {next : Point} {exits : ℕ → Point} {body : Body} {point : Point}
+      → IsAt n next exits body point
+      → (locals : Locals)
+      → (run_body context types body locals >>= afterwards n next exits) ≡ meaning n point locals
+  same_point {n} {next} {exits} (at_start body) locals =
+      sym (meaning-start_of n body next exits locals)
+  same_point at_end _ = pure-bind _ _
+  same_point {n} {next} {exits} (at_exit _ _) _ =
+      ap (λ t. t >>= afterwards n next exits) (pure-bind _ _) ∙ pure-bind _ _
+
+  pub first_alone :
+      {n : ℕ} {next after : Point} {exits : ℕ → Point} (first : Statement) {rest : Body}
+      → IsAt n next exits rest after
+      → (locals : Locals)
+      → meaning n (start_of n (first ⨾ rest) next exits) locals
+        ≡ meaning n (start_of n (first ⨾ skip) after exits) locals
+  first_alone {n} {next} {after} {exits} first {rest} is locals =
+      meaning-start_of n (first ⨾ rest) next exits locals
+      ∙ bind_by _ _ _ (afterwards n after exits) by_flow
+      ∙ asking-bind first locals (run_statement context types first locals) _
+      ∙ sym (meaning-start_of n (first ⨾ skip) after exits locals ∙ run_one first locals _)
+    where
+      by_flow : (flow : Flow)
+          → (and_then (run_body context types rest) flow >>= afterwards n next exits)
+            ≡ afterwards n after exits flow
+      by_flow (normally later) = same_point is later
+      by_flow _ = pure-bind _ _
+
+  -- A branch faults, or runs the same arm whatever its arms are.
+  abbrev pub Takes : Code Flow → List Body → ((ℕ → Body) → Code Flow) → Locals → Type 0
+  Takes whole arms rebuilt locals =
+      (i : ℕ) × (old : Body) × (get_elem? arms i ≡ some old)
+      × (whole ≡ run_body context types old locals)
+      × ((new : ℕ → Body) → rebuilt new ≡ run_body context types (new i) locals)
+
+  takes_arm : (arms : Arms) (bits : ℕ) (locals : Locals)
+      → Takes
+          (run_arms context types arms bits locals)
+          (bodies_of arms)
+          (λ new. run_arms context types (with_bodies arms new) bits locals)
+          locals
+  takes_arm (otherwise body) _ _ = (0, body, refl, refl, λ _. refl)
+  takes_arm (arm keys body rest) bits locals =
+      by_keys (takes_arm rest bits locals) (is_some (find (eqb bits) keys))
+    where
+      by_keys :
+          Takes
+            (run_arms context types rest bits locals)
+            (bodies_of rest)
+            (λ new. run_arms context types (with_bodies rest new) bits locals)
+            locals
+          → (has_key : Bool)
+          → Takes
+              (cond has_key
+                (run_body context types body locals)
+                (run_arms context types rest bits locals))
+              (body ∷ bodies_of rest)
+              (λ new.
+                cond has_key
+                  (run_body context types (new 0) locals)
+                  (run_arms context types (with_bodies rest λ i. new (suc i)) bits locals))
+              locals
+      by_keys _ true = (0, body, refl, refl, λ _. refl)
+      by_keys (i, old, found, runs, others) false =
+          (suc i, old, found, runs, λ new. others λ j. new (suc j))
+
+  pub takes_branch : {it : Statement} {arms : List Body} {rebuild : (ℕ → Body) → Statement}
+      → IsBranch it arms rebuild
+      → (locals : Locals)
+      → (run_statement context types it locals ≡ node fault)
+        ⊎ Takes
+            (run_statement context types it locals)
+            arms
+            (λ new. run_statement context types (rebuild new) locals)
+            locals
+  takes_branch (is_cond test on_true on_false) locals =
+      by_test (bind (read context locals test) as_bool)
+    where
+      either : Option Bool → Body → Body → Code Flow
+      either found a b = or_fault found >>= λ holds.
+          cond holds (run_body context types a locals) (run_body context types b locals)
+
+      by_test : (found : Option Bool)
+          → (either found on_true on_false ≡ node fault)
+            ⊎ Takes
+                (either found on_true on_false)
+                [ on_true, on_false ]
+                (λ new. either found (new 0) (new 1))
+                locals
+      by_test none = inl (fault-bind _)
+      by_test (some true) = inr (0, on_true, refl, pure-bind _ _, λ _. pure-bind _ _)
+      by_test (some false) = inr (1, on_false, refl, pure-bind _ _, λ _. pure-bind _ _)
+  takes_branch (is_switch test arms) locals = by_test (bind (read context locals test) as_bits)
+    where
+      among : Option ℕ → Arms → Code Flow
+      among found all_arms = or_fault found >>= λ bits. run_arms context types all_arms bits locals
+
+      by_test : (found : Option ℕ)
+          → (among found arms ≡ node fault)
+            ⊎ Takes
+                (among found arms)
+                (bodies_of arms)
+                (λ new. among found (with_bodies arms new))
+                locals
+      by_test none = inl (fault-bind _)
+      by_test (some bits) =
+          let (i, old, found, runs, others) = takes_arm arms bits locals in
+          inr (i, old, found, pure-bind _ _ ∙ runs, λ new. pure-bind _ _ ∙ others new)
+
+  mod _ (setting : Setting) (locals : Locals) where
+    finishes : (target : Local) (value : Value)
+        → Yields setting IsNormal (finish_with context types locals target value)
+    finishes target value =
+        yields_some setting IsNormal (write context types locals target value) (λ it. normally it)
+          λ it. (it, refl)
+
+    goes_past : Yields setting IsNormal (pure (normally locals))
+    goes_past = refines_pure _ _ (refl, (locals, refl))
+
+    pub straight_goes_on : (it : Statement)
+        → is_straight it ≡ true
+        → Yields setting IsNormal (run_statement context types it locals)
+    straight_goes_on (assign target _) _ = refines_after _ (finishes target)
+    straight_goes_on (store _ _) _ = refines_after _ λ _. refines_after _ λ _. goes_past
+    straight_goes_on (vector target _) _ =
+        refines_after _ λ _. refines_after _ λ _. refines_after _ λ _. finishes target _
+    straight_goes_on (bulk target _ _) _ = refines_after _ λ _. refines_after _ (finishes target)
+    straight_goes_on (call target _ _) _ =
+        refines_after _
+          λ _. refines_after _ λ _. refines_after _ λ _. refines_after _ (finishes target)
+    straight_goes_on (read_constant target _ _ _) _ =
+        refines_after _
+          λ _. refines_after _ λ _. refines_after _ λ _. refines_after _ (finishes target)
+    straight_goes_on (label _) _ = goes_past
+    straight_goes_on _ never = absurd (false≢true never)
+
+    pub ending_returns : (it : Statement)
+        → ends_function it ≡ true
+        → Yields setting IsReturn (run_statement context types it locals)
+    ending_returns (return source) _ =
+        yields_some setting IsReturn (read context locals source) (λ it. returning it)
+          λ it. (it, refl)
+    ending_returns (abort kind) _ = refines_abort kind
+    ending_returns unreachable _ = refines_fault
+    ending_returns _ never = absurd (false≢true never)
+
+pub at_within : {n : ℕ} {next : Point} {exits : ℕ → Point} {body : Body} {point : Point}
+    → IsAt n next exits body point
+    → IsWithin n (start_of n skip next exits)
+    → IsWithin n point
+at_within (at_start _) within = within
+at_within at_end within = within.1.0
+at_within (at_exit depth _) within = within.1.1 depth

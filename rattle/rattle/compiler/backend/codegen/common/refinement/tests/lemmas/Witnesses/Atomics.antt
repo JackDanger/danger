@@ -1,0 +1,366 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- No byte of the examples' code begins an instruction that is atomic on the cache or the stack.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌
+from Rattle.assembler.specs.Assembler use Is
+from Rattle.assembler.specs.Encoding use encode, head, opcode_bytes, rex_prefix
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong
+from Rattle.assembler.specs.Lemmas.Running use the_processor
+from Rattle.assembler.specs.Loaded use HasText
+from Rattle.assembler.specs.Machine use load
+from Rattle.assembler_theory.specs.Lemmas.Chip use x86_chip
+from Rattle.o3_interface.specs.Compiled use host_of
+from Rattle.o3_refinement_tests.specs.Effects use clobbering_code, only_returns
+from Rattle.o3_refinement_tests.specs.Lemmas.Aborting use jumping_code
+from Rattle.o3_refinement_tests.specs.Lemmas.Running use placed
+from Rattle.o3_refinement_tests.specs.Subtract use aborting_code, code, spinning_code, swapped_code
+from Rattle.o3_refinement_tests.specs.Witness use HasNoAtomics, Moment
+from Rattle.o3_witness.specs.Lemmas.Atomic use
+    EndsWith, IsQuietAt, IsWordOrUpdate, first_access_at, kind_of, loads_word_or_updates,
+    plain_is_not_atomic, quiet_is_not_atomic, running, word_of
+from Rattle.o3_witness.specs.Lemmas.Linking use IsAlone, code_address, others_address, trap_address
+from Rattle.o3_witness.specs.Lemmas.Machine use CanAttempt, on_host, plain_machine
+from Rattle.o3_witness.specs.Witness use Link
+from Rattle.object.specs.Code use Code, distance, little_endian, overwrite, relocate
+from Rattle.object.types use symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.x64_refinement.specs.Instructions use Ret, Rsp
+from Rattle.x64_refinement.specs.Lemmas.Activation use runner_of
+from Rattle.x86_processor.specs.Instruction use MayRun, Registers, grants, grants_read, grants_write
+from RattleDenotation.Program use Program
+from RattleFunction.Processor use
+    Access, Cpu, Setting, atomic, in_cache, plain, reads, updates, writes
+from RattleFunction.Simulation use IsValid, is_cache_word
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Syntax use FunctionId
+from RattleLemmas.Proofs.Tests use eqb_of_eq, leb_of_le
+from RattleLists.Cases use by_test
+from X86.Base.Address use Size32Up-wrap
+from X86.Base.Bits use Bits, ofNat, toNat, zext
+from X86.Base.Size use Size32Up
+use X86.Base.Table
+from X86.Sem.Segmentation use canonicalRange
+from X86.State.Regs use Gpr
+use X86.Std.BitVec
+from native.Bool use eqb, leb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use none, some
+from std.Path use ap, refl, subst, subst⁻¹, ◌∙◌, ◌≡◌
+
+-- ## The accesses in question
+
+record IsWatched (setting : Setting) (access : Access) : Type 0 where
+  is_wide : IsWordOrUpdate access
+  has_bytes : 0 < (word_of access).size
+  is_granted : (address : ℕ)
+      → grants_write (atomic access) address || grants_read (atomic access) address ≡ true
+      → in_cache setting.image address || in_range setting.stack address ≡ true
+  reads_cache : (readable : ℕ → Bool)
+      → ((address : ℕ)
+          → in_cache setting.image address ≡ true
+          → (readable address ≡ false) × (setting.image.bytes address ≡ none))
+      → grants setting.image (plain readable λ _. false) (kind_of access) (word_of access).start
+        ≡ false
+
+is_watched : (setting : Setting) (access : Access)
+    → (is_cache_word setting.image access ≡ true)
+      ⊎ ((address : ℕ) × (access ≡ updates (range address 1))
+          × (in_range setting.stack address ≡ true))
+    → IsWatched setting access
+is_watched _ (writes _) (inl never) = absurd (cc only never)
+is_watched _ (reads word) (inl is_word) = record {
+  is_wide = grind_qf only is_word;
+  has_bytes = grind_qf only is_word;
+  is_granted = λ _ granted. grind_qf only (is_word, granted);
+  reads_cache = λ _ apart.
+      let refused = apart word.start (grind_qf only is_word) in rw (refused.0, refused.1);
+}
+is_watched _ (updates _) (inl is_word) = record {
+  is_wide = tt;
+  has_bytes = grind_qf only is_word;
+  is_granted = λ _ granted. grind_qf only (is_word, granted);
+  reads_cache = λ _ _. refl;
+}
+is_watched setting _ (inr (_, same, on_stack)) = subst⁻¹ (IsWatched setting) same (record {
+  is_wide = tt;
+  has_bytes = omega;
+  is_granted = λ _ granted. grind_qf only (on_stack, granted);
+  reads_cache = λ _ _. refl;
+})
+
+-- ## Any code
+
+abbrev pub IsNeverAtomicFor : FunctionId → Code → Type 1
+IsNeverAtomicFor id loaded =
+    (program : Program) (it : Link plain_machine program id loaded)
+    → IsAlone it
+    → HasNoAtomics it.x86 (range (it.linked.address (Symbols.Function id)) (length loaded.bytes))
+
+abbrev pub IsNeverAtomic : Code → Type 1
+IsNeverAtomic loaded = (id : FunctionId) → IsNeverAtomicFor id loaded
+
+-- The byte is `ret`, or what begins there neither loads a word nor updates.
+abbrev IsHarmlessAt : (text : List ℕ) (offset : ℕ) → Type 0
+IsHarmlessAt text offset = (get_or text offset 0 ≡ 0xc3) ⊎ IsQuietAt code_address text offset
+
+no_word : (address : ℕ) → load 8 address (λ _. 0) ≡ 0
+unfolding load
+no_word _ = refl
+
+is_return : encode Ret ≡ [ 0xc3 ]
+unfolding encode head rex_prefix opcode_bytes
+is_return = refl
+
+mod _ {program : Program} {id : FunctionId} {loaded : Code}
+    (it : Link plain_machine program id loaded) (now : Moment it.x86) (access : Access)
+    (valid : IsValid (the_processor (runner_of (host_of it.x86))) it.x86.setting now)
+    (copies_forward : now.cpu.registers.flags.df ≡ false)
+    (watched : IsWatched it.x86.setting access) where
+  can_attempt : CanAttempt it.x86.setting.image (atomic access) now.cpu
+  can_attempt = record {
+    copies_forward = copies_forward;
+    has_bytes = valid.0.has_bytes;
+    is_mapped = λ address granted.
+        grind_qf only (granted, watched.is_granted address, valid.0.is_mapped address);
+    has_image = λ address n found. (valid.0.has_image address n found,
+        grind_qf only (found, watched.is_granted address, valid.0.cache_is_apart address,
+          valid.0.image_is_apart address));
+  }
+
+  -- It would run if the stack held a good address, and read only that.
+  return_is_not_atomic :
+      HasText it.linked.text (toNat now.cpu.registers.rip) [ 0xc3 ]
+      → in_range it.x86.setting.stack ((x86_chip it.x86.machine).register now.cpu.registers Rsp)
+        ≡ true
+      → ¬ MayRun it.x86.machine it.x86.setting.image (atomic access) now.cpu
+  return_is_not_atomic text on_stack =
+      let chip = x86_chip it.x86.machine in
+      let pc = toNat now.cpu.registers.rip in
+      let rsp = chip.register now.cpu.registers Rsp in
+      let readable = in_range (range rsp 8) in
+      let other : Cpu Registers = record now.cpu {
+        bytes = λ address. cond (readable address) 0 (now.cpu.bytes address);
+      } in
+      let is_on_stack = rw it.has_stack at on_stack in
+      let can : CanAttempt it.x86.setting.image (plain readable λ _. false) other = record {
+        copies_forward = copies_forward;
+        has_bytes = λ address. grind_qf only (valid.0.has_bytes address);
+        is_mapped =
+            λ address granted. grind_qf only (granted, is_on_stack, valid.0.is_mapped address);
+        has_image = λ address n found.
+            (grind_qf only
+                (is_on_stack, it.image_is_low address n found, valid.0.has_image address n found),
+              refl);
+      } in
+      let is_there : Is Ret (placed it.linked) pc (pc + length (encode Ret)) = record {
+        has_text = subst⁻¹ (HasText it.linked.text pc) is_return text;
+        ends = refl;
+        in_range = tt;
+      } in
+      let returns_to : load 8 rsp other.bytes ≡ 0 =
+        load_cong 8 rsp rsp (λ _. 0) other.bytes (λ i inside. grind_qf only inside) ∙ no_word rsp in
+      let (may_run, _) =
+        it.x86.follows.executes it.x86.setting.image (placed it.linked) (plain readable λ _. false)
+          Ret pc _ now.cpu.registers (core_of chip other) it.x86.is_linked.has_code is_there
+          (record {
+            is_at = refl;
+            register = refl;
+            xmm = refl;
+            wide = refl;
+            flags = it.x86.follows.has_unknown_flags now.cpu.registers;
+          })
+          can.has_bytes (λ address n found. (it.image_is_low address n found).2)
+          (omega only returns_to)
+          (record {
+            each = λ _ above below. grind_qf only (above, below);
+            is_low = grind_qf only is_on_stack;
+          })
+          tt in
+      plain_is_not_atomic it.x86.machine can can_attempt refl watched.has_bytes
+        (watched.reads_cache readable λ address inside.
+          (grind_qf only (is_on_stack, rw (it.has_cache, it.has_no_cache_words) at inside),
+            grind_qf only (valid.0.cache_is_apart address inside)))
+        may_run
+
+harmless_is_never_atomic : (loaded : Code) (text : List ℕ) (id : FunctionId)
+    → ((program : Program) (it : Link plain_machine program id loaded)
+        → IsAlone it
+        → relocate it.linked.address code_address loaded.relocations loaded.bytes ≡ text)
+    → length text ≡ length loaded.bytes
+    → ((offset : ℕ) → offset < length text → IsHarmlessAt text offset)
+    → IsNeverAtomicFor id loaded
+harmless_is_never_atomic loaded text id is_text same_length harmless program it alone now access
+      valid copies_forward inside on_stack kind =
+    let watched = is_watched it.x86.setting access kind in
+    let pc = toNat now.cpu.registers.rip in
+    let offset = pc - code_address in
+    let bounds : (pc ≡ code_address + offset) × (offset < length text) =
+      grind_qf only (inside, alone.has_code_address, same_length) in
+    let has_text : HasText it.linked.text code_address text =
+      rw (alone.has_code_address, is_text program it alone) at it.has_no_stubs.0 in
+    let ends : EndsWith it.x86.setting.image code_address text = record {
+      each = λ i is_index. (it.x86.is_linked.has_code _ _ (has_text.byte i is_index)).0;
+      nothing_follows = rw same_length alone.nothing_follows;
+    } in
+    elim (harmless offset bounds.1) [
+      | inl is_ret ↦
+          return_is_not_atomic it now access valid copies_forward watched
+            (record {
+              in_user_space = omega only (bounds, has_text.in_user_space);
+              byte = λ i is_first.
+                  let same : pc + i ≡ code_address + offset = omega only (bounds, is_first) in
+                  let is_zero : i ≡ 0 = omega only is_first in
+                  rw (same, is_zero) (has_text.byte offset bounds.1 ∙ ap some is_ret);
+            })
+            on_stack
+      | inr quiet ↦ λ may_run.
+          quiet_is_not_atomic code_address text offset
+            (can_attempt it now access valid copies_forward watched) ends bounds.0 watched.is_wide
+            quiet
+            (subst (λ machine. MayRun machine it.x86.setting.image (atomic access) now.cpu)
+              it.has_machine may_run)
+    ]
+
+-- ## The examples
+
+code_is_harmless : (offset : ℕ) → offset < 7 → IsHarmlessAt code.bytes offset
+unfolding running
+code_is_harmless (suc (suc (suc (suc (suc (suc zero)))))) _ = inl refl
+code_is_harmless (suc (suc (suc (suc (suc (suc (suc _))))))) never = absurd (omega only never)
+code_is_harmless _ _ = inr λ _. refl
+
+swapped_is_harmless : (offset : ℕ) → offset < 7 → IsHarmlessAt swapped_code.bytes offset
+unfolding running
+swapped_is_harmless (suc (suc (suc (suc (suc (suc zero)))))) _ = inl refl
+swapped_is_harmless (suc (suc (suc (suc (suc (suc (suc _))))))) never = absurd (omega only never)
+swapped_is_harmless _ _ = inr λ _. refl
+
+-- Each byte of the distance is the same.
+abbrev linked_jump : (byte : ℕ) → List ℕ
+linked_jump byte = [ 0xe9, byte, byte, byte, byte ]
+
+jump_is_linked : (address : Symbol → ℕ) (target : Symbol) (at : ℕ)
+    → address target ≡ at
+    → relocate address code_address (jumping_code target).relocations (jumping_code target).bytes
+      ≡ overwrite 1 (distance (code_address + 1 + 4) at) (jumping_code target).bytes
+jump_is_linked _ target _ is_at =
+    ap (λ it. overwrite 1 (distance (code_address + 1 + 4) it) (jumping_code target).bytes) is_at
+
+aborting_is_harmless : (offset : ℕ) → offset < 5 → IsHarmlessAt (linked_jump 6) offset
+unfolding running
+aborting_is_harmless (suc (suc (suc (suc (suc _))))) never = absurd (omega only never)
+aborting_is_harmless _ _ = inr λ _. refl
+
+leaving_is_harmless : (offset : ℕ) → offset < 5 → IsHarmlessAt (linked_jump 7) offset
+unfolding running
+leaving_is_harmless (suc (suc (suc (suc (suc _))))) never = absurd (omega only never)
+leaving_is_harmless _ _ = inr λ _. refl
+
+spinning_is_harmless : (offset : ℕ) → offset < 5 → IsHarmlessAt spinning_code.bytes offset
+unfolding running
+spinning_is_harmless (suc (suc (suc (suc (suc _))))) never = absurd (omega only never)
+spinning_is_harmless _ _ = inr λ _. refl
+
+clobbering_is_harmless : (offset : ℕ) → offset < 11 → IsHarmlessAt clobbering_code.bytes offset
+unfolding running
+clobbering_is_harmless (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))) _ = inl refl
+clobbering_is_harmless (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc zero)))))))))) _ = inl refl
+clobbering_is_harmless (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc (suc _))))))))))) never =
+    absurd (omega only never)
+clobbering_is_harmless _ _ = inr λ _. refl
+
+-- Two zero bytes are `add [rax], al`, which faults or first loads one byte.
+abbrev operand : Cpu Registers → Bits 64
+operand cpu =
+    let rax = Table.get cpu.registers.gpr Gpr.rax in
+    let offset = BitVec.add (BitVec.add rax (ofNat 64 0)) (ofNat 64 0) in
+    Size32Up-wrap Size32Up.b64 (BitVec.add (ofNat 64 0) (zext 64 (zext 64 offset)))
+
+abbrev is_canonical : Cpu Registers → Bool
+is_canonical cpu = canonicalRange (on_host plain_machine cpu.registers) (operand cpu) 1
+
+in_page : (address : Bits 64) → eqb (min 1 (4096 - toNat address % 4096)) 1 ≡ true
+in_page _ = eqb_of_eq _ _ omega
+
+in_line : (address : Bits 64) → leb 1 (64 - toNat address % 64) ≡ true
+in_line _ = leb_of_le _ _ omega
+
+in_word : (address : Bits 64) → leb (toNat address % 8 + 1) 8 ≡ true
+in_word _ = leb_of_le _ _ omega
+
+abbrev AddsQuietly : (offset : ℕ) → Bool → Type 0
+AddsQuietly offset canonical =
+    offset < 3
+    → (cpu : Cpu Registers) → is_canonical cpu ≡ canonical
+    → loads_word_or_updates (first_access_at code_address only_returns.bytes (suc offset) cpu)
+      ≡ false
+
+adding_faults : (offset : ℕ) → AddsQuietly offset false
+unfolding running
+adding_faults (suc (suc (suc _))) never _ _ = absurd (omega only never)
+adding_faults _ _ _ refused = rw (refused, refused)
+
+adding_loads_byte : (offset : ℕ) → AddsQuietly offset true
+unfolding running
+adding_loads_byte (suc (suc (suc _))) never _ _ = absurd (omega only never)
+adding_loads_byte _ _ cpu accepted = rw accepted (
+    rw (in_page (operand cpu))
+      (rw (in_line (operand cpu)) (rw (in_word (Size32Up-wrap Size32Up.b64 (operand cpu))))))
+
+adding_is_quiet : (offset : ℕ) → offset < 3 → IsQuietAt code_address only_returns.bytes (suc offset)
+adding_is_quiet offset is_zero cpu =
+    by_test (is_canonical cpu) (adding_loads_byte offset is_zero cpu)
+      (adding_faults offset is_zero cpu)
+
+returning_is_harmless : (offset : ℕ) → offset < 6 → IsHarmlessAt only_returns.bytes offset
+unfolding running
+returning_is_harmless zero _ = inr λ _. refl
+returning_is_harmless (suc zero) _ = inr (adding_is_quiet 0 omega)
+returning_is_harmless (suc (suc zero)) _ = inr (adding_is_quiet 1 omega)
+returning_is_harmless (suc (suc (suc zero))) _ = inr (adding_is_quiet 2 omega)
+returning_is_harmless (suc (suc (suc (suc zero)))) _ = inr λ _. refl
+returning_is_harmless (suc (suc (suc (suc (suc zero))))) _ = inl refl
+returning_is_harmless (suc (suc (suc (suc (suc (suc _)))))) never = absurd (omega only never)
+
+pub code_is_never_atomic : IsNeverAtomic code
+code_is_never_atomic id = harmless_is_never_atomic code _ id (λ _ _ _. refl) refl code_is_harmless
+
+pub swapped_is_never_atomic : IsNeverAtomic swapped_code
+swapped_is_never_atomic id =
+    harmless_is_never_atomic swapped_code _ id (λ _ _ _. refl) refl swapped_is_harmless
+
+pub aborting_is_never_atomic : IsNeverAtomic aborting_code
+unfolding overwrite little_endian
+aborting_is_never_atomic id =
+    harmless_is_never_atomic aborting_code (linked_jump 6) id
+      (λ _ it alone.
+        jump_is_linked it.linked.address _ (trap_address + 2)
+          (omega only (it.panic_is_second, alone.has_trap_address)))
+      refl aborting_is_harmless
+
+pub leaving_is_never_atomic : (id other : FunctionId)
+    → ¬ (other ≡ id)
+    → IsNeverAtomicFor id (jumping_code (Symbols.Function other))
+unfolding overwrite little_endian
+leaving_is_never_atomic id other differs =
+    harmless_is_never_atomic (jumping_code (Symbols.Function other)) (linked_jump 7) id
+      (λ _ it alone.
+        jump_is_linked it.linked.address _ others_address (alone.has_others_address other differs))
+      refl leaving_is_harmless
+
+pub spinning_is_never_atomic : IsNeverAtomic spinning_code
+spinning_is_never_atomic id =
+    harmless_is_never_atomic spinning_code _ id (λ _ _ _. refl) refl spinning_is_harmless
+
+pub clobbering_is_never_atomic : IsNeverAtomic clobbering_code
+clobbering_is_never_atomic id =
+    harmless_is_never_atomic clobbering_code _ id (λ _ _ _. refl) refl clobbering_is_harmless
+
+pub returning_is_never_atomic : IsNeverAtomic only_returns
+returning_is_never_atomic id =
+    harmless_is_never_atomic only_returns _ id (λ _ _ _. refl) refl returning_is_harmless

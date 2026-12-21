@@ -1,0 +1,622 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Types, constants and witnesses, with every associated type resolved.
+
+mod by_lifetimes;
+mod defaulted;
+mod evaluation;
+mod families;
+mod fitting;
+mod inherited;
+pub mod related;
+
+ghost { from RattleLemmas.Results use IfOk };
+
+use crate::Error;
+use crate::futures::is_of_future;
+use crate::terms::{call, list, of_mir, quote_level, variable, word};
+use crate::writing::{After, Draft, Wanted, descriptions, draft, draft_list};
+use antt::Term;
+use base::{ItemId, checked};
+use drafts::Writer;
+use limits::Limit;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use types::{
+    Access, ClosedItems, FloatTy, Head, HeadRef, IntTy, ItemRef, LangItem, Level, Lifetime, Scalar,
+    TraitRef, TypeRef,
+};
+pub use by_lifetimes::if_described;
+pub use inherited::{bindings, fixed_within};
+
+#[derive(Clone)]
+pub struct Value<'a> {
+    id: u64,
+    node: Arc<Node<'a>>,
+}
+
+/// A loop, so that a deep value doesn't run out of stack.
+impl<'a> Drop for Value<'a> {
+    fn drop(&mut self) {
+        fn detach<'v>(value: &mut Value<'v>, waiting: &mut Vec<Value<'v>>) {
+            if let Some(node) = Arc::get_mut(&mut value.node) {
+                std::mem::replace(node, Node::Type(String::new())).move_values(waiting);
+            }
+        }
+
+        let mut waiting = Vec::new();
+        detach(self, &mut waiting);
+        while let Some(mut next) = waiting.pop() {
+            detach(&mut next, &mut waiting);
+        }
+    }
+}
+
+impl<'a> std::marker::Model for Value<'a> {
+    ghost Value = { Unit };
+    ghost make_Value = { λ _ _. tt };
+    ghost any = { tt };
+}
+
+impl<'a> Value<'a> {
+    /// Without the parts that a witness gained later, which [`Values::node`] has.
+    pub fn as_added(&self) -> &Node<'a> {
+        &self.node
+    }
+
+    /// The same, after looking through each `Node::Given` around it.
+    pub fn ungiven(&self) -> &Node<'a> {
+        let mut node = self.as_added();
+        while let Node::Given(inner, _) = node {
+            node = inner.as_added();
+        }
+        node
+    }
+
+    /// Two values that were added apart differ, even if they look alike.
+    pub fn is(&self, other: &Value<'a>) -> bool {
+        self.id == other.id
+    }
+
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    pub fn is_among(&self, others: &[Value<'a>]) -> bool {
+        for other in others {
+            if self.is(other) {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+#[derive(Clone, Drop, PartialEq)]
+pub enum Region {
+    Static,
+    Named(String),
+    OfCall(usize),
+    /// Of a `for<'a>`.
+    OfBound(usize),
+    /// Of a function pointer or a `dyn`: how deeply that is nested in others, and then an index.
+    OfCode(u32, u32),
+    /// One that an associated type takes.
+    Argument(usize),
+    /// A generic method's own, which is picked with its bounds.
+    Picked(usize),
+    /// In a witness that the trait solver found. Only its values can be used.
+    Unknown,
+}
+
+#[derive(Clone, Drop)]
+pub struct Arguments<'a> {
+    pub regions: Vec<Region>,
+    pub values: Vec<Value<'a>>,
+    /// The further levels. A witness that the trait solver found has `None`, which its type decides.
+    pub levels: Vec<Option<Level>>,
+    /// How many function pointers and `dyn` bounds these are inside.
+    pub inner: u32,
+    /// The bound lifetimes that stand for an associated type's arguments.
+    pub taken: Vec<Region>,
+}
+
+#[derive(Clone, Drop)]
+pub enum Node<'a> {
+    Type(String),
+    /// An associated type, at the types that it takes.
+    Family(String, Vec<Value<'a>>),
+    Constant(String),
+    /// With its trait and its parts.
+    Bound(String, TraitRef<'a>, Vec<Value<'a>>),
+    /// Likewise, with the trait's arguments. See `defaulted.rt`.
+    Defaulted(TraitRef<'a>, Arguments<'a>, Vec<Value<'a>>),
+    /// A function pointer. This and the next two also have their first argument by itself.
+    Pointer(Head, Value<'a>, Arguments<'a>),
+    /// A witness by a rule of the language.
+    BuiltIn(TraitRef<'a>, Value<'a>, Arguments<'a>),
+    /// One that is given lifetimes. See `by_lifetimes.rt`.
+    Given(Value<'a>, Arguments<'a>),
+    /// Any other head.
+    Built(HeadRef<'a>, Arguments<'a>),
+}
+
+impl<'a> Node<'a> {
+    /// Its head and arguments.
+    pub fn spelled_out(&self) -> Option<(Head, &Arguments<'a>)> {
+        match self {
+            Node::Pointer(head, _, arguments) => Some((*head, arguments)),
+            Node::BuiltIn(of, _, arguments) => Some((Head::BuiltIn(of.id()), arguments)),
+            Node::Given(_, arguments) => Some((Head::Apply(0), arguments)),
+            Node::Built(head, arguments) => Some((head.get(), arguments)),
+            _ => None,
+        }
+    }
+
+    /// Moves its values to `all`, and drops the rest.
+    fn move_values(self, all: &mut Vec<Value<'a>>) {
+        match self {
+            Node::Type(_) | Node::Constant(_) => {}
+            Node::Family(_, parts) | Node::Bound(_, _, parts) => move_all(parts, all),
+            Node::Defaulted(_, arguments, parts) => {
+                move_all(arguments.values, all);
+                move_all(parts, all);
+            }
+            Node::Pointer(_, first, arguments)
+            | Node::BuiltIn(_, first, arguments)
+            | Node::Given(first, arguments) => {
+                all.push(first);
+                move_all(arguments.values, all);
+            }
+            Node::Built(_, arguments) => move_all(arguments.values, all),
+        }
+    }
+}
+
+fn move_all<T>(mut from: Vec<T>, to: &mut Vec<T>) {
+    to.append(&mut from);
+    from.destroy_empty();
+}
+
+#[derive(Drop)]
+pub struct Values<'a> {
+    pub items: ClosedItems<'a>,
+    /// The types that `implicit.rt` binds a variable for, each with its name.
+    pub chosen: Vec<(Value<'a>, String)>,
+    /// In a type's declaration, the variable for the invariants of itself and of each type that it holds.
+    pub kept: Vec<(Value<'a>, String)>,
+    /// The variable for each law that an `Unconditional` bound adds.
+    pub laws: Vec<String>,
+    /// Each bound that has an earlier one's members, with that one.
+    pub shared: Vec<(Value<'a>, Value<'a>)>,
+    /// The impls that bounds may take their members from.
+    pub known: Vec<Value<'a>>,
+    /// The lifetimes of the item's type variables and bounds, which a pick is given too.
+    pub lives: Vec<String>,
+    /// The variables for its types that take lifetimes, which a pick is passed too.
+    pub wholes: Vec<String>,
+    /// The bounds whose names stand for their default members.
+    pub defaulted: Vec<Value<'a>>,
+    /// A struct's or an enum's inner parts, each after its witness and its index there.
+    pub inner: Vec<(Value<'a>, usize, Value<'a>)>,
+    /// The same for its generic associated types, each also after its lifetime. The value is the family's witness.
+    pub applied: Vec<(Value<'a>, usize, Region, Value<'a>)>,
+    /// How deeply the drafts from `pass` are nested.
+    pub depth: u32,
+    /// The trait whose signatures are being written for its group.
+    pub in_group_of: Option<ItemId>,
+    next_id: u64,
+    /// Each witness that has gained a part since it was added, by its id.
+    extended: BTreeMap<u64, Node<'a>>,
+    /// In a trait's definitions, the name of its own bound, which they don't bind. Otherwise it is empty.
+    pub own_bound: String,
+    /// The item whose header these are in.
+    pub described: ItemRef<'a>,
+}
+
+impl<'a> Values<'a> {
+    pub fn new(described: ItemRef<'a>) -> Self {
+        Values {
+            items: described.items(),
+            shared: Vec::new(),
+            known: Vec::new(),
+            chosen: Vec::new(),
+            kept: Vec::new(),
+            laws: Vec::new(),
+            lives: Vec::new(),
+            wholes: Vec::new(),
+            defaulted: Vec::new(),
+            inner: Vec::new(),
+            applied: Vec::new(),
+            depth: 0,
+            in_group_of: None,
+            next_id: 0,
+            extended: BTreeMap::new(),
+            own_bound: String::new(),
+            described,
+        }
+    }
+
+    pub fn add(&mut self, node: Node<'a>) -> Value<'a> {
+        let id = self.next_id;
+        self.next_id = id.wrapping_add(1);
+        Value {
+            id,
+            node: Arc::new(node),
+        }
+    }
+
+    /// It differs after each `add`.
+    pub fn unused_name(&self, stem: &str) -> String {
+        format!("{stem}-{}", self.next_id)
+    }
+
+    pub fn node(&self, value: &Value<'a>) -> Node<'a> {
+        match self.extended.get(&value.id) {
+            Some(node) => node.clone(),
+            None => (*value.node).clone(),
+        }
+    }
+
+    pub fn add_part(&mut self, witness: &Value<'a>, part: &Value<'a>) {
+        let mut node = self.node(witness);
+        match &mut node {
+            Node::Bound(_, _, parts) => parts.push(part.clone()),
+            Node::Defaulted(_, _, parts) => parts.push(part.clone()),
+            _ => {}
+        }
+        self.extended.insert(witness.id, node);
+    }
+
+    pub fn parts(&mut self, witness: &Value<'a>) -> Result<Vec<Value<'a>>, Error>
+        ensures { IfOk result λ it. length it ≤ 4294967295 }
+    {
+        let of = self.trait_of(witness).ok_or(Error::NotDescribedYet)?;
+        let mut parts = Vec::new();
+        for index in 0..of.get().part_count() {
+            parts.push(self.part(witness, index as usize)?);
+        }
+        Ok(parts)
+    }
+
+    /// If the value is a witness.
+    pub fn trait_of(&self, value: &Value<'a>) -> Option<TraitRef<'a>> {
+        match value.ungiven() {
+            Node::Bound(_, of, _) | Node::Defaulted(of, ..) | Node::BuiltIn(of, ..) => Some(*of),
+            Node::Built(HeadRef::Impl(it), _) => it.trait_of(),
+            _ => None,
+        }
+    }
+
+    pub fn is_constant(&self, value: &Value<'a>) -> bool {
+        matches!(
+            self.node(value),
+            Node::Constant(_) | Node::Built(HeadRef::Plain(Head::Number(_)), _)
+        )
+    }
+
+    pub fn is_witness_of(&self, value: &Value<'a>, lang: LangItem) -> bool {
+        self.trait_of(value)
+            .is_some_and(|of| of.item().lang() == Some(lang))
+    }
+
+    pub fn is_marker(&self, value: &Value<'a>) -> bool {
+        self.trait_of(value).is_some_and(|of| of.get().is_marker())
+    }
+
+    pub fn written_type(&mut self, ty: TypeRef<'a>, at: &Arguments<'a>) -> Result<Term, Error> {
+        let value = self.evaluate(ty, at)?;
+        if self.depends_on_unknown(&value) {
+            return Err(Error::NotDescribedYet);
+        }
+        self.describe(&value)
+    }
+
+    pub fn draft_description(&mut self, value: &Value<'a>) -> Result<Draft<'a>, Error> {
+        let (head, arguments) = match self.node(value) {
+            Node::Type(name) => return Ok(draft(variable(&format!("{name}-type")))),
+            Node::Family(name, types) => {
+                let [others @ .., last] = types.as_slice() else {
+                    return Err(Error::NoPlace);
+                };
+                let count = Term::Number(others.len() as u64);
+                let family = variable(&format!("{name}-family"));
+                return Ok(draft(call(word("given_types"), vec![count, family])).apply(
+                    families::draft_many(others, last),
+                ));
+            }
+            Node::Constant(name) => return Ok(draft(variable(&name))),
+            Node::Pointer(Head::Function { binds, .. }, output, arguments) => {
+                return Ok(self.draft_pointer(value, binds, &output, &arguments));
+            }
+            Node::Bound(..) | Node::Defaulted(..) | Node::Pointer(..) | Node::BuiltIn(..) => {
+                return Err(Error::NotDescribedYet);
+            }
+            Node::Built(HeadRef::Plain(Head::Pointer { .. }), _) => {
+                return Ok(draft(word("raw_pointer")));
+            }
+            Node::Given(_inner, arguments) => (Head::Apply(0), arguments),
+            Node::Built(HeadRef::Plain(Head::Dyn), arguments) => return self.draft_dyn(&arguments),
+            Node::Built(HeadRef::Named(it), arguments) if is_of_future(it.item()) => {
+                return Ok(self.draft_future_type(it.item(), &arguments));
+            }
+            Node::Built(HeadRef::Named(it), arguments) => {
+                return self.draft_named(value, it, &arguments);
+            }
+            Node::Built(head, arguments) => (head.get(), arguments),
+        };
+
+        let (regions, parts) = (
+            arguments.describe_regions(),
+            descriptions(&arguments.values),
+        );
+        let start = match head {
+            Head::Scalar(scalar) => return Ok(draft(describe_scalar(scalar))),
+            Head::Number(number) => return Ok(draft(Term::Number(number))),
+            Head::Reference(Access::Shared) => call(word("shared"), regions),
+            Head::Reference(Access::Unique) => call(word("unique"), regions),
+            Head::Reference(Access::Pinned) => call(word("pinned"), regions),
+            Head::Reference(Access::Owning | Access::OwningPinned) => word("owned"),
+            Head::Array => word("array"),
+            Head::Apply(_) => {
+                return Ok(
+                    draft(word("given_lifetimes"))
+                        .apply_all(parts)
+                        .apply(list(regions)),
+                );
+            }
+            Head::Never => return Ok(draft_tuple(ItemId::root("{never}"), parts)),
+            Head::Tuple => {
+                let id = parts
+                    .iter()
+                    .fold(ItemId::root("{tuple}"), |id, _| id.child("_"));
+                return Ok(draft_tuple(id, parts));
+            }
+            // An error in a part comes first.
+            _ => return Ok(draft_list(parts).apply(Draft::Written(Err(Error::NotDescribedYet)))),
+        };
+        Ok(draft(start).apply_all(parts))
+    }
+}
+
+impl<'a> Writer for Values<'a> {
+    type Wanted = Wanted<'a>;
+
+    type After = After<'a>;
+
+    type Error = Error;
+
+    fn draft(&mut self, wanted: Wanted<'a>) -> Draft<'a> {
+        match &wanted {
+            Wanted::Description(value) => draft(self.draft_description(value)),
+            Wanted::InMir(value) => self.draft_in_mir(value),
+            Wanted::Members(witness) => draft(self.draft_members(witness)),
+            Wanted::Dropped(subject, arguments) => self.draft_dropped(subject, arguments),
+            Wanted::Dropping(subject, arguments) => self.draft_dropping(subject, arguments),
+            Wanted::DefaultContract(bound) => self.draft_default_contract(bound),
+        }
+    }
+
+    fn resume(&mut self, after: After<'a>, written: Result<Term, Error>) -> Draft<'a> {
+        match (&after, written) {
+            (After::RestoreDepth(outer), written) => {
+                self.depth = *outer;
+                draft(written)
+            }
+            (_, Err(Error::AtSearchLimit)) => Draft::Written(Err(Error::AtSearchLimit)),
+            (_, Err(Error::Reached(limit))) => Draft::Written(Err(Error::Reached(limit))),
+            (After::OrUnusedWitness, written) => draft(written.unwrap_or(word("unused_witness"))),
+            (_, Err(error)) => Draft::Written(Err(error)),
+            (After::Pass(value), Ok(term)) => self.pass(term, value),
+            (After::PassParts(witness), Ok(term)) => draft(self.pass_parts(term, witness)),
+            (After::PassDefaulted(part), Ok(term)) => draft(self.pass_defaulted(term, part)),
+            (After::PassFamily(family, table), Ok(term)) => draft(self.pass_family(
+                term, *family, table,
+            )),
+            (After::PassFamilyBounds(witness), Ok(term)) => draft(self.pass_family_bounds(
+                term, witness,
+            )),
+            (After::PassTable(family, table), Ok(term)) => draft(self.pass_table(
+                term, *family, table,
+            )),
+            (After::SignatureWith(arguments), Ok(term)) => arguments.signature_returning(term),
+        }
+    }
+}
+
+fn draft_tuple<'a>(id: ItemId, parts: Vec<Draft<'a>>) -> Draft<'a> {
+    draft(word("tuple").apply(Term::Number(id.to_bits()))).apply(draft_list(parts))
+}
+
+impl<'a> Arguments<'a> {
+    pub fn none() -> Self {
+        Arguments {
+            regions: Vec::new(),
+            values: Vec::new(),
+            levels: Vec::new(),
+            inner: 0,
+            taken: Vec::new(),
+        }
+    }
+
+    /// For what is inside a function pointer or one of a `dyn`'s bounds.
+    fn under_binder(&self) -> Arguments<'a> {
+        let mut inside = self.clone();
+        inside.inner = self.inner.saturating_add(1);
+        inside
+    }
+
+    pub fn region(&self, lifetime: Lifetime) -> Result<Region, Error> {
+        let region = self.written_region(lifetime)?;
+        Ok(match self.taken.iter().position(|it| *it == region) {
+            Some(index) => Region::Argument(index),
+            None => region,
+        })
+    }
+
+    fn written_region(&self, lifetime: Lifetime) -> Result<Region, Error> {
+        match lifetime {
+            Lifetime::Static => Ok(Region::Static),
+            Lifetime::Declared(index) => self
+                .regions
+                .get(index as usize)
+                .cloned()
+                .ok_or(Error::NotDescribedYet),
+            Lifetime::HigherRanked { depth, index } if depth < self.inner => Ok(Region::OfCode(
+                self.inner - depth,
+                index,
+            )),
+            Lifetime::HigherRanked { depth, index } if depth == self.inner => Ok(Region::OfBound(
+                index as usize,
+            )),
+            Lifetime::Inferred => Ok(Region::Unknown),
+            _ => Err(Error::NotDescribedYet),
+        }
+    }
+
+    /// Those of a type in the table of the item that these are for.
+    pub fn levels_of(&self, ty: TypeRef<'a>) -> Vec<Option<Level>> {
+        let (count, unwritten) = match ty.head_ref() {
+            HeadRef::Named(it) => (it.item().generics().levels().len(), Some(Level::LOGIC)),
+            HeadRef::Bound { of, .. } => (of.item().generics().levels().len(), Some(Level::LOGIC)),
+            HeadRef::Impl(it) => (it.item().generics().levels().len(), None),
+            HeadRef::BuiltIn(of) => (of.item().generics().levels().len(), None),
+            head if matches!(head.get(), Head::Function { .. }) => (1, Some(Level::LOGIC)),
+            _ => (0, None),
+        };
+
+        let mut levels = Vec::new();
+        for index in 0..count {
+            let written = ty.levels().get(index).copied().unwrap_or(unwritten);
+            levels.push(written.and_then(|it| self.level(it)));
+        }
+        levels
+    }
+
+    fn level(&self, written: Level) -> Option<Level> {
+        for (index, given) in self.levels.iter().enumerate() {
+            if given.is_none() && written.above_declared(checked::to_u32(index)).is_some() {
+                return None;
+            }
+        }
+        written.at(&self.levels, Some(Level::LOGIC))
+    }
+
+    /// Just the item's own further levels.
+    pub fn of_levels(item: ItemRef<'_>) -> Self {
+        let mut own = Arguments::none();
+        for index in 0..checked::to_u32(item.generics().levels().len()) {
+            own.levels.push(Level::declared(index));
+        }
+        own
+    }
+
+    pub fn describe_levels(&self) -> Vec<antt::Level> {
+        self.levels
+            .iter()
+            .map(|level| level.map_or(antt::Level::blank(), |it| quote_level(it)))
+            .collect()
+    }
+
+    pub fn describe_regions(&self) -> Vec<Term> {
+        self.regions
+            .iter()
+            .map(|region| region.describe())
+            .collect()
+    }
+}
+
+impl Region {
+    pub fn describe(&self) -> Term {
+        match self {
+            Region::Static | Region::Unknown => word("static"),
+            Region::Named(name) => variable(&format!("{name}-region")),
+            Region::OfCall(index) => word("of_call").apply(Term::Number(*index as u64)),
+            Region::OfCode(inner, index) => call(
+                word("bound_by"),
+                vec![
+                    variable(&format!("regions-{inner}")),
+                    Term::Number(*index as u64),
+                ],
+            ),
+            Region::Argument(index) => word("of_argument").apply(Term::Number(*index as u64)),
+            Region::Picked(index) => word("of_picked").apply(Term::Number(*index as u64)),
+            Region::OfBound(index) => word("of_bound").apply(Term::Number(*index as u64)),
+        }
+    }
+}
+
+/// The `u8` of `Output = u8`.
+pub fn fixed_part<'a>(bound: TypeRef<'a>, index: usize) -> Option<TypeRef<'a>> {
+    for child in bound.children() {
+        if let Head::Binding(part) = child.head()
+            && part as usize == index
+        {
+            return child.children().next();
+        }
+    }
+    None
+}
+
+fn describe_scalar(scalar: Scalar) -> Term {
+    let format = |it: FloatTy| {
+        word(if it == FloatTy::Binary32 {
+            "binary32"
+        } else {
+            "binary64"
+        })
+    };
+    let (sign, size) = match scalar {
+        Scalar::Unit => return word("unit"),
+        Scalar::Bool => return word("bool"),
+        Scalar::Char => return word("char"),
+        Scalar::Float(it) => return word("float").apply(format(it)),
+        Scalar::MaybeNan(it) => return word("maybe_nan").apply(format(it)),
+        Scalar::Int(IntTy::Usize) => return word("usize"),
+        Scalar::Int(IntTy::Isize) => return word("isize"),
+        Scalar::Int(IntTy::U8) => ("unsigned", "u8"),
+        Scalar::Int(IntTy::U16) => ("unsigned", "u16"),
+        Scalar::Int(IntTy::U32) => ("unsigned", "u32"),
+        Scalar::Int(IntTy::U64) => ("unsigned", "u64"),
+        Scalar::Int(IntTy::U128) => ("unsigned", "u128"),
+        Scalar::Int(IntTy::I8) => ("signed", "i8"),
+        Scalar::Int(IntTy::I16) => ("signed", "i16"),
+        Scalar::Int(IntTy::I32) => ("signed", "i32"),
+        Scalar::Int(IntTy::I64) => ("signed", "i64"),
+        Scalar::Int(IntTy::I128) => ("signed", "i128"),
+    };
+    word(sign).apply(of_mir(size))
+}
+
+/// Ends a walk from bounds to the bounds in their traits.
+#[derive(Drop)]
+pub struct Trail {
+    /// The traits of the bounds that lead to the current one, and then its own.
+    traits: Vec<ItemId>,
+    /// How many more bounds it may enter. Markers don't count.
+    left: usize,
+}
+
+impl Trail {
+    pub fn new(items: ClosedItems<'_>) -> Self {
+        Trail {
+            traits: Vec::new(),
+            left: items.get().limits().max_implied_bounds,
+        }
+    }
+
+    /// Moves to a bound that `depth` others lead to, and returns the depth of the bounds in its trait. It
+    /// fails if one of the others has the same trait, since the walk would never end, or after too many.
+    pub fn enter(&mut self, depth: usize, of: TraitRef<'_>) -> Result<usize, Error> {
+        self.traits.truncate(depth);
+        if self.traits.contains(&of.id()) {
+            return Err(Error::NotDescribedYet);
+        }
+        if !of.get().is_marker() {
+            self.left = self.left.checked_sub(1).ok_or(Limit::ImpliedBounds)?;
+        }
+        self.traits.push(of.id());
+        Ok(self.traits.len())
+    }
+}

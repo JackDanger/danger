@@ -1,0 +1,161 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for control flow, at Mid's code.
+
+from Prim.Native.Nat use suc, zero, ℕ
+use Rattle.mid.specs.Graph as Mid
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use step
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_interface.specs.Names use to_symbol
+from Rattle.o3_rules.specs.Lemmas.Calls use by_aborting
+from Rattle.o3_rules.specs.Lemmas.Following use
+    as_code, as_tree, at_fault, by_jump, by_steps, is_now, jumps
+use Rattle.o3_rules.specs.Lemmas.Reading.Control as Reading
+from Rattle.o3_rules.specs.Lemmas.Reading.Control use Idles, Lands
+pub from Rattle.o3_rules.specs.Lemmas.Reading.Control use
+    Running, after_idling, as_run, continues_later, exit_rule, label_rule, leaving_fewer,
+    never_exits, reserving_rule, return_rule, sequence_rule, skip_rule, starting_fewer, then_passes,
+    then_rule, turning, unreachable_rule, until
+from Rattle.o3_rules.specs.Lemmas.Reading.Mid use mid_obeys
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, Shows, this, types
+from Rattle.o3_tracking.specs.Shared.Loans use AreAmong, Loans
+from Rattle.o3_tracking.specs.Statements use
+    DoesBody, DoesStatement, Passes, Steps, jump_to, reader_of, run_reserved
+from Rattle.o3_tracking.specs.Tracks use Tracks
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Internal.Statement use trap_for
+from RattleDenotation.Context use as_bits, as_bool
+from RattleDenotation.Denotation use Flow, after_block, exiting, run_arms, run_body
+from RattleDenotation.Expressions use read
+use RattleDenotation.Operations
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleMachine.Thread use at_node
+from RattleTrees.Node use fault, op
+from RattleTrees.Proofs.Tree use fault-bind, node-bind, root-node
+from RattleTrees.Tree use node, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ (it : Run) (scope : Scope) (label : ℕ) (to : Code)
+    (found : get_elem? it.graph.blocks label ≡ some to) where
+  lands : Lands (reader_of it) scope label to
+  lands _ known now is_jump _ = rw is_jump (jumps it now (Shows it known now) label found)
+
+  idles : (from : Code) → from ≡ jump_to label → Idles (reader_of it) scope from to
+  idles from is_jump known now settled = inr (lands from known now is_jump settled)
+
+mod _ {it : Run} {scope : Scope} {targets : List ℕ} {left : Flow → Loans} where
+  pub abort_rule :
+      (kind : Mir.AbortKind) (number : ℕ) (results : List ℕ) (lines : List Mid.Line) (end : Mid.End)
+      {from to : Code}
+      → from ≡ (Mid.call number [] results ∷ lines, end)
+      → (it.call.scene.names.callee number).action ≡ to_symbol (Symbol.Runtime (trap_for kind))
+      → (it.call.scene.names.callee number).parameters ≡ []
+      → Passes it scope targets left (run_reserved it (Mir.abort kind)) from to
+  unfolding step
+  abort_rule kind _ _ _ _ calls is_abort has_none = record {
+    runs = λ _ rest known now settled _.
+        let stops = op (inl (Operations.abort kind)) λ never. absurd never >>= rest in
+        as_code calls (
+          as_tree (node-bind (op (inl (Operations.abort kind)) absurd) rest) (record {
+            goes = λ is_running. Tracks.by_stopping λ _ bytes (regs, same, _). rw same (
+                by_aborting (this it) kind settled.is_laid_out is_abort (rw has_none refl)
+                  (is_running ∙ ap (λ n. at_node n it.call.site.callers) (root-node stops)));
+          }));
+  }
+
+  -- The code falls into a label, or jumps to it.
+  pub then_jumps : {run : Running} (label : ℕ) {from middle to : Code}
+      → Passes it scope targets left run from middle
+      → middle ≡ jump_to label
+      → get_elem? it.graph.blocks label ≡ some to
+      → Passes it scope targets left run from to
+  then_jumps label {middle} {to} does is_jump found =
+      Reading.then_idles does λ _. idles it _ label to found middle is_jump
+
+  pub cond_rule :
+      (condition : Mir.Operand) (on_true on_false : Mir.Body) {from first second to : Code}
+      → ((known : Known) (now : MirState) (flag : Bool)
+          → IsSettled it scope known now
+          → bind (read it.context known.locals condition) as_bool ≡ some flag
+          → Steps it now from (cond flag first second) (Shows it known now) (Shows it known now))
+      → Passes it scope targets left (run_body it.context (types it) on_true) first to
+      → Passes it scope targets left (run_body it.context (types it) on_false) second to
+      → Passes it scope targets left (run_reserved it (Mir.cond condition on_true on_false)) from to
+  cond_rule condition on_true on_false tests =
+      Reading.cond_rule condition on_true on_false λ known now flag settled found.
+        Reading.advances (reader_of it) scope settled (inr (tests known now flag settled found))
+
+  -- `entry bits` is the code of the arm that these bits pick, or `none` if that arm faults.
+  pub switch_rule : (source : Mir.Operand) (arms : Mir.Arms) (entry : ℕ → Code) {from to : Code}
+      → ((bits : ℕ)
+          → Passes it scope targets left (run_arms it.context (types it) arms bits) (entry bits) to)
+      → ((known : Known) (now : MirState) (bits : ℕ)
+          → IsSettled it scope known now
+          → bind (read it.context known.locals source) as_bits ≡ some bits
+          → (run_arms it.context (types it) arms bits known.locals ≡ node fault)
+            ⊎ Steps it now from (entry bits) (Shows it known now) (Shows it known now))
+      → Passes it scope targets left (run_reserved it (Mir.switch source arms)) from to
+  switch_rule source arms entry each dispatches =
+      Reading.switch_rule source arms entry each λ known now bits settled found _ rest then.
+        elim (dispatches known now bits settled found) [
+          | inl faults ↦ as_tree (ap (λ t. t >>= rest) faults ∙ fault-bind rest) at_fault
+          | inr steps ↦ by_steps steps (then now is_now settled)
+        ]
+
+  pub block_rule : (body : Mir.Body) (done : ℕ) {from middle to : Code}
+      → Passes it scope
+          (targets ++ [ done ])
+          (λ flow. left (after_block flow))
+          (run_body it.context (types it) body)
+          from middle
+      → middle ≡ jump_to done
+      → get_elem? it.graph.blocks done ≡ some to
+      → Passes it scope targets left (run_reserved it (Mir.block body)) from to
+  block_rule body done {middle} {to} is_body is_jump found =
+      Reading.block_rule body done is_body (λ _. idles it _ done to found middle is_jump)
+        λ _. lands it _ done to found
+
+mod _ (it : Run) (scope : Scope) (targets : List ℕ) (left : Flow → Loans) (body : Mir.Body)
+    (start : ℕ) (top bottom to : Code) (is_top : get_elem? it.graph.blocks start ≡ some top)
+    (is_body : Passes it scope
+      (targets ++ [ start ])
+      (turning scope.loans left)
+      (run_body it.context (types it) body)
+      top bottom)
+    (jumps_back : bottom ≡ jump_to start) where
+  pub passes_from_top : Passes it scope targets left (run_reserved it (Mir.loop body)) top to
+  passes_from_top =
+      Reading.passes_from_top (reader_of it) scope targets left body start top bottom to
+        (lands it scope start top is_top) is_body
+        λ known now. lands it scope start top is_top bottom known now jumps_back
+
+  pub loop_passes : {from : Code}
+      → from ≡ jump_to start
+      → Passes it scope targets left (run_reserved it (Mir.loop body)) from to
+  loop_passes enters = record {
+    runs = λ points rest known now settled continues.
+        as_code enters
+          (by_jump start is_top (passes_from_top.runs points rest known now settled continues));
+  }
+
+mod _ (it : Run) (scope : Scope) (targets : List ℕ) (body : Mir.Body) (start : ℕ)
+    (top bottom to : Code) (is_top : get_elem? it.graph.blocks start ≡ some top)
+    (is_body : DoesBody it scope (targets ++ [ start ]) body top bottom)
+    (goes_back : bottom ≡ jump_to start) where
+  same_loans : (flow : Flow) → AreAmong (turning scope.loans (λ _. scope.loans) flow) scope.loans
+  same_loans (exiting zero _) _ listed = listed
+  same_loans (exiting (suc _) _) _ listed = listed
+  same_loans _ _ listed = listed
+
+  pub loop_from_top : DoesStatement it scope targets (Mir.loop body) top to
+  loop_from_top =
+      passes_from_top it scope targets _ body start top bottom to is_top
+        (leaving_fewer _ (λ flow _ _ _. same_loans flow) is_body) goes_back

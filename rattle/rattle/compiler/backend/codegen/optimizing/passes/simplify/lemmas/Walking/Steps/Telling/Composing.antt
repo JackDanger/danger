@@ -1,0 +1,543 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Two steps in turn, and a clause from its parts.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.mid.specs.Graph use Line, plain
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Func, Inst, Operand, Reg-Type as Reg
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Telling use
+    Apart, Gave-read, Gets-then, Has-more, Linked, Stepped-self, Told-scope, cond_either, cond_l,
+    cond_r, imm_not-Reg, widen-Inside, widen_once, widen_twice, written_either
+from Rattle.simplify.specs.Walk.Table use row
+from Rattle.simplify.specs.Walk.Told use
+    Appended, Extended, Fixed, Gave, Gets, Has, Its, Landed, Live, Once, Open, Speaks, Stepped,
+    ToldAt, Valued, WalkOk, Word, among, dom_of, out_of, table_of, values_of, widen, word_of,
+    written_by
+from Rattle.simplify.types use
+    walk-memory-Version as Version, walk-state-Dest as Dest, walk-state-Walk as Walk
+from Rattle.simplify_theory.specs.Lemmas.Uses use All-map
+from Rattle.simplify_theory.specs.Uses use All
+from Rattle.walk_theory.specs.Defined use source_names
+from Rattle.walk_theory.specs.Facts use Fact, Names, Stable, current
+from Rattle.walk_theory.specs.Leaves use Under
+from Rattle.walk_theory.specs.Lemmas.Walks use All-split, all_join
+from Rattle.walk_theory.specs.Walked use NameFree, Wordy, writes
+from Rattle.wide_run.specs.Run use Mem
+from RattleLemmas.Proofs.Lists.Appending use get_or-append-add
+from RattleLemmas.Proofs.Tests use Passes-eqb_self, eq_of_Passes-eqb
+from RattleLemmas.Tests use Passes
+from native.Bool use eqb
+from native.Decide use dec_lt
+from native.List use get_or, get_or-append, length, length-append
+from std.Bool use Bool, false
+from std.List use List, [], append_assoc, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- what lines write
+among-All : (Q : ℕ → Type 0) (rs : List ℕ) (x : ℕ) → All Q rs → Passes (among x rs) → Q x
+among-All Q [] x h t = absurd t
+among-All Q (r ∷ rs) x h t = elim (cond_either (eqb x r) (among x rs) t) [
+  | inl a ↦ subst Q (sym (eq_of_Passes-eqb x r a)) h.0
+  | inr b ↦ among-All Q rs x h.1 b
+]
+
+pub written_All : (Q : ℕ → Type 0) (ys : List Line) (x : ℕ)
+    → All (λ l. All Q (writes l)) ys
+    → Passes (written_by ys x)
+    → Q x
+written_All Q [] x h t = absurd t
+written_All Q (l ∷ ys) x h t = elim (cond_either (among x (writes l)) (written_by ys x) t) [
+  | inl a ↦ among-All Q (writes l) x h.0 a
+  | inr b ↦ written_All Q ys x h.1 b
+]
+
+All-of_among : (Q : ℕ → Type 0) (rs : List ℕ) → ((x : ℕ) → Passes (among x rs) → Q x) → All Q rs
+All-of_among Q [] f = tt
+All-of_among Q (r ∷ rs) f = (f r (cond_l (eqb r r) (among r rs) (Passes-eqb_self r)),
+    All-of_among Q rs λ x t. f x (cond_r (eqb x r) (among x rs) t))
+
+pub All-of_written : (Q : ℕ → Type 0) (ys : List Line)
+    → ((x : ℕ) → Passes (written_by ys x) → Q x)
+    → All (λ l. All Q (writes l)) ys
+All-of_written Q [] f = tt
+All-of_written Q (l ∷ ys) f =
+    (All-of_among Q (writes l) λ x t. f x (cond_l (among x (writes l)) (written_by ys x) t),
+      All-of_written Q ys λ x t. f x (cond_r (among x (writes l)) (written_by ys x) t))
+
+pub Once-join : (ys zs : List Line)
+    → Once ys
+    → Once zs
+    → ((x : ℕ) → Passes (written_by ys x) → ¬ Passes (written_by zs x))
+    → Once (ys ++ zs)
+Once-join [] zs a b apart = b
+Once-join (l ∷ ys) zs a b apart =
+    (All-of_among (λ r. ¬ Passes (written_by (ys ++ zs) r)) (writes l)
+        λ x t u. elim (written_either ys zs x u) [
+          | inl c ↦ among-All (λ r. ¬ Passes (written_by ys r)) (writes l) x a.0 t c
+          | inr d ↦ apart x (cond_l (among x (writes l)) (written_by ys x) t) d
+        ],
+      Once-join ys zs a.1 b λ x t. apart x (cond_r (among x (writes l)) (written_by ys x) t))
+
+-- ---- the dest through a first rule, which wrote new registers alone
+pub Its-Fresh : (dest : Dest) (n r : ℕ) → Its Dest.Fresh n r → Its dest n r
+Its-Fresh (Dest.Reg d) n r h = inr h
+Its-Fresh Dest.Fresh n r h = h
+
+pub Its-less : (dest : Dest) (n n₁ r : ℕ) → n ≤ n₁ → Its dest n₁ r → Its dest n r
+Its-less (Dest.Reg d) n n₁ r l h = elim h [ inl e ↦ inl e | inr b ↦ inr omega ]
+Its-less Dest.Fresh n n₁ r l h = omega
+
+pub Its-big : (sc : ℕ → Bool) (out : Func) (dest : Dest) (n₁ x : ℕ)
+    → Open sc out dest
+    → out.nregs ≤ x
+    → Its dest n₁ x
+    → n₁ ≤ x
+Its-big sc out (Dest.Reg d) n₁ x o big h = elim h [
+  | inl e ↦ let low = o.1 in absurd omega
+  | inr b ↦ b
+]
+Its-big sc out Dest.Fresh n₁ x o big h = h
+
+-- a first rule leaves the dest open
+pub Open-next : (sc : ℕ → Bool) (out out₁ : Func) (dest : Dest) (ys : List Line)
+    → Open sc out dest
+    → out.nregs ≤ out₁.nregs
+    → All (λ l. All (Its Dest.Fresh out.nregs) (writes l)) ys
+    → Open (widen sc ys) out₁ dest
+Open-next sc out out₁ (Dest.Reg d) ys o more new =
+    (λ t. elim (cond_either (sc d.id) (written_by ys d.id) t) [
+      | inl a ↦ o.0 a
+      | inr b ↦
+          let big : out.nregs ≤ d.id = written_All (Its Dest.Fresh out.nregs) ys d.id new b in
+          let low = o.1 in absurd omega
+    ],
+      let low = o.1 in omega)
+Open-next sc out out₁ Dest.Fresh ys o more new = tt
+
+pub Landed-then : (sc : ℕ → Bool) (out : Func) (dest : Dest) (ys zs : List Line) (r : Operand)
+    → Open sc out dest
+    → All (λ l. All (Its Dest.Fresh out.nregs) (writes l)) ys
+    → Landed (written_by zs) dest r
+    → Landed (written_by (ys ++ zs)) dest r
+Landed-then sc out (Dest.Reg d) ys zs r o new l = λ t. elim (written_either ys zs d.id t) [
+  | inl a ↦
+      let big : out.nregs ≤ d.id = written_All (Its Dest.Fresh out.nregs) ys d.id new a in
+      let low = o.1 in absurd omega
+  | inr b ↦ l b
+]
+Landed-then sc out Dest.Fresh ys zs r o new l = tt
+
+Its-out : (sc : ℕ → Bool) (out : Func) (dest : Dest) (r : ℕ)
+    → r < out.nregs
+    → Open sc out dest
+    → Its dest out.nregs r
+    → ¬ Passes (sc r)
+Its-out sc out (Dest.Reg d) r low o h = elim h [
+  | inl e ↦ λ t. o.0 (subst (λ (n : ℕ). Passes (sc n)) e t)
+  | inr b ↦ absurd omega
+]
+Its-out sc out Dest.Fresh r low o h = absurd omega
+
+-- lines that write what is new, or the dest, stay out of the scope
+pub Apart-of : (sc : ℕ → Bool) (out : Func) (dest : Dest) (ys : List Line)
+    → ((x : ℕ) → Passes (sc x) → x < out.nregs)
+    → Open sc out dest
+    → All (λ l. All (Its dest out.nregs) (writes l)) ys
+    → Apart sc ys
+Apart-of sc out dest ys regs o new =
+    All-map (λ l. All (Its dest out.nregs) (writes l)) (λ l. All (λ r. ¬ Passes (sc r)) (writes l))
+      ys
+      (λ l h.
+        All-map (Its dest out.nregs) (λ r. ¬ Passes (sc r)) (writes l)
+          (λ r i t. Its-out sc out dest r (regs r t) o i t) h)
+      new
+
+get_or_after : (ys zs : List Line) (i : ℕ) (d : Line)
+    → length ys ≤ i
+    → get_or (ys ++ zs) i d ≡ get_or zs (i - length ys) d
+get_or_after ys zs i d l =
+    let j = i - length ys in
+    let at_i : length ys + j ≡ i = omega in
+    subst (λ (n : ℕ). get_or (ys ++ zs) n d ≡ get_or zs j d) at_i (get_or-append-add ys zs j d)
+
+pub Appended-then : (f f₁ f₂ : Func) (ys zs : List Line)
+    → Appended f f₁ ys
+    → Appended f₁ f₂ zs
+    → Extended f₁ f₂
+    → Appended f f₂ (ys ++ zs)
+Appended-then f f₁ f₂ ys zs a b more =
+    let total : length (ys ++ zs) ≡ length ys + length zs = length-append ys zs in
+    let first = a.0 in
+    let second = b.0 in
+    (omega,
+      λ i l. elim (dec_lt i (length ys)) [
+        | yes low ↦
+            let kept : get_or f₂.insts (f.ninsts + i) Inst.Nop
+                ≡ get_or f₁.insts (f.ninsts + i) Inst.Nop =
+              more.kept (f.ninsts + i) omega in
+            (get_or-append ys zs (plain Inst.Nop) i low ∙ (a.1 i low).0 ∙ ap plain (sym kept),
+              λ g. rw kept ((a.1 i low).1 g))
+        | no high ↦
+            let j = i - length ys in
+            let row : f₁.ninsts + j ≡ f.ninsts + i = omega in
+            (get_or_after ys zs i (plain Inst.Nop) omega
+                ∙ (b.1 j omega).0
+                ∙ ap (λ (n : ℕ). plain (get_or f₂.insts n Inst.Nop)) row,
+              λ g. rw (sym row) ((b.1 j omega).1 g))
+      ])
+
+-- Two rules in turn, the first into new registers: what each wrote and what each tells.
+unfoldable pub Gave-then :
+    (fs : List Fact) (sc : ℕ → Bool) (w w₁ w₂ : Walk) (dest : Dest) (p q r : Word) (o o' : Operand)
+    → (out_of w₂).full ≡ false
+    → ToldAt fs sc w
+    → Open sc (out_of w) dest
+    → (g : Gave fs sc w w₁ Dest.Fresh p o) → Stepped w w₁
+    → Stepped w₁ w₂
+    → Gave (g.facts ++ fs) (widen sc g.lines) w₁ w₂ dest q o'
+    → Linked sc (current w.version.nth ∷ fs) g.facts p o q r
+    → Gave fs sc w w₂ dest r o'
+Gave-then fs sc w w₁ w₂ dest p q r o o' whole told op g s₁ s₂ k link =
+    let ys = g.lines in
+    let zs = k.lines in
+    let gs = g.facts in
+    let hs = k.facts in
+    let sc₁ = widen sc ys in
+    let n = (out_of w).nregs in
+    let n₁ = (out_of w₁).nregs in
+    let more : n ≤ n₁ = s₁.regs in
+    let regs₀ = told.knows.regs in
+    let told₁ = g.told in
+    let regs₁ : (x : ℕ) → Passes (sc₁ x) → x < n₁ = told₁.knows.regs in
+    let speaks_g : All (Speaks sc₁) gs = (All-split (Speaks sc₁) gs fs told₁.knows.speaks).0 in
+    let apart_y : Apart sc ys = Apart-of sc (out_of w) Dest.Fresh ys regs₀ tt g.new in
+    let op₁ : Open sc₁ (out_of w₁) dest =
+      Open-next sc (out_of w) (out_of w₁) dest ys op more g.new in
+    let apart_z : Apart sc₁ zs = Apart-of sc₁ (out_of w₁) dest zs regs₁ op₁ k.new in
+    let c = current w.version.nth in
+    let gets₂ : Gets (c ∷ gs ++ fs) q zs o' hs =
+      subst (λ (x : Version). Gets (current x.nth ∷ gs ++ fs) q zs o' hs) s₁.fixed.version k.gets in
+    record {
+      lines = ys ++ zs;
+      facts = hs ++ gs;
+      appended =
+          Appended-then (out_of w) (out_of w₁) (out_of w₂) ys zs g.appended k.appended
+            (s₂.grown whole);
+      wordy = all_join Wordy ys zs g.wordy k.wordy;
+      new =
+          all_join (λ l. All (Its dest n) (writes l)) ys zs
+            (All-map (λ l. All (Its Dest.Fresh n) (writes l)) (λ l. All (Its dest n) (writes l)) ys
+              (λ l h. All-map (Its Dest.Fresh n) (Its dest n) (writes l) (Its-Fresh dest n) h)
+              g.new)
+            (All-map (λ l. All (Its dest n₁) (writes l)) (λ l. All (Its dest n) (writes l)) zs
+              (λ l h.
+                All-map (Its dest n₁) (Its dest n) (writes l) (λ x. Its-less dest n n₁ x more) h)
+              k.new);
+      once = Once-join ys zs g.once k.once λ x a b.
+          let big : n ≤ x = written_All (Its Dest.Fresh n) ys x g.new a in
+          let low : x < n₁ = regs₁ x (cond_r (sc x) (written_by ys x) a) in
+          let far : n₁ ≤ x =
+            Its-big sc (out_of w) dest n₁ x op big (written_All (Its dest n₁) zs x k.new b) in
+          omega;
+      gets =
+          Gets-then sc sc₁ c fs gs hs ys zs o o' p q r (λ x out. tt) told.knows.speaks g.wordy
+            apart_y speaks_g k.wordy apart_z g.gets gets₂ link;
+      stable = all_join Stable hs gs k.stable g.stable;
+      told =
+          subst (λ (l : List Fact). ToldAt l (widen sc (ys ++ zs)) w₂) (sym (append_assoc hs gs fs))
+            (Told-scope (hs ++ (gs ++ fs)) (widen sc₁ zs) (widen sc (ys ++ zs)) (out_of w₂)
+              (values_of w₂) (table_of w₂) (dom_of w₂) w₂.block (widen_twice sc ys zs)
+              (widen_once sc ys zs) k.told);
+      result = Has-more (widen sc₁ zs) (widen sc (ys ++ zs)) (widen_twice sc ys zs) o' k.result;
+      landed = Landed-then sc (out_of w) dest ys zs o' op g.new k.landed;
+      history = λ h H.
+          let a = g.history h H in
+          let b = k.history a.0 a.1 in
+          (b.0, b.1,
+            λ i x l t. let up = s₁.nlog in b.2 i x omega (widen-Inside sc ys x t) ∙ a.2 i x l t);
+      stays = λ x t.
+          let a = g.stays x t in
+          let b = k.stays x (widen-Inside sc ys x t) in (b.0 ∙ a.0, b.1 ∙ a.1);
+      clean = λ x out.
+          let a =
+            g.clean x λ t. out (widen_twice sc ys zs x (cond_l (sc₁ x) (written_by zs x) t)) in
+          let b = k.clean x λ t. out (widen_twice sc ys zs x t) in
+          (b.0 ∙ a.0, b.1 ∙ a.1, b.2 ∙ a.2);
+      homes = λ x t. elim (written_either ys zs x t) [
+        | inl a ↦ (k.stays x (cond_r (sc x) (written_by ys x) a)).1 ∙ g.homes x a
+        | inr b ↦ k.homes x b ∙ s₁.fixed.block
+      ];
+      roles = λ x big t. elim (written_either ys zs x t) [
+        | inl a ↦
+            let low : x < n₁ = regs₁ x (cond_r (sc x) (written_by ys x) a) in
+            s₂.roles whole x low ∙ g.roles x big a
+        | inr b ↦
+            k.roles x
+              (Its-big sc (out_of w) dest n₁ x op big (written_All (Its dest n₁) zs x k.new b)) b
+      ];
+      named =
+          all_join (λ f. (x : ℕ) → w.versions < x → NameFree x f) hs gs
+            (All-map (λ f. (x : ℕ) → w₁.versions < x → NameFree x f)
+              (λ f. (x : ℕ) → w.versions < x → NameFree x f) hs
+              (λ f a x l. a x (rw s₁.fixed.versions l)) k.named)
+            g.named;
+      sourceless = all_join (λ f. source_names f ≡ []) hs gs k.sourceless g.sourceless;
+    }
+
+-- ---- steps in turn
+pub Fixed-then : (w w₁ w₂ : Walk) → Fixed w w₁ → Fixed w₁ w₂ → Fixed w w₂
+Fixed-then w w₁ w₂ a b = record {
+  source = b.source ∙ a.source;
+  analyses = b.analyses ∙ a.analyses;
+  stage = b.stage ∙ a.stage;
+  block = b.block ∙ a.block;
+  version = b.version ∙ a.version;
+  versions = b.versions ∙ a.versions;
+  out_name = b.out_name ∙ a.out_name;
+  roles_name = b.roles_name ∙ a.roles_name;
+  t_name = b.t_name ∙ a.t_name;
+  phis = b.phis ∙ a.phis;
+  edges = b.edges ∙ a.edges;
+  threading = b.threading ∙ a.threading;
+  depths = b.depths ∙ a.depths;
+}
+
+pub Extended-then :
+    (f f₁ f₂ : Func) → f.nregs ≤ f₁.nregs → Extended f f₁ → Extended f₁ f₂ → Extended f f₂
+Extended-then f f₁ f₂ more a b =
+    let grows = a.rows in
+    record {
+      rows = let next = b.rows in omega;
+      kept = λ i l. b.kept i omega ∙ a.kept i l;
+      classes = λ r l. b.classes r omega ∙ a.classes r l;
+      blocks = b.blocks ∙ a.blocks;
+      nblocks = b.nblocks ∙ a.nblocks;
+      operands = b.operands ∙ a.operands;
+      noperands = b.noperands ∙ a.noperands;
+      results = b.results ∙ a.results;
+      nresults = b.nresults ∙ a.nresults;
+      cases = b.cases ∙ a.cases;
+      ncases = b.ncases ∙ a.ncases;
+      params = b.params ∙ a.params;
+    }
+
+pub Stepped-then : (w w₁ w₂ : Walk) → Stepped w w₁ → Stepped w₁ w₂ → Stepped w w₂
+Stepped-then w w₁ w₂ a b =
+    let more = a.regs in
+    let log_more = a.nlog in
+    let rows_more = a.entries in
+    record {
+      fixed = Fixed-then w w₁ w₂ a.fixed b.fixed;
+      nlog = let next = b.nlog in omega;
+      log = λ i l. b.log i omega ∙ a.log i l;
+      entries = let next = b.entries in omega;
+      kept = λ i l. b.kept i omega ∙ a.kept i l;
+      added = λ i l h. elim (dec_lt i (table_of w₁).nentries) [
+        | yes low ↦ rw (b.kept i low) (a.added i l low)
+        | no high ↦ b.added i omega h ∙ a.fixed.block
+      ];
+      regs = let next = b.regs in omega;
+      area = b.area ∙ a.area;
+      names = λ e r l. b.names e r omega ∙ a.names (b.whole e) r l;
+      roles = λ e r l. b.roles e r omega ∙ a.roles (b.whole e) r l;
+      whole = λ e. a.whole (b.whole e);
+      grown = λ e.
+          Extended-then (out_of w) (out_of w₁) (out_of w₂) more (a.grown (b.whole e)) (b.grown e);
+    }
+
+-- ---- a clause from its parts
+pub Gets-none : (fs : List Fact) (p : Word) (r : Operand)
+    → ((area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+        → Under fs area ρ ρ' ε m
+        → (v : ℕ) → p area ρ' m ≡ some v
+        → operand ρ' r ≡ v)
+    → Gets fs p [] r []
+Gets-none fs p r f area ρ ρ' ε m under v e = (f area ρ ρ' ε m under v e, tt)
+
+-- a rule that reads and writes nothing
+unfoldable pub Valued-read :
+    (w : Walk) (dest : Dest) (P : List Fact → (ℕ → Bool) → Type 0) (p : Word) (r : Operand)
+    → WalkOk w
+    → Live (out_of w) r
+    → ((fs : List Fact) (sc : ℕ → Bool)
+        → ToldAt fs sc w
+        → P fs sc
+        → Has sc r × Gets (current w.version.nth ∷ fs) p [] r [])
+    → Valued w w dest P p r
+Valued-read w dest P p r ok live f = record {
+  ok = ok;
+  stepped = Stepped-self w;
+  indexes = live;
+  gave = λ whole fs sc told op pre.
+      let q = f fs sc told pre in Gave-read fs sc w dest p r told q.0 q.1;
+}
+
+-- a word that another gives wherever it gives one
+abbrev pub Implies : List Fact → Word → Word → Type 0
+Implies fs p' p =
+    (area : ℕ) (ρ ρ' : Regs) (ε : Names) (m : Mem)
+    → Under fs area ρ ρ' ε m
+    → (v : ℕ) → p' area ρ' m ≡ some v
+    → p area ρ' m ≡ some v
+
+unfoldable pub Gave-Word :
+    (fs : List Fact) (sc : ℕ → Bool) (w w' : Walk) (dest : Dest) (p p' : Word) (r : Operand)
+    → Gave fs sc w w' dest p r
+    → Implies (current w.version.nth ∷ fs) p' p
+    → Gave fs sc w w' dest p' r
+Gave-Word fs sc w w' dest p p' r g same = record {
+  lines = g.lines;
+  facts = g.facts;
+  appended = g.appended;
+  wordy = g.wordy;
+  new = g.new;
+  once = g.once;
+  gets = λ area ρ ρ' ε m under v e. g.gets area ρ ρ' ε m under v (same area ρ ρ' ε m under v e);
+  stable = g.stable;
+  told = g.told;
+  result = g.result;
+  landed = g.landed;
+  history = g.history;
+  stays = g.stays;
+  clean = g.clean;
+  homes = g.homes;
+  roles = g.roles;
+  named = g.named;
+  sourceless = g.sourceless;
+}
+
+-- the clause of a callee as the clause of a caller with the same effect
+unfoldable pub Valued-by :
+    (w w' : Walk) (dest : Dest) (P P' : List Fact → (ℕ → Bool) → Type 0) (p p' : Word) (r : Operand)
+    → Valued w w' dest P p r
+    → ((fs : List Fact) (sc : ℕ → Bool)
+        → ToldAt fs sc w
+        → P' fs sc
+        → P fs sc × Implies (current w.version.nth ∷ fs) p' p)
+    → Valued w w' dest P' p' r
+Valued-by w w' dest P P' p p' r h f = record {
+  ok = h.ok;
+  stepped = h.stepped;
+  indexes = h.indexes;
+  gave = λ whole fs sc told op pre.
+      let q = f fs sc told pre in
+      Gave-Word fs sc w w' dest p p' r (h.gave whole fs sc told op q.0) q.1;
+}
+
+-- two rules in turn, the first into a new register
+unfoldable pub Valued-then :
+    (w w₁ w₂ : Walk) (dest : Dest) (P Q R : List Fact → (ℕ → Bool) → Type 0) (p q r : Word)
+    (o o' : Operand)
+    → Valued w w₁ Dest.Fresh P p o
+    → Valued w₁ w₂ dest Q q o'
+    → ((fs : List Fact) (sc : ℕ → Bool)
+        → ToldAt fs sc w
+        → R fs sc
+        → P fs sc
+          × ((g : Gave fs sc w w₁ Dest.Fresh p o)
+              → Q (g.facts ++ fs) (widen sc g.lines)
+                × Linked sc (current w.version.nth ∷ fs) g.facts p o q r))
+    → Valued w w₂ dest R r o'
+Valued-then w w₁ w₂ dest P Q R p q r o o' a b f = record {
+  ok = b.ok;
+  stepped = Stepped-then w w₁ w₂ a.stepped b.stepped;
+  indexes = b.indexes;
+  gave = λ whole fs sc told op pre.
+      let st = f fs sc told pre in
+      let g = a.gave (b.stepped.whole whole) fs sc told tt st.0 in
+      let lk = st.1 g in
+      let op₁ = Open-next sc (out_of w) (out_of w₁) dest g.lines op a.stepped.regs g.new in
+      Gave-then fs sc w w₁ w₂ dest p q r o o' whole told op g a.stepped b.stepped
+        (b.gave whole (g.facts ++ fs) (widen sc g.lines) g.told op₁ lk.0) lk.1;
+}
+
+-- a rule aimed at d that gave a number did not write d: its lines are as if aimed at a new register
+unfoldable pub Gave-Fresh :
+    (fs : List Fact) (sc : ℕ → Bool) (w w' : Walk) (d : Reg) (p : Word) (n : ℕ)
+    → Gave fs sc w w' (Dest.Reg d) p (Operand.Imm n)
+    → Gave fs sc w w' Dest.Fresh p (Operand.Imm n)
+Gave-Fresh fs sc w w' d p n g = record {
+  lines = g.lines;
+  facts = g.facts;
+  appended = g.appended;
+  wordy = g.wordy;
+  new = All-of_written (Its Dest.Fresh (out_of w).nregs) g.lines λ x t.
+      elim (written_All (Its (Dest.Reg d) (out_of w).nregs) g.lines x g.new t) [
+        | inl e ↦
+            absurd
+              (imm_not-Reg n d (g.landed (subst (λ (y : ℕ). Passes (written_by g.lines y)) e t)))
+        | inr l ↦ l
+      ];
+  once = g.once;
+  gets = g.gets;
+  stable = g.stable;
+  told = g.told;
+  result = g.result;
+  landed = tt;
+  history = g.history;
+  stays = g.stays;
+  clean = g.clean;
+  homes = g.homes;
+  roles = g.roles;
+  named = g.named;
+  sourceless = g.sourceless;
+}
+
+-- lines that write only new registers, given a register to aim at: they do not write it
+pub Gave-aimed : (fs : List Fact) (sc : ℕ → Bool) (w w' : Walk) (d : Reg) (p : Word) (r : Operand)
+    → d.id < (out_of w).nregs
+    → Gave fs sc w w' Dest.Fresh p r
+    → Gave fs sc w w' (Dest.Reg d) p r
+Gave-aimed fs sc w w' d p r low g = record {
+  lines = g.lines;
+  facts = g.facts;
+  appended = g.appended;
+  wordy = g.wordy;
+  new =
+      All-of_written (Its (Dest.Reg d) (out_of w).nregs) g.lines
+        λ x t. inr (written_All (Its Dest.Fresh (out_of w).nregs) g.lines x g.new t);
+  once = g.once;
+  gets = g.gets;
+  stable = g.stable;
+  told = g.told;
+  result = g.result;
+  landed = λ t. absurd (omega (written_All (Its Dest.Fresh (out_of w).nregs) g.lines d.id g.new t));
+  history = g.history;
+  stays = g.stays;
+  clean = g.clean;
+  homes = g.homes;
+  roles = g.roles;
+  named = g.named;
+  sourceless = g.sourceless;
+}
+
+pub Valued-aimed :
+    (w w' : Walk) (d : Reg) (P : List Fact → (ℕ → Bool) → Type 0) (p : Word) (r : Operand)
+    → Valued w w' Dest.Fresh P p r
+    → Valued w w' (Dest.Reg d) P p r
+Valued-aimed w w' d P p r h = record {
+  ok = h.ok;
+  stepped = h.stepped;
+  indexes = h.indexes;
+  gave =
+      λ whole fs sc told op pre. Gave-aimed fs sc w w' d p r op.1 (h.gave whole fs sc told tt pre);
+}
+
+-- a number that a first rule gave, then put in the register that it was aimed at
+unfoldable pub Gave-bound :
+    (fs : List Fact) (sc : ℕ → Bool) (w w₁ w₂ : Walk) (d : Reg) (p : Word) (n : ℕ) (o : Operand)
+    → (out_of w₂).full ≡ false
+    → ToldAt fs sc w
+    → Open sc (out_of w) (Dest.Reg d)
+    → (g : Gave fs sc w w₁ (Dest.Reg d) p (Operand.Imm n)) → Stepped w w₁
+    → Stepped w₁ w₂
+    → Gave (g.facts ++ fs) (widen sc g.lines) w₁ w₂ (Dest.Reg d) (word_of λ ρ. n) o
+    → Gave fs sc w w₂ (Dest.Reg d) p o
+unfolding Gave-Fresh
+Gave-bound fs sc w w₁ w₂ d p n o whole told op g s₁ s₂ k =
+    Gave-then fs sc w w₁ w₂ (Dest.Reg d) p (word_of λ ρ. n) p (Operand.Imm n) o whole told op
+      (Gave-Fresh fs sc w w₁ d p n g) s₁ s₂ k
+      λ area ρ ρ' ε m under v e. (v, e, λ τ agrees at facts. ap some at)

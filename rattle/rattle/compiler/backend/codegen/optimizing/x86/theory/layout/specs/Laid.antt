@@ -1,0 +1,284 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What layout establishes: the items are a function of Low, laid out in a frame. `At i ls e` says that the code from item i on does
+-- what is left of a block, ls and then e. A block may be written out at its home, or again in the place of a jump to it.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use FnId, Label
+from Rattle.machine.types use Reg, Scale, Size, Width
+from Rattle.wide_low.specs.Graph use either, jcc, jmp, ret, table, trap
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Places use Places, Where, gpr, stack, vec
+from Rattle.wide_run.specs.Steps use Act, loads
+from Rattle.wide_x64_low.specs.Low use Code, Graph, LowEnd, LowInst
+from Rattle.x64.specs.Exec use imm_val
+from Rattle.x64.types use
+    AluOp, Coding, Cond, Imm, Inst as Machine, Mem-Type as Mem, Op-Type as Op, Rm
+from Rattle.x64_asm.specs.Steps use Suits, access_row, load_from, row
+from Rattle.x64_asm.types use Item
+from Rattle.x64_layout_theory.specs.Agrees use Apart, Coded, Layout, Moves, Opposite, Same, extent
+from RattleIntegers.Integer use pos, ℤ
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+abbrev pub Each : {A : Type 0} → (A → Type 0) → List A → Type 0
+Each P [] = Unit {0}
+Each P (x ∷ xs) = P x × Each P xs
+
+-- a word in a register that the processor has, which is not the stack pointer
+abbrev pub InRegister : Where → Type 0
+InRegister (gpr r) = (r < 32) × ¬ (r ≡ 4)
+InRegister (vec x) = x < 32
+InRegister (stack k) = ⊥
+
+-- the same, or one of the first n words on the stack
+abbrev pub Travels : ℕ → Where → Type 0
+Travels n (gpr r) = (r < 32) × ¬ (r ≡ 4)
+Travels n (vec x) = x < 32
+Travels n (stack k) = k < n
+
+-- a word that is not in the general register n
+abbrev pub Spares : ℕ → Where → Type 0
+Spares n (gpr r) = ¬ (r ≡ n)
+Spares n (vec x) = Unit {0}
+Spares n (stack k) = Unit {0}
+
+-- a call of a function whose words travel as p says can be made from this frame
+pub record Sends (F : Layout) (p : Places) : Type 0 where
+  pub params : Each (Travels F.outgoing) p.params
+  pub results : Each InRegister p.results
+  pub words : p.words ≤ F.outgoing
+  pub aligned : (F.top + 8) % 16 ≡ 0
+  pub free : p.in_line ≡ false → Each (Spares 0) p.params
+
+-- and it can be made once the frame is gone
+pub record Passes (F : Layout) (p : Places) : Type 0 where
+  pub area : (F.area ≡ 0) ⊎ (p.leaves ≡ true)
+  pub in_place : F.lowered ≡ false
+  pub params : Each InRegister p.params
+  pub results : Each InRegister p.results
+  pub words : p.words ≡ 0
+  pub free : Each (Spares 0) p.params
+  pub jumps : p.in_line ≡ false
+
+abbrev pub rax : Reg
+rax = record { n = 0 }
+
+abbrev pub rsp_reg : Reg
+rsp_reg = record { n = 4 }
+
+-- the place names registers that the processor has, and not the stack pointer
+abbrev pub IsAfar : Mem → Type 0
+IsAfar (Mem.Base b z) = InRegister (gpr b.n)
+IsAfar (Mem.Indexed b x k z) = InRegister (gpr b.n) × InRegister (gpr x.n)
+IsAfar (Mem.Scaled x k z) = InRegister (gpr x.n)
+
+-- the line puts the address of the place in rax
+pub data Aims : LowInst → Mem → Type 0 where
+  adds : {m : Mem} → IsAfar m → Aims (Inst.Op (Op.Lea Size.S64 rax m)) m
+  copies : {b : Reg}
+      → InRegister (gpr b.n)
+      → Aims (Inst.Move (Loc.Gpr rax) (Loc.Gpr b)) (Mem.Base b (pos 0))
+
+abbrev pub Loads : Width → Places → Type 0
+Loads w p = (a : Act) × (p.step ≡ some a) × Suits a p × (row a ≡ access_row w loads)
+
+-- the item of a call, which goes by r10 where `via` says so
+abbrev pub call_item : Bool → FnId → Item
+call_item via g = cond via (Item.CallVia g) (Item.Call g)
+
+mod _ (items : List Item) where
+  abbrev pub Item_at : ℕ → Item → Type 0
+  Item_at i x = get_elem? items i ≡ some x
+
+  -- an operation with no vector register: the coding leaves the bits above 128 by itself
+  abbrev pub Op_at : ℕ → Op → Type 0
+  Op_at i o = Item_at i (Item.Inst (Machine.Op Coding.Plain o))
+
+  -- the items from i up to j are these instructions
+  abbrev pub Insts_at : List Machine → ℕ → ℕ → Type 0
+  Insts_at [] i j = i ≡ j
+  Insts_at (x ∷ xs) i j = Item_at i (Item.Inst x) × Insts_at xs (suc i) j
+
+  -- The upper halves of the vector registers are cleared at item i, or no code does it, and the code goes on at item j.
+  abbrev pub Clears : ℕ → ℕ → Type 0
+  Clears i j = (j ≡ i) ⊎ ((j ≡ suc i) × Item_at i (Item.Inst Machine.Vzeroupper))
+
+  -- From item i rsp is moved by n, and the code goes on at item j.
+  pub data Bumps (op : AluOp) : ℕ → ℕ → ℕ → Type 0 where
+    stays : {i : ℕ} → Bumps op i 0 i
+    moved : {i n : ℕ} (z : ℤ)
+        → Op_at i (Op.AluImm op (Rm.Reg rsp_reg) (Imm.I64 z))
+        → imm_val (Imm.I64 z) ≡ n
+        → Bumps op i n (suc i)
+
+  -- From item i the code jumps by the table at the label t, at the row that index names. Each row is a distance from that label.
+  pub record Dispatch (i : ℕ) (index base target : Reg) (t : Label) : Type 0 where
+    pub index_real : index.n < 32
+    pub base_real : (base.n < 32) × ¬ (base.n ≡ 4)
+    pub target_real : (target.n < 32) × ¬ (target.n ≡ 4)
+    pub base_index : ¬ (base.n ≡ index.n)
+    pub base_target : ¬ (base.n ≡ target.n)
+    pub address : Item_at i (Item.AddrOf base t)
+    pub row : Op_at (suc i) (Op.Movsxd target (Rm.Mem (Mem.Indexed base index Scale.X4 (pos 0))))
+    pub added : Op_at (suc (suc i)) (Op.Alu AluOp.Add Width.W64 target (Rm.Reg base))
+    pub jump : Item_at (suc (suc (suc i))) (Item.Inst (Machine.JmpTo target))
+
+  -- The code from the first item on comes to the item s. Where the function is lowered it copies rsp to rax, lowers rsp to a multiple of 64,
+  -- then by 8, and writes rax there, so that rsp points at what it was as a call's return address would.
+  pub data Begins (ps : List Where) : Bool → ℕ → Type 0 where
+    at_once : Begins ps false 0
+    lowers : (mask : ℤ)
+        → Each (Spares 0) ps
+        → imm_val (Imm.I64 mask) ≡ 2 ^ 64 - 64
+        → Op_at 0 (Op.Mov Size.S64 rax (Rm.Reg rsp_reg))
+        → Op_at 1 (Op.AluImm AluOp.And (Rm.Reg rsp_reg) (Imm.I64 mask))
+        → Bumps AluOp.Sub 2 8 3
+        → Op_at 3 (Op.Store Width.W64 (Mem.Base rsp_reg (pos 0)) rax)
+        → Begins ps true 4
+
+  -- The code from item s on makes a frame of n bytes, and goes on at item j.
+  pub data Opens (ps : List Where) (n : ℕ) : ℕ → ℕ → Type 0 where
+    plain : {s j : ℕ} → n < 2 ^ 31 → Bumps AluOp.Sub s n j → Opens ps n s j
+
+mod _ (π : ℕ → Places) (L : Graph) (items : List Item) (F : Layout) (home : ℕ → Option ℕ) where
+  pub data At : ℕ → List LowInst → LowEnd → Type 0 where
+    -- items that Low does not see
+    passes : {i : ℕ} {ls : List LowInst} {e : LowEnd} {l : Label}
+        → Item_at items i (Item.Here l)
+        → At (suc i) ls e
+        → At i ls e
+    jumps : {i j : ℕ} {ls : List LowInst} {e : LowEnd} {l : Label}
+        → Item_at items i (Item.Jmp l)
+        → Item_at items j (Item.Here l)
+        → At j ls e
+        → At i ls e
+    -- instructions with no code
+    nop : {i : ℕ} {ls : List LowInst} {e : LowEnd} → At i ls e → At i (Inst.Nop ∷ ls) e
+    havoc :
+        {i : ℕ} {ls : List LowInst} {e : LowEnd} (d : Loc) → At i ls e → At i (Inst.Havoc d ∷ ls) e
+    stays :
+        {i : ℕ} {ls : List LowInst} {e : LowEnd} (d : Loc) → At i ls e → At i (Inst.Move d d ∷ ls) e
+    -- instructions with code
+    op : {i : ℕ} {ls : List LowInst} {e : LowEnd} {o o' : Op} (k : Coding)
+        → Item_at items i (Item.Inst (Machine.Op k o'))
+        → Same F o o'
+        → At (suc i) ls e
+        → At i (Inst.Op o ∷ ls) e
+    move : {i : ℕ} {ls : List LowInst} {e : LowEnd} {d s : Loc} {o' : Op} (k : Coding)
+        → Item_at items i (Item.Inst (Machine.Op k o'))
+        → Moves F d s o'
+        → At (suc i) ls e
+        → At i (Inst.Move d s ∷ ls) e
+    call : {i j : ℕ} {ls : List LowInst} {e : LowEnd} {g : FnId} (via : Bool)
+        → (π g.id).in_line ≡ false
+        → Clears items i j
+        → Item_at items j (call_item via g)
+        → Sends F (π g.id)
+        → At (suc j) ls e
+        → At i (Inst.Call g ∷ ls) e
+    -- nothing comes before a call that keeps the registers
+    call_bare : {i : ℕ} {ls : List LowInst} {e : LowEnd} {g : FnId}
+        → (π g.id).in_line ≡ true
+        → Item_at items i (Item.Call g)
+        → Sends F (π g.id)
+        → At (suc i) ls e
+        → At i (Inst.Call g ∷ ls) e
+    in_line : {i j : ℕ} {ls : List LowInst} {e : LowEnd} {g : FnId} (p : Act)
+        → (π g.id).step ≡ some p
+        → Suits p (π g.id)
+        → Insts_at items (row p) i j
+        → Sends F (π g.id)
+        → At j ls e
+        → At i (Inst.Call g ∷ ls) e
+    -- A load overwrites rax, so a line that only puts its address there needs no code.
+    aimed : {i : ℕ} {ls : List LowInst} {e : LowEnd} {x : LowInst} {g : FnId} {m : Mem} (w : Width)
+        → Aims x m
+        → Loads w (π g.id)
+        → Item_at items i (Item.Inst (load_from w m))
+        → At (suc i) ls e
+        → At i (x ∷ Inst.Call g ∷ ls) e
+    address : {i to : ℕ} {ls : List LowInst} {e : LowEnd} {d : Reg}
+        → Item_at items i (Item.Address d to)
+        → InRegister (gpr d.n)
+        → At (suc i) ls e
+        → At i (Inst.Address d to ∷ ls) e
+    -- the end of a block
+    falls : {i b : ℕ} → home b ≡ some i → At i [] (jmp b)
+    into : {i b : ℕ} {c : Code} → get_elem? L.blocks b ≡ some c → At i c.0 c.1 → At i [] (jmp b)
+    branch : {i j a b : ℕ} {k : Cond} {l : Label}
+        → Item_at items i (Item.Jcc k l)
+        → Item_at items j (Item.Here l)
+        → At j [] (jmp a)
+        → At (suc i) [] (jmp b)
+        → At i [] (jcc k a b)
+    flip : {i a b : ℕ} {c k : Cond} → Opposite c k → At i [] (jcc k b a) → At i [] (jcc c a b)
+    both : {i a b : ℕ} {c : Cond} → At i [] (jmp a) → At i [] (jmp b) → At i [] (jcc c a b)
+    branch₂ : {i j a b : ℕ} {c d : Cond} {l : Label}
+        → Item_at items i (Item.Jcc c l)
+        → Item_at items j (Item.Here l)
+        → At j [] (jmp a)
+        → At (suc i) [] (jcc d a b)
+        → At i [] (either c d a b)
+    -- the dispatch on a table, whose label stands at item j and whose kth row follows it and leads to the label `to k` at item `q k`
+    dispatches :
+        {i : ℕ} {ls : List ℕ} {index base target : Reg} {t : Label} (j : ℕ) (to : ℕ → Label)
+        (q : ℕ → ℕ)
+        → Dispatch items i index base target t
+        → Item_at items j (Item.Here t)
+        → ((k b : ℕ) → get_elem? ls k ≡ some b → Item_at items (suc j + k) (Item.Entry t (to k)))
+        → ((k b : ℕ) → get_elem? ls k ≡ some b → Item_at items (q k) (Item.Here (to k)))
+        → ((k b : ℕ) → get_elem? ls k ≡ some b → At (q k) [] (jmp b))
+        → At i [] (table index.n base.n target.n ls)
+    leaves : {i h j : ℕ}
+        → F.lowered ≡ false
+        → Clears items i h
+        → Bumps items AluOp.Add h F.top j
+        → Item_at items j (Item.Inst Machine.Ret)
+        → At i [] ret
+    leaves_lowered : {i h : ℕ}
+        → F.lowered ≡ true
+        → Clears items i h
+        → Op_at items h (Op.Mov Size.S64 rsp_reg (Rm.Mem (Mem.Base rsp_reg (pos F.top))))
+        → Item_at items (suc h) (Item.Inst Machine.Ret)
+        → At i [] ret
+    -- A call that the return follows. The callee needs nothing of the frame, so the code unmakes it and jumps.
+    tail : {i h j : ℕ} {g : FnId}
+        → Passes F (π g.id)
+        → Clears items i h
+        → Bumps items AluOp.Add h F.top j
+        → Item_at items j (Item.Tail g)
+        → At i [ Inst.Call g ] ret
+    traps : {i : ℕ} → At i [] trap
+
+  -- A block's code comes after its label, so a loop can't be laid out as no code at all.
+  abbrev pub IsHome : ℕ → Code → Type 0
+  IsHome i c = (l : Label) × Item_at items i (Item.Here l) × At (suc i) c.0 c.1
+
+pub record Laid (π : ℕ → Places) (L : Graph) (items : List Item) (frame : ℕ) : Type 0 where
+  pub layout : Layout
+  pub apart : Apart layout
+  pub coded : (i : ℕ) (k : Coding) (o : Op)
+      → Item_at items i (Item.Inst (Machine.Op k o))
+      → Coded layout k o
+  pub outgoing : layout.outgoing ≡ L.outgoing
+  pub area : layout.area ≡ L.area
+  pub incoming : layout.incoming ≡ (π L.id).words
+  pub sized : frame ≡ extent layout
+  pub aligned : 0 < L.area → ((layout.top + 8) % 16 ≡ 0) × (L.outgoing % 2 ≡ 0)
+  pub params : Each (Travels layout.incoming) (π L.id).params
+  pub results : Each InRegister (π L.id).results
+  pub home : ℕ → Option ℕ
+  pub blocks : (b i : ℕ)
+      → home b ≡ some i
+      → (c : Code) × (get_elem? L.blocks b ≡ some c) × IsHome π L items layout home i c
+  pub lone : layout.lowered ≡ true → layout.incoming ≡ 0
+  pub first : ℕ
+  pub begins : Begins items (π L.id).params layout.lowered first
+  pub start : ℕ
+  pub opens : Opens items (π L.id).params layout.top first start
+  pub entry : At π L items layout home start [] (jmp 0)

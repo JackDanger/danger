@@ -1,0 +1,409 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Vectors: each operation, and one generic function at three widths.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌/◌
+from RattleDenotation.Program use Program
+from RattleIeee.Float use binary32
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use
+    Body, Function, IntTy, Local, Operand, Rvalue, Ty, VectorOp, add, addr, all_ones_if, any_nan,
+    array, binary, bool, call, cast, choose_bits, const_term, constant, construct, copy, div,
+    each_lane, element_of, eq, first_lanes, float, fold, from_array, function, function_pointer,
+    gather, generic, get_lane, i8, int, intrinsic, known, lane_indices, load, lt, map_pages,
+    masked_load, masked_store, max, maybe_nan, min, non_null, operand, raw_pointer, reinterpret,
+    return, saturating, saturating_cast, scatter, select, set_bits, set_lane, shuffle, shuffle_by,
+    simd, simd_term, size_of, skip, spawn, store, strict, swizzle, to_array, to_bitmask, to_bools,
+    top_bits, true_lanes, type_overflow, type_term, u16, u32, u64, u8, unit, usize, vector,
+    with_addr, wrapping, ◌⨾◌
+from RattleLanguage.Target use Target, x86_64
+from RattleLanguage.Types use array_of, scalar, simd_of
+from RattleLanguage.Value use aggregate, float, int, to_values, unit, width
+from RattleLanguageTests.Targets use OnEach
+from RattleMachine.Machine use aborted, faulted, returned
+from RattleMachineTests.Build use
+    Ends, at, fn, generic_fn, long, number, over, program, runs, word, ◌≔◌
+from RattleMachineTests.Threads use Scheduled, scheduled
+from native.List use length
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl
+
+abbrev byte : Ty
+byte = int u8
+
+abbrev bytes : List ℕ → Rvalue
+bytes numbers = construct (simd byte (length numbers)) 0 (map (constant byte) numbers)
+
+abbrev Example : Type 0
+Example = (a b mask result : Local) (rest : Body) → Body
+
+-- Starts with `a = [1, 200, 3, 7]`, `b = [6, 100, 5, 8]` and `mask = a < b`.
+abbrev example : Ty → Example → Program
+example ty body =
+    program x86_64 []
+      [ fn [] ty [ simd byte 4, simd byte 4, simd bool 4, ty ] λ a b mask result.
+          a ≔ bytes [ 1, 200, 3, 7 ]
+          ⨾ b ≔ bytes [ 6, 100, 5, 8 ]
+          ⨾ vector mask (each_lane (binary lt byte (copy a) (copy b)))
+          ⨾ body a b mask result (return (copy result) ⨾ skip) ]
+
+abbrev one : ((a b mask : Operand) → VectorOp) → Example
+one operation a b mask result rest = vector result (operation (copy a) (copy b) (copy mask)) ⨾ rest
+
+abbrev Gives : IntTy → List ℕ → Example → Type 0
+Gives ty numbers body = Ends (example (simd (int ty) (length numbers)) body) [] (
+    returned (
+      aggregate (simd_of (scalar (int ty)) (length numbers)) 0
+        (to_values (map (λ n. int ty (pos n)) numbers))))
+
+abbrev Faults : (count : ℕ) → Example → Type 0
+Faults count body = Ends (example (simd byte count) body) [] faulted
+
+splatting : Gives u8 [ 9, 9 ] (one λ _ _ _. each_lane (operand (constant byte 9)))
+splatting = runs refl
+
+adding : Gives u8 [ 7, 44, 8, 15 ] (one λ a b _. each_lane (binary (add wrapping) byte a b))
+adding = runs refl
+
+one_lane_that_overflows_faults : Faults 4 (one λ a b _. each_lane (binary (add strict) byte a b))
+one_lane_that_overflows_faults = runs refl
+
+widening : Gives u16 [ 1, 200, 3, 7 ] (one λ a _ _. each_lane (cast byte (int u16) a))
+widening = runs refl
+
+counts_must_agree : Faults 2 (one λ a _ _. each_lane (operand a))
+counts_must_agree = runs refl
+
+the_minimum : Gives u8 [ 1, 100, 3, 7 ] (one λ a b mask. select (true_lanes mask) a b)
+the_minimum = runs refl
+
+as_one_operation : Gives u8 [ 1, 100, 3, 7 ] (one λ a b _. each_lane (binary (min strict) byte a b))
+as_one_operation = runs refl
+
+saturating_lanes :
+    Gives u8 [ 7, 255, 8, 15 ] (one λ a b _. each_lane (binary (add saturating) byte a b))
+saturating_lanes = runs refl
+
+narrowing : Gives i8 [ 1, 127, 3, 7 ] (one λ a _ _. each_lane (saturating_cast byte (int i8) a))
+narrowing = runs refl
+
+keeping_lanes_by_bits :
+    Gives u8 [ 0, 200, 3, 0 ] (one λ a _ _. select (set_bits (constant byte 6)) a (constant byte 0))
+keeping_lanes_by_bits = runs refl
+
+the_first_lanes : Gives u8 [ 1, 200, 3, 8 ] (one λ a b _. select (first_lanes (word 3)) a b)
+the_first_lanes = runs refl
+
+selecting_by_top_bits : Gives u8 [ 6, 200, 5, 8 ] (one λ a b _. select (top_bits a) a b)
+selecting_by_top_bits = runs refl
+
+collecting_them : Ends (example long (one λ a _ _. to_bitmask a)) [] (returned (number 2))
+collecting_them = runs refl
+
+a_comparison_as_integers :
+    Gives u8 [ 255, 0, 255, 255 ] (one λ a b _. all_ones_if (binary lt byte a b))
+a_comparison_as_integers = runs refl
+
+getting_a_lane :
+    Ends (example byte (one λ a _ _. get_lane a (word 1))) [] (returned (int u8 (pos 200)))
+getting_a_lane = runs refl
+
+setting_one : Gives u8 [ 1, 200, 9, 7 ] (one λ a _ _. set_lane a (word 2) (constant byte 9))
+setting_one = runs refl
+
+past_the_end_faults : Faults 4 (one λ a _ _. set_lane a (word 4) (constant byte 9))
+past_the_end_faults = runs refl
+
+a_fixed_shuffle : Gives u8 [ 8, 200 ] (one λ a b _. shuffle a b [ 7, 1 ])
+a_fixed_shuffle = runs refl
+
+abbrev looking_up : (block : Option ℕ) → Example
+looking_up block a _ _ result rest =
+    result ≔ bytes [ 1, 3, 0, 4 ] ⨾ vector result (swizzle block (copy a) (copy result)) ⨾ rest
+
+a_swizzle_gives_0_past_the_end : Gives u8 [ 200, 7, 1, 0 ] (looking_up none)
+a_swizzle_gives_0_past_the_end = runs refl
+
+or_past_its_block : Gives u8 [ 200, 0, 3, 0 ] (looking_up (some 2))
+or_past_its_block = runs refl
+
+a_block_divides_the_count : Faults 4 (looking_up (some 3)) × Faults 4 (looking_up (some 0))
+a_block_divides_the_count = (runs refl, runs refl)
+
+-- Scatters `[1, 2, 3, 4]` to these offsets in 8 bytes, and gathers them back, with 9 in inactive
+-- lanes.
+abbrev scattering : (offsets : List ℕ) (bits : ℕ) → Program
+scattering offsets bits =
+    program x86_64 []
+      [ fn [] (simd byte 4)
+          [ raw_pointer, usize, simd usize 4, simd raw_pointer 4, simd byte 4, unit ]
+          λ page base addresses pointers values nothing.
+            page ≔ intrinsic map_pages [ word 8 ]
+            ⨾ base ≔ intrinsic addr [ copy page ]
+            ⨾ addresses ≔ construct (simd usize 4) 0 (map word offsets)
+            ⨾ vector addresses (each_lane (binary (add strict) usize (copy addresses) (copy base)))
+            ⨾ vector pointers (each_lane (intrinsic with_addr [ copy page, copy addresses ]))
+            ⨾ values ≔ bytes [ 1, 2, 3, 4 ]
+            ⨾ vector nothing (scatter (set_bits (constant long bits)) (copy pointers) (copy values))
+            ⨾ vector values
+                (gather (set_bits (constant long bits)) (copy pointers) (constant byte 9))
+            ⨾ return (copy values)
+            ⨾ skip ]
+
+the_last_lane_wins : Ends (scattering [ 5, 0, 5, 100 ] 7) [] (
+    returned (
+      aggregate (simd_of (scalar byte) 4) 0 (to_values (map (λ n. int u8 (pos n)) [ 3, 2, 3, 9 ]))))
+the_last_lane_wins = runs refl
+
+an_active_stray_pointer_faults : Ends (scattering [ 5, 0, 5, 100 ] 15) [] faulted
+an_active_stray_pointer_faults = runs refl
+
+abbrev picking : List ℕ → Example
+picking indices a b _ result rest =
+    result ≔ bytes indices ⨾ vector result (shuffle_by (copy a) (copy b) (copy result)) ⨾ rest
+
+interleaving : Gives u8 [ 1, 6, 200, 100, 3, 5, 7, 8 ] (picking [ 0, 4, 1, 5, 2, 6, 3, 7 ])
+interleaving = runs refl
+
+too_large_an_index_faults : Faults 2 (picking [ 7, 8 ])
+too_large_an_index_faults = runs refl
+
+summing :
+    Ends
+      (example byte (one λ a _ _. fold (add strict) (constant byte 0) a))
+      []
+      (returned (int u8 (pos 211)))
+summing = runs refl
+
+reinterpreting : Gives u16 [ 0xc801, 0x0703 ] (one λ a _ _. reinterpret a)
+reinterpreting = runs refl
+
+only_at_the_same_size : Faults 2 (one λ a _ _. reinterpret a)
+only_at_the_same_size = runs refl
+
+a_vector_has_a_lane :
+    Ends (example (simd byte 0) (one λ _ _ _. lane_indices)) [] (aborted type_overflow)
+a_vector_has_a_lane = runs refl
+
+other_rvalues_have_no_lanes :
+    Ends (example (simd usize 2) (one λ _ _ _. each_lane (size_of byte))) [] faulted
+other_rvalues_have_no_lanes = runs refl
+
+lane_0_is_the_lowest_bit :
+    Ends (example long (one λ _ _ mask. to_bitmask mask)) [] (returned (number 13))
+lane_0_is_the_lowest_bit = runs refl
+
+a_bitmask_has_at_most_64_lanes :
+    Ends (example (simd bool 128) (one λ _ _ _. to_bools (set_bits (constant long 0)))) [] faulted
+a_bitmask_has_at_most_64_lanes = runs refl
+
+extra_bits_are_ignored : Gives u8 [ 6, 200, 5, 8 ] λ a b mask result rest.
+    vector mask (to_bools (set_bits (constant long 0xf2)))
+    ⨾ vector result (select (true_lanes (copy mask)) (copy a) (copy b))
+    ⨾ rest
+extra_bits_are_ignored = runs refl
+
+an_array_has_the_same_lanes : Ends (example (array byte 4) (one λ a _ _. to_array a)) [] (
+    returned (
+      aggregate
+        (array_of (scalar byte) 4)
+        0
+        (to_values (map (λ n. int u8 (pos n)) [ 1, 200, 3, 7 ]))))
+an_array_has_the_same_lanes = runs refl
+
+-- Makes a vector from `[3, 4]` by this operation, and adds it up.
+abbrev through_an_array : (Operand → VectorOp) → Program
+through_an_array back =
+    program x86_64 []
+      [ fn [] byte [ simd byte 2, array byte 2, byte ] λ lanes plain sum.
+          plain ≔ construct (array byte 2) 0 [ constant byte 3, constant byte 4 ]
+          ⨾ vector lanes (back (copy plain))
+          ⨾ vector sum (fold (add strict) (constant byte 0) (copy lanes))
+          ⨾ return (copy sum)
+          ⨾ skip ]
+
+an_array_converts : Ends (through_an_array from_array) [] (returned (int u8 (pos 7)))
+an_array_converts = runs refl
+
+but_is_no_vector :
+    Ends (through_an_array λ it. each_lane (operand it)) [] faulted
+    × Ends (through_an_array reinterpret) [] faulted
+but_is_no_vector = (runs refl, runs refl)
+
+nor_is_a_vector_an_array :
+    Ends (example (array byte 4) λ a _ _ result rest. result ≔ operand (copy a) ⨾ rest) [] faulted
+nor_is_a_vector_an_array = runs refl
+
+-- Moves a vector of two pointers by 16 bytes, stores it, and reads through its lane 1.
+pointer_lanes_keep_provenance :
+    Ends
+      (program x86_64 []
+        [ fn [] byte
+            [ raw_pointer, simd raw_pointer 2, simd usize 2, byte ]
+            λ page pointers addresses n.
+              page ≔ intrinsic map_pages [ word 17 ]
+              ⨾ vector pointers (each_lane (operand (copy page)))
+              ⨾ vector addresses (each_lane (intrinsic addr [ copy pointers ]))
+              ⨾ vector addresses (each_lane (binary (add strict) usize (copy addresses) (word 16)))
+              ⨾ vector pointers (each_lane (intrinsic with_addr [ copy pointers, copy addresses ]))
+              ⨾ store (at page (simd raw_pointer 2)) (copy pointers)
+              ⨾ page ≔ load (element_of (at page (simd raw_pointer 2)) (word 1))
+              ⨾ n ≔ load (at page byte)
+              ⨾ return (copy n)
+              ⨾ skip ])
+      []
+      (returned (int u8 (pos 0)))
+pointer_lanes_keep_provenance = runs refl
+
+abbrev single : Ty
+single = float binary32
+
+abbrev or_nan : Ty
+or_nan = maybe_nan binary32
+
+-- Starts with `x = [2^24, 1, 1, 0]` and `y = x`, and ends by adding up `x`.
+abbrev on_floats : ((x y z mask : Local) (rest : Body) → Body) → Program
+on_floats body =
+    program x86_64 []
+      [ fn [] single [ simd single 4, simd or_nan 4, simd single 4, simd bool 4, single ]
+          λ x y z mask sum.
+            x ≔ construct (simd single 4) 0
+                (map (constant single) [ 0x4b800000, 0x3f800000, 0x3f800000, 0 ])
+            ⨾ vector y (each_lane (cast single or_nan (copy x)))
+            ⨾ body x y z mask (
+                vector sum (fold (add strict) (constant single 0x80000000) (copy x))
+                ⨾ return (copy sum)
+                ⨾ skip) ]
+
+-- Each 1 is rounded away. From the other end, the sum would be 2^24 + 2.
+a_float_sum_is_in_order :
+    Ends (on_floats λ _ _ _ _ rest. rest) [] (returned (float binary32 0x4b800000))
+a_float_sum_is_in_order = runs refl
+
+the_sum_of_one_nan_faults :
+    Ends
+      (program x86_64 []
+        [ fn [] single [ simd single 1, single ] λ x sum.
+            x ≔ construct (simd single 1) 0 [ constant single 0x7f800001 ]
+            ⨾ vector sum (fold (add strict) (constant single 0x80000000) (copy x))
+            ⨾ return (copy sum)
+            ⨾ skip ])
+      [] faulted
+the_sum_of_one_nan_faults = runs refl
+
+a_nan_in_one_lane_faults :
+    Ends
+      (on_floats
+        λ x _ _ _ rest. vector x (each_lane (binary (div strict) single (copy x) (copy x))) ⨾ rest)
+      [] faulted
+a_nan_in_one_lane_faults = runs refl
+
+with_any_nan_it_reaches_the_sum :
+    Ends
+      (on_floats λ x _ _ _ _.
+        vector x (each_lane (binary (div any_nan) single (copy x) (copy x)))
+        ⨾ vector 4 (fold (add any_nan) (constant single 0) (copy x))
+        ⨾ return (copy 4)
+        ⨾ skip)
+      []
+      (returned (float binary32 0x7fc00000))
+with_any_nan_it_reaches_the_sum = runs refl
+
+any_nan_max_gives_a_float :
+    Ends
+      (on_floats λ x _ _ _ _.
+        vector 4 (fold (max any_nan) (constant single 0x7fc00000) (copy x))
+        ⨾ return (copy 4)
+        ⨾ skip)
+      []
+      (returned (float binary32 0x4b800000))
+any_nan_max_gives_a_float = runs refl
+
+-- `y / y` is `[1, 1, 1, NaN]`. Each lane gets bits, and a select replaces the NaN by 0.
+a_maybe_nan_lane_can_be_discarded :
+    Ends
+      (on_floats λ x y z mask rest.
+        vector y (each_lane (binary (div strict) or_nan (copy y) (copy y)))
+        ⨾ vector mask (each_lane (binary eq or_nan (copy y) (copy y)))
+        ⨾ vector z (each_lane (choose_bits binary32 (copy y)))
+        ⨾ vector x (select (true_lanes (copy mask)) (copy z) (copy x))
+        ⨾ rest)
+      []
+      (returned (float binary32 0x40400000))
+a_maybe_nan_lane_can_be_discarded = runs refl
+
+-- fn fill_and_sum<T, const N: usize>(p: *mut T, stored: usize, loaded: usize) -> T
+--
+-- Stores 5, 6, 7 and so on in the first `stored` lanes. It loads the first `loaded`, with 1 in the
+-- other lanes, and adds them all up.
+abbrev fill_and_sum : Function
+fill_and_sum =
+    let terms =
+      over 2 [ type_term bool, type_term usize, simd_term 0 1, simd_term 2 1, simd_term 3 1 ] in
+    generic_fn terms [ raw_pointer, usize, usize ] (generic 0)
+      [ generic 4, generic 5, generic 6, generic 0, unit ]
+      λ p stored loaded values mask indices sum nothing.
+        vector indices lane_indices
+        ⨾ vector mask (each_lane (binary lt usize (copy indices) (copy stored)))
+        ⨾ vector values lane_indices
+        ⨾ vector values
+            (each_lane (binary (add strict) (generic 0) (copy values) (constant (generic 0) 5)))
+        ⨾ vector nothing (masked_store (true_lanes (copy mask)) (copy p) (copy values))
+        ⨾ vector mask (each_lane (binary lt usize (copy indices) (copy loaded)))
+        ⨾ vector values (each_lane (operand (constant (generic 0) 1)))
+        ⨾ vector values (masked_load (true_lanes (copy mask)) (copy p) (copy values))
+        ⨾ vector sum (fold (add strict) (constant (generic 0) 0) (copy values))
+        ⨾ return (copy sum)
+        ⨾ skip
+
+-- Calls it on a block with room for only three lanes.
+abbrev on_three : Target → IntTy → (count stored loaded : ℕ) → Program
+on_three target ty count stored loaded =
+    program target []
+      [ generic_fn (over 0 [ type_term (int ty), const_term count ]) [] (int ty)
+          [ raw_pointer, int ty ]
+          λ p sum.
+            p ≔ intrinsic map_pages [ word (3 * width ty / 8) ]
+            ⨾ call sum (function 1 [ known 0, known 1 ]) [ copy p, word stored, word loaded ]
+            ⨾ return (copy sum)
+            ⨾ skip,
+        fill_and_sum ]
+
+at_128_bits : OnEach λ target. Ends (on_three target u32 4 3 3) [] (returned (int u32 (pos 19)))
+at_128_bits = (runs refl, runs refl, runs refl)
+
+at_512_bits : Ends (on_three x86_64 u8 64 3 3) [] (returned (int u8 (pos 79)))
+at_512_bits = runs refl
+
+at_2048_bits : Ends (on_three x86_64 u64 32 3 3) [] (returned (number 47))
+at_2048_bits = runs refl
+
+an_active_lane_past_the_end_faults :
+    Ends (on_three x86_64 u32 4 4 3) [] faulted × Ends (on_three x86_64 u32 4 3 4) [] faulted
+an_active_lane_past_the_end_faults = (runs refl, runs refl)
+
+-- `main` writes the second of four bytes, while a child stores under a mask.
+abbrev beside_a_writer : (bits : ℕ) → Program
+beside_a_writer bits =
+    program x86_64 []
+      [ fn [] unit [ raw_pointer, non_null, bool ] λ page entry started.
+          page ≔ intrinsic map_pages [ word 4 ]
+          ⨾ entry ≔ function_pointer (function 1 [])
+          ⨾ started ≔ intrinsic spawn [ copy entry, copy page, constant (int u64) 0 ]
+          ⨾ store (element_of (at page (array byte 4)) (word 1)) (constant byte 1)
+          ⨾ return (constant unit 0)
+          ⨾ skip,
+        fn [ raw_pointer ] unit [ simd bool 4, simd byte 4, unit ] λ page mask values nothing.
+          vector mask (to_bools (set_bits (constant long bits)))
+          ⨾ vector values lane_indices
+          ⨾ vector nothing (masked_store (true_lanes (copy mask)) (copy page) (copy values))
+          ⨾ return (copy nothing)
+          ⨾ skip ]
+
+an_inactive_lane_does_not_race : Scheduled (beside_a_writer 13) (returned unit) []
+an_inactive_lane_does_not_race = scheduled [ (0, 0), (1, 0) ] refl
+
+an_active_one_does : Scheduled (beside_a_writer 15) faulted []
+an_active_one_does = scheduled [ (0, 0), (1, 0) ] refl

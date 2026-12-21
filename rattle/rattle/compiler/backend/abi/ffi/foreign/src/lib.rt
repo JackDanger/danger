@@ -1,0 +1,101 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The functions that call foreign code or that it calls: which values can cross, and how each links.
+//!
+//! A function of an `extern "Rust"` block is reached through a shim, which is compiled and checked
+//! against the real crate.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+#![never_panics]
+
+mod c;
+mod crossing;
+mod rust;
+mod shims;
+
+ghost {
+  from Rattle.types.types use
+    item-ItemKind as ItemKind, item-signature-Implementation as Implementation,
+    item-signature-Signature as Signature
+};
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from RattleLemmas.Text use codes };
+
+use base::Name;
+pub use crossing::{Crossing, Role};
+use limits::Limit;
+pub use shims::{are_shims, write_shims};
+use types::{Implementation, Item, ItemKind, Items};
+
+/// What keeps a signature from crossing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Parameter(usize),
+    Result,
+    Generic,
+}
+
+/// Any item but a function at the border passes. It doesn't look inside structs.
+pub fn check(items: &Items, item: &Item) -> Result<(), Refusal> {
+    let ItemKind::Function(function) = item.kind() else {
+        return Ok(());
+    };
+
+    match function.implementation() {
+        Implementation::Rust(_) => {
+            // This shows that the table has the signature.
+            item.own_table();
+            rust::Signature::new(items, item, function.ty())?;
+        }
+        // It has its caller's generics.
+        Implementation::Pointed => return c::check(items, item, function.ty()),
+        _ if function.is_extern_c() => c::check(items, item, function.ty())?,
+        _ => return Ok(()),
+    }
+
+    if !item.generics().parameters().is_empty() {
+        return Err(Refusal::Generic);
+    }
+    Ok(())
+}
+
+/// The rest of [`check`], for when the crate's fields are resolved.
+pub fn fields_can_cross(items: &Items, item: &Item) -> Result<bool, Limit>
+    ensures {
+        result ≢ Ok true
+        → (it : Signature) → item.now.kind ≡ ItemKind.Function it
+        → IsTrue it.is_extern_c ⊎ (it.implementation ≡ Implementation.Pointed)
+    }
+{
+    let ItemKind::Function(function) = item.kind() else {
+        return Ok(true);
+    };
+    let is_c = function.is_extern_c()
+        || matches!(function.implementation(), Implementation::Pointed);
+    Ok(!is_c || c::knows_fields(items, item, function.ty())?)
+}
+
+/// The name that the system's linker knows an import by.
+pub fn symbol(items: &Items, item: &Item) -> Option<Name> {
+    let ItemKind::Function(function) = item.kind() else {
+        return None;
+    };
+
+    match function.implementation() {
+        Implementation::C(name) => Some(name.clone()),
+        Implementation::Rust(_) => Some(shims::Shim::new(items, item)?.symbol()),
+        _ => None,
+    }
+}
+
+/// The function with this path has an adapter of this name, which has no MIR. The link defines it.
+#[total]
+pub fn adapter_name(path: &str) -> Name
+    ensures { result ≡ path.now ++ codes "::adapter" }
+{
+    let mut name = String::from(path);
+    name.push_str("::adapter");
+    Name::from_string(name)
+}

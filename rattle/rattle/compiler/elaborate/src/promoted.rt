@@ -1,0 +1,142 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! The statics that type checking moved values to. Each has a body of its own.
+
+ghost { from Rattle.elaborate.specs.Internal.Trees use Agree };
+ghost { from Rattle.elaborate.specs.Internal.Typing use Extends };
+ghost { from Rattle.elaborate.specs.Internal.Walking use GoesOn, IsReady };
+ghost { from Rattle.typeck.specs.Closed use CanSolve, TreeIsClosed };
+ghost { from Rattle.typeck.specs.Ids use HasExpr };
+ghost { from Rattle.types.specs.Closure.Closed use Knows };
+ghost { from Rattle.types.specs.Known use IsItem };
+ghost { from Rattle.types.specs.Ranges use count };
+
+use crate::closures::pointed;
+use crate::context::Context;
+use crate::context::known::Known;
+use crate::emit::Emitter;
+use crate::walk::Walk;
+use crate::{Elaborated, Error, Scratch, unless_refused};
+use base::{Diagnostics, ItemId, Span};
+use held::Holdings;
+use traits::Solver;
+use typeck::{ClosedTree, Expr};
+use types::{Inference, Item, ItemKind, Items, Visibility};
+
+/// A const argument or a discriminant in `item` is statics, of which the last has its value, and their upcasts.
+pub fn elaborate_number<'a>(
+    scratch: &mut Scratch,
+    items: &'a Items,
+    solver: &'a Solver<'a>,
+    types: &mut Inference,
+    item: ItemId,
+    checked: &'a typeck::Tree,
+    source: syntax::Input<'a>,
+) -> Result<Elaborated, Diagnostics<Error>>
+    requires known {
+        CanSolve items.now solver.now.inner types.old.inner
+        × IsItem items.now item
+        × TreeIsClosed items.now (count types.old.inner.table) checked.now
+    }
+    ensures { Knows items.now types.new.inner.table }
+{
+    let (memory, emitter) = (&mut scratch.memory, &mut scratch.emitter);
+    let tree = &ClosedTree::new(checked, items, types);
+    let known = Known::new(items, solver, types, item, checked.closures().len());
+    let mut walk = Walk::new(Context::new(memory, known, source), tree);
+
+    let mut all = Elaborated {
+        items: Vec::new(),
+        bodies: Vec::new(),
+        closures: Vec::new(),
+        clauses: Vec::new(),
+        strings: tree.strings().to_vec(),
+        in_const_blocks: Vec::new(),
+        exported: Vec::new(),
+        real_witnesses: Vec::new(),
+        has_checked_borrows: false,
+        holdings: Holdings::new(item),
+        assumed_at: Vec::new(),
+        variant: None,
+        free_of_linear: Vec::new(),
+        linear_places: Vec::new(),
+    };
+    add_promoted(&mut walk, emitter, tree, &mut all);
+    crate::add_dyn_calls(&mut walk.cx, emitter, &mut all);
+    pointed::add_items(&mut walk.cx, &emitter.take_pointed_calls(), &mut all.items);
+    unless_refused(all, walk.finish().give_back(memory, types))
+}
+
+pub(crate) fn add_promoted(
+    walk: &mut Walk<'_>,
+    emitter: &mut Emitter,
+    tree: &ClosedTree<'_>,
+    all: &mut Elaborated,
+)
+    requires known { IsReady walk.old × (tree.now ≡ walk.old.tree.now) }
+    ensures typed { GoesOn walk.old walk.new }
+{
+    walk.is_run_time = false;
+    for (index, &initializer) in tree.promoted().iter().enumerate() {
+        let Some(item) = static_item(&mut walk.cx, tree, index, initializer.body()) else {
+            return walk.cx.wrong_shape();
+        };
+
+        walk.start_draft();
+        let draft = walk.function(initializer, &[], false);
+        let claims = walk.take_clauses();
+        refuse_claims(&mut walk.cx, &claims);
+
+        if walk.cx.errors.is_empty() {
+            let span = tree.span(initializer.body());
+            let body = emitter.emit(&mut walk.cx, span, draft, &item, None);
+            all.bodies.extend(body);
+            all.free_of_linear.extend(emitter.take_free_of_linear());
+            all.linear_places.extend(emitter.take_linear_places());
+            if tree.is_in_const_block(span) {
+                all.in_const_blocks.push(item.id());
+            }
+            all.items.push(item);
+        }
+    }
+    for item in walk.cx.types.statics() {
+        all.items.push(item.clone());
+    }
+}
+
+/// A value that is computed while compiling has no proof, so nothing would check these.
+pub(crate) fn refuse_claims(cx: &mut Context<'_>, claims: &[Span])
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    for &claim in claims {
+        cx.report(claim, Error::ClaimInConstant);
+    }
+}
+
+/// It has the generics of the item around it, but doesn't depend on them. This also starts its body's table.
+fn static_item(
+    cx: &mut Context<'_>,
+    tree: &ClosedTree<'_>,
+    index: usize,
+    value: Expr,
+) -> Option<Item>
+    requires known { Agree cx.old.types tree.now × HasExpr tree.now value }
+    ensures typed { Extends cx.old.types cx.new.types }
+{
+    let owner = cx.header();
+    cx.memory.writer.start(owner.generics().parameters().len());
+
+    let generics = cx.memory.writer.generics(owner, 0, Vec::new());
+    let erased = cx.erased(tree.span(value), tree.ty(value));
+    let kind = ItemKind::Static(cx.memory.writer.with_static_lifetimes(erased));
+    Item::try_new(
+        owner.path().child(&typeck::Tree::promoted_name(index)),
+        Visibility::Within(cx.item),
+        None,
+        cx.memory.writer.finish(),
+        generics,
+        kind,
+    )
+}

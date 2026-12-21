@@ -1,0 +1,302 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the code for a statement does, in each call of the finished function.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Label
+from Rattle.layout.specs.Internal.Functions use StandsFor, answers_of
+from Rattle.layout.specs.Soundness use AreSound
+use Rattle.mid.specs.Graph as MidGraph
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.types use Addr, Base, Reg-Type as Reg
+from Rattle.mir.specs.Items use function_of, generics_of
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.types use ty-Ty as Ty
+from Rattle.o3_graph.specs.Meaning use func_of, names_of
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Compiled use Input, IsLinkedFor, Needs
+from Rattle.o3_interface.specs.Names use Place
+from Rattle.o3_tracking.specs.Admitting use Admits, is_loud
+from Rattle.o3_tracking.specs.Arguments use result_places
+from Rattle.o3_tracking.specs.Homes use
+    Home, Piece, at_register, in_area, in_pieces, in_result, seen, uses
+from Rattle.o3_tracking.specs.Known use IsInCallers, Run, Scope, base, size_of, types
+from Rattle.o3_tracking.specs.Numbers use IsScalar
+from Rattle.o3_tracking.specs.Operands use AreCovered
+from Rattle.o3_tracking.specs.Shared.Loans use AreHidden, Loans
+from Rattle.o3_tracking.specs.Statements use DoesStatement
+from Rattle.o3_tracking.specs.Within use IsTemporary
+from Rattle.to_mid.specs.Internal.Asking use AreWithin, AsksMore
+from Rattle.to_mid.specs.Internal.Code use Before
+from Rattle.to_mid.specs.Internal.Locals use at_base
+from Rattle.to_mid.specs.Internal.Moves use Advances, pieces_in
+from Rattle.to_mid.specs.Internal.Shared.Lending use loans_of
+from Rattle.to_mid.specs.Internal.Slots use IsInArea, stays_in
+pub from Rattle.to_mid.specs.Internal.Slots use
+    Course, Emits, Fixed, HasSort, IsCovered, IsReady, IsWordFor, Setting, as_int, cast_in, course,
+    exits_in, fixed, int_of, is_integral, is_open, is_pointer, operand_type, operate, pair_for,
+    register_of, registers_for, scalar_of, second_word, setting, shape_size, targets_in, types_of,
+    width_for, word_for, words_for, words_in
+from Rattle.to_mid.specs.Internal.Temporaries use count
+from Rattle.to_mid.types use
+    builder-Builder as Builder, function-Lowering as Lowering, value-Source as Source,
+    value-Value as Value
+from Rattle.x64_backend.specs.Inputs use AreFrom
+from Rattle.x64_refinement.specs.Convention use Passing, by_address, direct_returning, padded
+from Rattle.x64_refinement.specs.Internal.Frame use ShapeId
+from Rattle.x64_refinement.specs.Internal.Layouts use shapes_of
+from RattleDenotation.Context use Context, concrete, has_type
+from RattleDenotation.Denotation use can_start
+from RattleIntegers.Integer use magnitude
+from RattleLanguage.Options use is_some
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Types use Concrete
+use RattleLanguage.Value as Values
+from native.Bool use eqb, leb
+from native.List use get_elem?, length, take
+from std.Bool use cond, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌↔◌, ◌⊎◌
+from std.Option use Option, Option as prelude-Option, none, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub home_at : Addr → Home
+home_at start = elim start.base [
+  | Base.Area ↦ in_area (magnitude start.disp)
+  | Base.Reg base ↦ at_register base.id (magnitude start.disp)
+]
+
+abbrev pub home_of : Builder → Value → Home
+home_of builder value = elim value.source [
+  | Source.Memory start ↦ home_at start
+  | _ ↦ in_pieces (pieces_in builder value)
+]
+
+abbrev pub Pins : Run → Regs → Type 0
+Pins it regs =
+    (register : ℕ)
+    → it.plan.is_pinned register ≡ true
+    → (regs register ≡ it.pin register) × (it.pin register < 2 ^ 64)
+
+-- The value is at the start of the result's place.
+abbrev pub IsAtAnchor : Lowering → Value → (to : Addr) → Type 0
+IsAtAnchor pass value to =
+    (0 < pass.zone.room)
+    × (to ≡ at_base (Base.Reg pass.zone.anchor) 0)
+    × (value.source ≡ Source.Memory to)
+
+abbrev pub origin : Run → Base → ℕ
+origin it Base.Area = base it
+origin it (Base.Reg register) = it.pin register.id
+
+abbrev pub place_of : Run → Addr → ℕ
+place_of it start = origin it start.base + magnitude start.disp
+
+abbrev pub IsSharedAt : Run → (planned : Home) → Base → (offset room : ℕ) → Type 0
+IsSharedAt it planned Base.Area offset room =
+    (planned ≡ seen (base it + offset)) × (offset + room ≤ it.call.scene.area)
+IsSharedAt it planned (Base.Reg register) offset room =
+    let start = it.pin register.id + offset in
+    (it.plan.is_pinned register.id ≡ true)
+    × ((planned ≡ seen start) ⊎ (planned ≡ in_result start))
+    × IsInCallers it start room
+
+-- The local is at its own home, or has the use of memory that it shares.
+abbrev pub IsHoused : Run → Builder → Value → (planned : Home) → Type 0
+IsHoused it builder value planned =
+    ((planned ≡ home_of builder value) × IsInArea value)
+    ⊎ ((start : Addr) × (value.source ≡ Source.Memory start)
+        × IsSharedAt it planned start.base (magnitude start.disp) (padded value.size))
+
+abbrev pub owned_in : List (ℕ × Ty) → (local : ℕ) → Option Mir.Ty
+owned_in [] _ = none
+owned_in ((own, ty) ∷ rest) local = cond (eqb own local) (some (ty_of ty)) (owned_in rest local)
+
+abbrev pub loans_in : Lowering → Loans
+loans_in pass = loans_of pass.loans
+
+abbrev pub scope_of : Lowering → Scope
+scope_of pass = record {
+  depth = pass.out.depth;
+  given = pass.given;
+  owned = owned_in pass.owned;
+  loans = loans_in pass;
+}
+
+abbrev pub labels_of : Lowering → List ℕ
+labels_of pass = map (λ (it : Label). it.id) (targets_in pass)
+
+-- The table's register is taken when the code first needs it.
+abbrev pub HasTable : (planned : Option ℕ) (next : ℕ) → prelude-Option Reg → Type 0
+HasTable planned next (Some table) = (planned ≡ some table.id) × (table.id < next)
+HasTable planned next None = (register : ℕ) → planned ≡ some register → next ≤ register
+
+abbrev pub register_in : prelude-Option Reg → Option ℕ
+register_in (Some it) = some it.id
+register_in None = none
+
+-- This is a call of the function with this graph.
+pub record HasGraph (it : Run) (graph : Graph) : Type 0 where
+  pub is_graph : it.graph ≡ MidGraph.graph (func_of graph)
+  pub has_names : it.call.scene.names ≡ names_of graph
+  pub has_area : it.call.scene.area ≡ graph.area
+
+abbrev pub AreTemporaries : Run → (old new : Builder) → Type 0
+AreTemporaries it old new =
+    (register : ℕ) → count old ≤ register → register < count new → IsTemporary it register
+
+abbrev pub scalar_pieces : (local total size : ℕ) → List Piece
+scalar_pieces local total size =
+    cond (leb size 8) [ record { offset = 0; size = size; register = local } ]
+      [
+        record { offset = 0; size = 8; register = local },
+        record { offset = 8; size = 8; register = local + total },
+      ]
+
+abbrev pub pair_pieces : (local total size : ℕ) → List Piece
+pair_pieces local total size = take ((size + 7) / 8) [
+  record { offset = 0; size = 8; register = local },
+  record { offset = 8; size = 8; register = local + total },
+]
+
+pub record IsPassedAs (context : Context) (ty : Mir.Ty) (shape : Option ShapeId) (passing : Passing)
+    (places : List Place) (register : Option ℕ) : Type 0 where
+  pub is_direct : (own : Concrete)
+      → is_some shape ≡ true
+      → concrete context ty ≡ some own
+      → passing ≡ direct_returning context.declarations own
+  pub names_results : places ≡ result_places passing
+  pub has_address : passing ≡ by_address ↔ (is_some register ≡ true)
+  pub if_open : shape ≡ none → passing ≡ by_address
+
+abbrev pub HasPassing : Run → Lowering → Type 0
+HasPassing it pass =
+    IsPassedAs it.context it.call.function.result
+      ((shapes_of pass.layouts.now).shape it.call.function.result) it.result_passing
+      it.call.scene.names.results it.plan.result
+
+-- This is a call of the function that the pass goes on to finish.
+pub record Fits (it : Run) (graph : Graph) (pass : Lowering) : Type 1 where
+  pub input : Input
+  pub needs : Needs
+  pub is_linked : IsLinkedFor it.call.scene.host input needs
+  pub is_function :
+      (function_of input.function ≡ it.call.function) × (it.call.site.callee.id ≡ input.id)
+  pub has_layouts : input.layouts ≡ pass.layouts.now
+  pub has_signatures : AreFrom input.known pass.signatures.now
+  pub has_generics : generics_of pass.generics.now ≡ it.call.function.generics
+  pub has_count : length (types_of pass) ≡ length (types it)
+  pub has_types : (local : ℕ) (ty : Mir.Ty)
+      → it.plan.is_open local ≡ false
+      → get_elem? (types it) local ≡ some ty
+      → get_elem? (types_of pass) local ≡ some ty
+  pub has_started : can_start it.context it.call.function ≡ true
+  pub has_declarations : it.context.declarations ≡ it.call.scene.host.setting.program.declarations
+  pub is_sound :
+      AreSound
+        (answers_of pass.layouts.now)
+        it.context.declarations it.context.environment
+        (StandsFor pass.layouts.now it.context.declarations)
+  pub has_graph : HasGraph it graph
+  pub has_slots : AreWithin pass.slots it.call.function.generics needs
+  pub has_homes : (local : ℕ) (home : Value)
+      → it.plan.is_open local ≡ false
+      → get_elem? pass.homes local ≡ some home
+      → (home.size ≡ size_of it local)
+        × (home.size < 2 ^ 31)
+        × IsHoused it pass.out home (it.plan.home local)
+  -- A scalar has the register with its local's number.
+  pub has_words : (local : ℕ) (ty : Mir.Ty) (value : Values.Value)
+      → it.plan.is_open local ≡ false
+      → get_elem? (types it) local ≡ some ty
+      → has_type it.context value ty ≡ true
+      → IsScalar value × ¬ (value ≡ Values.unit)
+      → it.plan.home local ≡ in_pieces (scalar_pieces local (length (types it)) (size_of it local))
+  -- So has anything else that fits in two.
+  pub has_pairs : (local : ℕ) (ty : Mir.Ty) (value : Values.Value)
+      → it.plan.is_open local ≡ false
+      → get_elem? (types it) local ≡ some ty
+      → has_type it.context value ty ≡ true
+      → ¬ (IsScalar value) ⊎ (value ≡ Values.unit)
+      → size_of it local ≤ 16
+      → it.plan.home local ≡ in_pieces (pair_pieces local (length (types it)) (size_of it local))
+  pub are_covered : AreCovered it
+  -- The first registers are for the locals with their numbers.
+  pub own_registers : (register : ℕ)
+      → register < 2 * length (types it)
+      → ((it.plan.is_pinned register ≡ false)
+          ⊎ (((register < length (types it)) × (16 < size_of it register))
+              × (stays_in pass.homes register ≡ true)))
+        × ((local : ℕ)
+            → uses (it.plan.home local) register ≡ true
+            → local < length (types it)
+              × ((register ≡ local) ⊎ (register ≡ local + length (types it))))
+  pub temporaries : (register : ℕ)
+      → pass.reserved ≤ register
+      → ¬ (it.plan.table ≡ some register) × ¬ (it.plan.result ≡ some register)
+      → IsTemporary it register
+  pub has_table : HasTable it.plan.table (count pass.out) pass.table
+  pub has_result : it.plan.result ≡ register_in pass.result_address
+  pub has_passing : HasPassing it pass
+  pub has_anchor :
+      0 < pass.zone.room
+      → it.plan.is_pinned pass.zone.anchor.id ≡ true
+      → it.pin pass.zone.anchor.id ≡ it.result_address
+
+pub record Keeps (old new : Lowering) : Type 0 where
+  pub same_targets : targets_in new ≡ targets_in old
+  pub same_owned : new.owned ≡ old.owned
+  pub same_course : course new ≡ course old
+  pub same_fixed : fixed new ≡ fixed old
+  pub is_ready : IsReady new
+
+pub record Achieves (old new : Lowering) (Written : Run → Graph → (from to : Code) → Type 1)
+    : Type 1 where
+  pub advances : Advances old.out new.out
+  pub keeps : Keeps old new
+  pub back : (graph : Graph) (to : Code)
+      → Before graph new.out to
+      → (from : Code) × Before graph old.out from
+        × ((it : Run) → Fits it graph new → Fits it graph old × Written it graph from to)
+
+abbrev pub target_of : Mir.Statement → Option ℕ
+target_of (Mir.assign local _) = some local
+target_of (Mir.vector local _) = some local
+target_of (Mir.bulk local _ _) = some local
+target_of (Mir.call local _ _) = some local
+target_of (Mir.read_constant local _ _ _) = some local
+target_of (Mir.with_storage local _ _) = some local
+target_of _ = none
+
+-- `statement` checks this.
+abbrev pub MayWrite : Lowering → Mir.Statement → Type 0
+MayWrite pass statement =
+    (local : ℕ) → target_of statement ≡ some local → owned_in pass.owned local ≡ none
+
+abbrev pub point_in : List (prelude-Option Label) → (number : ℕ) → Option Label
+point_in points number = elim (get_elem? points number) [
+  | some (Some label) ↦ some label
+  | _ ↦ none
+]
+
+abbrev pub resume_point : Lowering → (number : ℕ) → Option Label
+resume_point pass = point_in pass.resume_points
+
+-- No local borrows from memory that the statement may change.
+abbrev pub IsQuiet : Lowering → Mir.Statement → Type 0
+IsQuiet pass statement = is_loud statement ≡ true → AreHidden (loans_in pass)
+
+-- A statement that has no body and doesn't exit, in any function.
+abbrev pub LowersLeaf : (old new : Lowering) → Mir.Statement → Type 1
+LowersLeaf old new statement =
+    IsReady old
+    → AsksMore old new
+      × Achieves old new λ it _ from to.
+        Admits it statement
+        → IsQuiet old statement
+        → DoesStatement it (scope_of old) [] statement from to
+
+abbrev pub LowersStatement : (old new : Lowering) → Mir.Statement → Type 1
+LowersStatement old new statement = MayWrite old statement → LowersLeaf old new statement

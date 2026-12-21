@@ -1,0 +1,253 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A plan is followed if its instruction is right once it has been fetched.
+
+from Prim.Native.Nat use ℕ
+from RattleX86Execution.Environment use
+    Environment, IsPaging, IsRightTranslation, OnlyPages, Wp, context_of, permits, to_physical
+from RattleX86Execution.Proofs.Rules use Wp_of_same_tree, Wp_weaken
+from RattleX86Execution.Proofs.Saving use SavingWp_of_Wp
+from RattleX86Execution.Trees use saving_wp
+from RattleX86Execution.User use IsUserState, user_access
+from RattleX86Instructions.Cycle use after_fetch
+from RattleX86Instructions.Proofs.Checks use run_untracked
+from RattleX86Instructions.Proofs.Cycle use SavingWp-instructionCycle, saving_wp-run
+from RattleX86Thread.Instructions use Integers, IsCode, integers
+from RattleX86Thread.Plan use Commits, Handles, IsFollowed, Plan, Sight, space
+from RattleX86Thread.Proofs.Calls use handles_interrupt, handles_paging
+from RattleX86Thread.Setup use Outside, Setup, Trace
+from RattleX86Thread.Thread use IsPlain, Shows
+from X86.Base.Address use Contents, PAddr
+use X86.Base.Bits
+from X86.Base.Bits use Bits
+from X86.Config.Config use CpuModel
+from X86.Init use false, inl, inr, refl, some, true, ◌>>>◌, ◌≡◌
+from X86.Insn.Instr use dispatch
+from X86.Isa use x86Isa
+from X86.Machine.Processor use EntryPoint
+from X86.State.Cet use CetControl-ofBits
+from X86.State.Control use Cr0-ofBits
+from X86.State.Interrupt use Exception
+from X86.State.Mode use
+    CodeSize-mode, Regs-cetControl, Regs-inUserMode, Regs-mode, Regs-shadowActive,
+    Regs-shadowEnabled, Regs-tracking, Regs-trapPending
+from X86.State.Regs use HiddenRegs-initial, Regs, UserRegs
+use X86.State.Segment
+from X86.State.Translation use AccessKind, PageFaultCause, Translation
+use X86.Std.BitVec
+from X86.Syntax.Instr use Instr
+from X86User.Linux.Interface use ExitStatus
+use X86User.Machine.AddressSpace
+from X86User.Machine.AddressSpace use AddressSpace
+from X86User.Machine.Entry use NothingPending, clobber, clobberSegment, nullDataSegments
+from X86User.Machine.Interface use U64
+from X86User.Machine.Kernel use KernelEntry
+from X86User.Machine.Modelled use CommitsInModel
+from X86User.Machine.UserConfig use UserConfig, UserMode
+from X86User.Proofs.Plain use UserMode-cycle
+from std.Bool use and-false
+
+-- ## Registers
+
+-- The registers with which a plain thread begins an attempt.
+pub record IsStarting (config : UserConfig) (regs : Regs) : Type 0 where
+  pub user : IsPlain regs.user
+  pub system : UserMode config regs.system
+  pub hidden : NothingPending regs.hidden
+
+pub IsStarting-user :
+    {config : UserConfig} {regs : Regs} → IsStarting config regs → IsUserState regs
+unfolding Regs-mode CodeSize-mode Regs-inUserMode Regs-trapPending Regs-shadowActive
+    Regs-shadowEnabled Regs-tracking Regs-cetControl CetControl-ofBits Cr0-ofBits HiddenRegs-initial
+    Bits.bit BitVec.getLsbD ◌>>>◌ BitVec.toNat BitVec.ofNat
+IsStarting-user starting =
+    let mode = starting.system in
+    record {
+      is_long_mode = rw (mode.cr0, starting.user.is_64_bit) (grind_qf only mode.longMode);
+      in_user_mode = rw mode.ring3;
+      copies_forward = starting.user.copies_forward;
+      no_single_step = starting.user.no_single_step;
+      no_alignment_check = starting.user.no_alignment_check;
+      no_breakpoints = mode.noBreakpoints;
+      no_pending_trap = rw starting.hidden;
+      no_interrupt_shadow = rw starting.hidden;
+      no_pointer_masking = grind_qf only mode.noPointerMasking;
+      no_virtual_interrupts = grind_qf only mode.noExtensions;
+      no_shadow_stack = rw (mode.ring3, mode.noCet, and-false);
+      no_branch_tracking = rw (mode.ring3, mode.noCet, and-false);
+      has_sse = grind_qf only mode.sse;
+      no_emulation = rw mode.cr0;
+      no_task_switch = rw mode.cr0;
+      has_default_floats = starting.user.has_default_floats;
+    }
+
+pub IsPlain-clobber :
+    {user : UserRegs} (junk : Bits 896) → IsPlain user → IsPlain (clobber user junk)
+unfolding clobber clobberSegment nullDataSegments Segment.readable Segment.isCode
+IsPlain-clobber _ plain = assumption only plain
+
+-- ## The environment of an attempt
+
+mod _ (pages : AddressSpace) (address : U64) (kind : AccessKind) {place : PAddr}
+    {IsPermitted : Type 0}
+    (is_mapped : IsPermitted → AddressSpace.lookup pages kind (Bits.toNat address) ≡ some place)
+    (MayPage : Type 0) where
+  translate_is_right : (found : Translation)
+      → found ≡ AddressSpace.translate pages address (user_access kind)
+      → IsRightTranslation place IsPermitted MayPage found
+  unfolding AddressSpace.translate
+  translate_is_right Translation.unmodelled same = grind_qf only same
+  translate_is_right _ same = λ permitted. cc only (rw (is_mapped permitted) at same)
+
+mod _ (setup : Setup) (bytes : ℕ → ℕ) (cpu : CpuModel) {start : Regs}
+    (starting : IsStarting setup.config start) (MayPage : Type 0) where
+  pub translation_is_right : (address : U64) (kind : AccessKind) (found : Translation)
+      → (space setup start MayPage).Translates address (user_access kind) found
+      → let at = Bits.toNat address in
+        IsRightTranslation
+          (to_physical setup.frame_of at)
+          (permits kind (setup.permissions at) ≡ true)
+          MayPage found
+  translation_is_right address kind found (inl usual) =
+      translate_is_right _ address kind (setup.is_mapped kind _) MayPage found usual
+  translation_is_right _ kind _ (inr (inl (_, strays, unpromised))) =
+      rw strays λ permitted. cc only (setup.is_mapped kind _ permitted, unpromised.refused)
+  translation_is_right _ _ _ (inr (inr (may_page, _, faults))) = rw faults λ _. may_page
+
+  abbrev pub environment : Environment
+  environment = record {
+    cpu = cpu;
+    start = start;
+    is_user = IsStarting-user starting;
+    permissions = setup.permissions;
+    frame_of = setup.frame_of;
+    in_user_space = setup.in_user_space;
+    no_aliases = setup.no_aliases;
+    MayPage = MayPage;
+    AtFault = λ memory. MayPage × Shows setup memory bytes;
+    space = space setup start MayPage;
+    translates = translation_is_right;
+    translatable = λ _ _ holds _. holds;
+    readable = λ address may. (address, may, refl);
+    writable = λ address may. (address, may, refl);
+    executable = λ address may. (address, may, refl);
+  }
+
+  abbrev Restarts : (Faults : Exception → Regs → Contents → Type 0) → Type 0
+  Restarts Faults =
+      (address : U64) (kind : AccessKind) (cause : PageFaultCause) (left : Contents)
+      → permits kind (setup.permissions (Bits.toNat address)) ≡ true
+      → environment.AtFault left
+      → Faults (Exception.pageFault address (user_access kind) cause) start left
+
+  paged_out : (Faults : Exception → Regs → Contents → Type 0)
+      → Restarts Faults
+      → (fault : Exception) (left : Contents) → IsPaging environment left fault
+      → Faults fault start left
+  paged_out _ restarts _ left (IsPaging.paged_out permitted kept) =
+      restarts _ _ _ left permitted kept
+
+  cycle :
+      {instruction : Instr} (next : U64) (memory : Contents)
+      (Faults : Exception → Regs → Contents → Type 0) (Then : Regs → Regs → Contents → Type 0)
+      → Shows setup memory bytes
+      → IsCode setup bytes (Bits.toNat start.rip) instruction (Bits.toNat next)
+      → Restarts Faults
+      → Wp environment
+          (dispatch instruction)
+          (after_fetch start next)
+          memory
+          (λ _ last left. (last.systemFlags.tf ≡ false) × Then last start left)
+      → saving_wp
+          (space setup start MayPage)
+          Faults Then
+          (x86Isa cpu start EntryPoint.instruction)
+          start memory
+  cycle {instruction} next memory Faults Then shows code restarts retires =
+      let only_pages : OnlyPages environment Faults start =
+        (λ _ never. never, paged_out Faults restarts) in
+      rw (UserMode-cycle start starting.system cpu) (
+        saving_wp-run {env = environment} {Faults = Faults} {Then = Then} (
+          SavingWp-instructionCycle environment.is_user (record { out = λ may. (may, shows) })
+            (record {
+              bytes = code.code;
+              decodes = code.decodes cpu;
+              ends = code.ends;
+              mem = bytes;
+              has_bytes = record { out = shows };
+              is_code = code.in_memory;
+            })
+            only_pages
+            λ found same. rw (BitVec.ext found next same) (
+              SavingWp_of_Wp only_pages (
+                Wp_of_same_tree
+                  (run_untracked {context = context_of environment} environment.is_user instruction
+                    _)
+                  retires))))
+
+-- ## Plans
+
+mod _ (setup : Setup) (first : Integers) (bytes : ℕ → ℕ) (trace : Trace) where
+  abbrev pub Waits : Sight
+  Waits user memory seen =
+      IsPlain user × (integers user ≡ first) × Shows setup memory bytes × (seen ≡ trace)
+
+  still_waits : {user : UserRegs} {memory : Contents} {seen : Trace}
+      → Waits user memory seen
+      → (junk : Bits 896) → Waits (clobber user junk) memory seen
+  unfolding clobber
+  still_waits (plain, same, shows, seen) junk = (IsPlain-clobber junk plain, same, shows, seen)
+
+  mod _ (world : Outside) (After : Sight) (Ends : Trace → ExitStatus → Type 0) where
+    abbrev pub plan : Plan
+    plan = record { Before = Waits; After = After; Ends = Ends }
+
+    abbrev pub Retires : (last start : Regs) → Contents → Type 0
+    Retires last start memory =
+        CommitsInModel start last (Regs-inUserMode last)
+        × Commits setup world plan trace last start memory (Regs-inUserMode last)
+
+    pub is_followed : {instruction : Instr} (next : U64)
+        → IsCode setup bytes (Bits.toNat first.rip) instruction (Bits.toNat next)
+        → ((cpu : CpuModel) (start : Regs) (starting : IsStarting setup.config start)
+              (MayPage : Type 0) (memory : Contents)
+            → integers start.user ≡ first
+            → Shows setup memory bytes
+            → Wp
+                (environment setup bytes cpu starting MayPage)
+                (dispatch instruction)
+                (after_fetch start next)
+                memory
+                λ _ last left. (last.systemFlags.tf ≡ false) × Retires last start left)
+        → IsFollowed setup world plan
+    is_followed next code retires = record {
+      instruction = λ core start memory _ mode settled (plain, same, shows, seen).
+          let cpu = setup.config.cfg.cpu core in
+          let starting : IsStarting setup.config start = record {
+            user = plain;
+            system = mode;
+            hidden = settled;
+          } in
+          let here = rw (← same) at code in
+          rw seen (record {
+            no_protection_key = plain.no_protection_key;
+            is_safe =
+                cycle setup bytes cpu starting (Unit {0}) next memory
+                  (λ fault saved left.
+                    Handles setup world plan Waits (KernelEntry.fault fault) saved.user left trace)
+                  Retires shows here
+                  (λ address kind cause left permitted (_, kept).
+                    handles_paging setup world plan Waits start.user left trace address
+                      (user_access kind) cause (setup.is_mapped kind _ permitted)
+                      (still_waits (plain, same, kept, refl)))
+                  (retires cpu start starting _ memory same shows);
+            only_pages = λ _.
+                cycle setup bytes cpu starting ⊥ next memory (λ _ _ _. ⊥) (λ _ _ _. Unit {0}) shows
+                  here (λ _ _ _ _ _ kept. kept.0)
+                  (Wp_weaken (retires cpu start starting _ memory same shows)
+                    λ _ _ _ retired. (retired.0, tt));
+          });
+      interrupt = λ user memory seen waits.
+          handles_interrupt setup world plan Waits user memory seen (still_waits waits);
+    }

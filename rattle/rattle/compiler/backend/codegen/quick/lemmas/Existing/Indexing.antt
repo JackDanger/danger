@@ -1,0 +1,466 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each step of the builder keeps what it names in range.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Choices use AreLinked
+from Rattle.flat.specs.Internal.Existing use
+    AreNoMore, GivesExisting, IsIndexed, MayAdd, NamesWithin, RoomsAreNested, ScopeExists,
+    StaysIndexed, Totals, ValueExists, VariableExists, choices_for, needed_by_scope, number_in,
+    reads_needed_by, totals_of
+from Rattle.flat.specs.Internal.Log use Learns, Numbers, Restores
+from Rattle.flat.specs.Lemmas.Existing.Linking use linked_after_drop, linked_after_push, no_links
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use
+    builder-Builder as Builder, builder-Change as Change, builder-Knowledge as Knowledge,
+    builder-Target as Target
+from Rattle.flat_ir.specs.Program use nothing, op_at
+from Rattle.flat_ir.types use Kind, Op, Room
+from RattleLists.Cases use by_test
+from RattleLists.Elements use at_front, at_other, at_set, front_or_end, is_below, same_or_set
+from RattleLists.Ends use length_next
+from native.Bool use eqb
+from native.List use get_elem?, get_elem?-eq-get_or, length, length-set, set
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+names_more :
+    (few many : Totals) (op : Op) → AreNoMore few many → NamesWithin few op → NamesWithin many op
+names_more few many op within names =
+    (omega only (within, names), omega only (within, names), omega only (names, by_kind op.kind))
+  where
+    by_kind : (kind : Kind)
+        → choices_for few (record op { kind = kind }) ≤ choices_for many (record op { kind = kind })
+    by_kind Kind.Call = grind_qf only within
+    by_kind _ = omega only within
+
+abbrev pub counts_at : Builder → (position : ℕ) → Totals
+counts_at b position = record (totals_of b) { values = cond (eqb position 0) 1 position }
+
+abbrev pub FitsAt : Builder → (position : ℕ) → Op → Type 0
+FitsAt b position op =
+    NamesWithin (counts_at b position) op × (reads_needed_by b.variables op ≤ b.read_count)
+
+abbrev pub IsKnown : Builder → Knowledge → Type 0
+IsKnown b it = ValueExists b it.value × ((it.number < b.read_count) ⊎ (it.number ≡ 2 ^ 32 - 1))
+
+abbrev pub OldOr : {A : Type 0} (old new : List A) → (ℕ → A → Type 0) → Type 0
+OldOr {A} old new Fits =
+    (index : ℕ) (it : A)
+    → get_elem? new index ≡ some it
+    → (get_elem? old index ≡ some it) ⊎ Fits index it
+
+mod _ {A : Type 0} (Fits : ℕ → A → Type 0) where
+  pub all_old : (old new : List A) → new ≡ old → OldOr old new Fits
+  all_old _ _ same _ _ found = inl (rw same at found)
+
+  pub one_more : (old new : List A) (last : A)
+      → new ≡ old ++ [ last ]
+      → Fits (length old) last
+      → OldOr old new Fits
+  one_more old _ last same fits index _ found =
+      elim (front_or_end old last index (rw same at found)) [
+        | inl early ↦ inl early
+        | inr (is_end, is_last) ↦ inr (rw (is_end, ← is_last) fits)
+      ]
+
+  pub one_other : (old new : List A) (at : ℕ) (other : A)
+      → new ≡ set old at other
+      → Fits at other
+      → OldOr old new Fits
+  one_other old _ at other same fits index _ found =
+      elim (same_or_set old at index other (rw same at found)) [
+        | inl (is_at, is_other) ↦ inr (rw (is_at, ← is_other) fits)
+        | inr (_, is_old) ↦ inl is_old
+      ]
+
+-- Each entry of a table is as it was, or fits.
+pub record Step (old new : Builder) : Type 0 where
+  pub within : AreNoMore (totals_of old) (totals_of new)
+  pub reads : (old.read_count ≤ new.read_count) × (new.read_count < length new.ops)
+  pub is_short : length new.ops < 2 ^ 32
+  pub numbers : (variable : ℕ)
+      → VariableExists old variable
+      → number_in old.variables variable < old.read_count
+      → number_in new.variables variable < new.read_count
+  pub ops : OldOr old.ops new.ops (FitsAt new)
+  pub variables : OldOr old.variables new.variables λ _. IsKnown new
+  pub changes : (index : ℕ) (it : Change)
+      → get_elem? new.changes index ≡ some it
+      → VariableExists new it.variable × ValueExists new it.value
+  pub objects : OldOr old.objects new.objects λ object it. needed_by_scope it.outer ≤ object
+  pub targets : OldOr old.targets new.targets λ _ it. it.jumps < length new.ops
+  pub scope : ScopeExists new new.scope
+  pub links : AreLinked new.ops new.links
+
+mod _ (old new : Builder) (indexed : IsIndexed old) where
+  still_read :
+      Step old new
+      → (position : ℕ) (op : Op) → op.c < choices_for (counts_at old position) op
+      → reads_needed_by old.variables op ≤ old.read_count
+      → reads_needed_by new.variables op ≤ new.read_count
+  still_read step position op = by_kind op.kind
+    where
+      by_kind : (kind : Kind)
+          → op.c < choices_for (counts_at old position) (record op { kind = kind })
+          → reads_needed_by old.variables (record op { kind = kind }) ≤ old.read_count
+          → reads_needed_by new.variables (record op { kind = kind }) ≤ new.read_count
+      by_kind Kind.Get exists few = omega only (step.numbers op.c exists (omega only few))
+      by_kind _ _ _ = omega only
+
+  pub grows_by : Step old new → StaysIndexed old new
+  grows_by step =
+      ((record {
+        has_any = omega only (indexed.0.has_any, step.within);
+        operands = λ position op found. elim (step.ops position op found) [
+          | inl was ↦
+              let (names, is_read) = indexed.0.operands position op was in
+              (names_more (counts_at old position) (counts_at new position) op
+                  (omega only step.within) names,
+                still_read step position op names.2 is_read)
+          | inr fits ↦ fits
+        ];
+        known = λ variable it found. elim (step.variables variable it found) [
+          | inl was ↦ omega only (indexed.0.known variable it was, step.within, step.reads)
+          | inr fits ↦ fits
+        ];
+        logged = step.changes;
+        rooms = λ object it found. elim (step.objects object it found) [
+          | inl was ↦ indexed.0.rooms object it was
+          | inr fits ↦ fits
+        ];
+        reads_are_few = step.reads.1;
+        jumps_are_few = λ label it found. elim (step.targets label it found) [
+          | inl was ↦ omega only (indexed.0.jumps_are_few label it was, step.within)
+          | inr fits ↦ fits
+        ];
+        is_short = step.is_short;
+      },
+          step.scope, step.links),
+        step.within)
+
+  pub still_logged :
+      AreNoMore (totals_of old) (totals_of new)
+      → (index : ℕ) (it : Change) → get_elem? old.changes index ≡ some it
+      → VariableExists new it.variable × ValueExists new it.value
+  still_logged within index it found = omega only (within, indexed.0.logged index it found)
+
+mod _ (b : Builder) (indexed : IsIndexed b) where
+  pub may_add_again : (position : ℕ) (op : Op) → get_elem? b.ops position ≡ some op → MayAdd b op
+  may_add_again position op found =
+      let (names, is_read) = indexed.0.operands position op found in
+      let inside = is_below b.ops position found in
+      (names_more (counts_at b position) (totals_of b) op (grind_qf only inside) names, is_read)
+
+  fits_next : (new : Builder) (op : Op)
+      → AreNoMore (totals_of b) (totals_of new)
+      → NamesWithin (totals_of b) op
+      → NamesWithin (counts_at new (length b.ops)) op
+  fits_next new op within =
+      names_more (totals_of b) (counts_at new (length b.ops)) op
+        (grind_qf only (indexed.0.has_any, within))
+
+  pub pushes : (ops : List Op) (op : Op)
+      → MayAdd b op
+      → ops ≡ b.ops ++ [ op ]
+      → length b.ops + 1 < 2 ^ 32
+      → GivesExisting b (record b { ops = ops }) (length b.ops)
+  pushes ops op may same fits =
+      let new = record b { ops = ops } in
+      let longer : length ops ≡ suc (length b.ops) = ap length same ∙ length_next b.ops op in
+      let within : AreNoMore (totals_of b) (totals_of new) = omega only longer in
+      (grows_by b new indexed (record {
+        within = within;
+        reads = omega only (indexed.0.reads_are_few, longer);
+        is_short = omega only (longer, fits);
+        numbers = λ _ _ fits. fits;
+        ops = one_more _ b.ops ops op same (fits_next new op within may.0, may.1);
+        variables = all_old _ _ _ refl;
+        changes = still_logged b new indexed within;
+        objects = all_old _ _ _ refl;
+        targets = all_old _ _ _ refl;
+        scope = indexed.1;
+        links = rw same (linked_after_push b.ops op b.links indexed.2);
+      }),
+        omega only longer)
+
+  -- Only the tables of labels and symbols have changed.
+  pub adds_names : (new : Builder)
+      → new ≡ record b { targets = new.targets; symbols = new.symbols }
+      → (length b.targets ≤ length new.targets) × (length b.symbols ≤ length new.symbols)
+      → OldOr b.targets new.targets (λ _ it. it.jumps < length b.ops)
+      → StaysIndexed b new
+  adds_names new keeps more aimed =
+      let it = record b { targets = new.targets; symbols = new.symbols } in
+      let within : AreNoMore (totals_of b) (totals_of it) = omega only more in
+      rw keeps (
+        grows_by b it indexed (record {
+          within = within;
+          reads = omega only indexed.0.reads_are_few;
+          is_short = indexed.0.is_short;
+          numbers = λ _ _ fits. fits;
+          ops = all_old _ _ _ refl;
+          variables = all_old _ _ _ refl;
+          changes = still_logged b it indexed within;
+          objects = all_old _ _ _ refl;
+          targets = aimed;
+          scope = indexed.1;
+          links = indexed.2;
+        }))
+
+  pub adds_variable : (variables : List Knowledge) (it : Knowledge)
+      → variables ≡ b.variables ++ [ it ]
+      → (it.value ≡ 0) × (it.number ≡ 2 ^ 32 - 1)
+      → StaysIndexed b (record b { variables = variables })
+        × (length variables ≡ suc (length b.variables))
+  adds_variable variables it same is_unknown =
+      let new = record b { variables = variables } in
+      let longer : length variables ≡ suc (length b.variables) =
+        ap length same ∙ length_next b.variables it in
+      let within : AreNoMore (totals_of b) (totals_of new) = omega only longer in
+      (grows_by b new indexed (record {
+        within = within;
+        reads = omega only indexed.0.reads_are_few;
+        is_short = indexed.0.is_short;
+        numbers =
+            λ variable inside fits. rw (same, at_front b.variables [ it ] variable inside) fits;
+        ops = all_old _ _ _ refl;
+        variables =
+            one_more _ b.variables variables it same
+              (omega only (is_unknown, indexed.0.has_any), inr is_unknown.1);
+        changes = still_logged b new indexed within;
+        objects = all_old _ _ _ refl;
+        targets = all_old _ _ _ refl;
+        scope = indexed.1;
+        links = indexed.2;
+      }),
+        longer)
+
+  pub adds_object : (objects : List Room) (room : Room)
+      → objects ≡ b.objects ++ [ room ]
+      → room.outer ≡ b.scope
+      → let new = record b { objects = objects; scope = length b.objects } in
+        StaysIndexed b new × (length b.objects < length objects)
+  adds_object objects room same outer =
+      let new = record b { objects = objects; scope = length b.objects } in
+      let longer : length objects ≡ suc (length b.objects) =
+        ap length same ∙ length_next b.objects room in
+      let within : AreNoMore (totals_of b) (totals_of new) = omega only longer in
+      (grows_by b new indexed (record {
+        within = within;
+        reads = omega only indexed.0.reads_are_few;
+        is_short = indexed.0.is_short;
+        numbers = λ _ _ fits. fits;
+        ops = all_old _ _ _ refl;
+        variables = all_old _ _ _ refl;
+        changes = still_logged b new indexed within;
+        objects = one_more _ b.objects objects room same (rw outer indexed.1);
+        targets = all_old _ _ _ refl;
+        scope = grind_qf only longer;
+        links = indexed.2;
+      }),
+        omega only longer)
+
+  -- A jump loses its kind.
+  pub drops : (ops : List Op) (position : ℕ) (op : Op)
+      → get_elem? b.ops position ≡ some op
+      → op.kind ≡ Kind.Jump
+      → ops ≡ set b.ops position (record op { kind = Kind.Nothing })
+      → StaysIndexed b (record b { ops = ops })
+  drops ops position op found is_jump same =
+      let new = record b { ops = ops } in
+      let as_long : length ops ≡ length b.ops = ap length same ∙ length-set b.ops position _ in
+      let within : AreNoMore (totals_of b) (totals_of new) = omega only as_long in
+      let names = (indexed.0.operands position op found).0 in
+      grows_by b new indexed (record {
+        within = within;
+        reads = omega only (indexed.0.reads_are_few, as_long);
+        is_short = omega only (indexed.0.is_short, as_long);
+        numbers = λ _ _ fits. fits;
+        ops = one_other _ b.ops ops position _ same ((names.0, names.1, omega only), omega only);
+        variables = all_old _ _ _ refl;
+        changes = still_logged b new indexed within;
+        objects = all_old _ _ _ refl;
+        targets = all_old _ _ _ refl;
+        scope = indexed.1;
+        links = rw same (linked_after_drop b.ops position op b.links found is_jump indexed.2);
+      })
+
+  -- A variable holds another value, and keeps its number.
+  revalues : (new : Builder) (variable : ℕ) (was now : Knowledge)
+      → new ≡ record b { variables = new.variables; changes = new.changes }
+      → get_elem? b.variables variable ≡ some was
+      → new.variables ≡ set b.variables variable now
+      → (now.number ≡ was.number) × ValueExists b now.value
+      → OldOr b.changes new.changes (λ _ it. VariableExists b it.variable × ValueExists b it.value)
+      → StaysIndexed b new
+  revalues new variable was now keeps found same (numbered, has) changes =
+      let it = record b { variables = new.variables; changes = new.changes } in
+      let as_long : length new.variables ≡ length b.variables =
+        ap length same ∙ length-set b.variables variable now in
+      let within : AreNoMore (totals_of b) (totals_of it) = omega only as_long in
+      rw keeps (
+        grows_by b it indexed (record {
+          within = within;
+          reads = omega only indexed.0.reads_are_few;
+          is_short = indexed.0.is_short;
+          numbers = λ other inside fits.
+              by_test (eqb other variable)
+                (λ equal.
+                  let is_it : other ≡ variable = grind_qf only equal in
+                  rw (same, is_it, at_set b.variables variable now (rw is_it at inside), numbered)
+                    (rw (is_it, found) at fits))
+                λ differs.
+                  rw (same, at_other b.variables variable other now (grind_qf only differs)) fits;
+          ops = all_old _ _ _ refl;
+          variables =
+              one_other _ b.variables new.variables variable now same
+                (has, rw numbered (indexed.0.known variable was found).1);
+          changes = λ index change there. elim (changes index change there) [
+            | inl old ↦ still_logged b it indexed within index change old
+            | inr fits ↦ omega only (fits, as_long)
+          ];
+          objects = all_old _ _ _ refl;
+          targets = all_old _ _ _ refl;
+          scope = indexed.1;
+          links = indexed.2;
+        }))
+
+  pub learns : (new : Builder) (variable value : ℕ) (is_final : _)
+      → ValueExists b value
+      → Learns b new variable value is_final
+      → StaysIndexed b new
+  learns new variable _ _ has it =
+      revalues new variable it.known _ it.keeps it.is_known it.learns (refl, has)
+        (one_more _ b.changes new.changes _ it.logs (is_below b.variables variable it.is_known,
+          (indexed.0.known variable it.known it.is_known).0))
+
+  pub restores : (new : Builder) (change : Change) (still_holds : _)
+      → VariableExists b change.variable × ValueExists b change.value
+      → Restores b new change still_holds
+      → StaysIndexed b new
+  restores new change _ has it =
+      let changes = ap (λ (own : Builder). own.changes) it.keeps in
+      revalues new change.variable it.known _ (rw it.keeps refl) (it.is_known has.0) it.restores
+        (refl, has.1) (all_old _ _ _ changes)
+
+  -- The log gets back a change that it had, or loses some.
+  pub relogs : (changes : List Change)
+      → ((index : ℕ) (it : Change)
+          → get_elem? changes index ≡ some it
+          → VariableExists b it.variable × ValueExists b it.value)
+      → StaysIndexed b (record b { changes = changes })
+  relogs changes logged =
+      grows_by b (record b { changes = changes }) indexed
+        (record {
+          within = omega only;
+          reads = omega only indexed.0.reads_are_few;
+          is_short = indexed.0.is_short;
+          numbers = λ _ _ fits. fits;
+          ops = all_old _ _ _ refl;
+          variables = all_old _ _ _ refl;
+          changes = logged;
+          objects = all_old _ _ _ refl;
+          targets = all_old _ _ _ refl;
+          scope = indexed.1;
+          links = indexed.2;
+        })
+
+  -- The variable gets its number just before its first `Get`.
+  pub reads_anew : (numbered : Builder) (ops : List Op) (variable : ℕ) (op : Op)
+      → Numbers b numbered variable
+      → length numbered.ops + 1 < 2 ^ 32
+      → (op.kind ≡ Kind.Get) × (op.a ≡ 0) × (op.b ≡ 0) × (op.c ≡ variable)
+      → ops ≡ numbered.ops ++ [ op ]
+      → GivesExisting b (record numbered { ops = ops }) (length numbered.ops)
+  reads_anew numbered ops variable op numbers small (is_get, no_a, no_b, names) same =
+      let inside = is_below b.variables variable numbers.is_known in
+      let was = indexed.0.known variable numbers.known numbers.is_known in
+      elim numbers.numbers [
+        | inl (has, keeps) ↦ rw keeps (
+            pushes ops op
+              (rw (is_get, names, numbers.is_known) ((omega only (no_a, indexed.0.has_any),
+                    omega only (no_b, indexed.0.has_any), inside),
+                  omega only (has, was)))
+              (rw keeps at same) (rw keeps at small))
+        | inr (_, variables, counted, keeps) ↦
+            let new = record b {
+              ops = ops;
+              variables = numbered.variables;
+              read_count = numbered.read_count;
+            } in
+            let pushed : ops ≡ b.ops ++ [ op ] = rw keeps at same in
+            let longer : length ops ≡ suc (length b.ops) =
+              ap length pushed ∙ length_next b.ops op in
+            let as_long : length numbered.variables ≡ length b.variables =
+              ap length variables ∙ length-set b.variables variable _ in
+            let more : numbered.read_count ≡ suc b.read_count =
+              omega only (counted, rw keeps at small, indexed.0.reads_are_few) in
+            let within : AreNoMore (totals_of b) (totals_of new) = omega only (longer, as_long) in
+            let own : number_in numbered.variables variable ≡ b.read_count =
+              rw (variables, at_set b.variables variable _ inside) refl in
+            rw keeps
+              (grows_by b new indexed (record {
+                within = within;
+                reads = omega only (more, longer, indexed.0.reads_are_few);
+                is_short = omega only (longer, rw keeps at small);
+                numbers = λ other _ fits.
+                    by_test (eqb other variable)
+                      (λ equal.
+                        let is_it : other ≡ variable = grind_qf only equal in
+                        rw is_it (omega only (own, more)))
+                      λ differs.
+                        rw
+                          (variables, at_other b.variables variable other _ (grind_qf only differs))
+                          (omega only (fits, more));
+                ops = one_more _ b.ops ops op pushed (
+                    rw (is_get, names) ((grind_qf only (no_a, indexed.0.has_any),
+                          grind_qf only (no_b, indexed.0.has_any), omega only (inside, as_long)),
+                        omega only (own, more)));
+                variables =
+                    one_other _ b.variables numbered.variables variable _ variables
+                      (omega only (was, longer), inl (omega only more));
+                changes = still_logged b new indexed within;
+                objects = all_old _ _ _ refl;
+                targets = all_old _ _ _ refl;
+                scope = indexed.1;
+                links = rw pushed (linked_after_push b.ops op b.links indexed.2);
+              }),
+                omega only longer)
+      ]
+
+pub is_at : (b : Builder) (position : ℕ) (op : Op)
+    → ValueExists b position
+    → op ≡ op_at (program_of b) position
+    → get_elem? b.ops position ≡ some op
+is_at b position _ inside same = get_elem?-eq-get_or _ _ inside ∙ ap some (sym same)
+
+pub starts_indexed : (b : Builder)
+    → b.ops ≡ [ record nothing { kind = Kind.Constant; class = 0 } ]
+    → (b.changes ≡ []) × (b.read_count ≡ 0) × (b.links ≡ [])
+    → ((variable : ℕ) (it : Knowledge)
+        → get_elem? b.variables variable ≡ some it
+        → (it.value ≡ 0) × (it.number ≡ 2 ^ 32 - 1))
+    → ((label : ℕ) (it : Target) → get_elem? b.targets label ≡ some it → it.jumps ≡ 0)
+    → RoomsAreNested b.objects × ScopeExists b b.scope
+    → IsIndexed b
+starts_indexed b ops (changes, reads, links) unknown unaimed (nested, scope) =
+    (rw (ops, changes, reads)
+        (record {
+          has_any = omega only;
+          operands = λ position op found. elim (front_or_end [] _ position found) [
+            | inl never ↦ absurd (cc only never)
+            | inr (is_first, is_any) ↦ rw (is_first, ← is_any) (omega only)
+          ];
+          known = λ variable it found. omega only (unknown variable it found);
+          logged = λ _ _ never. absurd (cc only never);
+          rooms = nested;
+          reads_are_few = omega only;
+          jumps_are_few = λ label it found. omega only (unaimed label it found);
+          is_short = omega only;
+        }),
+      scope, rw links (no_links _))

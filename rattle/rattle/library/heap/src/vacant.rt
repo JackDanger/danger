@@ -1,0 +1,291 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Segments with no pages, and how many of them the heaps keep for small blocks.
+//!
+//! At first they keep one. Each time that a heap needs a segment after one was given up, they keep one more.
+//! So a program that builds and drops the same amount over and over stops asking the host, and one that drops
+//! its data once gives the memory back. Those that go unused for a while are given up again.
+
+use crate::mapping;
+use crate::queue::{self, Link};
+use crate::segment::{self, Segment};
+use crate::shared;
+use crate::size::{EXTENT, SEGMENT};
+use core::operations;
+
+/// These come to 128 MiB.
+const MOST: usize = 64;
+
+/// A round lasts this many times the limit, in segments taken and kept. That is eight turns of using them all.
+const ROUND: usize = 16;
+
+pub struct Spares {
+    pub first: *mut Link,
+    pub count: usize,
+    pub limit: usize,
+
+    /// How many were given up and not needed again.
+    pub given_up: usize,
+
+    /// How far the round is, and the fewest that there were in it.
+    pub steps: usize,
+    pub fewest: usize,
+
+    /// Null unless a thread is using the other fields. No thread waits for that: it goes to the host instead.
+    pub in_use: *mut Spares,
+}
+
+pub fn take(wanted: usize) -> *mut Segment
+    requires* { specs.fact (specs.HasSegments × specs.FitsSegment wanted) }
+    ensures* { specs.unless_failed result (specs.some_vacant result) }
+{
+    unsafe {
+        let spares = shared::spares();
+        if try_lock(spares) {
+            let kept = pop(spares);
+            unlock(spares);
+            if operations::addr(kept) != 0 {
+                return kept;
+            }
+        }
+        take_from_host(wanted)
+    }
+}
+
+/// Or the one that is always kept.
+pub fn take_from_host(wanted: usize) -> *mut Segment
+    requires* { specs.fact (specs.HasSegments × specs.FitsSegment wanted) }
+    ensures* { specs.unless_failed result (specs.some_vacant result) }
+{
+    unsafe {
+        let kept = operations::swap(shared::spare_segment(), 0 as *mut Segment);
+        if operations::addr(kept) != 0 { kept } else { map(wanted) }
+    }
+}
+
+pub unsafe fn keep(segment: *mut Segment)
+    requires* { specs.some_vacant segment }
+{
+    unsafe {
+        let spares = shared::spares();
+        if try_lock(spares) {
+            let is_kept = push(spares, segment);
+            unlock(spares);
+            if is_kept {
+                return;
+            }
+        }
+        give_up(segment);
+    }
+}
+
+/// Gives them up and starts over, unless another thread is using them.
+pub unsafe fn clear(spares: *mut Spares)
+    requires* { specs.shared_spares spares }
+{
+    unsafe {
+        if try_lock(spares) {
+            reset(spares);
+            unlock(spares);
+        }
+    }
+}
+
+unsafe fn try_lock(spares: *mut Spares) -> bool
+    requires* { specs.shared_spares spares }
+    ensures* { specs.shared_spares spares }
+    ensures* { specs.spares_if result spares }
+{
+    unsafe {
+        let user: *mut Spares = operations::swap(&raw mut (*spares).in_use, spares);
+        operations::addr(user) == 0
+    }
+}
+
+unsafe fn unlock(spares: *mut Spares)
+    requires* { specs.shared_spares spares }
+    requires* { specs.spares spares }
+{
+    unsafe {
+        operations::swap(&raw mut (*spares).in_use, 0 as *mut Spares);
+    }
+}
+
+/// This is null if there are none.
+unsafe fn pop(spares: *mut Spares) -> *mut Segment
+    requires* { specs.spares spares }
+    ensures* { specs.spares spares }
+    ensures* { specs.maybe_vacant result }
+{
+    unsafe {
+        let kept = (*spares).first;
+        if operations::addr(kept) != 0 {
+            queue::remove(&raw mut (*spares).first, kept);
+            (*spares).count -= 1;
+            step(spares);
+            return kept as *mut Segment;
+        }
+
+        if (*spares).given_up > 0 && (*spares).limit < MOST {
+            (*spares).given_up -= 1;
+            (*spares).limit += 1;
+        }
+        (*spares).fewest = 0;
+        kept as *mut Segment
+    }
+}
+
+/// Whether there was room. If not, the caller still has the segment.
+unsafe fn push(spares: *mut Spares, segment: *mut Segment) -> bool
+    requires* { specs.spares spares }
+    requires* { specs.some_vacant segment }
+    ensures* { specs.spares spares }
+    ensures* { specs.vacant_unless result segment }
+{
+    unsafe {
+        if (*spares).count < (*spares).limit {
+            queue::push(&raw mut (*spares).first, segment as *mut Link);
+            (*spares).count += 1;
+            step(spares);
+            return true;
+        }
+        if (*spares).given_up < MOST {
+            (*spares).given_up += 1;
+        }
+        false
+    }
+}
+
+unsafe fn reset(spares: *mut Spares)
+    requires* { specs.spares spares }
+    ensures* { specs.spares spares }
+{
+    unsafe {
+        shrink(spares, (*spares).count);
+        (*spares).limit = 0;
+        (*spares).given_up = 0;
+    }
+}
+
+/// At the end of a round, it gives up those that weren't needed in it.
+unsafe fn step(spares: *mut Spares)
+    requires* { specs.spares spares }
+    ensures* { specs.spares spares }
+{
+    unsafe {
+        if (*spares).count < (*spares).fewest {
+            (*spares).fewest = (*spares).count;
+        }
+        if (*spares).steps < ROUND * (*spares).limit {
+            (*spares).steps += 1;
+            return;
+        }
+        shrink(spares, (*spares).fewest);
+        (*spares).steps = 0;
+        (*spares).fewest = (*spares).count;
+    }
+}
+
+/// Gives up this many, and lowers the limit by as much.
+unsafe fn shrink(spares: *mut Spares, amount: usize)
+    ghost count: { ℕ }
+    requires { amount ≤ count }
+    requires* { specs.spares_left spares count }
+    ensures* { specs.spares_left spares (count - amount) }
+{
+    unsafe {
+        let mut left = amount;
+        while left > 0 {
+            let segment = (*spares).first;
+            queue::remove(&raw mut (*spares).first, segment);
+            give_up(segment as *mut Segment);
+            (*spares).count -= 1;
+            (*spares).limit -= 1;
+            left -= 1;
+        }
+    }
+}
+
+/// One is always kept, which this replaces.
+pub unsafe fn give_up(segment: *mut Segment)
+    requires* { specs.some_vacant segment }
+{
+    unsafe {
+        let older = operations::swap(shared::spare_segment(), segment);
+        if operations::addr(older) != 0 {
+            mapping::release((*older).mapping, (*older).mapped);
+        }
+    }
+}
+
+/// A segment has to be aligned, and only a mapping that is longer by its size surely has room for one.
+fn map(wanted: usize) -> *mut Segment
+    requires* { specs.fact (specs.HasSegments × specs.FitsSegment wanted) }
+    ensures* { specs.unless_failed result (specs.some_vacant result) }
+{
+    unsafe {
+        let segment = map_aligned(wanted);
+        if operations::addr(segment) != 0 {
+            return segment;
+        }
+
+        // The host may be offering a gap that is too small, so this fills it meanwhile.
+        let filler = mapping::fresh(EXTENT);
+        let segment = map_aligned(wanted);
+        if operations::addr(filler) != 0 {
+            mapping::release(filler, EXTENT);
+        }
+        if operations::addr(segment) != 0 {
+            return segment;
+        }
+
+        let mapping = mapping::fresh(SEGMENT + wanted);
+        if operations::addr(mapping) != 0 {
+            return settle(mapping, SEGMENT + wanted);
+        }
+        mapping as *mut Segment
+    }
+}
+
+/// A host tends to end a mapping where its last one starts, so after an aligned one the next is too. One that
+/// isn't is made again, longer by its excess. This is null if that isn't aligned either.
+fn map_aligned(wanted: usize) -> *mut Segment
+    requires* { specs.fact (specs.HasSegments × specs.FitsSegment wanted) }
+    ensures* { specs.maybe_vacant result }
+{
+    unsafe {
+        let mut size = wanted;
+        loop {
+            let mapping = mapping::fresh(size);
+            let address = operations::addr(mapping);
+            if address == 0 {
+                return mapping as *mut Segment;
+            }
+            let excess = address % SEGMENT;
+            if excess == 0 {
+                return settle(mapping, size);
+            }
+            mapping::release(mapping, size);
+            if size != wanted {
+                return 0 as *mut Segment;
+            }
+            size = wanted + excess;
+        }
+    }
+}
+
+/// The first aligned segment in the mapping.
+unsafe fn settle(mapping: *mut u8, size: usize) -> *mut Segment
+    requires* { specs.fact (specs.HasSegments × specs.HasRoom mapping size) }
+    requires* { specs.new_mapping mapping size }
+    ensures* { specs.some_vacant result }
+{
+    unsafe {
+        let segment = segment::of(operations::with_addr(mapping, operations::addr(mapping) + (SEGMENT - 1)));
+        (*segment).mapping = mapping;
+        (*segment).mapped = size;
+        (*segment).is_new = true;
+        segment
+    }
+}

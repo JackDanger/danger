@@ -1,0 +1,249 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Masks on lanes: what the walk's rules for them lean on.
+from Prim.Native.Nat use
+    bit_and, bit_or, bit_xor, min, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lane use Mask, lane, per, result, units
+from Rattle.lanes_theory.specs.Lemmas.Bits use
+    Each-and, Each-or, Each-xor, lane_and, lane_and_not, lane_or, lane_xor
+from Rattle.lanes_theory.specs.Lemmas.Each use lane-Each
+from Rattle.lanes_theory.specs.Lemmas.Lookups.Picking use four_lanes, lane-Pick, of_four
+from Rattle.lanes_theory.specs.Lemmas.Words use
+    cut-cut, lane-cut, lane_load, lane_splat, lanes_decide
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp, LaneOp, VectorOp
+from Rattle.wide_run.specs.Run use AreBytes, Floats
+from RattleLemmas.Lanes use ones_if
+from RattleLemmas.Memory use load_bytes
+from RattleLemmas.Proofs.Words use truncate-lt
+from RattleLemmas.Widths use bits, bytes, w32, w64
+from RattleLemmas.Words use truncate, wrapping_add, wrapping_sub
+from native.Bits use
+    bin_ind, bit_and-mod-two-pow, bit_and-two-pow-sub-one, bit_and-zero, bit_and_assoc,
+    bit_and_comm, bit_and_self, bit_and_self as and_self, bit_and_step, bit_or-zero, bit_or_comm,
+    bit_or_self, bit_xor-zero, bit_xor_comm, bit_xor_self, zero-bit_and, zero-bit_or, zero-bit_xor
+from native.Nat use min-le_left, mod-mod
+from std.Bool use Bool, false, not, true, ◌&&◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ---- operands that change places
+pub add_swaps : (φ : Floats) (w : Width) (x y : ℕ)
+    → result φ (LaneOp.Each BinOp.Add) w x y ≡ result φ (LaneOp.Each BinOp.Add) w y x
+unfolding bin
+add_swaps φ w x y = lanes_decide w _ _ (truncate-lt w64 _) (truncate-lt w64 _) λ i h.
+    let turned : lane w x i + lane w y i ≡ lane w y i + lane w x i = omega in
+    lane-Each φ BinOp.Add w x y i h
+    ∙ ap (λ (n : ℕ). truncate (width w) (n % 2 ^ bits (width w))) turned
+    ∙ sym (lane-Each φ BinOp.Add w y x i h)
+
+pub and_swaps : (φ : Floats) (w : Width) (x y : ℕ)
+    → result φ (LaneOp.Each BinOp.And) w x y ≡ result φ (LaneOp.Each BinOp.And) w y x
+and_swaps φ w x y =
+    Each-and φ w x y ∙ bit_and_comm (truncate w64 x) (truncate w64 y) ∙ sym (Each-and φ w y x)
+
+pub or_swaps : (φ : Floats) (w : Width) (x y : ℕ)
+    → result φ (LaneOp.Each BinOp.Or) w x y ≡ result φ (LaneOp.Each BinOp.Or) w y x
+or_swaps φ w x y =
+    Each-or φ w x y ∙ bit_or_comm (truncate w64 x) (truncate w64 y) ∙ sym (Each-or φ w y x)
+
+pub xor_swaps : (φ : Floats) (w : Width) (x y : ℕ)
+    → result φ (LaneOp.Each BinOp.Xor) w x y ≡ result φ (LaneOp.Each BinOp.Xor) w y x
+xor_swaps φ w x y =
+    Each-xor φ w x y ∙ bit_xor_comm (truncate w64 x) (truncate w64 y) ∙ sym (Each-xor φ w y x)
+
+and_again : (a b : ℕ) → bit_and (bit_and a b) b ≡ bit_and a b
+and_again a b = rw (bit_and_assoc a b b, bit_and_self b)
+
+-- a mask of any width is the same bits
+pub and_any_Width : (φ : Floats) (w u : Width) (x y : ℕ)
+    → result φ (LaneOp.Each BinOp.And) w x y ≡ result φ (LaneOp.Each BinOp.And) u x y
+and_any_Width φ w u x y = Each-and φ w x y ∙ sym (Each-and φ u x y)
+
+pub masked_again : (φ : Floats) (w u : Width) (x y : ℕ)
+    → result φ (LaneOp.Each BinOp.And) w (result φ (LaneOp.Each BinOp.And) u x y) y
+      ≡ result φ (LaneOp.Each BinOp.And) u x y
+masked_again φ w u x y =
+    let r = result φ (LaneOp.Each BinOp.And) u x y in
+    let whole : truncate w64 r ≡ r = mod-mod _ (2 ^ 64) in
+    Each-and φ w r y ∙ rw (whole, Each-and φ u x y) (and_again (truncate w64 x) (truncate w64 y))
+
+-- ---- to add the low bit of a mask is to subtract the mask
+units-lane : (w : Width) (i : ℕ) → i < per w → lane w (units w) i ≡ 1
+units-lane Width.W8 i h = lane_splat Width.W8 1 i h
+units-lane Width.W16 i h = lane_splat Width.W16 1 i h
+units-lane Width.W32 i h = lane_splat Width.W32 1 i h
+units-lane Width.W64 i h = lane_splat Width.W64 1 i h
+
+low_bit : (w : Width) (t : Bool) (x : ℕ)
+    → wrapping_add (width w) x (truncate (width w) (bit_and (ones_if (width w) t) 1))
+      ≡ wrapping_sub (width w) x (ones_if (width w) t)
+low_bit Width.W8 true x = omega
+low_bit Width.W8 false x = omega
+low_bit Width.W16 true x = omega
+low_bit Width.W16 false x = omega
+low_bit Width.W32 true x = omega
+low_bit Width.W32 false x = omega
+low_bit Width.W64 true x = omega
+low_bit Width.W64 false x = omega
+
+pub add_low_bit : (φ : Floats) (w u : Width) (x m : ℕ)
+    → ((i : ℕ) → i < per w → (t : Bool) × (lane w m i ≡ ones_if (width w) t))
+    → result φ (LaneOp.Each BinOp.Add) w x (result φ (LaneOp.Each BinOp.And) u m (units w))
+      ≡ result φ (LaneOp.Each BinOp.Sub) w x m
+unfolding bin
+add_low_bit φ w u x m mask = lanes_decide w _ _ (truncate-lt w64 _) (truncate-lt w64 _) λ i h.
+    let t = (mask i h).0 in
+    let is = (mask i h).1 in
+    let low = result φ (LaneOp.Each BinOp.And) u m (units w) in
+    let bit : lane w low i ≡ truncate (width w) (bit_and (ones_if (width w) t) 1) =
+      ap (λ (n : ℕ). lane w n i) (and_any_Width φ u w m (units w))
+      ∙ lane-Each φ BinOp.And w m (units w) i h
+      ∙ rw (is, units-lane w i h) refl in
+    let sub : lane w (result φ (LaneOp.Each BinOp.Sub) w x m) i
+        ≡ truncate (width w) (wrapping_sub (width w) (lane w x i) (ones_if (width w) t)) =
+      lane-Each φ BinOp.Sub w x m i h ∙ rw is refl in
+    lane-Each φ BinOp.Add w x low i h
+    ∙ rw bit (ap (truncate (width w)) (low_bit w t (lane w x i)))
+    ∙ sym sub
+
+-- ---- a mask that keeps the low bits
+ones_low : (s : Width) → truncate (width s) (2 ^ 64 - 1) ≡ 2 ^ bits (width s) - 1
+ones_low Width.W8 = refl
+ones_low Width.W16 = refl
+ones_low Width.W32 = refl
+ones_low Width.W64 = refl
+
+bits_most : (s : Width) → bits (width s) ≤ 64
+bits_most Width.W8 = omega
+bits_most Width.W16 = omega
+bits_most Width.W32 = omega
+bits_most Width.W64 = omega
+
+pub kept_low : (φ : Floats) (w s : Width) (x m : ℕ)
+    → truncate (width s) m ≡ truncate (width s) (2 ^ 64 - 1)
+    → truncate (width s) (result φ (LaneOp.Each BinOp.And) w x m) ≡ truncate (width s) x
+kept_low φ w s x m keeps =
+    let k = bits (width s) in
+    let most = bits_most s in
+    let low_m : truncate w64 m % 2 ^ k ≡ 2 ^ k - 1 = cut-cut m 64 k most ∙ keeps ∙ ones_low s in
+    ap (truncate (width s)) (Each-and φ w x m)
+    ∙ bit_and-mod-two-pow k (truncate w64 x) (truncate w64 m)
+    ∙ rw low_m (
+        bit_and-two-pow-sub-one k (truncate w64 x % 2 ^ k)
+        ∙ mod-mod (truncate w64 x) (2 ^ k)
+        ∙ cut-cut x 64 k most)
+
+-- ---- two picks that take the same lanes
+pub picks_agree : (φ : Floats) (w : Width) (p q p' q' a b c d : ℕ)
+    → of_four a b p ≡ of_four c d p'
+    → of_four a b q ≡ of_four c d q'
+    → result φ (LaneOp.Pick p q) w a b ≡ result φ (LaneOp.Pick p' q') w c d
+picks_agree φ w p q p' q' a b c d low high =
+    lanes_decide Width.W32 _ _ (truncate-lt w64 _) (truncate-lt w64 _) at
+  where
+    at : (i : ℕ)
+        → i < per Width.W32
+        → lane Width.W32 (result φ (LaneOp.Pick p q) w a b) i
+          ≡ lane Width.W32 (result φ (LaneOp.Pick p' q') w c d) i
+    at zero h = (lane-Pick φ p q w a b).0 ∙ low ∙ sym (lane-Pick φ p' q' w c d).0
+    at (suc zero) h = (lane-Pick φ p q w a b).1 ∙ high ∙ sym (lane-Pick φ p' q' w c d).1
+    at (suc (suc i)) h = absurd omega
+
+-- ---- a lane that a load of the word also gives
+lane_first : (x : ℕ) → lane Width.W32 x 0 ≡ truncate w32 x
+unfolding lane
+lane_first x = omega
+
+pub own_lane : (a b k : ℕ) → k < 2 → of_four a b k ≡ lane Width.W32 a k
+own_lane a b zero h = (four_lanes a b).0
+own_lane a b (suc zero) h = (four_lanes a b).1
+own_lane a b (suc (suc k)) h = absurd omega
+
+-- four bytes k lanes above p
+pub load_inside : (β : ℕ → ℕ) (p q k x y : ℕ)
+    → AreBytes β
+    → k < 2
+    → q ≡ p + k * 4
+    → load_bytes β 4 q ≡ truncate w32 x
+    → load_bytes β 8 p ≡ truncate w64 y
+    → lane Width.W32 x 0 ≡ lane Width.W32 y k
+load_inside β p q k x y bytes h at low whole =
+    let inside : load_bytes β 4 q ≡ lane Width.W32 (load_bytes β 8 p) k =
+      rw at (sym (lane_load Width.W32 β p k bytes h)) in
+    let word : lane Width.W32 (load_bytes β 8 p) k ≡ lane Width.W32 y k =
+      rw whole (lane-cut Width.W32 y k h) in
+    lane_first x ∙ sym low ∙ inside ∙ word
+
+-- ---- masks
+mask_word : (u : Width) (x : ℕ) → Mask u x → Mask u (truncate w64 x)
+mask_word u x m i h = let p = m i h in (p.0, lane-cut u x i h ∙ p.1)
+
+pub ones_and : (u : Width) (s t : Bool)
+    → bit_and (ones_if (width u) s) (ones_if (width u) t) ≡ ones_if (width u) (s && t)
+ones_and u true true = and_self (ones_if (width u) true)
+ones_and u true false = bit_and-zero (ones_if (width u) true)
+ones_and u false t = zero-bit_and (ones_if (width u) t)
+
+ones_or : (u : Width) (s t : Bool)
+    → (r : Bool) × (bit_or (ones_if (width u) s) (ones_if (width u) t) ≡ ones_if (width u) r)
+ones_or u true true = (true, bit_or_self (ones_if (width u) true))
+ones_or u true false = (true, bit_or-zero (ones_if (width u) true))
+ones_or u false true = (true, zero-bit_or (ones_if (width u) true))
+ones_or u false false = (false, zero-bit_or (ones_if (width u) false))
+
+ones_xor : (u : Width) (s t : Bool)
+    → (r : Bool) × (bit_xor (ones_if (width u) s) (ones_if (width u) t) ≡ ones_if (width u) r)
+ones_xor u true true = (false, bit_xor_self (ones_if (width u) true))
+ones_xor u true false = (true, bit_xor-zero (ones_if (width u) true))
+ones_xor u false true = (true, zero-bit_xor (ones_if (width u) true))
+ones_xor u false false = (false, zero-bit_xor (ones_if (width u) false))
+
+pub Mask-and : (φ : Floats) (v u : Width) (x y : ℕ)
+    → Mask u x
+    → Mask u y
+    → Mask u (result φ (LaneOp.Each BinOp.And) v x y)
+Mask-and φ v u x y mx my i h =
+    let p = mask_word u x mx i h in
+    let q = mask_word u y my i h in
+    (p.0 && q.0,
+      rw (Each-and φ v x y) (lane_and u _ _ i ∙ ap₂ bit_and p.1 q.1 ∙ ones_and u p.0 q.0))
+
+pub Mask-or : (φ : Floats) (v u : Width) (x y : ℕ)
+    → Mask u x
+    → Mask u y
+    → Mask u (result φ (LaneOp.Each BinOp.Or) v x y)
+Mask-or φ v u x y mx my i h =
+    let p = mask_word u x mx i h in
+    let q = mask_word u y my i h in
+    let r = ones_or u p.0 q.0 in
+    (r.0, rw (Each-or φ v x y) (lane_or u _ _ i ∙ ap₂ bit_or p.1 q.1 ∙ r.1))
+
+ones_not : (u : Width) (s : Bool)
+    → 2 ^ bits (width u) - 1 - ones_if (width u) s ≡ ones_if (width u) (not s)
+ones_not u true = omega
+ones_not u false = omega
+
+pub Mask-and_not : (φ : Floats) (v u : Width) (x y : ℕ)
+    → Mask u x
+    → Mask u y
+    → Mask u (result φ (LaneOp.Vector VectorOp.AndNot) v x y)
+Mask-and_not φ v u x y mx my i h =
+    let p = mx i h in
+    let q = my i h in
+    (not p.0 && q.0,
+      lane_and_not φ u v x y i h
+        ∙ ap₂ bit_and (ap (λ (n : ℕ). 2 ^ bits (width u) - 1 - n) p.1 ∙ ones_not u p.0) q.1
+        ∙ ones_and u (not p.0) q.0)
+
+pub Mask-xor : (φ : Floats) (v u : Width) (x y : ℕ)
+    → Mask u x
+    → Mask u y
+    → Mask u (result φ (LaneOp.Each BinOp.Xor) v x y)
+Mask-xor φ v u x y mx my i h =
+    let p = mask_word u x mx i h in
+    let q = mask_word u y my i h in
+    let r = ones_xor u p.0 q.0 in
+    (r.0, rw (Each-xor φ v x y) (lane_xor u _ _ i ∙ ap₂ bit_xor p.1 q.1 ∙ r.1))

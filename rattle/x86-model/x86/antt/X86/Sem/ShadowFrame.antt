@@ -1,0 +1,259 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Far transfers keep CS, the linear return address and the old stack top on the shadow stack.
+-- A kernel shadow stack starts at a token: its own address, with bit 0 set while it is in use.
+-- Each action runs once CS has changed; `old` is the state before.
+-- SDM 1 18.2.3, APM 2 18.4 to 18.6.
+use X86.Base.Address.{Size32Up-wrap}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, bits as Size-bits}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  bareTokenBlockChecked, farShadowWhole, highShadowOnReturn, shadowFramePushedInOrder,
+  shadowPaddedAlways, shadowReturnCut, shadowSlotCheckedFirst, tokenBlockChecked,
+}
+use X86.Config.Config.{CpuModel-signExtend}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  Bool, DecidableEq, Option, [], addBits, eqBits, eqNat, false, modNat, none, ofDiscrete, some,
+  subBits, true, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌+++◌, ◌+◌, ◌-◌, ◌==◌, ◌||◌,
+  ◌∷◌,
+}
+use X86.Sem.Access.{lockedRmw, storeFrame}
+use X86.Sem.ControlFlow.{addSsp, loadShadow, locateShadow, mayNarrow, setSsp, storeShadow}
+use X86.Sem.Fault.{gpIf, mayGpIf}
+use X86.Sem.Order.{orLoad}
+use X86.Sem.Physical.{DataMove, MoveSource}
+use X86.Sem.Segmentation
+use X86.Sem.Sem
+use X86.Sem.Sem.{
+  Sem, anyBool, anyOf, cpu, maybe, modifyRegs, par, persist, pure, quirk, raise, raiseIf, regs,
+  shows, showsIf, startRegs, void, when, whenShown, withRegs, ◌>>=◌, ◌>>◌,
+}
+use X86.State.Cet
+use X86.State.Interrupt.{ErrorCode-zero, Exception}
+use X86.State.Interrupt.ControlFault.{farReturn}
+use X86.State.Interrupt.Exception.{controlProtection, generalProtection}
+use X86.State.Mode.{
+  Regs-addressWidth, Regs-in64BitMode, Regs-inUserMode, Regs-inV86Mode, Regs-shadowActive,
+  Regs-shadowEnabled, Regs-sspTooHigh,
+}
+use X86.State.Regs.{Regs}
+use X86.State.Segment
+use X86.State.Segment.{Selector-toBits, ring3}
+use X86.State.Translation.AccessKind.{shadowWrite}
+use X86.Std.List
+use X86.Std.Option
+
+-- Set or clear the busy bit of a valid token; returns whether it was valid.
+unfoldable pub markToken : (ssp : Bits 64) (busy : Bool) → Sem Bool
+markToken ssp busy = do
+  let expected = Bits.setBit ssp 0 (! busy)
+  loc ← locateShadow ssp 8 shadowWrite
+  pure ((← lockedRmw loc λ t. if t == expected then Bits.setBit ssp 0 busy else t) == expected)
+
+-- A fault on the token's address may come first.
+unfoldable pub refuseToken : (ssp : Bits 64) (refused : Exception) → Sem Unit
+refuseToken ssp refused = do maybe (void (locateShadow ssp 8 shadowWrite)); raise refused
+
+-- Switch to the stack that starts at a free token.
+unfoldable pub takeToken : (ssp : Bits 64) (throughGate : Bool) (refused : Exception) → Sem Unit
+takeToken ssp throughGate refused = do
+  setSsp ssp
+  let high = Regs-sspTooHigh (← regs)
+  when (high && ! (← showsIf farShadowWhole (high && throughGate))) (refuseToken ssp refused)
+  raiseIf (! (← markToken ssp true)) refused
+
+-- Clear the busy bit of a valid token at `ssp`.
+unfoldable pub freeToken : (old : Regs) (ssp : Bits 64) → Sem Unit
+freeToken old ssp = void (withRegs old (markToken ssp false))
+
+-- In long mode the address is made canonical. SDM 2A INT n.
+unfoldable pub saveUserSsp : (old : Regs) → Sem Unit
+saveUserSsp old = do
+  let adjusted = CpuModel-signExtend (← cpu) old.ssp
+  let loose = adjusted != old.ssp && ! old.efer.lma
+  ssp ← if loose then anyOf adjusted [ old.ssp ] else pure adjusted
+  modifyRegs λ r. record r { cet = Cet.save r.cet ring3 ssp }
+
+-- Outside long mode SDM 4 Table 2-2 drops the upper half; SDM 2A CALL checks it.
+unfoldable pub savedSsp : (level : Bits 2) → Sem (Bits 64)
+savedSsp level = do
+  r ← regs
+  let ssp = Table.get r.cet.plSsp level
+  if r.efer.lma || (← showsIf farShadowWhole (! r.efer.lma)) then pure ssp else mayNarrow ssp
+
+-- `shows d`, but either answer in a task switch.
+unfoldable pub showsOutsideTask : (d : Choice) → Sem Bool
+showsOutsideTask d = do
+  if (← regs).tr.selector.index == (← startRegs).tr.selector.index then shows d else anyBool
+
+-- The token and a frame should fit in one aligned block of 32 bytes, which not every processor
+-- checks.
+unfoldable pub claimShadow :
+    (ssp : Bits 64) (framed : Bool) (blockChecked : Choice) (refused : Exception) → Sem Unit
+claimShadow ssp framed blockChecked refused = do
+  when (Bits.toNat ssp % 8 != 0) (refuseToken ssp refused)
+  raiseIf (← showsIf blockChecked (Bits.toNat ssp % 32 != 24)) refused
+  when framed do
+    when (← showsOutsideTask shadowSlotCheckedFirst)
+        (void (locateShadow (ssp - 24 # 64) 8 shadowWrite))
+  takeToken ssp true refused
+
+-- FRED saves `info` above the selector. Four zero bytes pad a misaligned stack, and may be
+-- written first on an aligned one. One that was just `claimed` need not be padded.
+unfoldable pub pushShadowFrame : (old : Regs) (info : Bits 48) (claimed : Bool) → Sem Unit
+pushShadowFrame old info claimed = do
+  let ssp = (← regs).ssp
+  let top = (ssp &&& ~~~ 7 # 64) - 24 # 64
+  let caller = Segmentation.instructionStart old
+  let pad = storeShadow (ssp - 4 # 64) (0 # 32)
+  if Bits.bit ssp 2 then pad else if claimed then maybe pad else whenShown shadowPaddedAlways pad
+  let slot : Bits 64 → Bits 64 → Sem (DataMove 64) = λ offset v. do
+    pure (record { src = MoveSource.value v; dst = (← locateShadow (top + offset) 8 shadowWrite) })
+  storeFrame (← showsOutsideTask shadowFramePushedInOrder)
+      [ slot (16 # 64) (info +++ Selector-toBits old.cs.selector), slot (8 # 64) caller,
+        slot (0 # 64) old.ssp ]
+      (pure tt)
+  addSsp (top - ssp)
+
+-- The return address is saved whole or cut to the `size` of the pushes.
+unfoldable pub mayCutReturn : (old : Regs) (size : Size) → Sem Regs
+mayCutReturn old size = do
+  let cut = Bits.zext 64 (Bits.zext (Size-bits size) old.rip)
+  pure (if (← showsIf shadowReturnCut (cut != old.rip)) then record old { rip = cut } else old)
+
+-- The saved pointer may outlast a fault. SDM 2A INT.
+unfoldable pub mayKeepUserSsp : Sem Unit
+mayKeepUserSsp = do
+  let ssp = Table.get (← regs).cet.plSsp ring3
+  maybe (persist λ r. record r { cet = Cet.save r.cet ring3 ssp })
+
+-- Each step may go by the level of the old stack segment instead (SDM 2A INT n), except where
+-- SYSRET leaves the kernel's segment in place.
+unfoldable pub leavesUser : (old : Regs) → Sem Bool
+leavesUser old = do
+  let leaves = Regs-inUserMode old && ! Regs-inUserMode (← regs)
+  let odd = ! old.efer.lma && old.ss.dpl != ring3 && ! (← quirk Quirk.sysretKeepsStackSegment)
+  if leaves && odd then anyBool else pure leaves
+
+-- In virtual-8086 mode a shadow stack that is enabled may count.
+unfoldable pub hadShadow : (old : Regs) → Sem Bool
+hadShadow old =
+    if Regs-shadowEnabled old && Regs-inV86Mode old then anyBool else pure (Regs-shadowActive old)
+
+-- After a call or interrupt, which may name a `dedicated` stack, and may save the user SSP from
+-- virtual-8086 mode.
+unfoldable pub enterShadow : (old : Regs) (size : Size) (dedicated : Option (Bits 64)) → Sem Unit
+enterShadow old size dedicated = do
+  r ← regs
+  saves ← leavesUser old
+  when ((← hadShadow old) && saves) (saveUserSsp old)
+  when (Regs-shadowActive r) do
+    when saves mayKeepUserSsp
+    let framed = ! (← leavesUser old)
+    usual ← if r.cpl == old.cpl then pure none else do pure (some (← savedSsp r.cpl))
+    let checked = if (← leavesUser old) then bareTokenBlockChecked else tokenBlockChecked
+    Sem.forM (λ ssp. claimShadow ssp framed checked (generalProtection ErrorCode-zero))
+        (List.ofOption (Option.or dedicated usual))
+    when framed do
+      pushShadowFrame (← mayCutReturn old size) (0 # 48) (Option.isSome (Option.or dedicated usual))
+
+-- After SYSCALL or SYSENTER, which may leave virtual-8086 mode before saving.
+unfoldable pub enterShadowFast : (old : Regs) → Sem Unit
+enterShadowFast old = do
+  when (Regs-shadowActive old) (saveUserSsp old)
+  when (Regs-shadowEnabled old && Regs-inV86Mode old) (maybe (saveUserSsp old))
+  when (Regs-shadowActive (← regs)) (setSsp (0 # 64))
+
+pub record ShadowFrame : Type 0 where
+  pub cs : Bits 64
+  pub caller : Bits 64
+  pub ssp : Bits 64
+
+unfoldable pub read : Sem ShadowFrame
+read = do
+  let ssp = (← regs).ssp
+  let word : Bits 64 → Sem (Bits 64) = λ offset. loadShadow 64 (ssp + offset)
+  (cs, (caller, ssp)) ← par (word (16 # 64)) (par (word (8 # 64)) (word (0 # 64)))
+  pure (record { cs = cs; caller = caller; ssp = ssp })
+
+unfoldable pub returnsTo : (f : ShadowFrame) (new : Regs) (info : Bits 48) → Bool
+returnsTo f new info =
+    f.cs == info +++ Selector-toBits new.cs.selector
+    && f.caller == Segmentation.instructionStart new
+
+-- The stack top saved in a frame that must match the return address in `new`.
+unfoldable pub popShadowFrame : (new : Regs) (info : Bits 48) → Sem (Bits 64)
+popShadowFrame new info = do
+  f ← read
+  raiseIf (! returnsTo f new info || Bits.toNat f.ssp % 4 != 0) (controlProtection farReturn)
+  pure f.ssp
+
+-- The state in which a far return reaches the stack it leaves.
+unfoldable pub leavingState : (old : Regs) → Sem Regs
+leavingState old = do
+  wide ← showsIf farShadowWhole (old.efer.lma && ! Regs-in64BitMode old)
+  pure (if wide then record old { cs = Segment.flatCode64 old.cs.selector old.cpl } else old)
+
+unfoldable pub pastFrame : (old : Regs) → Sem (Bits 64)
+pastFrame old = do
+  let whole = old.ssp + 24 # 64
+  pure (
+      if (← showsIf farShadowWhole (! Regs-in64BitMode old))
+      then whole
+      else Size32Up-wrap (Regs-addressWidth old) whole)
+
+-- The stack top to return to, and the one left behind.
+unfoldable pub shadowToResume : (old : Regs) → Sem (Bits 64 × Bits 64)
+shadowToResume old = do
+  r ← regs
+  raiseIf (Regs-shadowActive old && Bits.toNat old.ssp % 8 != 0) (controlProtection farReturn)
+  if Regs-inUserMode r && ! Regs-inUserMode old
+      then do pure ((← savedSsp ring3), old.ssp)
+      else do
+        pure ((← withRegs (← leavingState old) (popShadowFrame r (0 # 48))), (← pastFrame old))
+
+pub data FarReturn : Type 0 where
+  ret iret : FarReturn
+
+instance abbrev pub eqFarReturn : DecidableEq FarReturn
+eqFarReturn = ofDiscrete hlevel
+
+-- Free the stack left behind; within a level only IRET in long mode does. APM 3 IRET also
+-- touches the token slot of a stack it stays on. With FRED it may ignore tokens (SDM 3A 8.5.1).
+unfoldable pub releaseShadow : (old : Regs) (kind : FarReturn) (next left : Bits 64) → Sem Unit
+releaseShadow old kind next left = do
+  let free = freeToken old left
+  let touch = void (withRegs old (locateShadow left 8 shadowWrite))
+  if (← regs).cpl != old.cpl
+      then free
+      else when (kind == iret && old.efer.lma)
+          do if next == left then maybe touch else if old.cr4.fred then maybe free else free
+
+-- For a stack that is too high, both manuals give IRET #GP in one place and #CP in another.
+unfoldable pub resumeShadowAt : (kind : FarReturn) (ssp : Bits 64) → Sem Unit
+resumeShadowAt kind ssp = do
+  setSsp ssp
+  r ← regs
+  let high = Regs-sspTooHigh r
+  when (high && kind == iret) (maybe (raise (controlProtection farReturn)))
+  gpIf (high && ! (← showsIf highShadowOnReturn (high && ! r.efer.lma)))
+  gpIf (Regs-in64BitMode r && ! Segmentation.canonical r ssp)
+
+-- After a far return, which may have found the stacks `early`. A pointer above 4 GB may fault even
+-- if only user code has a shadow stack (AMD erratum 1373).
+unfoldable pub returnShadow :
+    (old : Regs) (kind : FarReturn) (early : Option (Bits 64 × Bits 64)) → Sem Unit
+returnShadow old kind early = do
+  r ← regs
+  let active = Regs-shadowActive r
+  mayGpIf
+      (! active && Regs-sspTooHigh (record r { cpl = ring3 }) && (← quirk Quirk.narrowCetDiffers))
+  when (Regs-shadowActive old || active) do
+    x ← orLoad (λ _. shadowToResume old) (0, early)
+    when active (resumeShadowAt kind x.0)
+    when (Regs-shadowActive old) do releaseShadow (← leavingState old) kind x.0 x.1

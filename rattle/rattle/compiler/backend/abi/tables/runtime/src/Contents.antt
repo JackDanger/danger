@@ -1,0 +1,253 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each word of a table holds once it is filled, apart from its header, its key and its code.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Constants use Held, by_static, by_table
+from RattleDenotation.Expressions use method_of
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use bind
+from RattleLanguage.Types use
+    Concrete, Declarations, a_const, array_of, instance_of, maybe_uninit_of, part_of, scalar,
+    simd_of, witness_of
+from RattleLanguage.Value use Callee
+from RattleTableRuntime.Keys use Position, a_part, a_slot, location
+from RattleTableRuntime.TypeWords use IsLayoutWord, layout_words, still_layout_word
+from RattleTables.Encoding use IsLinked
+from RattleTables.Executable use Executable
+from RattleTables.Format use depth_unit, first_part, info_at, ready_slot
+from RattleTables.Prepared use
+    Finds, Holds, IsConstant, IsDyn, IsLaidOut, IsMethod, IsPart, IsStarted, KnowsLayout, part_at
+from RattleTables.Proofs.Growing use can_still_call, still_dyn, still_has_methods, still_laid_out
+from RattleTables.Proofs.View use ◌then◌
+from RattleTables.Recipe use Contents, MethodRow, Row, is_constant, of_code, of_impl, of_type
+from RattleTables.Requests use FieldPath, along
+from RattleTables.Steps use
+    Found, Progress, Source, Step, a_constant, a_dyn, a_field, a_method, a_table, after_step,
+    an_offset, destinations, from_slot, no_progress
+from RattleTables.Table use
+    Table, descriptor, fields_of, function_item, globals, impl_item, or_zero, scope_item,
+    scope_table, slot_at, type_item, value_table, vtable, word_at
+from RattleTables.View use Extends, Represents, Settles, View
+from native.Bool use eqb, ltb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub data Role : Type 0 where
+  layout_word : (ty : Concrete) (index : ℕ) → Role
+  resolved_word method_word part_word : (witness : Concrete) (index : ℕ) → Role
+  ready_word no_word : Role
+  step_word : (index : ℕ) → Role
+
+abbrev pub is_witness_value : Concrete → Bool
+is_witness_value (witness_of _ _) = true
+is_witness_value _ = false
+
+abbrev pub is_slot : (index : ℕ) → Source → Bool
+is_slot index (from_slot own) = eqb own index
+is_slot _ _ = false
+
+abbrev pub count_slot : (index : ℕ) → List Source → ℕ
+count_slot _ [] = 0
+count_slot index (first ∷ rest) = cond (is_slot index first) 1 0 + count_slot index rest
+
+abbrev pub lists_of : Contents → List (List Step)
+lists_of (of_code _ _ none) = []
+lists_of (of_code _ _ (some row)) = [ row.steps ]
+lists_of (of_impl parts methods _) =
+    map (λ (row : Row). row.steps) parts ++ map (λ (row : MethodRow). row.steps) methods
+lists_of (of_type _ shared _) = [ shared ]
+
+mod _ (executable : Executable) where
+  abbrev declarations : Declarations
+  declarations = executable.program.declarations
+
+  abbrev pub depth_limit : ℕ
+  depth_limit = executable.program.declarations.limits.max_type_depth
+
+  -- What the first step that writes this slot puts there.
+  abbrev pub written_by : Table → (index : ℕ) → List Step → Progress → Option Found
+  written_by _ _ [] _ = none
+  written_by table index (first ∷ rest) now =
+      bind (after_step declarations depth_limit table now first) λ next.
+        cond (eqb (count_slot index (destinations [ first ])) 0) (written_by table index rest next)
+          (next.slot index)
+
+  abbrev pub written_among : Table → (index : ℕ) → List (List Step) → Option Found
+  written_among _ _ [] = none
+  written_among table index (steps ∷ rest) =
+      cond (eqb (count_slot index (destinations steps)) 0) (written_among table index rest)
+        (written_by table index steps no_progress)
+
+  -- How many of a value's slots no step fills.
+  abbrev pub own_slots : Concrete → ℕ
+  own_slots (witness_of id _) = elim (declarations.impls id) [
+    | some it ↦ length it.parts
+    | none ↦ 0
+  ]
+  own_slots ty = layout_words declarations ty
+
+  abbrev pub role_of : Table → Position → Role
+  role_of (value_table value) (a_slot index) =
+      cond (ltb index (own_slots value))
+        (cond (is_witness_value value) (resolved_word value index) (layout_word value index))
+        (step_word index)
+  role_of (fields_of _) (a_slot index) = step_word index
+  role_of (vtable witness) (a_slot index) = method_word witness index
+  role_of (vtable witness) (a_part index) = part_word witness index
+  role_of _ (a_slot index) = cond (eqb index ready_slot) ready_word (step_word index)
+  role_of _ _ = no_word
+
+  abbrev pub offset_along : FieldPath → Concrete → ℕ
+  offset_along path ty = or_zero (bind (along declarations path ty) λ last. some last.0)
+
+  mod _ (view : View) (n : ℕ) where
+    pub record IsField (ty : Concrete) (path : FieldPath) : Type 0 where
+      pub if_found : (last : ℕ × Concrete)
+          → along declarations path ty ≡ some last
+          → IsLaidOut executable view n last.1
+      pub if_none : layout_of declarations ty ≡ none → view.word (slot_at n info_at) ≡ some 0
+      pub if_constant : path ≡ [] → is_constant ty ≡ true → Represents view n ty
+
+    -- The word that a step gives.
+    abbrev pub Stands : Found → Type 0
+    Stands (a_table table) = view.table_at n ≡ some table
+    Stands (a_method witness index more) = 0 < n × IsMethod executable view n witness index more
+    Stands (a_constant witness index) = 0 < n × IsConstant executable view n witness index
+    Stands (a_dyn witness) = IsDyn executable view n witness
+    Stands (an_offset ty path) = n ≡ offset_along path ty
+    Stands (a_field ty path) = 0 < n × IsField ty path
+
+    pub record IsResolved (witness : Concrete) (index : ℕ) : Type 0 where
+      pub depth : ℕ
+      pub value : Concrete
+      pub own : ℕ
+      pub settles : Settles (λ limit. part_of declarations limit witness index) depth value
+      pub is_shallow : depth ≤ depth_limit
+      pub represents : Represents view own value
+      pub is_packed : n ≡ depth * depth_unit + own
+
+mod _ {executable : Executable} (linked : IsLinked executable) where
+  abbrev pub lists_for : Table → List (List Step)
+  lists_for (value_table (instance_of id _)) = lists_of (linked.recipe_of (type_item id)).contents
+  lists_for (value_table (witness_of id _)) = lists_of (linked.recipe_of (impl_item id)).contents
+  lists_for (descriptor callee) = lists_of (linked.recipe_of (function_item callee.id)).contents
+  lists_for (fields_of id) = lists_of (linked.recipe_of (type_item id)).contents
+  lists_for (globals item) = lists_of (linked.recipe_of item).contents
+  lists_for (scope_table id _ _) = lists_of (linked.recipe_of (scope_item id)).contents
+  lists_for _ = []
+
+  abbrev pub Plays : View → Table → (address n : ℕ) → Role → Type 0
+  Plays view _ address n (layout_word ty index) =
+      IsLayoutWord executable.program.declarations ty view address index n
+  Plays view _ _ n (resolved_word witness index) = IsResolved executable view n witness index
+  -- A vtable's words are filled in order.
+  Plays view _ address n (method_word witness index) =
+      0 < n
+      × IsMethod executable view n witness index []
+      × ((earlier : ℕ) → earlier < index → (m : ℕ) × (view.word (slot_at address earlier) ≡ some m))
+  Plays view _ address n (part_word witness index) =
+      0 < n
+      × ((value : Concrete) × (part_at executable view witness index ≡ some value)
+          × IsPart executable view n value)
+      × ((earlier : ℕ) (value : Concrete)
+          → earlier < index
+          → part_at executable view witness earlier ≡ some value
+          → (m : ℕ) × (view.word (word_at address (first_part + earlier)) ≡ some m))
+  Plays view table address n ready_word =
+      0 < n
+      × ((later : View)
+          → Extends view later
+          → later.word (location table address (a_slot ready_slot)) ≡ some n
+          → IsStarted executable later address table)
+  Plays view table _ n (step_word index) =
+      (found : Found) × (written_among executable table index (lists_for table) ≡ some found)
+      × Stands executable view n found
+  Plays _ _ _ _ no_word = ⊥
+
+  pub record IsContent (view : View) (table : Table) (address : ℕ) (position : Position) (n : ℕ)
+      : Type 0 where
+    pub plays : Plays view table address n (role_of executable table position)
+
+mod _ (executable : Executable) {old new : View} (grows : Extends old new) where
+  pub still_method : (n : ℕ) (witness : Concrete) (index : ℕ) (more : List Concrete)
+      → IsMethod executable old n witness index more
+      → IsMethod executable new n witness index more
+  still_method n witness index more before trait declares =
+      finds (method_of executable.program.declarations witness trait index more)
+        (before trait declares)
+    where
+      finds :
+          (callee : Option Callee) → Finds executable old n callee → Finds executable new n callee
+      finds (some callee) it = can_still_call grows executable n callee it
+      finds none never = never
+
+  pub still_part :
+      (n : ℕ) (value : Concrete) → IsPart executable old n value → IsPart executable new n value
+  still_part n = elim [
+    | witness_of _ _ ↦ still_has_methods grows executable
+    | scalar _ ↦ knows _
+    | array_of _ _ ↦ knows _
+    | simd_of _ _ ↦ knows _
+    | maybe_uninit_of _ ↦ knows _
+    | a_const _ ↦ knows _
+    | instance_of _ _ ↦ knows _
+  ]
+    where
+      knows : (ty : Concrete) → KnowsLayout executable old n ty → KnowsLayout executable new n ty
+      knows _ it = (grows.table_at _ _ it.0, λ has. still_laid_out grows executable (it.1 has))
+
+  pub still_stands :
+      (n : ℕ) (found : Found) → Stands executable old n found → Stands executable new n found
+  still_stands _ (a_table _) it = grows.table_at _ _ it
+  still_stands n (a_method witness index more) it = (it.0, still_method n witness index more it.1)
+  still_stands n (a_constant _ _) it =
+      (it.0, λ trait held found. holds held (it.1 trait held found))
+    where
+      holds : (held : Held) → Holds executable old n held → Holds executable new n held
+      holds (by_static _) at = at
+      holds (by_table _) at = grows.word _ _ at
+  still_stands _ (a_dyn _) it = still_dyn grows executable it
+  still_stands _ (an_offset _ _) it = it
+  still_stands _ (a_field _ _) it = (it.0,
+      record {
+        if_found = λ last found. still_laid_out grows executable (it.1.if_found last found);
+        if_none = λ lacks. grows.word _ _ (it.1.if_none lacks);
+        if_constant = λ empty fixed. grows.table_at _ _ (it.1.if_constant empty fixed);
+      })
+
+mod _ {executable : Executable} (linked : IsLinked executable) where
+  pub still_content : {old new : View} {table : Table} {address : ℕ} {position : Position} {n : ℕ}
+      → Extends old new
+      → IsContent linked old table address position n
+      → IsContent linked new table address position n
+  still_content {old} {new} {table} {address} {position} {n} grows before = record {
+    plays = by_role (role_of executable table position) before.plays;
+  }
+    where
+      by_role : (role : Role)
+          → Plays linked old table address n role
+          → Plays linked new table address n role
+      by_role (layout_word _ _) it = still_layout_word grows it
+      by_role (resolved_word _ _) it = record {
+        depth = it.depth;
+        value = it.value;
+        own = it.own;
+        settles = it.settles;
+        is_shallow = it.is_shallow;
+        represents = grows.table_at _ _ it.represents;
+        is_packed = it.is_packed;
+      }
+      by_role (method_word witness index) it = (it.0,
+          still_method executable grows n witness index [] it.1,
+          λ earlier below. (_, grows.word _ _ (it.2 earlier below).1))
+      by_role (part_word _ _) it = (it.0,
+          (it.1.0, it.1.1, still_part executable grows n it.1.0 it.1.2),
+          λ earlier value below found. (_, grows.word _ _ (it.2 earlier value below found).1))
+      by_role ready_word it = (it.0, λ later more. it.1 later (grows then more))
+      by_role (step_word _) it = (it.0, it.1, still_stands executable grows n it.0 it.2)
+      by_role no_word it = it

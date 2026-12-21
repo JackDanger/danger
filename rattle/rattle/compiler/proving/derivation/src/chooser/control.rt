@@ -1,0 +1,647 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Control flow and scopes.
+
+ghost {
+  from Rattle.body.specs.Ranges use
+    AwaitIn, CanWalk, HasKeys, HasPlace, HasPoint, HasVariable, OperandIn
+};
+ghost {
+  from Rattle.derivation.specs.Handles.Chooser use CanApply, CanWalkIn, Grows, HasStart, IsFor
+};
+ghost {
+  from Rattle.derivation.specs.Handles.Frames use
+    CanGoOn, Enters, GoesOnFrom, HasIteration, HasSwitch, Leaves, Waits
+};
+ghost { from Rattle.derivation.specs.Handles.Input use body_of };
+ghost { from Rattle.derivation.specs.Handles.Lookups use ArmsFit };
+ghost { from Rattle.derivation.specs.Handles.Steps use HasRule };
+ghost { from Rattle.derivation.specs.Handles.Tables use most, origin_needs };
+ghost { from Rattle.derivation.specs.Handles.Walk use HasContext };
+ghost { from Rattle.derivation.types use chooser-control-Waiting as Waiting_variants_ };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from native.List use length as vec_len };
+
+use crate::changes::Change;
+use crate::chooser::joins::{
+    Start, begun_inside, close, finish_statement, first_head, go_to, join_arms, open, settle_head,
+    take_back, take_context, weaken_head,
+};
+use crate::chooser::lenders::{lends_under_invariant, may_stay};
+use crate::chooser::lifetimes::{
+    arrive, end_all_but, end_dead_lifetimes, is_held, lifetimes_of, stop_holding,
+};
+use crate::chooser::{Chooser, Input, Target};
+use crate::context::{Context, State};
+use crate::join::Join;
+use crate::lifetime::Lifetime;
+use crate::operators::is_checked_operator;
+use crate::path::Route;
+use crate::set::Set;
+use crate::step::{Reason, Rule};
+use base::Id;
+use body::{Arm, Await, Body, Home, Note, Operand, Place, Point, Statement, Variable};
+use borrowck::Origin;
+use types::ProofView;
+
+/// What a statement keeps while one of its bodies is walked.
+#[derive(Drop)]
+pub(crate) enum Waiting<'a> {
+    /// With how many variables are in scope around it.
+    Scope(usize),
+    /// With the context at its start, and the other arm.
+    OnTrue(Start, Context, Body),
+    OnFalse(Start),
+    Arm(Switch<'a>),
+    Otherwise(Start),
+    Block(Start),
+    Loop(Iteration),
+    /// With the context at its start, and the lifetimes of what is awaited.
+    Cancel(Start, Context, Await, Vec<(Origin, Lifetime)>),
+}
+
+#[derive(Drop)]
+pub(crate) struct Switch<'a> {
+    start: Start,
+    before: Context,
+    place: Place,
+    arms: &'a [Arm],
+    otherwise: Body,
+    /// How many arms have begun, and how many keys those list.
+    begun: usize,
+    listed: usize,
+}
+
+#[derive(Drop)]
+pub(crate) struct Iteration {
+    start: Start,
+    entry: Context,
+    head: Context,
+    top: Id<Change>,
+    body: Body,
+}
+
+/// The body to walk next, and what waits for it.
+type Inner<'a> = (Body, Waiting<'a>);
+
+impl Chooser {
+    /// Stops at the statement's first body, and gives it.
+    #[inline]
+    pub(crate) fn apply_rule<'a>(
+        &mut self,
+        input: &Input<'a>,
+        point: Point,
+        statement: &Statement,
+    ) -> Option<Inner<'a>>
+        requires input { IsFor input.now self.old }
+        requires statement { CanApply input.now self.old point statement.now }
+        ensures { Enters input.now self.old self.new result }
+    {
+        let function = input.ranged();
+        match *statement {
+            Statement::Assign(variable, value) => self.assign(input, point, variable, value),
+            Statement::Call(variable, callee, operands) => self.call(
+                input,
+                point,
+                variable,
+                function.callee(callee),
+                function.operands(operands),
+            ),
+            Statement::Write(place, value) => self.write(input, point, place, value),
+            Statement::Replace(place, value, _) => self.replace(place, value),
+            Statement::Unpack(place, variant) => self.unpack(input, place, variant),
+            Statement::Drop(place, _) => self.drop_place(input, place),
+
+            Statement::Branch(condition, on_true, on_false) => {
+                return Some(self.branch(input, condition, on_true, on_false));
+            }
+            Statement::Switch(place, arms, otherwise) => {
+                return self.switch(input, place, function.arms(arms), otherwise);
+            }
+            Statement::Block(body) => return Some(self.block(input, point, body)),
+            Statement::Loop(body) => return Some(self.walk_loop(input, point, body)),
+            Statement::Await(it, on_cancel) => return self.suspend(input, point, it, on_cancel),
+            Statement::Exit(depth) => self.exit(input, depth),
+            Statement::Return(value) => self.walk_return(input, value),
+            Statement::Unreachable => self.stop(Rule::Unreachable),
+
+            Statement::Scope(variables, body) => {
+                return self.scope(input, point, function.variables(variables), body);
+            }
+            Statement::Note(Note::Prove(_)) => self.emit(Rule::Prove),
+            Statement::Note(Note::Ends(variable)) => self.end_variable(input, variable),
+            Statement::Note(_) => {}
+        }
+        None
+    }
+
+    /// Applies more of the rule, now that a body has ended. It stops at the next one.
+    pub(crate) fn go_on<'a>(
+        &mut self,
+        input: &Input<'a>,
+        point: Point,
+        waiting: Waiting<'a>,
+    ) -> Option<Inner<'a>>
+        requires input { IsFor input.now self.old }
+        requires point { HasPoint (body_of input.now) point }
+        requires waiting { CanGoOn input.now self.old waiting }
+        ensures { GoesOnFrom input.now self.old waiting self.new result }
+    {
+        match waiting {
+            Waiting::Scope(height) => self.end_scope(input, point, height),
+            Waiting::OnTrue(start, before, on_false) => {
+                self.end_arm(input, point);
+                self.resume(start, before);
+                return Some((on_false, Waiting::OnFalse(start)));
+            }
+            Waiting::OnFalse(start) => {
+                self.end_arm(input, point);
+                let join = join_arms(self, input, start);
+                finish_statement(self, start, Rule::Branch(join));
+            }
+            Waiting::Arm(switch) => {
+                self.end_arm(input, point);
+                return self.next_arm(input, switch);
+            }
+            Waiting::Otherwise(start) => {
+                self.end_arm(input, point);
+                self.end_switch(input, start);
+            }
+            Waiting::Block(start) => self.end_block(input, point, start),
+            Waiting::Loop(iteration) => return self.end_iteration(input, point, iteration),
+            Waiting::Cancel(start, before, it, slots) => {
+                self.end_cancel(input, start, before);
+                self.wake(input, point, it, &slots);
+            }
+        }
+        None
+    }
+
+    // Scopes
+
+    fn end_variable(&mut self, input: &Input<'_>, variable: Variable)
+        requires input { IsFor input.now self.old }
+        requires variable { HasVariable (body_of input.now) variable }
+        ensures { Grows self.old self.new }
+    {
+        if is_held(self, variable) && !input.solved.origins_of(variable).is_empty() {
+            self.discard(input, variable);
+        }
+    }
+
+    fn scope<'a>(
+        &mut self,
+        input: &Input<'a>,
+        point: Point,
+        variables: &[Variable],
+        body: Body,
+    ) -> Option<Inner<'a>>
+        requires input { IsFor input.now self.old }
+        requires point { HasPoint (body_of input.now) point }
+        requires variables { All (HasVariable (body_of input.now)) variables.now }
+        requires body { CanWalkIn input.now self.old body }
+        ensures { Enters input.now self.old self.new result }
+    {
+        if is_checked_operator(input.ranged(), point) {
+            self.checked_operator(input, point, variables);
+            return None;
+        }
+        let height = self.in_scope.len();
+        self.in_scope.extend_from_slice(variables);
+        Some((body, Waiting::Scope(height)))
+    }
+
+    fn end_scope(&mut self, input: &Input<'_>, point: Point, height: usize)
+        requires input { IsFor input.now self.old }
+        requires point { HasPoint (body_of input.now) point }
+        ensures { Grows self.old self.new }
+    {
+        self.stuck = None;
+        if !self.is_reachable {
+            return self.in_scope.truncate(height);
+        }
+        self.point = point;
+        end_dead_lifetimes(self, input, input.solved.after(point));
+        self.leave_scopes(input, height);
+        self.in_scope.truncate(height);
+    }
+
+    #[inline]
+    fn leave_scopes(&mut self, input: &Input<'_>, height: usize)
+        requires { IsFor input.now self.old }
+        ensures { Grows self.old self.new }
+    {
+        let in_scope = std::mem::take(&mut self.in_scope);
+        for index in (height..in_scope.len()).rev() {
+            self.end_storage(input, in_scope[index]);
+        }
+        self.in_scope = in_scope;
+    }
+
+    /// A pinned variable stays so until it is discarded.
+    #[inline]
+    fn end_storage(&mut self, input: &Input<'_>, variable: Variable)
+        requires input { IsFor input.now self.old }
+        requires variable { HasVariable (body_of input.now) variable }
+        ensures { Grows self.old self.new }
+    {
+        if lends_under_invariant(self, variable) && may_stay(self, input, variable) {
+            return self.emit(Rule::KeepPastScope(variable));
+        }
+
+        let whole = self.out.paths.whole(variable);
+        let is_pinned = self
+            .context
+            .has_state(&self.out.paths, whole, State::Pinned);
+        self.overwrite(whole);
+        if is_pinned {
+            self.add_state(whole, State::Pinned);
+        }
+        self.discard(input, variable);
+    }
+
+    // Branches
+
+    fn branch<'a>(
+        &mut self,
+        input: &Input<'a>,
+        condition: Operand,
+        on_true: Body,
+        on_false: Body,
+    ) -> Inner<'a>
+        requires input { IsFor input.now self.old }
+        requires condition { OperandIn (body_of input.now) condition }
+        requires on_true { CanWalkIn input.now self.old on_true }
+        requires on_false { CanWalkIn input.now self.old on_false }
+        ensures { Waits input.now self.old self.new result }
+    {
+        self.consume(condition);
+        let (start, before) = (open(self), self.context.clone());
+        (on_true, Waiting::OnTrue(start, before, on_false))
+    }
+
+    fn switch<'a>(
+        &mut self,
+        input: &Input<'a>,
+        place: Place,
+        arms: &'a [Arm],
+        otherwise: Body,
+    ) -> Option<Inner<'a>>
+        requires input { IsFor input.now self.old }
+        requires place { HasPlace (body_of input.now) place }
+        requires keys { All (HasKeys (body_of input.now)) arms.now }
+        requires few { length arms.now ≤ 4294967295 }
+        requires fit { ArmsFit (body_of input.now) input.now.lookups.now place arms.now }
+        requires arms { All (λ arm. CanWalkIn input.now self.old arm.body) arms.now }
+        requires otherwise { CanWalkIn input.now self.old otherwise }
+        ensures { Enters input.now self.old self.new result }
+    {
+        self.require(
+            input.source().meaning_of(place) != ProofView::Custom,
+            Reason::CustomOwnership,
+        );
+        self.inspect(place);
+        let (start, before) = (open(self), take_context(self));
+
+        let switch = Switch {
+            start,
+            before,
+            place,
+            arms,
+            otherwise,
+            begun: 0,
+            listed: 0,
+        };
+        self.next_arm(input, switch)
+    }
+
+    /// The last arm has no steps if the others list every variant.
+    fn next_arm<'a>(&mut self, input: &Input<'a>, mut switch: Switch<'a>) -> Option<Inner<'a>>
+        requires input { IsFor input.now self.old }
+        requires switch { HasSwitch input.now self.old switch }
+        ensures { Enters input.now self.old self.new result }
+    {
+        let (start, place, index) = (switch.start, switch.place, switch.begun);
+        if index < switch.arms.len() {
+            let arm = switch.arms[index];
+            let keys = input.ranged().keys(arm);
+            switch.listed += keys.len();
+            switch.begun = index + 1;
+
+            self.resume(start, switch.before.clone());
+            self.emit(Rule::Arm(index));
+            if let Some(variant) = input.only_variant(place, switch.arms, index) {
+                self.learn_variant(input, place, variant);
+            }
+            return Some((arm.body(), Waiting::Arm(switch)));
+        }
+
+        if !input.source().has_variants(place, switch.listed) {
+            self.resume(start, switch.before);
+            self.emit(Rule::Arm(switch.arms.len()));
+            if let Some(variant) = input.source().only_unlisted(place, switch.arms) {
+                self.learn_variant(input, place, variant);
+            }
+            return Some((switch.otherwise, Waiting::Otherwise(start)));
+        }
+
+        // An empty enum has had no arm to say so.
+        self.is_reachable = false;
+        self.end_switch(input, start);
+        None
+    }
+
+    fn end_switch(&mut self, input: &Input<'_>, start: Start)
+        requires input { IsFor input.now self.old }
+        requires start { HasStart self.old start }
+        ensures { Grows self.old self.new }
+    {
+        let join = join_arms(self, input, start);
+        finish_statement(self, start, Rule::Switch(join));
+    }
+
+    fn learn_variant(&mut self, input: &Input<'_>, place: Place, variant: u32)
+        requires input { IsFor input.now self.old }
+        requires place { HasPlace (body_of input.now) place }
+        ensures { Grows self.old self.new }
+    {
+        if let Route::Exact(fields) = self.out.paths.fields_of(&input.source(), place, variant) {
+            self.context.add_existing(fields);
+        }
+    }
+
+    fn end_arm(&mut self, input: &Input<'_>, point: Point)
+        requires input { IsFor input.now self.old }
+        requires point { HasPoint (body_of input.now) point }
+        ensures { Grows self.old self.new }
+    {
+        close(self, input, point, input.solved.after(point));
+    }
+
+    // Blocks and loops
+
+    fn block<'a>(&mut self, input: &Input<'a>, point: Point, body: Body) -> Inner<'a>
+        requires point { HasPoint (body_of input.now) point }
+        requires body { CanWalk (body_of input.now) (vec_len self.old.targets + 1) body }
+        ensures { Waits input.now self.old self.new result }
+    {
+        let start = open(self);
+        self.targets.push(Target {
+            point,
+            arrival: input.solved.after(point),
+            scope_height: self.in_scope.len(),
+        });
+        (body, Waiting::Block(start))
+    }
+
+    fn end_block(&mut self, input: &Input<'_>, point: Point, start: Start)
+        requires input { IsFor input.now self.old }
+        requires point { HasPoint (body_of input.now) point }
+        requires start { CanGoOn input.now self.old (Waiting_variants_.Block start) }
+        ensures { Leaves self.old (Waiting_variants_.Block start) self.new }
+    {
+        self.end_arm(input, point);
+        self.targets.pop();
+
+        let join = join_arms(self, input, start);
+        finish_statement(self, start, Rule::Block(join));
+    }
+
+    fn walk_loop<'a>(&mut self, input: &Input<'a>, point: Point, body: Body) -> Inner<'a>
+        requires point { HasPoint (body_of input.now) point }
+        requires body { CanWalk (body_of input.now) (vec_len self.old.targets + 1) body }
+        ensures { Waits input.now self.old self.new result }
+    {
+        let start = open(self);
+        let entry = take_context(self);
+        let head = first_head(self, point, &entry);
+        self.targets.push(Target {
+            point,
+            arrival: input.solved.before(point),
+            scope_height: self.in_scope.len(),
+        });
+
+        let iteration = Iteration {
+            top: self.begin_iteration(start, &head),
+            start,
+            entry,
+            head,
+            body,
+        };
+        (body, Waiting::Loop(iteration))
+    }
+
+    fn begin_iteration(&mut self, start: Start, head: &Context) -> Id<Change>
+        requires start { HasStart self.old start }
+        requires head { HasContext self.old.out head.now }
+        ensures grows { Grows self.old self.new }
+        ensures top { result < self.new.changes.len }
+    {
+        self.resume(start, head.clone());
+        let top = self.changes.add(start.last_change, None);
+        self.last_change = top;
+        top
+    }
+
+    /// Walks the body again whenever an iteration ends in a context that the head doesn't allow.
+    fn end_iteration<'a>(
+        &mut self,
+        input: &Input<'a>,
+        point: Point,
+        iteration: Iteration,
+    ) -> Option<Inner<'a>>
+        requires input { IsFor input.now self.old }
+        requires point { HasPoint (body_of input.now) point }
+        requires iteration { HasIteration input.now self.old iteration }
+        ensures { GoesOnFrom input.now self.old (Waiting_variants_.Loop iteration) self.new result }
+    {
+        let Iteration {
+            start,
+            entry,
+            mut head,
+            top,
+            body,
+        } = iteration;
+        close(self, input, point, input.solved.before(point));
+        if !weaken_head(self, start, &mut head) {
+            let join = settle_head(self, input, start, top, entry, head);
+            self.targets.pop();
+            let begun = begun_inside(self, start);
+            finish_statement(self, start, Rule::Loop(join, begun));
+            return None;
+        }
+        take_back(self, start);
+        open(self);
+
+        let again = Iteration {
+            top: self.begin_iteration(start, &head),
+            start,
+            entry,
+            head,
+            body,
+        };
+        Some((body, Waiting::Loop(again)))
+    }
+
+    fn exit(&mut self, input: &Input<'_>, depth: u32)
+        requires input { IsFor input.now self.old }
+        requires depth { depth < vec_len self.old.targets }
+        ensures { Grows self.old self.new }
+    {
+        let Target {
+            point,
+            arrival,
+            scope_height,
+        } = self.targets[self.targets.len() - 1 - depth as usize];
+
+        arrive(self, input, arrival);
+        self.leave_scopes(input, scope_height);
+        go_to(self, point, Rule::Exit);
+    }
+
+    // Leaving the function
+
+    fn walk_return(&mut self, input: &Input<'_>, value: Operand)
+        requires input { IsFor input.now self.old }
+        requires value { OperandIn (body_of input.now) value }
+        ensures { Grows self.old self.new }
+    {
+        self.consume(value);
+        if let Operand::Copy(variable) = value {
+            self.context.forget(variable);
+        }
+        self.leave_function(input);
+        self.stop(Rule::Return);
+    }
+
+    fn leave_function(&mut self, input: &Input<'_>)
+        requires { IsFor input.now self.old }
+        ensures { Grows self.old self.new }
+    {
+        for local in self.context.alive().to_vec() {
+            stop_holding(self, local);
+        }
+        let mut variables = self.context.variables();
+        while let Some(variable) = variables.pop() {
+            self.discard(input, variable);
+        }
+
+        self.require(self.context.alive().is_empty(), Reason::FixedLifetime);
+        self.require(
+            !self.context.lends_what_it_owns(&self.out.paths),
+            Reason::StillLent,
+        );
+    }
+
+    fn stop(&mut self, rule: Rule)
+        requires { HasRule self.old.point_count self.old.out.paths rule }
+        ensures { Grows self.old self.new }
+    {
+        self.emit(rule);
+        self.is_reachable = false;
+    }
+
+    // Coroutines
+
+    fn suspend<'a>(
+        &mut self,
+        input: &Input<'a>,
+        point: Point,
+        it: Await,
+        on_cancel: Body,
+    ) -> Option<Inner<'a>>
+        requires input { IsFor input.now self.old }
+        requires point { HasPoint (body_of input.now) point }
+        requires it { AwaitIn (body_of input.now) it }
+        requires on_cancel { CanWalkIn input.now self.old on_cancel }
+        ensures { Enters input.now self.old self.new result }
+    {
+        let (lifetimes, slots) = lifetimes_of(
+            self,
+            input,
+            point,
+            input.solved.origins_of(it.destination),
+        );
+        let mut variables = self.context.variables();
+        while let Some(variable) = variables.pop() {
+            self.restore_all_in(variable, true);
+            if !input.ranged().variables(it.kept).contains(&variable) {
+                self.discard(input, variable);
+            }
+        }
+        for variable in input.ranged().variables(it.kept) {
+            let is_saved = input.ranged().declaration(*variable).home == Home::InLocal;
+            let is_missing = is_saved && !self.context.has(*variable);
+            if is_missing && !self.kept.contains(variable) {
+                self.kept.push(*variable);
+            }
+            self.require(!is_missing, Reason::MayBeMissing);
+        }
+        self.require(self.context.has_value(it.future), Reason::MayBeMissing);
+        self.modify(self.out.paths.whole(it.future));
+
+        let mut changed = Vec::new();
+        changed.push(self.out.paths.whole(it.future));
+        let waiting = Join::new(&self.out, &self.context, &changed);
+        self.emit(Rule::Await(waiting, lifetimes));
+        if let Some((start, before)) = self.begin_cancel(input) {
+            return Some((on_cancel, Waiting::Cancel(start, before, it, slots)));
+        }
+        self.wake(input, point, it, &slots);
+        None
+    }
+
+    fn wake(&mut self, input: &Input<'_>, point: Point, it: Await, slots: &[(Origin, Lifetime)])
+        requires input { IsFor input.now self.old }
+        requires point { HasPoint (body_of input.now) point }
+        requires it { AwaitIn (body_of input.now) it }
+        requires slots { most origin_needs slots.now ≤ self.old.out.lifetimes }
+        ensures { Grows self.old self.new }
+    {
+        self.take(input, input.source().whole(it.future));
+        self.define(input, point, it.destination, slots);
+    }
+
+    /// Proves what runs if the coroutine is dropped before it starts.
+    pub(crate) fn cancel(&mut self, input: &Input<'_>, on_cancel: Body)
+        requires input { IsFor input.now self.old }
+        requires on_cancel { CanWalkIn input.now self.old on_cancel }
+        ensures { Grows self.old self.new }
+    {
+        if let Some((start, before)) = self.begin_cancel(input) {
+            self.body(input, on_cancel);
+            self.end_cancel(input, start, before);
+        }
+    }
+
+    fn begin_cancel(&mut self, input: &Input<'_>) -> Option<(Start, Context)>
+        ensures grows { Grows self.old self.new }
+        ensures start { IfSome result λ it. HasStart self.new it.0 × HasContext self.new.out it.1 }
+    {
+        if input.may_be_canceled {
+            Some((open(self), self.context.clone()))
+        } else {
+            None
+        }
+    }
+
+    /// Goes on as if the coroutine isn't dropped.
+    fn end_cancel(&mut self, input: &Input<'_>, start: Start, before: Context)
+        requires input { IsFor input.now self.old }
+        requires start { HasStart self.old start }
+        requires before { HasContext self.old.out before }
+        ensures { Grows self.old self.new }
+    {
+        self.point = start.point;
+        if self.is_reachable {
+            end_all_but(self, input, &Set::new());
+            self.leave_function(input);
+        }
+        self.emit(Rule::Close);
+
+        self.resume(start, before);
+        finish_statement(self, start, Rule::Cancel);
+    }
+}

@@ -1,0 +1,502 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Stores to memory.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Lemmas.Equations use store_step
+from Rattle.flat_ir.specs.Lemmas.Positions use op_found
+use Rattle.flat_ir.specs.Meaning
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, about_to_send, address, changed, fits_vector, forbidden, goes, hidden_offset,
+    is_float_value, onward, value, writes
+from Rattle.flat_ir.specs.Operators use is_wide, is_width
+from Rattle.flat_ir.specs.Program use IsOperand, Program, op_at, third
+from Rattle.flat_ir.specs.Words use Byte, Word, is_marked, low_part, settled, unknown, unknown_byte
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Cells use IsMoreByte, stored
+from Rattle.flat_rules.specs.Lemmas.Bytes use
+    Covers, bytes_of, covers_on, covers_unknown, in_low_part
+from Rattle.flat_rules.specs.Lemmas.Cells use more_of
+from Rattle.flat_rules.specs.Lemmas.More use holds, low_part_more
+from Rattle.flat_rules.specs.Lemmas.Moving use or_halts, steps
+from Rattle.flat_rules.specs.Lemmas.Rebuilding.Accessing use
+    Aimed, aims, elsewhere, fell_after_store, keeps_rest, other_kind, same_place, stored_more
+from Rattle.flat_rules.specs.Lemmas.Rebuilding.Computing use operand, whole_operand
+use Rattle.flat_rules.specs.Lemmas.Rebuilding.Falling
+from Rattle.flat_rules.specs.Lemmas.Rebuilding.Falling use Done, GoesOn, Turn
+from Rattle.flat_rules.specs.Lemmas.Rebuilding.Relating use
+    Case, HasStore, IsFine, IsStaying, fell, longer, new_move, old_move, then_fell, total
+from Rattle.flat_rules.specs.Lemmas.Rebuilding.Turning use
+    Decided, about_to, alone, either, fine_by, gives, marked_below, moves_by, some_cond, sound_by,
+    then, unless_marked
+from Rattle.flat_rules.specs.Lemmas.Sound use same_value
+from Rattle.flat_rules.specs.Lemmas.Words use byte_or, digit-settled, settled-lt, settled_as_digits
+from Rattle.flat_rules.specs.Lockstep use source_rewrites
+from Rattle.flat_rules.specs.Rebuilt use GivesBetween, Reaches, anew, taken_from
+from Rattle.flat_stages.specs.Building use
+    IsMore, IsQuiet, falls_through as flat_stages-specs-Building-falls_through, stays,
+    steps as slides_on
+from Rattle.wide_run.specs.Run use Junk
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found
+from native.Bool use all_below_of_forall, eqb, leb, ltb
+from native.List use get_elem?, get_or
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+blank_stored : (bytes : ℕ → Byte) (start width : ℕ) (word : Word) (offset : ℕ) (more : Byte)
+    → ((index : ℕ) → index < width → Covers (word index) unknown_byte)
+    → IsMoreByte (bytes offset) more
+    → IsMoreByte (stored bytes start width word offset) more
+blank_stored _ start width _ offset more blank before =
+    by_test (leb start offset && ltb offset (start + width))
+      (λ inside.
+        rw inside (
+          more_of
+            (covers_on (blank (offset - start) (grind_qf only inside)) (covers_unknown more))))
+      λ outside. rw outside before
+
+settles_below : (width : ℕ) (less more : Word) (fill : ℕ)
+    → ((index : ℕ) → index < width → Covers (less index) (more index))
+    → settled width less (settled width more fill) ≡ settled width more fill
+settles_below width less more fill covers =
+    let n = settled width more fill in
+    settled_as_digits width less n n (λ index inside.
+      by_byte (less index) (more index) _ _ (covers index inside)
+        (digit-settled width more fill index inside))
+    ∙ mod-eq_of_lt (settled-lt width more fill)
+  where
+    by_byte : (own other : Byte) (digit_there otherwise : ℕ)
+        → Covers own other
+        → digit_there ≡ byte_or other otherwise
+        → byte_or own digit_there ≡ digit_there
+    by_byte record { bits = none; .. } _ _ _ _ _ = refl
+    by_byte record { bits = some n; .. } _ _ _ has same =
+        let (m, is_m, agrees) = has.bits n refl in sym (same ∙ rw is_m agrees)
+
+settles_blank : (width : ℕ) (word : Word) (bits : ℕ)
+    → bits < 256 ^ width
+    → ((index : ℕ) → index < width → Covers (word index) unknown_byte)
+    → settled width word bits ≡ bits
+settles_blank width word bits few blank =
+    settled_as_digits width word bits bits
+      (λ index inside. by_byte (word index) _ (blank index inside))
+    ∙ mod-eq_of_lt few
+  where
+    by_byte :
+        (own : Byte) (otherwise : ℕ) → Covers own unknown_byte → byte_or own otherwise ≡ otherwise
+    by_byte record { bits = none; .. } _ _ = refl
+    by_byte record { bits = some n; .. } _ has = absurd (cc only (has.bits n refl).1)
+
+unknown_is_unmarked : (width : ℕ) → is_marked width unknown ≡ false
+unknown_is_unmarked width = rw (all_below_of_forall width (λ _. true) λ _ _. refl) refl
+
+mod _ {it : Case} {rank : ℕ} {s t : State} (turn : Turn it rank s t) where
+  abbrev here : Op
+  here = Falling.here turn
+
+  abbrev renewed : Op
+  renewed = anew it.old it.choice it.whole it.plan here
+
+  abbrev paused : Program → State → Option (List ℕ) → (at : ℕ) → Word → Option Move
+  paused program now sent at word = elim sent [
+    | none ↦ some (
+        goes
+          λ junk. about_to_send program it.placement now junk [ settled here.width word (junk 1) ])
+    | some words ↦ some (
+        writes here.width at (get_or words 0 0)
+          (record (onward program it.placement now) { sent = none }))
+  ]
+
+  store_but_hidden : (object : ℕ) (bytes : ℕ → Byte) (ready : State)
+      → it.choice.cells object ≡ none
+      → ready.variables ≡ t.variables
+      → ((other offset : ℕ)
+          → it.choice.cells other ≡ none
+          → IsMoreByte (changed s.hidden object bytes other offset) (ready.hidden other offset))
+      → HasStore it
+          (record (onward it.old it.placement s) { hidden = changed s.hidden object bytes })
+          ready
+  store_but_hidden object bytes _ kept same hidden =
+      let store = turn.fell.is_alike.store in
+      record {
+        variables = rw same store.variables;
+        hidden = hidden;
+        cells = λ other cells is_cells.
+            rw (same, elsewhere turn object other bytes λ equal. cc only (equal, kept, is_cells))
+              (store.cells other cells is_cells);
+      }
+
+  abbrev fits_value : Program → (index : ℕ) → Bool
+  fits_value program index =
+      cond (is_float_value program it.placement index) (fits_vector here.width)
+        (is_width here.width)
+
+  abbrev IsPut : (aim : Op) (middle source : ℕ) → Type 0
+  IsPut aim middle source =
+      ((source ≡ 0) × (it.plan.place (suc s.position) ≡ middle))
+      ⊎ ((get_elem? it.whole.ops middle
+            ≡ some (record aim { kind = Kind.Store; width = here.width; c = source }))
+          × (it.plan.place (suc s.position) ≡ suc middle))
+
+  -- The word that the new program stores has at least the bytes of the old one's.
+  puts :
+      (aim : Op) (middle source at : ℕ) (less word : Word) (is_store : here.kind ≡ Kind.Store)
+      (aimed : Aimed turn aim middle at)
+      → (only_if (fits_value it.old here.c) tt ≡ some tt)
+        × (address it.old it.placement s here ≡ some at)
+        × (value it.old it.placement s here.c ≡ some less)
+      → ((source < aimed.ready.position) ⊎ (source ≡ 0)
+          → value it.whole it.placement aimed.ready source ≡ some word)
+      → ((index : ℕ) → index < here.width → Covers (less index) (word index))
+      → IsPut aim middle source
+      → GoesOn turn
+      → Decided it rank s t (
+          cond
+            (leb (2 ^ 63) at)
+            (hidden_offset it.old it.placement s here.a at here.width >>= λ place. some (
+              goes λ _. record (onward it.old it.placement s) {
+                hidden =
+                    changed s.hidden place.0 (stored (s.hidden place.0) place.1 here.width less);
+              }))
+            (cond
+              (is_marked here.width less)
+              (some (forbidden it.old it.placement s))
+              (paused it.old s s.sent at less)))
+  puts aim middle source at less word is_store aimed (is_fit, found, is_less) known covers how on =
+      let alike = turn.fell.is_alike in
+      let is_access : (here.kind ≡ Kind.Load) ⊎ (here.kind ≡ Kind.Store) = inr is_store in
+      let own_step = λ (now : State). store_step it.old it.placement now it.symbol here is_store in
+      let u = aimed.ready in
+      let quiet = aimed.adds.is_quiet in
+      let keeps = λ (ready : State). keeps_rest turn u ready aimed.adds in
+      let hides = λ (now : State) (place : ℕ × ℕ) (bytes : Word).
+        changed now.hidden place.0 (stored (now.hidden place.0) place.1 here.width bytes) in
+      let store_with =
+        λ (place : ℕ × ℕ) (kept_object : it.choice.cells place.0 ≡ none) (ready : State)
+            (same : ready.variables ≡ t.variables)
+            (bytes : (object offset : ℕ)
+              → it.choice.cells object ≡ none
+              → IsMoreByte (hides s place less object offset) (ready.hidden object offset)).
+          store_but_hidden place.0 _ ready kept_object same bytes in
+      let pauses = λ (junk : Junk).
+        about_to_send it.old it.placement s junk [ settled here.width less (junk 1) ] in
+      let begins : cond (is_marked here.width less) (some (forbidden it.old it.placement s))
+            (paused it.old s s.sent at less)
+          ≡ some
+              (cond (is_marked here.width less) (forbidden it.old it.placement s) (goes pauses)) =
+        ap
+          (λ sent.
+            cond (is_marked here.width less) (some (forbidden it.old it.placement s))
+              (paused it.old s sent at less))
+          turn.fell.sent.0
+        ∙ sym (some_cond _ _ _) in
+      let again = λ (junk : Junk) (running : (pauses junk).gives_up ≡ false).
+        steps it.old it.placement it.symbol (pauses junk) running turn.bound.0 turn.may in
+      let written =
+        λ (junk : Junk). record (onward it.old it.placement (pauses junk)) { sent = none } in
+      elim how [
+        | inl (any, next) ↦
+            let blank : word ≡ unknown =
+              some-injective _ _ (sym (known (inr any)) ∙ ap (value it.whole it.placement u) any) in
+            let nothing_known : (index : ℕ)
+                → index < here.width
+                → Covers (less index) unknown_byte =
+              λ index inside.
+                subst (λ (own : Word). Covers (less index) (own index)) blank
+                  (covers index inside) in
+            either it (leb (2 ^ 63) at) _ _
+              (λ _.
+                then it (hidden_offset it.old it.placement s here.a at here.width) _
+                  λ place is_place.
+                    let (_, kept_object) = same_place turn is_access aimed place is_place in
+                    let later = record (onward it.old it.placement s) {
+                      hidden = hides s place less;
+                    } in
+                    alone it later u turn.bound refl aimed.slides (turn.fell.is_sound,
+                      fell_after_store turn is_access later u is_store on (aimed.is_at ∙ sym next)
+                        (rw (turn.running, turn.fell.sent.0) refl)
+                        (keeps u (refl, refl, refl) (quiet.goes_on, refl, quiet.has_nothing.1))
+                        (store_with place kept_object u aimed.adds.variables.0
+                          λ object offset plain_one.
+                            let before = alike.store.hidden object offset plain_one in
+                            rw aimed.adds.variables.1 (
+                              by_test (eqb object place.0)
+                                (λ equal.
+                                  let same : object ≡ place.0 = grind_qf only equal in
+                                  rw equal (
+                                    blank_stored (s.hidden place.0) place.1 here.width less offset _
+                                      nothing_known
+                                      (subst
+                                        (λ own.
+                                          IsMoreByte (s.hidden own offset) (t.hidden object offset))
+                                        same before)))
+                                λ differs. rw differs before))
+                        aimed.is_fine))
+              λ low.
+                let unmarked : is_marked here.width less ≡ false =
+                  by_test (is_marked here.width less)
+                    (λ marked. absurd (
+                      cc only (marked_below here.width nothing_known marked,
+                        unknown_is_unmarked here.width)))
+                    λ clear. clear in
+                subst (Decided it rank s t) (sym begins) (
+                  rw unmarked (record {
+                    follows = λ moves.
+                        source_rewrites pauses here.width at (2 * (total it - suc s.position)) moves
+                          (omega only turn.bound)
+                          λ bits few.
+                            let junk : Junk = elim [ zero ↦ 0 | suc _ ↦ bits ] in
+                            let is_bits : settled here.width less bits ≡ bits =
+                              settles_blank here.width less bits few nothing_known in
+                            let writes_it : old_move it (pauses junk)
+                                ≡ writes here.width at bits (written junk) =
+                              again junk refl
+                              ∙ rw (own_step (pauses junk), is_fit, found, is_less, low, unmarked,
+                                    is_bits)
+                                  refl in
+                            (junk, written junk, writes_it,
+                              inl (
+                                fell u aimed.slides
+                                  (fell_after_store turn is_access (written junk) u is_store on
+                                    (aimed.is_at ∙ sym next) refl
+                                    (keeps u (refl, refl, refl)
+                                      (quiet.goes_on, refl, quiet.has_nothing.1))
+                                    (Falling.store_stays turn (refl, refl) aimed.adds.variables)
+                                    aimed.is_fine
+                                    (sound_by it (pauses junk) _
+                                      (sound_by it s _ turn.fell.is_sound moves junk) writes_it))
+                                  (omega only)));
+                  }))
+        | inr (there, next) ↦
+            let put = record aim { kind = Kind.Store; width = here.width; c = source } in
+            let is_here : get_elem? it.whole.ops u.position ≡ some put = rw aimed.is_at there in
+            let same_op = op_found it.whole u.position put is_here in
+            let late : 0 < u.position =
+              by_test (eqb u.position 0)
+                (λ first.
+                  let zero_here : u.position ≡ 0 = grind_qf only first in
+                  absurd (cc only (rw zero_here at is_here, it.are_shaped.1.starts_with_any)))
+                λ later_on. grind_qf only later_on in
+            let before : source < u.position =
+              rw same_op at (it.are_shaped.1.operands_come_first u.position late).2.0 in
+            let held = known (inl before) in
+            let source_fits : fits_value it.whole source ≡ true =
+              grind_qf only (rw same_op at (it.are_shaped.1.are_valid u.position late),
+                rw same_op at (it.are_shaped.1.sides_are_right u.position),
+                ap (λ (own : Op). own.class)
+                  (op_found it.whole 0 _ it.are_shaped.1.starts_with_any)) in
+            let new_step =
+              λ (now : State). store_step it.whole it.placement now it.symbol put refl in
+            let may : Meaning.is_empty u.outgoing || Meaning.takes_outgoing put ≡ true =
+              rw aimed.adds.is_quiet.has_nothing.0 refl in
+            let moves =
+              moves_by it u put is_here aimed.adds.is_quiet.goes_on may
+              ∙ ap or_halts (new_step u) in
+            let goes_on : flat_stages-specs-Building-falls_through (op_at it.whole u.position)
+                ≡ true =
+              rw same_op refl in
+            either it (leb (2 ^ 63) at) _ _
+              (λ high.
+                then it (hidden_offset it.old it.placement s here.a at here.width) _
+                  λ place is_place.
+                    let (also, kept_object) = same_place turn is_access aimed place is_place in
+                    let later = record (onward it.old it.placement s) {
+                      hidden = hides s place less;
+                    } in
+                    let ready = record (onward it.whole it.placement u) {
+                      hidden = hides u place word;
+                    } in
+                    let slips : new_move it u ≡ goes (λ _. ready) =
+                      moves ∙ rw (source_fits, aimed.same, held, high, also) refl in
+                    alone it later ready turn.bound refl
+                      (longer it aimed.slides (slides_on slips stays)) (turn.fell.is_sound,
+                        fell_after_store turn is_access later ready is_store on
+                          (ap suc aimed.is_at ∙ sym next) (rw (turn.running, turn.fell.sent.0) refl)
+                          (keeps ready (refl, refl, refl)
+                            (quiet.goes_on, refl, quiet.has_nothing.1))
+                          (store_with place kept_object ready aimed.adds.variables.0
+                            λ object offset plain_one.
+                              let was = alike.store.hidden object offset plain_one in
+                              rw aimed.adds.variables.1 (
+                                by_test (eqb object place.0)
+                                  (λ equal.
+                                    let same : object ≡ place.0 = grind_qf only equal in
+                                    rw equal (
+                                      stored_more (s.hidden place.0) (t.hidden place.0) place.1
+                                        here.width covers offset (rw same at was)))
+                                  λ differs. rw differs was))
+                          (fine_by it u _ aimed.is_fine slips (λ _. 0) (inr (refl, goes_on)))))
+              λ low.
+                let resumes = λ (junk : Junk).
+                  about_to_send it.whole it.placement u junk [ settled here.width word (junk 1) ] in
+                subst (Decided it rank s t) (sym begins) (
+                  unless_marked it u _ (is_marked here.width word) pauses resumes aimed.slides
+                    (moves
+                      ∙ rw (source_fits, aimed.same, held, low)
+                          (ap or_halts (
+                            ap
+                              (λ sent.
+                                cond (is_marked here.width word)
+                                  (some (forbidden it.whole it.placement u))
+                                  (paused it.whole u sent at word))
+                              aimed.adds.is_quiet.has_nothing.1
+                            ∙ sym (some_cond _ _ _))))
+                    (marked_below here.width covers) refl
+                    λ unmarked began also_began mine.
+                      let bits = settled here.width word (mine 1) in
+                      let junk : Junk = elim [ zero ↦ mine 0 | suc _ ↦ bits ] in
+                      let is_bits : settled here.width less bits ≡ bits =
+                        settles_below here.width less word (mine 1) covers in
+                      let sound = sound_by it s _ turn.fell.is_sound began junk in
+                      (junk,
+                        rw is_bits (
+                          about_to it s u junk mine [ bits ] refl λ running.
+                            inr
+                              let from = about_to_send it.old it.placement s junk [ bits ] in
+                                let to = resumes mine in
+                                let later = record (onward it.old it.placement from) {
+                                  sent = none;
+                                } in
+                                let ready = record (onward it.whole it.placement to) {
+                                  sent = none;
+                                } in
+                                let own : old_move it from ≡ writes here.width at bits later =
+                                  steps it.old it.placement it.symbol from running turn.bound.0
+                                    turn.may
+                                  ∙ rw (own_step from, is_fit, found, is_less, low, unmarked.0)
+                                      refl in
+                                let other : new_move it to ≡ writes here.width at bits ready =
+                                  moves_by it to put is_here running may
+                                  ∙ rw (new_step to, source_fits, aimed.same, held, low, unmarked.1)
+                                      refl in
+                                rw (own, other) (refl, refl, refl,
+                                    then_fell it (
+                                      fell_after_store turn is_access later ready is_store on
+                                        (ap suc aimed.is_at ∙ sym next) (rw running refl)
+                                        (keeps ready (refl, refl, refl) (running, refl, refl))
+                                        (Falling.store_stays turn (refl, refl) aimed.adds.variables)
+                                        (fine_by it to _
+                                          (fine_by it u _ aimed.is_fine also_began mine (inl refl))
+                                          other (inr (refl, goes_on)))
+                                        (sound_by it from _ (rw is_bits at sound) own))))))
+      ]
+
+  pub stores : (aim : Op) (middle source : ℕ)
+      → (here.kind ≡ Kind.Store) × IsStaying it here.c
+      → Reaches it.old it.choice it.whole it.plan s.position aim middle
+      → ((here.width ≤ 8)
+          × GivesBetween it.whole middle middle
+              (taken_from source here.width)
+              (taken_from (it.plan.value here.c) here.width))
+        ⊎ ((here.width ≡ 16) × (source ≡ it.plan.value here.c))
+      → IsPut aim middle source
+      → GoesOn turn
+      → Done turn
+  stores aim middle source (is_store, stay) reaches taken how on =
+      let is_access : (here.kind ≡ Kind.Load) ⊎ (here.kind ≡ Kind.Store) = inr is_store in
+      let other = other_kind turn is_access in
+      let is_third : (here.c ≡ here.a) ⊎ (here.c ≡ here.b) ⊎ (here.c ≡ third here) =
+        inr (inr (rw is_store refl)) in
+      let stands = operand turn here.c other is_third stay in
+      let side = is_float_value it.old it.placement here.c in
+      let width = fits_value it.old here.c in
+      let mapped = it.plan.value here.c in
+      let own_step = λ (now : State). store_step it.old it.placement now it.symbol here is_store in
+      rw (own_step s) (
+        then it (only_if width tt) _ λ _ is_fit.
+          then it (address it.old it.placement s here) _ λ at found.
+            then it (value it.old it.placement s here.c) _ λ less is_less.
+              let aimed = aims turn is_access aim middle at reaches found in
+              let u = aimed.ready in
+              let (more, is_more, has) = stands.follows less is_less in
+              let (early, has_word) : IsOperand it.old s.position here.c =
+                rw is_store at
+                  (it.are_shaped.0.operands_come_first s.position
+                    (Falling.is_later turn other)).2 in
+              let kept : value it.whole it.placement u mapped ≡ some more =
+                same_value it.whole it.placement it.symbol t u mapped aimed.adds.frame.0 (
+                  aimed.adds.values mapped (
+                    rw turn.fell.is_placed.0 (
+                      it.is_rebuilding.are_early here.c s.position (stay, has_word) early
+                        turn.fell.is_placed.1)))
+                ∙ is_more in
+              let (word, known, covers) : (word : Word) × ((source < u.position) ⊎ (source ≡ 0)
+                    → value it.whole it.placement u source ≡ some word)
+                  × ((index : ℕ) → index < here.width → Covers (less index) (word index)) =
+                elim taken [
+                  | inl (short, between) ↦
+                      takes source less more u aimed.adds.is_quiet aimed.is_fine
+                        (rw aimed.is_at between) (short, kept, has)
+                        (by_test (eqb mapped 0)
+                          (λ any.
+                            let same : mapped ≡ 0 = grind_qf only any in
+                            rw (same, op_found it.whole 0 _ it.are_shaped.1.starts_with_any)
+                              (grind_qf only (holds width is_fit, short)))
+                          λ later.
+                            let same_side = rw later at (stands.is_as less is_less side grind_qf) in
+                            grind_qf only (same_side, holds width is_fit, short))
+                  | inr (whole, same) ↦ (more, λ _. rw same kept,
+                      rw whole (
+                        whole_operand turn here.c other is_third stay
+                          (grind_qf only (holds width is_fit, whole)) less more (is_less, is_more)))
+                ] in
+              puts aim middle source at less word is_store aimed (is_fit, found, is_less) known
+                covers how on)
+    where
+      -- Another value has the bytes that are stored.
+      takes : (source : ℕ) (less more : Word) (u : State)
+          → IsQuiet it.whole it.placement it.symbol u
+          → IsFine it u
+          → GivesBetween it.whole u.position u.position
+              (taken_from source here.width)
+              (taken_from (it.plan.value here.c) here.width)
+          → (here.width ≤ 8)
+            × (value it.whole it.placement u (it.plan.value here.c) ≡ some more)
+            × IsMore less more
+          → cond
+              (is_float_value it.whole it.placement (it.plan.value here.c))
+              (is_wide here.width)
+              (is_width here.width)
+            ≡ true
+          → (word : Word) × ((source < u.position) ⊎ (source ≡ 0)
+              → value it.whole it.placement u source ≡ some word)
+            × ((index : ℕ) → index < here.width → Covers (less index) (word index))
+      takes source less _ u quiet fine between (short, kept, has) fits_too =
+          let gave =
+            gives it u (low_part here.width less unknown) between
+              (refl, quiet.goes_on, quiet.has_nothing.0, quiet.has_nothing.1) fine
+              (_, rw (fits_too, kept) refl, low_part_more here.width has) in
+          let (part, is_part, has_part) = gave.has in
+          let source_width =
+            cond (is_float_value it.whole it.placement source) (is_wide here.width)
+              (is_width here.width) in
+          let (_, _, rest) = bind_found (only_if source_width tt) _ is_part in
+          let (word, is_word, last) =
+            bind_found (value it.whole it.placement gave.ready source) _ rest in
+          (word,
+            elim [
+              | inl before ↦
+                  sym (
+                    same_value it.whole it.placement it.symbol u gave.ready source gave.adds.frame.0
+                      (gave.adds.values source before))
+                  ∙ is_word
+              | inr any ↦
+                  ap (value it.whole it.placement u) any
+                  ∙ sym (ap (value it.whole it.placement gave.ready) any)
+                  ∙ is_word
+            ],
+            λ index inside.
+              let same : part index ≡ word index =
+                sym (ap (λ (own : Word). own index) (some-injective _ part last))
+                ∙ in_low_part here.width index word unknown inside in
+              subst (Covers (less index)) same (
+                subst (λ byte. Covers byte (part index))
+                  (in_low_part here.width index less unknown inside)
+                  (bytes_of has_part index (omega only (inside, short)))))

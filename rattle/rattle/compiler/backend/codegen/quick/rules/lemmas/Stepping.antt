@@ -1,0 +1,478 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What one step changes.
+
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌<◌, ◌^◌
+from Rattle.flat_ir.specs.Lemmas.Positions use op_found
+from Rattle.flat_ir.specs.Meaning use
+    Move, State, about_to_send, address, after_call, calling, calls, changed, computed, copies,
+    extended, fits_vector, forbidden, giving, goes, halts, has_class, having_loaded, hidden_offset,
+    is_as, is_empty, is_float_value, jumping, loading, move, next, only, onward, pending, reads,
+    returns, sending, settle_all, stack_words, step, takes_outgoing, test, value, word, word_for,
+    writes
+from Rattle.flat_ir.specs.Operators use is_width
+from Rattle.flat_ir.specs.Program use
+    Placement, Program, atomic_call, gives_value, indirect_call, is_jump_to, never, op_at,
+    parameter_keys, result_keys, symbol_call, target
+from Rattle.flat_ir.specs.Words use Word, is_marked, low_part, number_in, plain, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_stages.specs.Building use falls_through, is_pure
+from Rattle.wide_run.specs.Run use Junk
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use only_if, ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds, only_if_found
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use refl, subst, subst⁻¹, ◌≡◌
+
+abbrev pub may_wait : Kind → Bool
+may_wait Kind.Store = true
+may_wait Kind.Copy = true
+may_wait Kind.Atomic = true
+may_wait Kind.Call = true
+may_wait Kind.Return = true
+may_wait _ = false
+
+-- It gives no value, sets no variable and starts no loop.
+abbrev pub only_passes : Kind → Bool
+only_passes Kind.Nothing = true
+only_passes Kind.Constant = true
+only_passes Kind.Frame = true
+only_passes Kind.Store = true
+only_passes Kind.Copy = true
+only_passes Kind.Expose = true
+only_passes Kind.Barrier = true
+only_passes Kind.Outgoing = true
+only_passes Kind.Call = true
+only_passes Kind.Label = true
+only_passes Kind.EndLoop = true
+only_passes Kind.Branch = true
+only_passes _ = false
+
+pub record AreSame (old new : State) : Type 0 where
+  pub base : new.base ≡ old.base
+  pub values : new.values ≡ old.values
+  pub variables : new.variables ≡ old.variables
+
+abbrev pub before : State → ℕ → Option Word
+before now index = cond (ltb index now.position) (now.values index) none
+
+mod _ (program : Program) (placement : Placement) (symbol : ℕ → ℕ) (now : State) where
+  abbrev pub here : Op
+  here = op_at program now.position
+
+  pub record Gives (later : State) : Type 0 where
+    pub word : Word
+    pub is_inside : now.position < length program.ops
+    pub gives_value : gives_value here.kind ≡ true
+    pub base : later.base ≡ now.base
+    pub values : later.values ≡ changed now.values now.position (some word)
+    pub variables : later.variables ≡ now.variables
+    pub is_computed :
+        (is_pure here.kind ≡ true) ⊎ (here.kind ≡ Kind.Get) ⊎ (here.kind ≡ Kind.Symbol)
+        → computed program placement now symbol here ≡ some word
+    pub has_class : has_class program placement now here word ≡ true
+
+  pub record Sets (later : State) : Type 0 where
+    pub word : Word
+    pub is_set : here.kind ≡ Kind.Set
+    pub is_value : value program placement now here.a ≡ some word
+    pub base : later.base ≡ now.base
+    pub values : later.values ≡ now.values
+    pub variables : later.variables ≡ changed now.variables here.c word
+
+  pub record Loops (later : State) : Type 0 where
+    pub is_loop : here.kind ≡ Kind.Loop
+    pub base : later.base ≡ now.base
+    pub values : later.values ≡ before now
+    pub variables : later.variables ≡ now.variables
+
+  pub data Changes (later : State) : Type 0 where
+    waits :
+        may_wait here.kind ≡ true
+        → later.position ≡ now.position
+        → AreSame now later
+        → Changes later
+    passes :
+        (only_passes here.kind ≡ true) × (falls_through here ≡ true)
+        → later.position ≡ suc now.position
+        → AreSame now later
+        → Changes later
+    jumps :
+        is_jump_to here.c here ≡ true
+        → target program now.position here.c ≡ some later.position
+        → AreSame now later
+        → Changes later
+    ends :
+        (here.kind ≡ Kind.Call) × (falls_through here ≡ false)
+        → later.position ≡ length program.ops
+        → AreSame now later
+        → Changes later
+    gives : later.position ≡ suc now.position → Gives later → Changes later
+    sets : later.position ≡ suc now.position → Sets later → Changes later
+    loops : later.position ≡ suc now.position → Loops later → Changes later
+
+  abbrev pub GaveUp : (number : ℕ) → State → Type 0
+  GaveUp number later = (number ≡ never) × (later.position ≡ length program.ops) × AreSame now later
+
+  abbrev pub Makes : Move → Type 0
+  Makes (goes next) = (junk : Junk) → Changes (next junk)
+  Makes (reads _ _ next) = (bits : ℕ) (later : State) → next bits ≡ some later → Changes later
+  Makes (writes _ _ _ later) = Changes later
+  Makes (copies _ _ _ later) = Changes later
+  Makes (calls number _ next) =
+      (results : List ℕ) → GaveUp number (next results) ⊎ Changes (next results)
+  Makes _ = Unit
+
+  record MayMake (found : Option Move) : Type 0 where
+    makes : (it : Move) → found ≡ some it → Makes it
+
+  made : {it : Move} → Makes it → MayMake (some it)
+  made {it} makes = record { makes = λ own same. subst Makes (some-injective it own same) makes }
+
+  goes_to : {later : State} → Changes later → MayMake (some (goes λ _. later))
+  goes_to changes = made λ _. changes
+
+  reads_for : {size address : ℕ} {rest : ℕ → Option State}
+      → ((bits : ℕ) (later : State) → rest bits ≡ some later → Changes later)
+      → MayMake (some (reads size address rest))
+  reads_for changes = made changes
+
+  writes_to : {size address bits : ℕ} {later : State}
+      → Changes later
+      → MayMake (some (writes size address bits later))
+  writes_to changes = made changes
+
+  copies_to : {size from to : ℕ} {later : State}
+      → Changes later
+      → MayMake (some (copies size from to later))
+  copies_to changes = made changes
+
+  stuck : MayMake none
+  stuck = record { makes = λ _ never. absurd (cc only never) }
+
+  then : {A : Type 0} (first : Option A) {rest : A → Option Move}
+      → ((it : A) → first ≡ some it → MayMake (rest it))
+      → MayMake (first >>= rest)
+  then none _ = stuck
+  then (some it) makes = makes it refl
+
+  either : (test : Bool) {first second : Option Move}
+      → MayMake first
+      → MayMake second
+      → MayMake (cond test first second)
+  either true first _ = first
+  either false _ second = second
+
+  one_of : (test : Bool) {first second : Move}
+      → MayMake (some first)
+      → MayMake (some second)
+      → MayMake (some (cond test first second))
+  one_of true first _ = first
+  one_of false _ second = second
+
+  if_so : (test : Bool) {it : Move} → (test ≡ true → MayMake (some it)) → MayMake (only_if test it)
+  if_so true makes = makes refl
+  if_so false _ = stuck
+
+  by_sent : (sent : Option (List ℕ)) {first : Option Move} {next : List ℕ → Option Move}
+      → MayMake first
+      → ((words : List ℕ) → MayMake (next words))
+      → MayMake (elim sent [ none ↦ first | some words ↦ next words ])
+  by_sent none first _ = first
+  by_sent (some words) _ next = next words
+
+  abbrev unchanged : {later : State}
+      → (later.base ≡ now.base) × (later.values ≡ now.values) × (later.variables ≡ now.variables)
+      → AreSame now later
+  unchanged (base, values, variables) = record {
+    base = base;
+    values = values;
+    variables = variables;
+  }
+
+  gives_up : MayMake (some (forbidden program placement now))
+  gives_up = made λ _. inl (refl, refl, unchanged (refl, refl, refl))
+
+  mod _ {kind : Kind} (same : here.kind ≡ kind) where
+    waiting :
+        may_wait kind ≡ true
+        → (junk : Junk) (words : List ℕ) → Changes (about_to_send program placement now junk words)
+    waiting may _ _ = waits (rw same may) refl (unchanged (refl, refl, refl))
+
+    waits_for :
+        may_wait kind ≡ true
+        → {words : Junk → List ℕ}
+        → MayMake (some (goes λ junk. about_to_send program placement now junk (words junk)))
+    waits_for may = made λ junk. waiting may junk _
+
+    sends :
+        may_wait kind ≡ true
+        → (words : List Word) (action : List ℕ → Move)
+        → ((numbers : List ℕ) → Makes (action numbers))
+        → MayMake (some (sending program placement now words action))
+    sends may words action acts = one_of _ gives_up (by_words now.sent)
+      where
+        by_words : (sent : Option (List ℕ))
+            → MayMake (some (elim sent [
+              | none ↦ goes λ junk. about_to_send program placement now junk (settle_all words junk)
+              | some numbers ↦ action numbers
+            ]))
+        by_words none = made λ junk. waiting may junk _
+        by_words (some numbers) = made (acts numbers)
+
+    goes_on : {later : State}
+        → (only_passes kind ≡ true) × (falls_through (record here { kind = kind }) ≡ true)
+        → (later.position ≡ suc now.position)
+          × (later.base ≡ now.base)
+          × (later.values ≡ now.values)
+          × (later.variables ≡ now.variables)
+        → Changes later
+    goes_on passing (position, base, values, variables) =
+        passes (rw same passing) position (unchanged (base, values, variables))
+
+    jumps_to :
+        is_jump_to here.c (record here { kind = kind }) ≡ true
+        → MayMake (jumping program placement now here.c)
+    jumps_to is_jump =
+        then (target program now.position here.c)
+          λ _ lands. goes_to (jumps (rw same is_jump) lands (unchanged (refl, refl, refl)))
+
+    mod _ (is_inside : now.position < length program.ops) (is_value : gives_value kind ≡ true) where
+      giving_word : (later : State) (word : Word)
+          → (later.position ≡ suc now.position)
+            × (later.base ≡ now.base)
+            × (later.values ≡ now.values)
+            × (later.variables ≡ now.variables)
+          → ((is_pure kind ≡ true) ⊎ (kind ≡ Kind.Get) ⊎ (kind ≡ Kind.Symbol)
+              → computed program placement now symbol here ≡ some word)
+          → has_class program placement now here word ≡ true
+          → Changes (giving program placement now later word)
+      giving_word _ word (position, base, _, variables) is_computed class = gives position (record {
+        word = word;
+        is_inside = is_inside;
+        gives_value = rw same is_value;
+        base = base;
+        values = refl;
+        variables = variables;
+        is_computed = λ reads_only. is_computed (rw same at reads_only);
+        has_class = class;
+      })
+
+      computes : MayMake (
+          computed program placement now symbol here >>= λ it.
+          only_if (has_class program placement now here it) (
+            only program placement now
+              (giving program placement now (onward program placement now) it)))
+      computes = then (computed program placement now symbol here) λ it is_computed.
+          if_so (has_class program placement now here it) λ class. made λ _.
+            giving_word (onward program placement now) it (refl, refl, refl, refl)
+              (λ _. is_computed) class
+
+  all_same : {A : Type 0} {a : A} {B : Type 0} {b : B} {C : Type 0} {c : C} {D : Type 0} {d : D}
+      → (a ≡ a) × (b ≡ b) × (c ≡ c) × (d ≡ d)
+  all_same = (refl, refl, refl, refl)
+
+  mod _ (is_inside : now.position < length program.ops) where
+    loaded :
+        here.kind ≡ Kind.Load
+        → (word : Word) (later : State) → having_loaded program placement now here word ≡ some later
+        → Changes later
+    loaded same word _ is_loaded =
+        let whole =
+          cond (eqb here.class 16) (low_part here.width word unknown)
+            (extended program placement now here (not (eqb here.c 0)) word) in
+        let (class, is_later) =
+          only_if_found (has_class program placement now here whole) _ is_loaded in
+        subst Changes is_later (
+          giving_word same is_inside refl (onward program placement now) whole all_same
+            (λ no. absurd (grind_qf only no)) class)
+
+    setting :
+        here.kind ≡ Kind.Set
+        → (word : Word) (is_any : Bool) → value program placement now here.a ≡ some word
+        → Changes
+            (record (cond is_any (next program placement now) (onward program placement now)) {
+              variables = changed now.variables here.c word;
+            })
+    setting same word true is_value = sets refl (record {
+      word = word;
+      is_set = same;
+      is_value = is_value;
+      base = refl;
+      values = refl;
+      variables = refl;
+    })
+    setting same word false is_value = sets refl (record {
+      word = word;
+      is_set = same;
+      is_value = is_value;
+      base = refl;
+      values = refl;
+      variables = refl;
+    })
+
+    syncs :
+        here.kind ≡ Kind.Atomic
+        → (words : List Word)
+        → only_if (is_width here.width && leb here.x 4 && eqb here.class 8) tt ≡ some tt
+        → MayMake (some (
+            sending program placement now words λ numbers.
+              calls (atomic_call here.x here.width) numbers λ results.
+                giving program placement now (after_call program placement now) (
+                  cond
+                    (eqb here.x 1)
+                    unknown
+                    (low_part here.width (plain (get_or results 0 0)) unknown))))
+    syncs same words valid = sends same refl words _ λ _ _.
+        let whole : here.class ≡ 8 = grind_qf only (only_if_found _ tt valid).0 in
+        inr (
+          giving_word same is_inside refl (after_call program placement now) _ all_same
+            (λ no. absurd (grind_qf only no)) (rw (same, whole)))
+
+    calls_out : here.kind ≡ Kind.Call → MayMake (some (calling program placement now here))
+    calls_out same =
+        let stack = stack_words now.outgoing in
+        let callee =
+          cond (eqb here.x 1 || eqb here.x 2) (indirect_call (eqb here.x 2) stack)
+            (symbol_call here.c stack) in
+        let action = λ (words : List ℕ). calls callee words λ results.
+          record (after_call program placement now) {
+            position = cond (eqb here.x 3) (length program.ops) (suc now.position);
+            incoming = word_for result_keys results;
+          } in
+        one_of (eqb here.x 3 || placement.may_call)
+          (sends same refl (map (pending now.outgoing) (parameter_keys stack)) action λ _ _. inr (
+            by_test (eqb here.x 3)
+              (λ for_good.
+                ends (same, rw (same, for_good)) (rw for_good) (unchanged (refl, refl, refl)))
+              λ comes_back. goes_on same (refl, rw comes_back) (rw comes_back, refl, refl, refl)))
+          gives_up
+
+    incoming_class :
+        here.kind ≡ Kind.Incoming
+        → (word : Word) → computed program placement now symbol here ≡ some word
+        → has_class program placement now here word ≡ true
+    unfolding computed
+    incoming_class same _ is_computed =
+        let wanted = cond (leb 16 here.x && ltb here.x 32) 16 8 in
+        let (_, valid, _) =
+          bind_found (only_if (eqb here.class wanted) tt) _ (rw same at is_computed) in
+        let class = (only_if_found (eqb here.class wanted) tt valid).0 in
+        rw same (grind_qf only class)
+
+    receives :
+        here.kind ≡ Kind.Incoming
+        → MayMake (
+            computed program placement now symbol here >>= λ it. some (
+              only program placement now
+                (giving program placement now (next program placement now) it)))
+    receives same = then (computed program placement now symbol here) λ word is_computed. goes_to (
+        giving_word same is_inside refl (next program placement now) word all_same
+          (λ no. absurd (grind_qf only no)) (incoming_class same word is_computed))
+
+    step_makes : MayMake (step program placement now symbol here)
+    unfolding step computed
+    step_makes = by_kind here.kind refl
+      where
+        is_loading :
+            here.kind ≡ Kind.Load
+            → step program placement now symbol here ≡ loading program placement now here
+        is_loading same = rw same
+
+        by_kind :
+            (kind : Kind) → here.kind ≡ kind → MayMake (step program placement now symbol here)
+        by_kind Kind.Nothing same = rw same (goes_to (goes_on same (refl, refl) all_same))
+        by_kind Kind.Constant same = rw same (goes_to (goes_on same (refl, refl) all_same))
+        by_kind Kind.Frame same = rw same (
+            made λ _.
+              by_test (eqb here.x 0) (λ is_it. rw is_it (goes_on same (refl, refl) all_same))
+                λ is_not. rw is_not (goes_on same (refl, refl) all_same))
+        by_kind Kind.Load same = subst⁻¹ MayMake (is_loading same) (
+            then
+              (only_if (cond (eqb here.class 16) (fits_vector here.width) (is_width here.width)) tt)
+              λ _ _. then (address program placement now here) λ at _.
+                either (leb (2 ^ 63) at)
+                  (then (hidden_offset program placement now here.a at here.width) λ place _.
+                    let bytes = λ (index : ℕ). now.hidden place.0 (place.1 + index) in
+                    then (having_loaded program placement now here bytes)
+                      λ later is_loaded. goes_to (loaded same bytes later is_loaded))
+                  (reads_for λ bits later is_loaded. loaded same (plain bits) later is_loaded))
+        by_kind Kind.Store same = rw same (
+            then
+              (only_if
+                (cond (is_float_value program placement here.c) (fits_vector here.width)
+                  (is_width here.width))
+                tt)
+              λ _ _. then (address program placement now here) λ at _.
+                then (value program placement now here.c) λ it _.
+                  either (leb (2 ^ 63) at)
+                    (then (hidden_offset program placement now here.a at here.width)
+                      λ _ _. goes_to (goes_on same (refl, refl) all_same))
+                    (either (is_marked here.width it) gives_up (
+                      by_sent now.sent (waits_for same refl)
+                        λ _. writes_to (goes_on same (refl, refl) all_same))))
+        by_kind Kind.Atomic same = rw same (
+            then (only_if (is_width here.width && leb here.x 4 && eqb here.class 8) tt) λ _ valid.
+              then (word program placement now here.a) λ pointer _.
+                then (word program placement now here.b) λ first _.
+                  then (word program placement now here.c)
+                    λ second _. syncs same [ pointer, first, second ] valid)
+        by_kind Kind.Copy same = rw same (
+            then (word program placement now here.a) λ to _.
+              then (word program placement now here.b) λ from _.
+                either (is_marked 8 to || is_marked 8 from) gives_up (
+                  by_sent now.sent (waits_for same refl) λ _. then (number_in 8 to) λ _ _.
+                    then (number_in 8 from)
+                      λ _ _. either _ (copies_to (goes_on same (refl, refl) all_same)) stuck))
+        by_kind Kind.Expose same = rw same (
+            then (word program placement now here.a) λ it _.
+              one_of (is_marked 8 it) gives_up (made λ _. goes_on same (refl, refl) all_same))
+        by_kind Kind.Barrier same = rw same (made λ _. inr (goes_on same (refl, refl) all_same))
+        by_kind Kind.Set same = rw same (
+            then (only_if (is_as program placement (program.is_float here.c) here.a) tt) λ _ _.
+              then (value program placement now here.a)
+                λ it is_value. goes_to (setting same it (eqb here.a 0) is_value))
+        by_kind Kind.Outgoing same = rw same (
+            then (only_if (eqb here.x 32 || is_as program placement (leb 16 here.x) here.a) tt)
+              λ _ _.
+                then (value program placement now here.a)
+                  λ _ _. goes_to (goes_on same (refl, refl) all_same))
+        by_kind Kind.Call same = rw same (calls_out same)
+        by_kind Kind.Return same =
+            rw same (sends same refl (map (pending now.outgoing) result_keys) returns λ _. tt)
+        by_kind Kind.Unreachable same = rw same stuck
+        by_kind Kind.Label same = rw same (goes_to (goes_on same (refl, refl) all_same))
+        by_kind Kind.Loop same = rw same (
+            made λ _.
+              loops refl (record { is_loop = same; base = refl; values = refl; variables = refl }))
+        by_kind Kind.EndLoop same = rw same (goes_to (goes_on same (refl, refl) all_same))
+        by_kind Kind.Jump same = rw same (jumps_to same (grind_qf only))
+        by_kind Kind.Branch same = rw same (
+            then (test program placement now here) λ holds _.
+              either holds (jumps_to same (grind_qf only))
+                (goes_to (goes_on same (refl, refl) all_same)))
+        by_kind Kind.Incoming same = subst⁻¹ MayMake (rw same) (receives same)
+        by_kind kind same = subst⁻¹ MayMake (rw same) (computes same is_inside refl)
+
+  pub move_makes : Makes (move program placement now symbol)
+  unfolding move
+  move_makes =
+      (one_of now.gives_up gives_up (
+          made (
+            or_halts _ (
+              then (get_elem? program.ops now.position) λ op found.
+                then (only_if (is_empty now.outgoing || takes_outgoing op) tt) λ _ _.
+                  subst (λ own. MayMake (step program placement now symbol own))
+                    (op_found program now.position op found)
+                    (step_makes (index_in_bounds program.ops now.position op found)))))).makes
+        _ refl
+    where
+      or_halts : (it : Option Move) → MayMake it → Makes (elim it [ some own ↦ own | none ↦ halts ])
+      or_halts (some own) may = may.makes own refl
+      or_halts none _ = tt

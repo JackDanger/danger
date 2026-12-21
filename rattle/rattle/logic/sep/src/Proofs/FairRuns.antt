@@ -1,0 +1,393 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The claims about fair runs aren't empty. A run that can't halt or get to a goal goes on as a fair
+-- and quiet one. So `EndsFairly` and `CallReturns` each yield a finite run.
+--
+-- That is concluded under `¬ ¬`, since the search for the run has no bound.
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.Options use any, without
+from RattleLanguage.Value use Value
+from RattleMachine.Fairness use HasTurn, access_count, is_runnable, missed_writes, mover
+from RattleMachine.Machine use
+    State, Step, StepBy, Steps, awaken, first_step, halted, has_ended, is_asleep, is_blocked, moves,
+    no_steps, pauses, running, schedules, wakes_up
+from RattleMachine.Proofs.Fairness use EndlessRun, as_run
+from RattleMachine.Proofs.Messages use NoneBelow
+from RattleMachine.Proofs.Progress use by_option
+from RattleMachine.Thread use Caller, Thread, at_node, calls
+from RattleMachine.World use Sleeper, World
+from RattleMemory.Memory use ThreadId
+from RattleSep.Conclusion use CallReturns, EndsFairly, FairQuietRun, GoesQuiet, may_hang, sets_back
+from RattleSep.Proofs.OrdinaryRuns use
+    CanReach, Ends, GetsBack, HasQuietAnswers, IsOrdinary, arrived, goes_on, has_halted,
+    invents_a_call, scheduled_misses, times_out
+from RattleSep.Proofs.OrdinarySteps use ordinary_step
+from RattleTrees.Node use op
+from RattleTrees.Tree use op, root
+from RattleTriples.Outside use Outside
+from native.Bool use eqb
+from native.List use get_elem?, set
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inr
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Turns go 0, then 1 0, then 2 1 0, and so on, however many threads there are.
+
+abbrev tick : ThreadId × ℕ → ThreadId × ℕ
+tick (zero, round) = (suc round, suc round)
+tick (suc t, round) = (t, round)
+
+abbrev clock : (time : ℕ) → ThreadId × ℕ
+clock zero = (0, 0)
+clock (suc k) = tick (clock k)
+
+counts_down :
+    (n k t round : ℕ) → clock k ≡ (n + t, round) → (j : ℕ) × n + k ≤ j × (clock j ≡ (t, round))
+counts_down zero k t round e = let same : 0 + t ≡ t = omega in (k, omega, e ∙ λ i. (same i, round))
+counts_down (suc n) k t round e =
+    let same : suc n + t ≡ suc (n + t) = omega in
+    let (j, later, there) = counts_down n (suc k) t round (ap tick (e ∙ λ i. (same i, round))) in
+    (j, omega only later, there)
+
+round_begins : (round : ℕ) → (k : ℕ) × (clock k ≡ (round, round))
+round_begins zero = (0, refl)
+round_begins (suc round) =
+    let (k, e) = round_begins round in
+    let same : round ≡ round + 0 = omega in
+    let (j, _, last) = counts_down round k 0 round (e ∙ λ i. (same i, round)) in
+    (suc j, ap tick last)
+
+comes_again : (t : ThreadId) (k : ℕ) → (j : ℕ) × k ≤ j × ((clock j).0 ≡ t)
+comes_again t k =
+    let (begun, e) = round_begins (k + t) in
+    let (j, later, there) = counts_down k begun t (k + t) e in
+    (j, omega only later, λ i. (there i).0)
+
+-- A thread gets two turns in a row, since it may need the first to time out.
+abbrev twice : (ℕ → ThreadId) → ℕ → ThreadId
+twice turns (suc (suc k)) = twice (λ j. turns (suc j)) k
+twice turns _ = turns 0
+
+in_a_row : (turns : ℕ → ThreadId) (j : ℕ)
+    → (i : ℕ) × j ≤ i × (twice turns i ≡ turns j) × (twice turns (suc i) ≡ turns j)
+in_a_row turns zero = (0, omega, refl, refl)
+in_a_row turns (suc j) =
+    let (i, later, one, two) = in_a_row (λ k. turns (suc k)) j in
+    (suc (suc i), omega only later, one, two)
+
+abbrev whose_turn : (time : ℕ) → ThreadId
+whose_turn = twice λ k. (clock k).0
+
+by_bool : {Goal : Type 0} (b : Bool) → (b ≡ true → Goal) → (b ≡ false → Goal) → Goal
+by_bool true yes_case _ = yes_case refl
+by_bool false _ no_case = no_case refl
+
+not_both : {Goal : Type 0} {b : Bool} → b ≡ true → b ≡ false → Goal
+not_both yes_case no_case = let clash = sym yes_case ∙ no_case in absurd (cc only clash)
+
+none_left : (test : Sleeper → Bool) (all : List Sleeper) → any test (without test all) ≡ false
+none_left test [] = refl
+none_left test (first ∷ rest) =
+    let kept = λ (b : Bool). any test (cond b (without test rest) (first ∷ without test rest)) in
+    by_bool (test first) (λ e. ap kept e ∙ none_left test rest)
+      λ e. ap kept e ∙ λ i. e i || none_left test rest i
+
+abbrev in_front : {A : Type 0} → A → (ℕ → A) → ℕ → A
+in_front first _ zero = first
+in_front _ rest (suc k) = rest k
+
+-- ---- The run
+
+mod _ (program : Program) (outside : Outside) where
+  abbrev has_to_wait : World → ThreadId → Thread → Bool
+  has_to_wait w t thread =
+      cond (is_asleep w t) (is_blocked w t) (may_hang outside thread || has_ended t thread)
+
+  runnable_thread : (threads : List Thread) (w : World) (t : ThreadId)
+      → is_runnable (may_hang outside) (running threads w) t ≡ true
+      → (thread : Thread) × (get_elem? threads t ≡ some thread) × (has_to_wait w t thread ≡ false)
+  runnable_thread threads w t runnable =
+      let test = λ (found : Option Thread). elim found as (λ _. Bool) [
+        | some thread ↦ not (has_to_wait w t thread)
+        | none ↦ false
+      ] in
+      by_option (get_elem? threads t) (λ e. not_both runnable (ap test e))
+        λ thread e. (thread, e,
+          by_bool (has_to_wait w t thread) (λ waits. not_both runnable (ap test e ∙ ap not waits))
+            λ free. free)
+
+  -- An endless quiet run in which each thread gets its turns.
+  record GoesOn (state : State) : Type 0 where
+    run : EndlessRun program
+    starts : state ≡ running (run.threads 0) (run.world 0)
+    turns : (u : ThreadId) (k : ℕ) → (j : ℕ) × k ≤ j × HasTurn (may_hang outside) (as_run run) u j
+    quiet : GoesQuiet outside (as_run run)
+    since : ℕ
+    reads_latest : (k : ℕ) → since ≤ k → missed_writes (run.step k) ≡ []
+
+  abbrev is_fair : {state : State} → GoesOn state → FairQuietRun program outside state
+  is_fair it = record {
+    run = as_run it.run;
+    starts = it.starts;
+    endless = λ k. (it.run.threads k, it.run.world k, refl);
+    fair = record {
+      to_threads = it.turns;
+      to_writes = λ now. (it.since,
+          λ k late.
+            subst (NoneBelow (access_count ((as_run it.run).state now)))
+              (sym (it.reads_latest k late)) refl);
+    };
+    quiet = it.quiet;
+  }
+
+  -- Fairness and quiet ask nothing of how a run begins.
+  abbrev step_before : {later : State} (threads : List Thread) (w : World) (it : GoesOn later)
+      → Step program (running threads w) (running (it.run.threads 0) (it.run.world 0))
+      → GoesOn (running threads w)
+  step_before threads w it first = record {
+    run = record {
+      threads = in_front threads it.run.threads;
+      world = in_front w it.run.world;
+      step = elim [ zero ↦ first | suc k ↦ it.run.step k ];
+    };
+    starts = refl;
+    turns = λ u k. let (j, later, has) = it.turns u k in (suc j, omega only later, has);
+    reads_latest = elim [
+      | zero ↦ λ h. absurd (omega only h)
+      | suc k ↦ λ h. it.reads_latest k (omega only h)
+    ];
+    quiet =
+        (in_front (cond (sets_back outside first) (suc (it.quiet.0 0)) (it.quiet.0 0)) it.quiet.0,
+          elim [ zero ↦ refl | suc k ↦ it.quiet.1 k ]);
+    since = suc it.since;
+  }
+
+  mod _ (answers : HasQuietAnswers program outside) (Goal : List Thread → World → Type 0) where
+    record Stuck : Type 0 where
+      threads : List Thread
+      world : World
+      for_good : ¬ (CanReach program outside Goal (running threads world))
+
+    abbrev CanRun : Stuck → ThreadId → Type 0
+    CanRun it who = is_runnable (may_hang outside) (running it.threads it.world) who ≡ true
+
+    record Move (from : Stuck) (who : ThreadId) : Type 0 where
+      to : Stuck
+      step : Step program (running from.threads from.world) (running to.threads to.world)
+      no_setback : sets_back outside step ≡ false
+      reads_latest : missed_writes step ≡ []
+      if_awake :
+          CanRun from who
+          → is_asleep from.world who ≡ false
+          → (thread : Thread) × (mover step ≡ some (who, thread))
+      if_timed : CanRun from who → is_asleep from.world who ≡ true → is_asleep to.world who ≡ false
+
+    neither : (a b : Bool) → (a || b) ≡ false → (a ≡ false) × (b ≡ false)
+    neither a b e = grind_qf only e
+
+    mod _ (it : Stuck) (who : ThreadId) (thread : Thread)
+        (found : get_elem? it.threads who ≡ some thread)
+        (free : has_to_wait it.world who thread ≡ false) where
+      abbrev waits_if : (asleep : Bool) → Bool
+      waits_if asleep =
+          cond asleep (is_blocked it.world who) (may_hang outside thread || has_ended who thread)
+
+      sleeper_move : is_asleep it.world who ≡ true → Move it who
+      sleeper_move asleep = record {
+        to = record {
+          threads = it.threads;
+          world = awaken who it.world;
+          for_good = λ rest.
+              it.for_good
+                (times_out it.threads it.world who asleep (ap waits_if (sym asleep) ∙ free) rest);
+        };
+        step = wakes_up it.threads it.world who asleep;
+        no_setback = refl;
+        reads_latest = refl;
+        if_awake = λ _. not_both asleep;
+        if_timed = λ _ _. none_left (λ s. eqb s.thread who) it.world.sleepers;
+      }
+
+      awake_move : is_asleep it.world who ≡ false → Move it who
+      awake_move awake =
+          let (prompt, more) =
+            neither (may_hang outside thread) (has_ended who thread)
+              (ap waits_if (sym awake) ∙ free) in
+          let (state, step, ordinary) =
+            ordinary_step program outside it.threads it.world who thread answers more
+              (prompt, λ forged. it.for_good (invents_a_call _ _ who thread found forged)) in
+          by_state state step ordinary more
+        where
+          by_state : (state : State) (step : StepBy program it.threads it.world who thread state)
+              → IsOrdinary outside step
+              → has_ended who thread ≡ false
+              → Move it who
+          by_state (halted how events) step ordinary more = absurd (it.for_good (
+                goes_on _ _ who thread found awake (_, step, ordinary) more
+                  (has_halted how events)))
+          by_state (running threads w) step ordinary more = record {
+            to = record {
+              threads = threads;
+              world = w;
+              for_good = λ rest.
+                  it.for_good (goes_on _ _ who thread found awake (_, step, ordinary) more rest);
+            };
+            step = schedules _ _ who thread found awake step;
+            no_setback = ordinary.no_setback;
+            reads_latest = scheduled_misses found awake step ∙ ordinary.reads_latest;
+            if_awake = λ _ _. (thread, refl);
+            if_timed = λ _ asleep. not_both asleep awake;
+          }
+
+    -- A thread that can't run passes.
+    move : (it : Stuck) (who : ThreadId) → Move it who
+    move it who =
+        by_bool (is_runnable (may_hang outside) (running it.threads it.world) who)
+          (λ runnable.
+            let (thread, found, free) = runnable_thread it.threads it.world who runnable in
+            by_bool (is_asleep it.world who) (sleeper_move it who thread found free)
+              (awake_move it who thread found free))
+          λ waits. record {
+            to = it;
+            step = pauses _;
+            no_setback = refl;
+            reads_latest = refl;
+            if_awake = λ runnable. not_both runnable waits;
+            if_timed = λ runnable. not_both runnable waits;
+          }
+
+    mod _ (first : Stuck) where
+      abbrev state_at : (time : ℕ) → Stuck
+      state_at zero = first
+      state_at (suc k) = (move (state_at k) (whose_turn k)).to
+
+      abbrev run : EndlessRun program
+      run = record {
+        threads = λ k. (state_at k).threads;
+        world = λ k. (state_at k).world;
+        step = λ k. (move (state_at k) (whose_turn k)).step;
+      }
+
+      awake_turn : (k : ℕ) (u : ThreadId)
+          → whose_turn k ≡ u
+          → is_asleep (state_at k).world u ≡ false
+          → HasTurn (may_hang outside) (as_run run) u k
+      awake_turn k u e =
+          subst
+            (λ v.
+              is_asleep (state_at k).world v ≡ false → HasTurn (may_hang outside) (as_run run) v k)
+            e λ awake runnable. (move (state_at k) (whose_turn k)).if_awake runnable awake
+
+      gets_turn :
+          (u : ThreadId) (k : ℕ) → (j : ℕ) × k ≤ j × HasTurn (may_hang outside) (as_run run) u j
+      gets_turn u k =
+          let (j, late, e) = comes_again u k in
+          let (i, later, one, two) = in_a_row (λ n. (clock n).0) j in
+          let now = state_at i in
+          by_bool (is_runnable (may_hang outside) (running now.threads now.world) u)
+            (λ runnable.
+              by_bool (is_asleep now.world u)
+                (λ asleep. (suc i, omega only (late, later),
+                  awake_turn (suc i) u (two ∙ e) (
+                    subst
+                      (λ v.
+                        CanRun now v
+                        → is_asleep now.world v ≡ true
+                        → is_asleep (state_at (suc i)).world v ≡ false)
+                      (one ∙ e) (move now (whose_turn i)).if_timed runnable asleep)))
+                λ awake. (i, omega only (late, later), awake_turn i u (one ∙ e) awake))
+            λ waits. (i, omega only (late, later), λ runnable. not_both runnable waits)
+
+      abbrev stuck_goes_on : GoesOn (running first.threads first.world)
+      stuck_goes_on = record {
+        run = run;
+        starts = refl;
+        turns = gets_turn;
+        reads_latest = λ k _. (move (state_at k) (whose_turn k)).reads_latest;
+        quiet = (λ _. 0,
+            λ k. ap (λ b. cond {A = ℕ} b 1 0) (sym (move (state_at k) (whose_turn k)).no_setback));
+        since = 0;
+      }
+
+      never_arrives : (k : ℕ) → ¬ (Goal (run.threads k) (run.world k))
+      never_arrives k there = (state_at k).for_good (arrived _ _ there)
+
+  -- P holds of the run from some time on, whatever comes before.
+  steps_before : {before later : State} (P : EndlessRun program → (time : ℕ) → Type 0)
+      → ((state : State) (threads : List Thread) (w : World) (it : GoesOn state)
+            (first : Step program (running threads w) (running (it.run.threads 0) (it.run.world 0)))
+            (k : ℕ)
+          → P it.run k
+          → P (step_before threads w it first).run (suc k))
+      → Steps program before later
+      → (it : GoesOn later) × (k : ℕ) × P it.run k
+      → (it : GoesOn before) × (k : ℕ) × P it.run k
+  steps_before _ _ (no_steps _) it = it
+  steps_before P shifts (first_step {a = halted _ _} (pauses _) rest) it =
+      steps_before P shifts rest it
+  steps_before P shifts (first_step {a = running threads w} step rest) it =
+      let (later, k, holds) = steps_before P shifts rest it in
+      let first = subst (Step program (running threads w)) later.starts step in
+      (step_before threads w later first, suc k, shifts _ threads w later first k holds)
+
+  -- ---- The theorems
+
+  -- Any run so far goes on as a fair and quiet one, unless an ordinary run halts.
+  pub fair_run_exists : {initial state : State}
+      → HasQuietAnswers program outside
+      → Steps program initial state
+      → ¬ (Ends program outside state)
+      → FairQuietRun program outside initial
+  fair_run_exists {state = halted how events} _ _ endless = absurd (endless (has_halted how events))
+  fair_run_exists {state = running threads w} answers so_far endless =
+      is_fair
+        (steps_before (λ _ _. Unit {0}) (λ _ _ _ _ _ _ _. tt) so_far
+          (stuck_goes_on answers _ (record { threads = threads; world = w; for_good = endless }), 0,
+            tt)).0
+
+  pub fairly_ends : {initial state : State}
+      → HasQuietAnswers program outside
+      → EndsFairly program outside initial
+      → Steps program initial state
+      → ¬ (¬ (Ends program outside state))
+  fairly_ends answers ends so_far endless = ends (fair_run_exists answers so_far endless)
+
+  -- Wherever the call is made, an ordinary run can get back from it.
+  pub can_return : {initial : State} (i : Invocation)
+      → HasQuietAnswers program outside
+      → CallReturns program outside i initial
+      → (threads : List Thread) (w : World) (t : ThreadId) (next : Caller) (callers : List Caller)
+      → Steps program initial (running threads w)
+      → get_elem? threads t ≡ some (at_node (op (inr i) next) callers)
+      → is_asleep w t ≡ false
+      → let inside = set threads t (at_node (root (enter program i)) (next ∷ callers)) in
+        ¬ (¬ (GetsBack program outside t next callers (running inside w)))
+  can_return i answers returns threads w t next callers so_far found awake stays =
+      let caller = at_node (op (inr i) next) callers in
+      let Inside = λ (run : EndlessRun program) (since : ℕ).
+        (mover (run.step since) ≡ some (t, caller))
+        × ((k : ℕ) (v : Value)
+            → since < k
+            → ¬ (get_elem? (run.threads k) t ≡ some (at_node (root (next v)) callers))) in
+      let first : Stuck answers _ = record { threads = _; world = w; for_good = stays } in
+      let entered =
+        step_before threads w (stuck_goes_on answers _ first)
+          (schedules threads w t caller found awake (moves (calls i next callers))) in
+      let (it, since, facts) =
+        steps_before Inside
+          (λ _ _ _ _ _ _ h. (h.0,
+            elim [
+              | zero ↦ λ _ late. absurd (omega only late)
+              | suc j ↦ λ v late. h.1 j v (omega only late)
+            ]))
+          so_far (entered, 0, (refl,
+            elim [
+              | zero ↦ λ _ late. absurd (omega only late)
+              | suc j ↦ λ v _ back. never_arrives answers _ first j (v, back)
+            ])) in
+      returns (is_fair it) t since next callers facts.0 facts.1

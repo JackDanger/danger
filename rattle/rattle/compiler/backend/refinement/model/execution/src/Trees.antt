@@ -1,0 +1,128 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The model gives an instruction as a tree of requests to the machine. This is what such a tree
+-- does when no other thread touches the memory that it uses.
+
+from Prim.Native.Nat use ◌≤◌
+from RattleX86Words.Lists use Every
+from X86.Base.Address use Bytes-loc, Contents, Contents-read, Contents-write, Loc-place, PAddr
+from X86.Base.Bits use Bits
+use X86.Base.Table
+from X86.Config.Profile use Profile, allows
+from X86.Init use false, some, true, ◌≡◌
+from X86.Machine.Memory use RmwKind, StoreKind
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req, Req-Ans
+from X86.State.Interrupt use Exception
+from X86.State.Regs use Regs
+from X86.State.Translation use
+    Access, Access-isShadow, Access-isUser, AccessKind, TlbOp, Translation
+from std.List use map
+
+-- What a tree may ask for, and how the machine may answer.
+pub record Space : Type 1 where
+  pub profile : Profile
+  pub Translates : Bits 64 → Access → Translation → Type 0
+  pub MayTranslate : Bits 64 → AccessKind → Type 0
+  pub IsReadable : PAddr → Type 0
+  pub IsWritable : PAddr → Type 0
+  pub IsExecutable : PAddr → Type 0
+  -- A fault goes back to a saved copy of the registers, which a tree can change. These are the
+  -- copies that it may leave, and the changes that a second attempt wouldn't notice.
+  pub MayBeSaved : Regs → Type 0
+  pub IsHarmless : (Regs → Regs) → Type 0
+
+-- ## One request
+
+abbrev pub IsOrdered : StoreKind → Type 0
+IsOrdered StoreKind.nonTemporal = ⊥
+IsOrdered _ = Unit
+
+-- The request is one that user code makes, and stays inside the space.
+abbrev pub Allows : Space → Req → Type 0
+Allows _ (Req.any _) = Unit
+Allows _ (Req.choice _) = Unit
+Allows _ (Req.fence _) = Unit
+Allows space (Req.translate address access) =
+    (Access-isUser access ≡ true)
+    × (Access-isShadow access ≡ false)
+    × space.MayTranslate address access.kind
+Allows space (Req.fetch places) = Every places space.IsExecutable
+Allows space (Req.load places) = Every places space.IsReadable
+Allows space (Req.store kind bytes) = IsOrdered kind × Every (Bytes-loc bytes) space.IsWritable
+Allows space (Req.rmw kind places _) =
+    (kind ≡ RmwKind.lock) × Every places λ it. space.IsReadable it × space.IsWritable it
+Allows space (Req.persist change) = space.IsHarmless change
+Allows _ (Req.changeTlb operation) = operation ≡ TlbOp.dropFailedWalks
+Allows _ _ = ⊥
+
+-- The machine may give this answer.
+abbrev pub IsAnswer : Space → Contents → (request : Req) → Req-Ans request → Type 0
+IsAnswer _ _ (Req.any bound) n = n ≤ bound
+IsAnswer space _ (Req.choice choice) is_taken = is_taken ≡ true → allows space.profile choice ≡ true
+IsAnswer space _ (Req.translate address access) found = space.Translates address access found
+IsAnswer _ memory (Req.fetch places) bytes = some (map (Table.get memory) places) ≡ bytes
+IsAnswer _ memory (Req.load places) value = Contents-read memory _ places ≡ value
+IsAnswer _ memory (Req.rmw _ places _) old = Contents-read memory _ places ≡ old
+IsAnswer _ _ _ _ = Unit
+
+abbrev pub memory_after : Req → Contents → Contents
+memory_after (Req.store _ bytes) memory = Contents-write memory bytes
+memory_after (Req.rmw _ places update) memory =
+    Contents-write memory (Loc-place places (update (Contents-read memory _ places)))
+memory_after _ memory = memory
+
+-- ## A tree
+
+-- A tree may end early only by raising an exception.
+abbrev pub IsRaising : (Exception → Type 0) → Exit → Type 0
+IsRaising Fact (Exit.raise fault) = Fact fault
+IsRaising _ _ = ⊥
+
+mod _ {A : Type 0} (space : Space) (Faults : Exception → Contents → Type 0) where
+  abbrev pub tree_wp : (Then : A → Contents → Type 0) → Prog A → Contents → Type 0
+  tree_wp Then (Prog.ret result) memory = Then result memory
+  tree_wp _ (Prog.exit reason) memory = IsRaising (λ fault. Faults fault memory) reason
+  tree_wp Then (Prog.ask request next) memory =
+      Allows space request
+      × ((answer : Req-Ans request)
+          → IsAnswer space memory request answer
+          → tree_wp Then (next answer) (memory_after request memory))
+
+-- Whatever the answers, each request is allowed, and the tree ends in `Then` or `Faults`. This is a
+-- record so that antt can read its arguments off a goal.
+pub record TreeWp {A : Type 0} (space : Space) (Faults : Exception → Contents → Type 0)
+    (tree : Prog A) (memory : Contents) (Then : A → Contents → Type 0) : Type 0 where
+  pub out : tree_wp space Faults Then tree memory
+
+-- ## A tree that saves registers on purpose
+-- An instruction that traps does so. Here the saved copy is part of the state.
+
+abbrev pub saved_after : Req → Regs → Regs
+saved_after (Req.persist change) saved = change saved
+saved_after _ saved = saved
+
+abbrev pub AllowsSaving : Space → (saved : Regs) → Req → Type 0
+AllowsSaving space saved (Req.persist change) = space.MayBeSaved (change saved)
+AllowsSaving space _ request = Allows space request
+
+abbrev pub AfterRequest :
+    Space
+    → (request : Req) (saved : Regs) → Contents
+    → (Req-Ans request → Regs → Contents → Type 0)
+    → Type 0
+AfterRequest space request saved memory Then =
+    AllowsSaving space saved request
+    × ((answer : Req-Ans request)
+        → IsAnswer space memory request answer
+        → Then answer (saved_after request saved) (memory_after request memory))
+
+mod _ {A : Type 0} (space : Space) (Faults : Exception → Regs → Contents → Type 0) where
+  abbrev pub saving_wp :
+      (Then : A → Regs → Contents → Type 0) → Prog A → (saved : Regs) → Contents → Type 0
+  saving_wp Then (Prog.ret result) saved memory = Then result saved memory
+  saving_wp _ (Prog.exit reason) saved memory =
+      IsRaising (λ fault. Faults fault saved memory) reason
+  saving_wp Then (Prog.ask request next) saved memory =
+      AfterRequest space request saved memory λ answer. saving_wp Then (next answer)

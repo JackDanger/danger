@@ -1,0 +1,396 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a move is to the processor, read from the frame's numbers.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.abi_theory.specs.Signed use places_at
+use Rattle.block_order.specs.Shape
+from Rattle.block_order.specs.Shape use row_of, self_move
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.specs.TheConstants use FNS
+from Rattle.ids.specs.Words use Bounded, stack_of
+from Rattle.ids.types use FnId, Label, Run, Signatures
+from Rattle.low_func.specs.Named use CallFits, SignatureFits, no_signature
+from Rattle.machine.types use Reg, Size, Width
+from Rattle.wide_low.specs.Edges use edge_at
+from Rattle.wide_low.specs.Graph use end_of, jmp
+from Rattle.wide_low.specs.Grown use Sized
+from Rattle.wide_low.types use Inst, Loc, Term
+from Rattle.wide_run.specs.Places use Places, Where
+from Rattle.wide_run.specs.Steps use Act
+from Rattle.wide_x64_low.specs.Low use Block, Code as Block_code, Func, LowInst, LowTerm, graph
+from Rattle.x64.types use
+    Coding, Cond, Inst as Machine, Mem-Type as Mem, Op-Type as Op, Rm, Xm, vector-Long as Long
+from Rattle.x64_asm.specs.Fine use Below
+from Rattle.x64_asm.specs.Steps use Suits, row
+from Rattle.x64_asm.specs.TheConstants use LABELS
+from Rattle.x64_asm.types use Code, Item
+from Rattle.x64_layout.types use
+    frame-Fitted as Fitted, frame-Frame as Frame, lower_inst-Place as Place
+from Rattle.x64_layout_theory.specs.Agrees use Apart, Layout
+from Rattle.x64_layout_theory.specs.Frames use
+    OpFits, RmFits, XmFits, placed_of, read_of, read_xm_of
+from Rattle.x64_layout_theory.specs.Laid use
+    At, Begins, Each, IsHome, Item_at, Loads, Opens, Passes, Spares, call_item, rax, rsp_reg
+from Rattle.x64_layout_theory.specs.Running use
+    Cleared, Does, Finished, Grew, Leaves, NoCalls, Plain, Pushes, PushesAll, PushesOp, Runs,
+    TableAt, TableRows, homes, items_of
+from RattleIntegers.Integer use pos
+from RattleLemmas.Tests use Passes as T
+from native.Bool use eqb
+from native.List use get_elem?, get_or
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map
+from std.Logic use ◌⊎◌
+from std.Option use Option, Option as Std-Option, some
+from std.Path use ◌≡◌
+
+abbrev pub rm_place : Rm → Place
+rm_place (Rm.Reg r) = Place.Gpr r
+rm_place (Rm.Mem q) = Place.Word q
+
+abbrev pub xm_place : Xm → Place
+xm_place (Xm.Xmm x) = Place.Xmm x
+xm_place (Xm.Mem q) = Place.Vector q
+
+-- every place of the frame that a location names can be reached
+abbrev pub LocFits : Frame → Loc → Type 0
+LocFits f (Loc.Gpr r) = RmFits f.cells (Rm.Reg r)
+LocFits f (Loc.Xmm x) = XmFits f.vectors f.span (Xm.Xmm x)
+LocFits f (Loc.In k) = f.top + 8 + 8 * k < 2 ^ 31
+LocFits f (Loc.Out k) = 8 * k < 2 ^ 31
+
+abbrev pub place_of : Frame → Loc → Place
+place_of f (Loc.Gpr r) = rm_place (read_of f.cells (Rm.Reg r))
+place_of f (Loc.Xmm x) = xm_place (read_xm_of f.vectors f.span (Xm.Xmm x))
+place_of f (Loc.In k) = Place.Word (Mem.Base rsp_reg (pos (f.top + 8 + 8 * k)))
+place_of f (Loc.Out k) = Place.Word (Mem.Base rsp_reg (pos (8 * k)))
+
+abbrev pub move_of : Place → Place → Std-Option Op
+move_of (Place.Gpr d) (Place.Gpr s) = Std-Option.some (Op.Mov Size.S64 d (Rm.Reg s))
+move_of (Place.Gpr d) (Place.Word q) = Std-Option.some (Op.Mov Size.S64 d (Rm.Mem q))
+move_of (Place.Gpr d) (Place.Xmm x) = Std-Option.none
+move_of (Place.Gpr d) (Place.Vector q) = Std-Option.none
+move_of (Place.Xmm d) (Place.Xmm s) = Std-Option.some (Op.Movaps d s)
+move_of (Place.Xmm d) (Place.Vector q) = Std-Option.some (Op.VecLoad d q)
+move_of (Place.Xmm d) (Place.Gpr r) = Std-Option.none
+move_of (Place.Xmm d) (Place.Word q) = Std-Option.none
+move_of (Place.Word p) (Place.Gpr s) = Std-Option.some (Op.Store Width.W64 p s)
+move_of (Place.Word p) (Place.Xmm x) = Std-Option.none
+move_of (Place.Word p) (Place.Word q) = Std-Option.none
+move_of (Place.Word p) (Place.Vector q) = Std-Option.none
+move_of (Place.Vector p) (Place.Xmm s) = Std-Option.some (Op.VecStore p s)
+move_of (Place.Vector p) (Place.Gpr r) = Std-Option.none
+move_of (Place.Vector p) (Place.Word q) = Std-Option.none
+move_of (Place.Vector p) (Place.Vector q) = Std-Option.none
+
+abbrev pub Real_move : Std-Option Op → Type 0
+Real_move (Std-Option.some o) = Unit {0}
+Real_move Std-Option.none = ⊥
+
+-- every place that an instruction names can be reached, and the processor has each move
+abbrev pub InstFits : Frame → LowInst → Type 0
+InstFits f Inst.Nop = Unit {0}
+InstFits f (Inst.Havoc d) = Unit {0}
+InstFits f (Inst.Address d at) = Unit {0}
+InstFits f (Inst.Op o) = OpFits f.cells f.vectors f.span o
+InstFits f (Inst.Move d s) =
+    LocFits f d
+    × LocFits f s
+    × (T (self_move d s) ⊎ Real_move (move_of (place_of f d) (place_of f s)))
+InstFits f (Inst.Call g) = g.id < FNS
+
+-- A move takes as much of a vector register as the function uses.
+abbrev pub at_span : ℕ → Op → Op
+at_span u (Op.Mov s d p) = Op.Mov s d p
+at_span u (Op.Const d v) = Op.Const d v
+at_span u (Op.Store w m r) = Op.Store w m r
+at_span u (Op.StoreImm m i) = Op.StoreImm m i
+at_span u (Op.Movzx n d p) = Op.Movzx n d p
+at_span u (Op.Movsx n s d p) = Op.Movsx n s d p
+at_span u (Op.Movsxd d p) = Op.Movsxd d p
+at_span u (Op.Lea s d m) = Op.Lea s d m
+at_span u (Op.Prefetch m) = Op.Prefetch m
+at_span u (Op.Alu op w d p) = Op.Alu op w d p
+at_span u (Op.AluTo op w p r) = Op.AluTo op w p r
+at_span u (Op.AluImm op p i) = Op.AluImm op p i
+at_span u (Op.Test w p r) = Op.Test w p r
+at_span u (Op.Unary op w p) = Op.Unary op w p
+at_span u (Op.Shift op s p n) = Op.Shift op s p n
+at_span u (Op.ShiftCl op s p) = Op.ShiftCl op s p
+at_span u (Op.Imul s d p) = Op.Imul s d p
+at_span u (Op.ImulImm s d p z) = Op.ImulImm s d p z
+at_span u (Op.Wide op s p) = Op.Wide op s p
+at_span u (Op.Cdq s) = Op.Cdq s
+at_span u (Op.Set c p) = Op.Set c p
+at_span u (Op.Cmov c s d p) = Op.Cmov c s d p
+at_span u (Op.FloatLoad t d m) = Op.FloatLoad t d m
+at_span u (Op.FloatStore t m x) = Op.FloatStore t m x
+at_span u (Op.Movaps d x) = cond (eqb u 16) (Op.Movaps d x) (Op.Long (Long.Move d x))
+at_span u (Op.VecLoad d m) = cond (eqb u 16) (Op.VecLoad d m) (Op.Long (Long.Load d m))
+at_span u (Op.VecStore m x) = cond (eqb u 16) (Op.VecStore m x) (Op.Long (Long.Store m x))
+at_span u (Op.ToXmm s d r) = Op.ToXmm s d r
+at_span u (Op.FromXmm s d x) = Op.FromXmm s d x
+at_span u (Op.FloatArith op t d x p) = Op.FloatArith op t d x p
+at_span u (Op.Fma t d x p) = Op.Fma t d x p
+at_span u (Op.MixLanes t d x p) = Op.MixLanes t d x p
+at_span u (Op.Ucomis t x p) = Op.Ucomis t x p
+at_span u (Op.IntToFloat t s d x p) = Op.IntToFloat t s d x p
+at_span u (Op.FloatToInt t s d p) = Op.FloatToInt t s d p
+at_span u (Op.FloatToFloat t d x p) = Op.FloatToFloat t d x p
+at_span u (Op.Vector by d x p) = Op.Vector by d x p
+at_span u (Op.ShiftLanes op w d x n) = Op.ShiftLanes op w d x n
+at_span u (Op.Pshufd d x n) = Op.Pshufd d x n
+at_span u (Op.Signs w d x) = Op.Signs w d x
+at_span u (Op.Bits op s d p) = Op.Bits op s d p
+at_span u (Op.Three op s d p r) = Op.Three op s d p r
+at_span u (Op.Rorx s d p n) = Op.Rorx s d p n
+at_span u (Op.Mulx s h l p) = Op.Mulx s h l p
+at_span u (Op.TestImm p i) = Op.TestImm p i
+at_span u (Op.Bit op s d r) = Op.Bit op s d r
+at_span u (Op.Long l) = Op.Long l
+
+abbrev pub MovedCode : Frame → Code → Code → Std-Option Op → Type 0
+MovedCode f c c' (Std-Option.some o) = PushesOp c c' (at_span f.span o)
+MovedCode f c c' Std-Option.none = c' ≡ c
+
+-- the code of one instruction
+abbrev pub Called : Signatures → Code → Code → FnId → Type 0
+Called sigs c c' g = (b : Code) × Cleared c b × (via : Bool) × Pushes b c' (call_item via g)
+
+-- nothing comes before a call that is written in line
+abbrev pub CallItems : Signatures → Code → Code → FnId → Type 0
+CallItems sigs c c' g =
+    (((get_or sigs.of g.id no_signature).in_line ≡ false) × Called sigs c c' g)
+    ⊎ (((get_or sigs.of g.id no_signature).in_line ≡ true) × Pushes c c' (Item.Call g))
+
+abbrev pub Emitted : Signatures → Frame → Code → Code → LowInst → Type 0
+Emitted sigs f c c' Inst.Nop = c' ≡ c
+Emitted sigs f c c' (Inst.Havoc d) = c' ≡ c
+Emitted sigs f c c' (Inst.Address d at) = Pushes c c' (Item.Address d at)
+Emitted sigs f c c' (Inst.Op o) = PushesOp c c' (placed_of f.cells f.vectors f.span o)
+Emitted sigs f c c' (Inst.Move d s) =
+    ((d ≡ s) × (c' ≡ c)) ⊎ MovedCode f c c' (move_of (place_of f d) (place_of f s))
+Emitted sigs f c c' (Inst.Call g) =
+    CallItems sigs c c' g
+    ⊎ ((p : Act) × ((places_at sigs g.id).step ≡ some p)
+        × Suits p (places_at sigs g.id)
+        × PushesAll (row p) c c')
+
+-- rsp is a multiple of 16 in the body, where the area or a callee relies on it
+abbrev pub AlignedFor : Func → ℕ → Type 0
+AlignedFor f top = ((0 < f.area) ⊎ ¬ (NoCalls f)) → (top + 8) % 16 ≡ 0
+
+abbrev pub layout_of : Func → Frame → ℕ → Layout
+layout_of f fr incoming = record {
+  outgoing = f.outgoing;
+  area = f.area;
+  vectors = fr.vectors;
+  nvectors = f.nxmms - 32;
+  cells = fr.cells;
+  ncells = f.nregs - 32;
+  top = fr.top;
+  incoming = incoming;
+  span = fr.span;
+  lowered = fr.lowered;
+}
+
+-- an operation stands only in a function whose vector cells hold all that it reads
+pub record LongsAt (f : Func) (s : ℕ) : Type 0 where
+  pub longs :
+      (i : ℕ) (l : Long) → i < f.ninsts → get_elem? f.insts i ≡ some (Inst.Op (Op.Long l)) → s ≡ 32
+
+-- what a frame that fits gives
+abbrev pub FitOf : Func → ℕ → Fitted → Type 0
+FitOf f incoming Fitted.TooLarge = Unit {0}
+FitOf f incoming (Fitted.Frame fr) =
+    Apart (layout_of f fr incoming)
+    × (fr.top + 8 + 8 * incoming + 64 < 2 ^ 31)
+    × AlignedFor f fr.top
+    × LongsAt f fr.span
+    × (fr.lowered ≡ true → incoming ≡ 0)
+
+-- where an end may go
+abbrev pub EndFits : Func → LowTerm → Type 0
+EndFits f (Term.Jmp l) = l.id < f.nblocks
+EndFits f (Term.Jcc k a b) = (a.id < f.nblocks) × (b.id < f.nblocks)
+EndFits f (Term.JccEither k k' a b) = (a.id < f.nblocks) × (b.id < f.nblocks)
+EndFits f (Term.Table i b t cases) =
+    (cases.first + cases.len ≤ f.ncases)
+    × ((k : ℕ) → k < cases.len → (edge_at f (Term.Table i b t cases) k).id < f.nblocks)
+    × ¬ (b.n ≡ i.n)
+    × ¬ (b.n ≡ t.n)
+    × ¬ (b.n ≡ 4)
+    × ¬ (t.n ≡ 4)
+EndFits f Term.Ret = Unit {0}
+EndFits f Term.Trap = Unit {0}
+
+-- the default that the generated statements give `get_or` for the table of blocks
+abbrev pub no_block : Block
+no_block = Shape.no_block Cond
+
+-- the tables have their size, and each block's rows and edges lie within them
+pub record Shaped (f : Func) : Type 0 where
+  pub sized : Sized f
+  pub whole : f.full ≡ false
+  pub blocks : 0 < f.nblocks
+  pub runs : (b : ℕ) → b < f.nblocks → (row_of f b).insts.first + (row_of f b).insts.len ≤ f.ninsts
+  pub ends : (b : ℕ) → b < f.nblocks → EndFits f (row_of f b).term
+
+-- a block as the graph has it
+abbrev pub code_of : Func → ℕ → Block_code
+code_of f b = (rows f.insts (row_of f b).insts, end_of f (row_of f b).term)
+
+-- What writing a block relies on, for any account π of how each function's words travel and any layout F that stands for the frame.
+pub record Ready (π : ℕ → Places) (s : Signatures) (f : Func) (fr : Frame) (F : Layout)
+    : Type 0 where
+  pub top : F.top ≡ fr.top
+  pub lowered : F.lowered ≡ fr.lowered
+  pub span : F.span ≡ fr.span
+  pub lines : (i : ℕ) (x : LowInst) (c c' : Code)
+      → i < f.ninsts
+      → get_elem? f.insts i ≡ some x
+      → Emitted s fr c c' x
+      → Does π (graph f) F f.nblocks c c' x
+  pub loads : (g : FnId) (w : Width) → Loads w (places_at s g.id) → Loads w (π g.id)
+  pub passes : (i : ℕ) (g : FnId)
+      → i < f.ninsts
+      → get_elem? f.insts i ≡ some (Inst.Call g)
+      → (f.area ≡ 0) ⊎ (get_or s.leaves g.id false ≡ true)
+      → fr.lowered ≡ false
+      → stack_of (rows s.ats (get_or s.of g.id no_signature).params) ≡ 0
+      → (get_or s.of g.id no_signature).in_line ≡ false
+      → Passes F (π g.id)
+
+-- the table of a block that ends in one, wherever its label stands
+abbrev pub Stands : (ℕ → Places) → Func → Layout → List Label → List Item → Type 0
+Stands π f F labels items =
+    (b : ℕ) (cases : Run) (ri ra rt : Reg)
+    → b < f.nblocks
+    → (row_of f b).term ≡ Term.Table ri ra rt cases
+    → (j : ℕ) → Item_at items j (Item.Here (get_or labels b (record { id = 0 })))
+    → TableAt π (graph f) F f.nblocks items (get_or labels b (record { id = 0 }))
+        (map (λ c. c.to.id) (rows f.cases cases))
+
+-- the code from c to c' does a jump to the given block, and is empty if none is given
+abbrev pub Reaches :
+    (ℕ → Places) → Func → Layout → List Label → Code → Code → Option ℕ → Std-Option Label → Type 0
+Reaches π f F labels c c' next Std-Option.none = c' ≡ c
+Reaches π f F labels c c' next (Std-Option.some to) =
+    Grew c c' × Leaves π (graph f) F f.nblocks c c' (Stands π f F labels) next (jmp to.id)
+
+abbrev pub CallsFit : Signatures → Func → Type 0
+CallsFit s f = (i : ℕ) → i < f.ninsts → CallFits s (get_or f.insts i Inst.Nop)
+
+-- what writing a block asks of the function and the frame
+pub record Sits (s : Signatures) (f : Func) (fr : Frame) : Type 0 where
+  pub shaped : Shaped f
+  pub top : fr.top < 2 ^ 31
+  pub lines : (i : ℕ) → i < f.ninsts → InstFits fr (get_or f.insts i Inst.Nop)
+  pub signed : CallsFit s f
+  pub calls : (i : ℕ) (g : FnId)
+      → i < f.ninsts
+      → get_or f.insts i Inst.Nop ≡ Inst.Call g
+      → SignatureFits s g × Bounded (rows s.ats (get_or s.of g.id no_signature).params)
+
+-- the block ends in a call of g and a return, where the function has no stack object or gives it up, and did not lower rsp, and the callee takes no word on the stack
+pub record Tails (s : Signatures) (f : Func) (fr : Frame) (b : ℕ) (g : FnId) : Type 0 where
+  pub ret : (row_of f b).term ≡ Term.Ret
+  pub area : (f.area ≡ 0) ⊎ (get_or s.leaves g.id false ≡ true)
+  pub in_place : fr.lowered ≡ false
+  pub lines : 0 < (row_of f b).insts.len
+  pub last :
+      get_or f.insts ((row_of f b).insts.first + ((row_of f b).insts.len - 1)) Inst.Nop
+      ≡ Inst.Call g
+  pub words : stack_of (rows s.ats (get_or s.of g.id no_signature).params) ≡ 0
+  pub jumps : (get_or s.of g.id no_signature).in_line ≡ false
+
+-- where the loop over a block's lines stops: before the last line, where the block ends in a call that is a jump
+abbrev pub Stops : Std-Option FnId → ℕ → ℕ → Type 0
+Stops Std-Option.none k n = k ≡ n
+Stops (Std-Option.some g) k n = k + 1 ≡ n
+
+abbrev pub TailOf : Signatures → Func → Frame → ℕ → Std-Option FnId → Type 0
+TailOf s f fr b Std-Option.none = Unit {0}
+TailOf s f fr b (Std-Option.some g) = Tails s f fr b g
+
+-- a block as LayoutCx::block writes it: its label, and its code after that, which has no label at all
+pub record BlockAt (s : Signatures) (f : Func) (fr : Frame) (labels : List Label) (c c' : Code)
+    (block : Label) (next : Option ℕ) : Type 0 where
+  pub after : Code
+  pub label : Pushes c after (Item.Here block)
+  pub plain : Plain LABELS after c'
+  pub runs : (π : ℕ → Places) (F : Layout)
+      → Ready π s f fr F
+      → Runs π (graph f) F f.nblocks after c' (Stands π f F labels) next (code_of f block.id)
+
+abbrev pub label_at : List Label → ℕ → Label
+label_at labels b = get_or labels b (record { id = 0 })
+
+-- a block that ends in a table
+abbrev pub EndsInTable : Func → ℕ → Type 0
+EndsInTable f b =
+    (b < f.nblocks)
+    × ((cases : Run) × (ri : Reg) × (ra : Reg) × (rt : Reg) × ((row_of f b).term
+          ≡ Term.Table ri ra rt cases))
+
+-- the table of a block, where it ends in one
+abbrev pub cases_of : Func → Run → List ℕ
+cases_of f cases = map (λ c. c.to.id) (rows f.cases cases)
+
+abbrev pub TableIn : Func → List Label → Code → ℕ → Type 0
+TableIn f labels c b =
+    (cases : Run) (ri ra rt : Reg)
+    → (row_of f b).term ≡ Term.Table ri ra rt cases
+    → (row : ℕ) × TableRows (graph f) f.nblocks c (get_or labels b (record { id = 0 }))
+        (cases_of f cases) row
+
+-- what LayoutCx::table adds for the block b: its table, whose label is the only one
+pub record TableWrote (f : Func) (labels : List Label) (c c' : Code) (b : ℕ) : Type 0 where
+  pub plain : Plain f.nblocks c c'
+  pub table : TableIn f labels c' b
+  pub only :
+      c'.full ≡ false
+      → (i : ℕ) (l : Label) → c.nitems ≤ i
+      → i < c'.nitems
+      → get_elem? c'.items i ≡ some (Item.Here l)
+      → EndsInTable f b × (l ≡ label_at labels b)
+
+-- The labels of the tables are below m, no labels of blocks, and one to a table.
+pub record TableLabels (f : Func) (labels : List Label) (m : ℕ) : Type 0 where
+  pub blocks : f.nblocks ≤ m
+  pub fresh : (b : ℕ)
+      → EndsInTable f b
+      → (f.nblocks ≤ (label_at labels b).id) × ((label_at labels b).id < m)
+  pub apart :
+      (a b : ℕ) → EndsInTable f a → EndsInTable f b → label_at labels a ≡ label_at labels b → a ≡ b
+
+abbrev pub Fresh : Func → List Label → Code → Type 0
+Fresh f labels c = c.full ≡ false → TableLabels f labels c.nlabels
+
+-- what the pass's code does, once the list is finished
+pub record Serving (π : ℕ → Places) (f : Func) (F : Layout) (ps : List Where) (items : List Item)
+    : Type 0 where
+  pub blocks : (b i : ℕ)
+      → homes f.nblocks items b ≡ some i
+      → (code : Block_code) × (get_elem? (graph f).blocks b ≡ some code)
+        × IsHome π (graph f) items F (homes f.nblocks items) i code
+  pub first : ℕ
+  pub begins : Begins items ps F.lowered first
+  pub start : ℕ
+  pub opens : Opens items ps F.top first start
+  pub entry : At π (graph f) items F (homes f.nblocks items) start [] (jmp 0)
+
+-- what write leaves
+pub record Wrote (s : Signatures) (f : Func) (fr : Frame) (c : Code) : Type 0 where
+  pub frame : c.frame ≡ fr.top + 8 + cond fr.lowered 64 0
+  pub named :
+      c.full ≡ false
+      → (i : ℕ) (x : Item) → i < c.nitems
+      → get_elem? c.items i ≡ some x
+      → Below c.nlabels x
+  pub serves : (π : ℕ → Places) (F : Layout)
+      → Ready π s f fr F
+      → (ps : List Where) → Each (Spares 0) ps
+      → Finished c c
+      → Serving π f F ps (items_of c)

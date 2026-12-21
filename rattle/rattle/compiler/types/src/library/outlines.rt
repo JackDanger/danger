@@ -1,0 +1,470 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the packed items of a library may mention.
+
+ghost { from Rattle.types.specs.Internal.Needs use Meets, MeetsIfTrait };
+ghost { use Rattle.types.specs.Internal.Stored as spec };
+ghost { from Rattle.types.specs.Closure.Mentions use bound_of, sort_of };
+ghost { from Rattle.types.specs.Table use Has, node_at };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use super::like::Like;
+use super::sorted::Sorted;
+use crate::closed::Sort;
+use crate::closed::arity::{has_its_children, has_result};
+use crate::definition::MarkerRule;
+use crate::library::needs::{ANY_COUNT, Need, has_sorts, owner_of};
+use crate::{Head, Item, ItemKind, Items, Owner, Parameter, Part, Table, Ty};
+use base::ItemId;
+use encoding::{Compact, Numbers};
+
+#[derive(Drop)]
+pub struct Outlines {
+    own: Sorted,
+    /// For each of those, one of `likes`.
+    classes: Numbers,
+    /// A kept item, and how many parameters to add to it.
+    likes: Vec<(Compact, u8)>,
+    kept: Vec<Item>,
+    /// The ids of the needs, which are for other libraries' items.
+    others: Sorted,
+    needs: Vec<Need>,
+}
+
+impl Outlines {
+    pub(super) fn new(
+        own: Sorted,
+        classes: Numbers,
+        likes: Vec<(Compact, u8)>,
+        kept: Vec<Item>,
+        needs: Vec<Need>,
+    ) -> Self {
+        let others: Vec<ItemId> = needs.iter().map(|it| it.0).collect();
+        Outlines {
+            own,
+            classes,
+            likes,
+            kept,
+            others: Sorted::new(Sorted::columns(&others)),
+            needs,
+        }
+    }
+
+    #[inline]
+    pub(super) fn ids(&self) -> &[ItemId]
+        ensures { result.now ≡ self.now.own.keys.keys }
+    {
+        self.own.ids()
+    }
+
+    #[inline]
+    pub(super) fn own(&self) -> &Sorted
+        ensures { result.now ≡ self.now.own }
+    {
+        &self.own
+    }
+
+    pub(super) fn are_whole(&self) -> bool
+        ensures { IsTrue result → spec.HaveLikes self.now }
+    {
+        self.own.len() <= self.classes.len()
+            && self.classes.are_below(self.likes.len())
+            && name_kept(&self.likes, self.kept.len())
+    }
+
+    pub(super) fn needs(&self) -> &[Need]
+        ensures { result.now ≡ self.now.needs }
+    {
+        self.needs.as_slice()
+    }
+
+    pub(super) fn kept(&self) -> &[Item]
+        ensures { result.now ≡ self.now.kept }
+    {
+        self.kept.as_slice()
+    }
+
+    #[inline]
+    pub(super) fn like_at(&self, position: usize) -> Option<Like<'_>>
+        ensures { result ≡ spec.like_at self.now position }
+    {
+        let class = self.classes.at(position)?;
+        let (kept, extra) = *self.likes.as_slice().get(class)?;
+        let item = self.kept.as_slice().get(kept.number as usize)?;
+        Some(Like::new(item, extra))
+    }
+
+    #[inline]
+    fn own_at(&self, position: usize) -> Option<Need>
+        ensures { result ≡ spec.own_at self.now position }
+    {
+        let id = self.own.get(position)?;
+        let like = self.like_at(position)?;
+        Some((id, like.sort(), like.parameter_count()))
+    }
+
+    pub(super) fn are_met(&self, items: &Items) -> bool
+        ensures { IsTrue result → spec.EachListed self.now (Meets items.now) }
+    {
+        self.own_are_met(items) && has_sorts(items, self.needs.as_slice())
+    }
+
+    fn own_are_met(&self, items: &Items) -> bool
+        ensures { IsTrue result → spec.EachOwn self.now (Meets items.now) }
+    {
+        for position in 0..self.own.len() {
+            if let Some(it) = self.own_at(position)
+                && !items.has_at_most(it.0, it.1, it.2)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// The part of that which is about traits.
+    pub(super) fn traits_are_met(&self, items: &Items) -> bool
+        ensures { IsTrue result → spec.EachListed self.now (MeetsIfTrait items.now) }
+    {
+        self.own_traits_are_met(items) && has_traits(items, self.needs.as_slice())
+    }
+
+    fn own_traits_are_met(&self, items: &Items) -> bool
+        ensures { IsTrue result → spec.EachOwn self.now (MeetsIfTrait items.now) }
+    {
+        for position in 0..self.own.len() {
+            if let Some(it) = self.own_at(position)
+                && !meets_if_trait(items, it)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// If so, any items with these outlines know this one.
+    pub(super) fn admit(&self, item: &Item) -> bool
+        ensures { result ≡ spec.admits self.now item.now }
+    {
+        let table = item.own_table();
+        is_plain(item)
+            && is_common(item)
+            && self.admit_table(table)
+            && self.list_owner(owner_of(item), item.generics().parameters().len())
+            && self.list_kind(item.kind())
+    }
+
+    fn list_kind(&self, kind: &ItemKind) -> bool
+        ensures { result ≡ spec.lists_kind self.now kind.now }
+    {
+        match kind {
+            ItemKind::Type(it) => {
+                self.list_all(Sort::Trait, it.default_only()) && self.list_markers(it.markers())
+            }
+            ItemKind::Trait(it) => {
+                self.list_all(Sort::Function, it.methods())
+                    && self.list_ids(it.constants())
+                    && self.list_ids(it.final_methods())
+            }
+            ItemKind::Impl(it) => self.list_ids(it.members()),
+            _ => true,
+        }
+    }
+
+    fn list_markers(&self, rules: &[MarkerRule]) -> bool
+        ensures { result ≡ spec.lists_markers self.now rules.now }
+    {
+        for it in rules {
+            if !self.list_conditions(it.1.as_slice()) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn list_conditions(&self, pairs: &[(u32, ItemId)]) -> bool
+        ensures { result ≡ spec.lists_conditions self.now pairs.now }
+    {
+        for it in pairs {
+            if !self.list(it.1, Sort::Trait, ANY_COUNT) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn list_all(&self, sort: Sort, ids: &[ItemId]) -> bool
+        ensures { result ≡ spec.lists_all self.now sort ids.now }
+    {
+        for id in ids {
+            if !self.list(*id, sort, ANY_COUNT) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn admit_table(&self, table: &Table) -> bool
+        ensures { result ≡ spec.admits_table self.now table.now }
+    {
+        for index in 0..table.len() {
+            if !self.admit_entry(table, Ty::from_index(index)) {
+                return false;
+            }
+        }
+        true
+    }
+
+    #[inline]
+    fn admit_entry(&self, table: &Table, ty: Ty) -> bool
+        requires { Has table.now ty }
+        ensures {
+            result ≡ spec.admits_node self.now
+              (node_at table.now ty).head
+              (length (node_at table.now ty).children)
+        }
+    {
+        has_its_children(table, ty)
+            && self.list_head(table.head_at(ty), table.children_at(ty).len())
+    }
+
+    #[inline]
+    fn list_head(&self, head: Head, children: usize) -> bool
+        ensures { result ≡ spec.lists_head self.now head children }
+    {
+        match head {
+            Head::Named(id) => self.list(id, Sort::Data, children),
+            Head::Bound {
+                has_self,
+                trait_id,
+                ..
+            } => {
+                let most = children.saturating_add(crate::closed::arity::left_out(has_self));
+                self.list(trait_id, Sort::Trait, most)
+            }
+            Head::BuiltIn(id) => self.list(id, Sort::Trait, ANY_COUNT),
+            Head::Impl(id) => self.list(id, Sort::Impl, children),
+            Head::Closure(_)
+            | Head::AsyncBlock(_)
+            | Head::Unknown(_)
+            | Head::Uncomputed(..)
+            | Head::ImplName(_)
+            | Head::Error => false,
+            _ => true,
+        }
+    }
+
+    fn list_owner(&self, owner: Owner, parameters: usize) -> bool
+        ensures { result ≡ spec.lists_owner self.now owner parameters }
+    {
+        match owner {
+            Owner::Module => true,
+            Owner::Trait(id, _) | Owner::Final(id) => self.list(id, Sort::Trait, ANY_COUNT),
+            Owner::Impl(id) => self.list(id, Sort::Impl, parameters),
+        }
+    }
+
+    fn list_ids(&self, ids: &[ItemId]) -> bool
+        ensures { result ≡ spec.lists_ids self.now ids.now }
+    {
+        for id in ids {
+            if !self.list_id(*id) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn list_id(&self, id: ItemId) -> bool
+        ensures { result ≡ spec.lists_id self.now id }
+    {
+        match self.listed_at(id) {
+            Some(it) => it.0.to_bits() == id.to_bits(),
+            None => false,
+        }
+    }
+
+    fn list(&self, id: ItemId, sort: Sort, parameters: usize) -> bool
+        ensures { result ≡ spec.lists self.now id sort parameters }
+    {
+        match self.listed_at(id) {
+            Some(it) => {
+                it.0.to_bits() == id.to_bits()
+                    && number_of(it.1) == number_of(sort)
+                    && it.2 <= parameters
+            }
+            None => false,
+        }
+    }
+
+    #[inline]
+    fn listed_at(&self, id: ItemId) -> Option<Need>
+        ensures { result ≡ spec.listed_at self.now id }
+    {
+        match self.own.position_of(id) {
+            Some(position) => self.own_at(position),
+            None => {
+                let position = self.others.position_of(id)?;
+                self.needs.as_slice().get(position).copied()
+            }
+        }
+    }
+}
+
+fn has_traits(items: &Items, needs: &[Need]) -> bool
+    ensures { IsTrue result → All (MeetsIfTrait items.now) needs.now }
+{
+    for it in needs {
+        if !meets_if_trait(items, *it) {
+            return false;
+        }
+    }
+    true
+}
+
+#[inline]
+fn meets_if_trait(items: &Items, need: Need) -> bool
+    ensures { IsTrue result → MeetsIfTrait items.now need }
+{
+    !matches!(need.1, Sort::Trait) || items.has(need.0, Sort::Trait)
+}
+
+pub(super) fn number_of(sort: Sort) -> u8
+    ensures { result ≡ spec.number_of sort }
+{
+    match sort {
+        Sort::Data => 0,
+        Sort::Trait => 1,
+        Sort::Impl => 2,
+        Sort::Function => 3,
+        Sort::Other => 4,
+    }
+}
+
+pub(super) fn sort_numbered(number: u8) -> Sort {
+    match number {
+        0 => Sort::Data,
+        1 => Sort::Trait,
+        2 => Sort::Impl,
+        3 => Sort::Function,
+        _ => Sort::Other,
+    }
+}
+
+/// Whether it has a bound in each place that takes one, and none of the rare parts that take another test.
+fn is_plain(item: &Item) -> bool
+    ensures { result ≡ spec.is_plain item.now }
+{
+    let (table, generics) = (item.table(), item.generics());
+    if !item.has_its_parameters() {
+        return false;
+    }
+    let has_bounds = are_bounds(table, generics.parameters());
+    match item.kind() {
+        ItemKind::Function(_) => has_result(table, item.kind()) & has_bounds,
+        ItemKind::Type(it) => {
+            has_bounds && it.dyn_form().is_none() && are_all_bounds(table, it.bounds())
+        }
+        // Its last parameter is its own witness, which it doesn't inherit.
+        ItemKind::Trait(it) => {
+            has_bounds
+                && generics.inherited() < generics.parameter_count()
+                && are_plain_parts(table, it.parts())
+        }
+        ItemKind::Impl(it) => {
+            has_bounds && item.namesakes().is_empty() && is_bound_if_any(table, it.implements())
+        }
+        _ => has_bounds,
+    }
+}
+
+fn are_all_bounds(table: &Table, all: &[Ty]) -> bool
+    ensures { result ≡ spec.are_all_bounds table.now all.now }
+{
+    for it in all {
+        if !is_bound_if_any(table, Some(*it)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn are_plain_parts(table: &Table, all: &[Part]) -> bool
+    ensures { result ≡ spec.are_plain_parts table.now all.now }
+{
+    for it in all {
+        if !is_plain_part(table, it) {
+            return false;
+        }
+    }
+    true
+}
+
+fn is_plain_part(table: &Table, part: &Part) -> bool
+    ensures { result ≡ spec.is_plain_part table.now part.now }
+{
+    match part {
+        Part::Type(_) => true,
+        Part::Witness(bound) => is_bound_if_any(table, Some(*bound)),
+        Part::Family(_) => false,
+    }
+}
+
+fn is_common(item: &Item) -> bool
+    ensures { result ≡ spec.is_common item.now }
+{
+    suits_its_lang(item) && item.table().has_intact_levels()
+}
+
+fn suits_its_lang(item: &Item) -> bool
+    ensures { result ≡ spec.suits_lang (sort_of item.now.kind) item.now.lang }
+{
+    match item.lang() {
+        Some(lang) => number_of(Sort::of_lang(lang)) == number_of(Sort::of(item)),
+        None => true,
+    }
+}
+
+fn are_bounds(table: &Table, all: &[Parameter]) -> bool
+    ensures { result ≡ spec.are_bounds table.now all.now }
+{
+    for it in all {
+        if !is_bound_if_any(table, bound_of(it)) {
+            return false;
+        }
+    }
+    true
+}
+
+fn bound_of(parameter: &Parameter) -> Option<Ty>
+    ensures { result ≡ bound_of parameter.now }
+{
+    match parameter {
+        Parameter::Witness(bound) => Some(*bound),
+        _ => None,
+    }
+}
+
+fn is_bound_if_any(table: &Table, bound: Option<Ty>) -> bool
+    ensures { result ≡ spec.is_bound_if_any table.now bound }
+{
+    let Some(ty) = bound else {
+        return true;
+    };
+    table.has(ty)
+        && matches!(table.head_at(ty), Head::Bound { .. })
+        && !table.children_at(ty).is_empty()
+}
+
+fn name_kept(likes: &[(Compact, u8)], kept: usize) -> bool
+    ensures { IsTrue result → All (λ it. it.0.number < kept) likes.now }
+{
+    for index in 0..likes.len() {
+        if likes[index].0.number as usize >= kept {
+            return false;
+        }
+    }
+    true
+}

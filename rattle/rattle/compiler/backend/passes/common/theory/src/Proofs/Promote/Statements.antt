@@ -1,0 +1,691 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A promoted body hides its storage.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌
+from RattleDenotation.Context use
+    Context, as_bits, as_bool, as_pointer, concrete, performs, type_layout
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use
+    Flow, aborting, after_block, after_iteration, and_then, exiting, or_fault, reserving, returning,
+    run_action, run_arms, run_body, run_statement, write
+from RattleDenotation.Expressions use Locals, begin_storage, end_storage, read, update
+from RattleDenotation.Operations use abort, for_tables, on_memory
+from RattleDenotation.Tables use late_method
+from RattleIntegers.Integer use pos
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.MemoryOp use allocate_stack, free_stack
+from RattleLanguage.Options use any, bind, is_some, only_if
+from RattleLanguage.Syntax use
+    Body, Local, Statement, Ty, abort, assign, constant, copy, deref, load, return, store, switch,
+    type_overflow, u32, unreachable, with_storage, ◌⨾◌
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Value, int, ptr, uninit, unit
+from RattleMemory.Memory use pointer_into
+from RattleMirOptimizer.Promote use
+    Around, IsLaidOut, Known, Promotes, Promotion, Storage, after_store, at_end, clearing,
+    forgetting, inside, is_final, is_kept, loading, promoting, reading_variant, same_block,
+    same_cond, same_exit, same_final, same_leaf, same_loop, same_storage, same_switch, staying,
+    storing, storing_too, testing_again, testing_variant, viewing
+from RattleMirOptimizer.Promote.Parts use Initializes, is_enum, new_cond, new_switch
+from RattleMirOptimizer.Proofs.Hiding.Confined use CallsAreConfined, KeepsArguments
+use RattleMirOptimizer.Proofs.Hiding.Laws as Laws
+from RattleMirOptimizer.Proofs.Hiding.Laws use
+    Either, freeing, hides_at, hides_bind, hides_fault, hides_iterate, hides_pure, hiding,
+    holding-other, holding-same
+use RattleMirOptimizer.Proofs.Hiding.Relation as Relation
+from RattleMirOptimizer.Proofs.Hiding.Relation use Hides, Relation, Secrets, holding
+from RattleMirOptimizer.Proofs.Locals.WithBody use typed_update
+from RattleMirOptimizer.Proofs.Promote.Accesses use
+    accepts_alike, load_hides, source_gets, store_hides
+from RattleMirOptimizer.Proofs.Promote.Assignments use
+    accepts, both_hold, compared, run_body-append, update-other, update-same, write-accepts
+from RattleMirOptimizer.Proofs.Promote.Avoiding use begun, read_is_known
+from RattleMirOptimizer.Proofs.Promote.Branches use
+    arms_run, new_cond_runs, new_switch_runs, switch_runs, tag_bits
+from RattleMirOptimizer.Proofs.Promote.Clearing use HasRoom, clear_hides, written_type
+from RattleMirOptimizer.Proofs.Promote.Code use Runs, runs_first, started
+from RattleMirOptimizer.Proofs.Promote.Fields use EndsInside, IsLaid, enum_facts, size_in
+from RattleMirOptimizer.Proofs.Promote.Holding use moment, still_holds
+from RattleMirOptimizer.Proofs.Promote.Matching use
+    AreApart, Matching, Stored, accepted_fits, focus, is_free, kept_are_spared, kept_is_early,
+    kept_is_old, kept_isnt_promoted, matching_less, matching_update, reads_alike, root_site,
+    stored_beside
+from RattleMirOptimizer.Proofs.Promote.Staying use staying_hides, store_too_hides
+from RattleMirOptimizer.Proofs.Promote.Unrelated use
+    Ends, both_abort, both_go_on, both_leave, both_run, leaf_hides, same_value
+from RattleMirOptimizer.Proofs.Promote.Viewing use variant_hides, view_hides
+from RattleMirOptimizer.Proofs.Refinement.Expected use BoundsStorage
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Root, Setting
+from RattleTrees.Node use op
+from RattleTrees.Proofs.Tree use fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.Bool use eqb, ltb, ltb-eq-true_iff
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, false≢true, true, true≢false
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ (setting : Setting) (calls : CallsAreConfined setting.enters) (keeps : KeepsArguments setting)
+    {it : Promotion} (plan : IsLaidOut it)
+    (bounds : BoundsStorage it.frame.context.declarations setting.Expects) where
+  abbrev context : Context
+  context = it.frame.context
+
+  abbrev run_new : Body → Locals → Code Flow
+  run_new = run_body it.frame.context it.frame.types
+
+  abbrev run_old : Body → Locals → Code Flow
+  run_old = run_body it.frame.context it.old_types
+
+  abbrev pub Hidden : Around → (before : Known) (old new : Body) (after : Known) → Type 1
+  Hidden around before old new after =
+      (now : Secrets) (a b : Locals)
+      → Matching it around.pointers before now a b
+      → Hides setting (Ends it around after) now (run_body it.frame.context it.frame.types new a)
+          (run_body it.frame.context it.old_types old b)
+
+  followed :
+      {around : Around} {joined after : Known} {now : Secrets} {t s : Code Flow} (rest later : Body)
+      → Hides setting (Ends it around joined) now t s
+      → Hidden around joined rest later after
+      → Hides setting
+          (Ends it around after)
+          now
+          (t >>= and_then (run_new later))
+          (s >>= and_then (run_old rest))
+  followed {around} {joined} {after} rest later first next = hides_bind first λ _ _ _. go
+    where
+      go : {now : Secrets} {a b : Flow}
+          → Ends it around joined now a b
+          → Hides setting
+              (Ends it around after)
+              now
+              (and_then (run_new later) a)
+              (and_then (run_old rest) b)
+      go (both_go_on matching) = next _ _ _ matching
+      go (both_leave depth matching) = hides_pure _ _ (both_leave depth matching)
+      go (same_value value known) = hides_pure _ _ (same_value value known)
+
+  -- Both end the same block.
+  both_free : {Q : Relation Flow Flow} {now : Secrets} (ty : Ty) (value : Value) (a b : Flow)
+      → Q now a b
+      → Hides setting Q now
+          (run_action (end_storage context ty value) >>= λ _. pure a)
+          (run_action (end_storage context ty value) >>= λ _. pure b)
+  both_free {Q} {now} ty value a b ends = by_layout (type_layout context ty) value
+    where
+      by_layout : (found : Option Layout) (own : Value)
+          → let first = run_action (
+              bind found λ layout.
+                bind (as_pointer own) λ pointer.
+                  performs (on_memory (free_stack pointer layout.size)) λ _. some unit) in
+            Hides setting Q now (first >>= λ _. pure a) (first >>= λ _. pure b)
+      by_layout none _ = hides_at refl (fault-bind _) hides_fault
+      by_layout (some layout) (ptr pointer) =
+          let step : Root Value =
+            op (inl (on_memory (free_stack pointer layout.size))) λ _. pure unit in
+          hides_at (node-bind step λ _. pure a) (node-bind step λ _. pure b) (
+            freeing pointer layout.size (λ _. pure unit >>= λ _. pure a)
+              (λ _. pure unit >>= λ _. pure b)
+              (hides_at (pure-bind unit λ _. pure a) (pure-bind unit λ _. pure b)
+                (hides_pure a b ends)))
+      by_layout (some _) _ = hides_at refl (fault-bind _) hides_fault
+
+  mod _ (around : Around) {facts : Known} {now : Secrets} {new old : Locals}
+      (matching : Matching it around.pointers facts now new old) where
+    final_hides : (after : Known) (last : Statement) (rest later : Body)
+        → is_final it last ≡ true
+        → Hides setting
+            (Ends it around after)
+            now
+            (run_new (last ⨾ later) new)
+            (run_old (last ⨾ rest) old)
+    final_hides after (return source) rest later kept =
+        rw (reads_alike plan matching [ source ] kept).0 (go (read context old source) refl)
+      where
+        go : (found : Option Value)
+            → read context old source ≡ found
+            → let first : Code Flow = or_fault (bind found λ value. some (returning value)) in
+              Hides setting
+                (Ends it around after)
+                now
+                (first >>= and_then (run_new later))
+                (first >>= and_then (run_old rest))
+        go none _ = hides_at refl (fault-bind _) hides_fault
+        go (some value) reads = hides_at (pure-bind _ _) (pure-bind _ _) (
+            hides_pure _ _ (
+              same_value value (
+                read_is_known (is_free it) context it.old_types old now.known source value
+                  (kept_are_spared plan [ source ] kept).0 matching.known reads)))
+    final_hides _ (abort kind) rest later _ =
+        both_abort setting calls keeps kind (and_then (run_new later)) (and_then (run_old rest))
+    final_hides _ unreachable _ _ _ = hides_at refl (fault-bind _) hides_fault
+    final_hides _ _ _ _ wrong = absurd (false≢true wrong)
+
+    entered : (x id address : ℕ) (storage : Storage) (code : Body)
+        → it.storage x ≡ some storage
+        → IsLaid context.declarations storage.type
+        → EndsInside context.declarations storage.type address
+        → any (eqb x) around.pointers ≡ false
+        → Initializes it.frame storage.part storage.type code
+        → now.own id ≡ none
+        → let value : Value = ptr (pointer_into id address) in
+          accepts context it.old_types x value ≡ true
+          → (after : Locals) × Runs it.frame code (update new x value) after
+            × Matching it
+                (x ∷ around.pointers)
+                (after_store x [] facts)
+                (record now { own = holding id Relation.fresh now.own })
+                after
+                (update old x value)
+    entered x id address storage code promoted laid ends outermost starts fresh typed =
+        let value : Value = ptr (pointer_into id address) in
+        let later : Secrets = record now { own = holding id Relation.fresh now.own } in
+        let is_new = λ (y : Local). plan.parts_are_new x y storage promoted in
+        let at = root_site storage address in
+        let fits = plan.fits x storage promoted in
+        let fit = accepted_fits context it.old_types x value typed in
+        let is_old : x < length it.old_types =
+          RattleLanguage.Proofs.Options.index_in_bounds it.old_types x fit.ty fit.found in
+        let (after, runs, holds, same) =
+          started it.frame storage.part at code fits laid (λ y uses. (is_new y uses).1) starts
+            (update new x value) tt in
+        (after, runs,
+          record {
+            kept = λ y kept.
+                let differs = kept_isnt_promoted plan y x storage kept promoted in
+                same y (kept_is_early plan y kept)
+                  (λ uses. omega only (kept_is_old plan y kept, (is_new y uses).0))
+                ∙ update-other new x y value differs
+                ∙ matching.kept y kept
+                ∙ sym (update-other old x y value differs);
+            stored = elim [
+              | zero ↦ λ y found.
+                  subst (Stored it (after_store x [] facts) later after (update old x value))
+                    (some-injective x y found)
+                    (record {
+                      id = id;
+                      contents = λ _. uninit;
+                      theirs = λ _. uninit;
+                      shares = λ _ _. refl;
+                      address = address;
+                      storage = storage;
+                      has_block = holding-same id Relation.fresh now.own;
+                      points = update-same old x x value refl;
+                      same_pointer =
+                          same x (omega only (is_old, plan.scratch_is_new))
+                            (λ uses. omega only (is_old, (is_new x uses).0))
+                          ∙ update-same new x x value refl
+                          ∙ sym (update-same old x x value refl);
+                      is_old = is_old;
+                      is_promoted = promoted;
+                      laid = laid;
+                      ends = ends;
+                      are_bytes = λ _. refl;
+                      is_known = λ _. tt;
+                      holds =
+                          still_holds it.frame storage.part at
+                            (moment (λ _. uninit) after λ _ _. false)
+                            (moment (λ _. uninit) after (after_store x [] facts x)) fits laid
+                            (record {
+                              bytes = λ _ _. refl;
+                              locals = λ _ _. refl;
+                              facts = λ _ _ _ known. grind_qf only known;
+                            })
+                            holds;
+                    })
+              | suc i ↦ λ y found.
+                  let differs = absent around.pointers i y outermost found in
+                  let was = matching.stored i y found in
+                  stored_beside plan {later = later} x storage was promoted is_old differs
+                    (holding-other id was.id Relation.fresh now.own (is_other i y found)) (λ _ p. p)
+                    (update-other old x y value differs)
+                    (λ z early unused other. same z early unused ∙ update-other new x z value other)
+                    λ steps n known. (both_hold (facts y steps n) _ known).0
+            ];
+            apart = apart;
+            typed = typed_update matching.typed fit;
+            known = record {
+              each = λ y own free found. elim (compared y x) [
+                | inl e ↦
+                    absurd (true≢false (sym (is_free_now is_old) ∙ ap (is_free it) (sym e) ∙ free))
+                | inr other ↦
+                    matching.known.each y own free (sym (update-other old x y value other) ∙ found)
+              ];
+            };
+          })
+      where
+        absent : (list : List Local) (i y : ℕ)
+            → any (eqb x) list ≡ false
+            → get_elem? list i ≡ some y
+            → y ≡ x
+            → ⊥
+        absent [] _ y _ found _ = none-ne-some y found
+        absent (_ ∷ _) zero _ missing found e = grind_qf only (missing, found, e)
+        absent (_ ∷ rest) (suc i) y missing found e =
+            absent rest i y (grind_qf only missing) found e
+
+        is_free_now : x < length it.old_types → is_free it x ≡ true
+        is_free_now is_old = by_test (is_kept it x) refl
+          where
+            by_test : (test : Bool)
+                → is_kept it x ≡ test
+                → cond test false (ltb x (length it.old_types)) ≡ true
+            by_test true p = absurd (kept_isnt_promoted plan x x storage p promoted refl)
+            by_test false _ = (ltb-eq-true_iff x (length it.old_types)).1 is_old
+
+        is_other : (i y : ℕ) (found : get_elem? around.pointers i ≡ some y)
+            → ¬ ((matching.stored i y found).id ≡ id)
+        is_other i y found e =
+            let was = matching.stored i y found in
+            none-ne-some _ (sym fresh ∙ ap now.own (sym e) ∙ was.has_block)
+
+        block_of : Option Value → ℕ
+        block_of
+              (some (ptr record { address = _; provenance = RattleLanguage.Value.to_block it })) =
+            it
+        block_of _ = 0
+
+        not_fresh : (j y other a b : ℕ)
+            → get_elem? around.pointers j ≡ some y
+            → update old x (ptr (pointer_into id address)) x ≡ some (ptr (pointer_into other a))
+            → update old x (ptr (pointer_into id address)) y ≡ some (ptr (pointer_into other b))
+            → ⊥
+        not_fresh j y _ _ _ found at_x at_y =
+            let value : Value = ptr (pointer_into id address) in
+            let was = matching.stored j y found in
+            is_other j y found (
+              ap block_of (
+                sym was.points
+                ∙ sym (update-other old x y value (absent around.pointers j y outermost found))
+                ∙ at_y)
+              ∙ sym (ap block_of (sym (update-same old x x value refl) ∙ at_x)))
+
+        apart : AreApart (x ∷ around.pointers) (update old x (ptr (pointer_into id address)))
+        apart zero zero p q _ _ _ has_p has_q _ _ =
+            sym (some-injective x p has_p) ∙ some-injective x q has_q
+        apart zero (suc j) p q other a b has_p has_q at_p at_q = absurd (
+            not_fresh j q other a b has_q
+              (ap (update old x (ptr (pointer_into id address))) (some-injective x p has_p) ∙ at_p)
+              at_q)
+        apart (suc i) zero p q other a b has_p has_q at_p at_q = absurd (
+            not_fresh i p other b a has_p
+              (ap (update old x (ptr (pointer_into id address))) (some-injective x q has_q) ∙ at_q)
+              at_p)
+        apart (suc i) (suc j) p q other a b has_p has_q at_p at_q =
+            let value : Value = ptr (pointer_into id address) in
+            matching.apart i j p q other a b has_p has_q
+              (sym (update-other old x p value (absent around.pointers i p outermost has_p)) ∙ at_p)
+              (sym (update-other old x q value (absent around.pointers j q outermost has_q)) ∙ at_q)
+
+  abbrev within : Local → Around → Around
+  within x around = record around { pointers = x ∷ around.pointers }
+
+  popped : {pointers : List Local} {facts : Known} {now : Secrets} {a b : Locals} {x : Local}
+      → Matching it (x ∷ pointers) facts now a b
+      → Matching it pointers facts now a b
+  popped matching = record {
+    kept = matching.kept;
+    stored = λ i. matching.stored (suc i);
+    apart = λ i j. matching.apart (suc i) (suc j);
+    typed = matching.typed;
+    known = matching.known;
+  }
+
+  left : (around : Around) (x : Local) {facts : Known} {now : Secrets} {a b : Flow}
+      → Ends it (within x around) facts now a b
+      → Ends it around facts now a b
+  left _ _ (both_go_on matching) = both_go_on (popped matching)
+  left _ _ (both_leave depth matching) = both_leave depth (popped matching)
+  left _ _ (same_value value known) = same_value value known
+
+  abbrev in_scope : List Ty → Body → Ty → Value → Locals → Code Flow
+  in_scope types body ty value locals = run_body context types body locals >>= λ flow.
+      run_action (end_storage context ty value) >>= λ _. pure flow
+
+  abbrev entering : List Ty → Body → Ty → Locals → Local → Value → Code Flow
+  entering types body ty locals x value =
+      or_fault (write context types locals x value) >>= in_scope types body ty value
+
+  both_enter :
+      {Q : Relation Flow Flow} {now : Secrets} (x : Local) (ty : Ty) (first body : Body)
+      (new old : Locals) (value : Value)
+      → (accepts context it.old_types x value ≡ true
+          → (accepts context it.frame.types x value ≡ true)
+            × Hides setting Q now
+                (in_scope it.frame.types first ty value (update new x value))
+                (in_scope it.old_types body ty value (update old x value)))
+      → Hides setting Q now
+          (entering it.frame.types first ty new x value)
+          (entering it.old_types body ty old x value)
+  both_enter {Q} {now} x ty first body new old value next =
+      hides_at refl
+        (ap (λ o. or_fault o >>= in_scope it.old_types body ty value)
+          (write-accepts context it.old_types old x value))
+        (by_test (accepts context it.old_types x value) refl)
+    where
+      by_test : (b : Bool)
+          → accepts context it.old_types x value ≡ b
+          → Hides setting Q now
+              (entering it.frame.types first ty new x value)
+              (or_fault (only_if b (update old x value)) >>= in_scope it.old_types body ty value)
+      by_test false _ = hides_at refl (fault-bind _) hides_fault
+      by_test true typed =
+          hides_at
+            (ap (λ o. or_fault o >>= in_scope it.frame.types first ty value)
+                (write-accepts context it.frame.types new x value
+                  ∙ ap (λ b. only_if b (update new x value)) (next typed).0)
+              ∙ pure-bind (update new x value) (in_scope it.frame.types first ty value))
+            (pure-bind (update old x value) (in_scope it.old_types body ty value)) (next typed).1
+
+  storage_hides :
+      {around : Around} {before inner : Known} {now : Secrets} {new old : Locals} (x : Local)
+      (ty : Ty) (written : Concrete) (storage : Storage) (code body first : Body)
+      → it.storage x ≡ some storage
+      → concrete context ty ≡ some written
+      → HasRoom context written storage.type
+      → any (eqb x) around.pointers ≡ false
+      → Initializes it.frame storage.part storage.type code
+      → Hidden (within x around) (after_store x [] before) body first inner
+      → Matching it around.pointers before now new old
+      → Hides setting
+          (Ends it around inner)
+          now
+          (run_statement context it.frame.types (with_storage x ty (append code first)) new)
+          (run_statement context it.old_types (with_storage x ty body) old)
+  storage_hides {around} {inner} {now} {new} {old} x ty written storage code body first promoted
+        is_type laid outermost starts hidden matching =
+      by_layout (layout_of context.declarations written) refl
+    where
+      target : Value → Code Flow
+      target = entering it.frame.types (append code first) ty new x
+
+      source : Value → Code Flow
+      source = entering it.old_types body ty old x
+
+      by_layout : (found : Option Layout)
+          → layout_of context.declarations written ≡ found
+          → Hides setting
+              (Ends it around inner)
+              now
+              (run_action (begin_storage context ty) >>= target)
+              (run_action (begin_storage context ty) >>= source)
+      by_layout none p =
+          let begins : run_action (begin_storage context ty) ≡ aborting type_overflow =
+            ap run_action (
+              let e : begin_storage context ty ≡ performs (abort type_overflow) absurd =
+                rw (is_type, p) in
+              e)
+            ∙ ap (λ (k : ⊥ → Code Value). node (op (inl (abort type_overflow)) k))
+                (std.Path.fun_ext λ never. absurd never) in
+          hides_at (ap (λ t. t >>= target) begins) (ap (λ t. t >>= source) begins)
+            (both_abort setting calls keeps type_overflow target source)
+      by_layout (some layout) p =
+          let step : Root Value =
+            op (inl (on_memory (allocate_stack layout.size layout.align)))
+              λ pointer. pure (ptr pointer) in
+          let begins : run_action (begin_storage context ty) ≡ node step =
+            ap run_action
+              let e : begin_storage context ty
+                    ≡ performs (on_memory (allocate_stack layout.size layout.align))
+                        λ q. some (ptr q) =
+                  rw (is_type, p) in
+                e in
+          hides_at (ap (λ t. t >>= target) begins ∙ node-bind step target)
+            (ap (λ t. t >>= source) begins ∙ node-bind step source)
+            (hiding layout.size layout.align (λ q. pure (ptr q) >>= target)
+              (λ q. pure (ptr q) >>= source)
+              λ id address _ fresh expected.
+                let room = laid address (ap is_some p) (
+                  omega only (bounds layout.size layout.align (pointer_into id address) expected,
+                    ap (size_in context.declarations) p)) in
+                let value : Value = ptr (pointer_into id address) in
+                hides_at (pure-bind value target) (pure-bind value source) (
+                  both_enter x ty (append code first) body new old value λ typed.
+                    let (after, runs, matched) =
+                      entered around matching x id address storage code promoted room.0 room.1
+                        outermost starts fresh typed in
+                    let fit = accepted_fits context it.old_types x value typed in
+                    let same = plan.keeps_types x (
+                      RattleLanguage.Proofs.Options.index_in_bounds it.old_types x fit.ty
+                        fit.found) in
+                    (rw same typed,
+                      hides_bind (hides_at (runs_first first runs) refl (hidden _ _ _ matched))
+                        λ _ a b ends. both_free ty value a b (left around x ends))))
+
+  -- Both exit or return.
+  abbrev Leaves : Around → Relation Flow Flow
+  Leaves around now a b =
+      ((after : Known) → Ends it around after now a b)
+      × ((rest : Locals → Code Flow) → and_then rest a ≡ pure a)
+      × ((rest : Locals → Code Flow) → and_then rest b ≡ pure b)
+
+  mod _ {around : Around} {facts : Known} {now : Secrets} where
+    out_of_block : {a b : Flow}
+        → Ends it (inside facts around) facts now a b
+        → Ends it around facts now (after_block a) (after_block b)
+    out_of_block (both_go_on matching) = both_go_on matching
+    out_of_block (both_leave zero matching) = both_go_on matching
+    out_of_block (both_leave (suc depth) matching) = both_leave depth matching
+    out_of_block (same_value value known) = same_value value known
+
+    out_of_loop : {a b : Flow}
+        → Ends it (inside facts around) facts now a b
+        → Either
+            (Matching it around.pointers facts)
+            (Leaves around)
+            now
+            (after_iteration a)
+            (after_iteration b)
+    out_of_loop (both_go_on matching) = matching
+    out_of_loop (both_leave zero matching) = matching
+    out_of_loop (both_leave (suc depth) matching) =
+        (λ _. both_leave depth matching, λ _. refl, λ _. refl)
+    out_of_loop (same_value value known) = (λ _. same_value value known, λ _. refl, λ _. refl)
+
+  then_later :
+      {around : Around} {joined after : Known} {now : Secrets} (a b : Locals)
+      (statement : Statement) (first rest later new : Body)
+      → late_method statement ≡ none
+      → new ≡ append first later
+      → Hides setting
+          (Ends it around joined)
+          now
+          (run_new first a)
+          (run_statement context it.old_types statement b)
+      → Hidden around joined rest later after
+      → Hides setting (Ends it around after) now (run_new new a) (run_old (statement ⨾ rest) b)
+  then_later a b statement first rest later _ early e hides next =
+      hides_at
+        (ap (λ code. run_new code a) e ∙ run_body-append context it.frame.types first later a)
+        (λ i.
+          reserving (is_some (early i)) for_tables (run_statement context it.old_types statement b)
+          >>= and_then (run_old rest))
+        (followed rest later hides next)
+
+  pub promotes_hides : {around : Around} {before after : Known} {old new : Body}
+      → Promotes it around before old new after
+      → Hidden around before old new after
+  promotes_hides (at_end _ _) = λ _ _ _ matching. hides_pure _ _ (both_go_on matching)
+  promotes_hides (forgetting implies rest) = λ now a b matching.
+      promotes_hides rest now a b (matching_less plan matching implies λ _ _. refl)
+  promotes_hides
+        (promoting {around} {body} {rest} {first} {later} x ty storage code promoted is_type
+          outermost starts inner others) =
+      λ _ _ _ matching.
+        let (written, is_written, laid) = written_type context ty storage.type is_type in
+        followed rest later
+          (storage_hides {around = around} x ty written storage code body first promoted is_written
+            laid outermost starts (promotes_hides inner) matching)
+          (promotes_hides others)
+  promotes_hides
+        (loading {around} {before} {rest} {later} {new} {place} x code kept names free gathers
+          others is) =
+      λ _ _ _ matching.
+        then_later _ _ (assign x (load place)) code rest later new refl is
+          (load_hides plan matching (focus plan matching names) {Q = Ends it around before} x code
+            kept free gathers λ _ _ after. both_go_on after)
+          (promotes_hides others)
+  promotes_hides
+        (viewing {around} {before} {rest} {later} {new} {place} x code kept sees faults others is) =
+      λ _ _ _ matching.
+        then_later _ _ (assign x (load place)) code rest later new refl is
+          (view_hides plan matching {Q = Ends it around before} x code kept sees faults
+            λ _ _ after. both_go_on after)
+          (promotes_hides others)
+  promotes_hides
+        (storing {around} {before} {rest} {later} {new} {pointer} {place} {steps} source code kept
+          names free scatters others is) =
+      λ _ _ _ matching.
+        then_later _ _ (store place source) code rest later new refl is
+          (store_hides plan matching (focus plan matching names)
+            {Q = Ends it around (after_store pointer steps before)} source code kept free scatters
+            λ _ _ after. both_go_on after)
+          (promotes_hides others)
+  promotes_hides
+        (storing_too {around} {before} {rest} {later} {new} {pointer} {place} {steps} source code
+          kept names scatters others is) =
+      λ _ _ _ matching.
+        then_later _ _ (store place source) (store place source ⨾ code) rest later new refl is
+          (store_too_hides plan matching (focus plan matching names)
+            {Q = Ends it around (after_store pointer steps before)} source code kept scatters
+            λ _ _ after. both_go_on after)
+          (promotes_hides others)
+  promotes_hides (staying {around} {before} {rest} {later} leaf names within accesses others) =
+      λ _ _ _ matching.
+        followed rest later
+          (staying_hides plan matching (focus plan matching names) {Q = Ends it around before} leaf
+            within accesses λ _ _ _ after. both_go_on after)
+          (promotes_hides others)
+  promotes_hides
+        (clearing {around} {before} {rest} {later} {new} pointer name storage position code
+          has_pointer promoted is_type laid free starts others is) =
+      λ _ _ _ matching.
+        then_later _ _ (store (deref (copy pointer) name) (constant name 0)) code rest later new
+          refl is
+          (clear_hides plan matching {Q = Ends it around (after_store pointer [] before)} pointer
+            name storage position code has_pointer promoted is_type laid free starts
+            λ _ _ after. both_go_on after)
+          (promotes_hides others)
+  promotes_hides (reading_variant {before} {rest} {later} x tests tags others is) =
+      λ now a _ matching. hides_at (ap (λ code. run_body context it.frame.types code a) is) refl (
+        variant_hides plan matching x later rest tests tags λ _ _ _ _ after.
+          promotes_hides others now _ _
+            (matching_less plan after {fewer = before} (λ _ _ _ known. rw known) λ _ _. refl))
+  promotes_hides (testing_variant {rest} {later} {ty} x old new tests tags each others is) =
+      λ now a b matching. hides_at (ap (λ code. run_body context it.frame.types code a) is) refl (
+        variant_hides plan matching x (append (new_switch (copy x) new) later)
+          (switch (copy x) old ⨾ rest) tests tags
+          λ variant newer exists _ after.
+            let value : Value = int u32 (pos variant) in
+            let enum = (both_hold (is_kept it x) (is_enum context.declarations ty) tests).1 in
+            let small : variant < 2 ^ 32 =
+              omega only (exists, (enum_facts context.declarations ty enum).1) in
+            let reads = λ (locals : Locals).
+              ap (λ o. bind o as_bits) (update-same locals x x value refl)
+              ∙ tag_bits variant small in
+            then_later _ _ (switch (copy x) old) (new_switch (copy x) new) rest later _ refl refl
+              (hides_at
+                (new_switch_runs context it.frame.types (update newer x value) (copy x) new variant
+                  (reads newer))
+                (switch_runs context it.old_types (update b x value) (copy x) old variant (reads b))
+                (promotes_hides (each variant exists) now _ _ after))
+              (promotes_hides others))
+  promotes_hides
+        (testing_again {rest} {later} {ty} x old new found tests tags known arm others is) =
+      λ now a b matching. hides_at (ap (λ code. run_body context it.frame.types code a) is) refl (
+        variant_hides plan matching x (append (new_switch (copy x) new) later)
+          (switch (copy x) old ⨾ rest) tests tags
+          λ variant newer exists earlier after.
+            let same : found ≡ variant = earlier found known in
+            let value : Value = int u32 (pos variant) in
+            let enum = (both_hold (is_kept it x) (is_enum context.declarations ty) tests).1 in
+            let small : variant < 2 ^ 32 =
+              omega only (exists, (enum_facts context.declarations ty enum).1) in
+            let reads = λ (locals : Locals).
+              ap (λ o. bind o as_bits) (update-same locals x x value refl)
+              ∙ tag_bits variant small in
+            then_later _ _ (switch (copy x) old) (new_switch (copy x) new) rest later _ refl refl
+              (hides_at
+                (new_switch_runs context it.frame.types (update newer x value) (copy x) new variant
+                  (reads newer))
+                (switch_runs context it.old_types (update b x value) (copy x) old variant (reads b))
+                (rw (← same)
+                  (promotes_hides (arm (rw same exists)) now _ _ (rw (← same) at after))))
+              (promotes_hides others))
+  promotes_hides (same_leaf {around} {rest} {new} leaf unrelated others) = λ _ _ _ matching.
+      followed rest new (leaf_hides setting calls keeps plan around matching leaf unrelated)
+        (promotes_hides others)
+  promotes_hides (same_final around _ after last rest new final) =
+      λ _ _ _ matching. final_hides around matching after last rest new final
+  promotes_hides (same_exit _ _ _ depth rest new implies) = λ _ a b matching.
+      hides_at (pure-bind (exiting depth a) (and_then (run_new new)))
+        (pure-bind (exiting depth b) (and_then (run_old rest)))
+        (hides_pure _ _ (both_leave depth (matching_less plan matching implies λ _ _. refl)))
+  promotes_hides (same_storage {old} {new} {rest} {later} x ty kept inner others) =
+      λ now a b matching.
+        followed rest later
+          (both_run setting calls keeps (begun (is_free it) context it.old_types ty now.known)
+            (entering it.frame.types new ty a x) (entering it.old_types old ty b x)
+            λ then value known within same. both_enter x ty new old a b value λ typed.
+              (accepts_alike plan x value kept ∙ typed,
+                hides_bind
+                  (promotes_hides inner then _ _
+                    (matching_update plan matching then x value same within kept typed known))
+                  λ _ p q ends. both_free ty value p q ends))
+          (promotes_hides others)
+  promotes_hides
+        (same_cond {around} {joined} {a = p} {b = q} {c = r} {d = s} {rest} {later} test kept first
+          second others) =
+      λ now a b matching.
+        let same = (reads_alike plan matching [ test ] kept).0 in
+        then_later _ _ (Statement.cond test p q) (new_cond test r s) rest later _ refl refl
+          (source_gets (bind (read context b test) as_bool)
+            (λ c. cond c (run_old p b) (run_old q b))
+            λ holds reads.
+              hides_at
+                (new_cond_runs context it.frame.types a test r s holds
+                  (ap (λ o. bind o as_bool) same ∙ reads))
+                refl
+                (elim holds
+                  as (λ c.
+                    Hides setting (Ends it around joined) now (cond c (run_new r a) (run_new s a))
+                      (cond c (run_old p b) (run_old q b))) [
+                        | true ↦ promotes_hides first now a b matching
+                        | false ↦ promotes_hides second now a b matching
+                      ]))
+          (promotes_hides others)
+  promotes_hides (same_switch {rest} {later} test old new kept each others) = λ now a b matching.
+      let same = (reads_alike plan matching [ test ] kept).0 in
+      then_later _ _ (switch test old) (new_switch test new) rest later _ refl refl
+        (source_gets (bind (read context b test) as_bits)
+          (λ bits. run_arms context it.old_types old bits b)
+          λ bits reads.
+            hides_at
+              (new_switch_runs context it.frame.types a test new bits
+                (ap (λ o. bind o as_bits) same ∙ reads))
+              (arms_run context it.old_types b old bits)
+              (promotes_hides (each bits) now a b matching))
+        (promotes_hides others)
+  promotes_hides (same_block {around} {rest} {later} inner others) = λ now a b matching.
+      followed rest later
+        (hides_bind (promotes_hides inner now a b matching) λ _ p q ends.
+          hides_pure (after_block p) (after_block q) (out_of_block {around = around} ends))
+        (promotes_hides others)
+  promotes_hides (same_loop {around} {before} {old} {new} rest later after inner) =
+      λ now a b matching.
+        let once = λ (run : Locals → Code Flow) (locals : Locals).
+          run locals >>= λ flow. pure (after_iteration flow) in
+        hides_bind {f = and_then (run_new later)} {g = and_then (run_old rest)}
+          (hides_iterate {Q = Matching it around.pointers before} {Q' = Leaves around}
+            (once (run_new new)) (once (run_old old))
+            (λ then c d h. hides_bind (promotes_hides inner then c d h) λ _ p q ends.
+              hides_pure (after_iteration p) (after_iteration q)
+                (out_of_loop {around = around} ends))
+            a b matching)
+          λ _ p q leaves. hides_at (leaves.1 _) (leaves.2 _) (hides_pure p q (leaves.0 after))

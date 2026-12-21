@@ -1,0 +1,444 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps of a walk through nested bodies.
+
+from Prim.Native.Nat use ◌<◌, ◌≤◌
+from Rattle.body.specs.Lemmas.Bodies use rest_is_body
+from Rattle.body.specs.Lemmas.Nesting use IsBody
+from Rattle.body.specs.Meaning use numbers, statement_of
+from Rattle.body.specs.Storage use stored, within
+use Rattle.body.specs.Syntax
+from Rattle.body.specs.Types.Function use Function
+from Rattle.body.types use
+    function-Node as Node, handle-Body as Body, handle-Variables as Variables,
+    statement-Statement as Statement, walk-Walk as Walk
+from Rattle.lower.specs.Internal.Emitting use
+    ArePlainLocals, IsAtPoint, IsNested, Keeps, Refuses, Stays, Writes, flags_after, flags_before
+from Rattle.lower.specs.Internal.Scene use Fits, Scene, number, tables
+from Rattle.lower.specs.Internal.Walking use
+    Begins, CanResume, Defers, Enters, Finishes, HasBody, HasNested, IsWalking, closed, completed,
+    followed_by, lowering, lowering_one, outcome, unwound
+from Rattle.lower.specs.Lemmas.Emitting.Statements use
+    lowers_first, lowers_nothing, no_flags_after_entered, scope_joins, steps_inside
+from Rattle.lower.specs.Lemmas.Sequences use
+    append_skip, followed_by_assoc, in_order_one, keeps_itself, keeps_then, kept_fits, refuses_more,
+    refuses_sooner, skip_first, stays_writes
+from Rattle.lower.types use
+    context-Error as Error, emitter-Emitter as Emitter, emitter-Open as Open, emitter-Part as Part
+from Rattle.mir.specs.Bodies use append, body_of
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLemmas.Proofs.Quantifiers use All-cons, All-head, All-nil, All-tail
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Results use IsErrAnd
+from native.List use get_elem?
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, none, some, some as Some, some-injective
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+mod _ {A : Type 0} (P : A → Type 0) (last : A) where
+  pub all_with : (front : List A) → All P front → P last → All P (front ++ [ last ])
+  all_with [] _ own = All-cons P last [] own (All-nil P)
+  all_with (first ∷ rest) each own =
+      All-cons P first (rest ++ [ last ]) (All-head P first rest each)
+        (all_with rest (All-tail P first rest each) own)
+
+  pub all_apart : (front : List A) → All P (front ++ [ last ]) → All P front × P last
+  all_apart [] each = (All-nil P, All-head P last [] each)
+  all_apart (first ∷ rest) each =
+      let (others, own) = all_apart rest (All-tail P first (rest ++ [ last ]) each) in
+      (All-cons P first rest (All-head P first (rest ++ [ last ]) each) others, own)
+
+after_outer : (outer : Mir.Body) (inner : Option Mir.Body) (wrap : Mir.Body → Option Mir.Body)
+    → followed_by (some outer) (bind inner wrap)
+      ≡ bind inner λ it. followed_by (some outer) (wrap it)
+after_outer _ none _ = refl
+after_outer _ (some _) _ = refl
+
+mod _ (s : Scene) where
+  pub unwound-push :
+      (frames : List (Open × Body)) (last : Open) (rest : Body) (innermost : Option Mir.Body)
+      → unwound s (frames ++ [ (last, rest) ]) innermost
+        ≡ unwound s frames (followed_by (bind innermost (closed s last)) (lowering s rest.field-0))
+  unwound-push [] _ _ _ = refl
+  unwound-push ((first, after) ∷ deeper) last rest innermost =
+      ap (λ it. followed_by (bind it (closed s first)) (lowering s after.field-0))
+        (unwound-push deeper last rest innermost)
+
+  pub unwound_fails : (frames : List (Open × Body)) → unwound s frames none ≡ none
+  unwound_fails [] = refl
+  unwound_fails ((first, after) ∷ deeper) =
+      ap (λ it. followed_by (bind it (closed s first)) (lowering s after.field-0))
+        (unwound_fails deeper)
+
+pub kept_walking : {old new : Emitter}
+    → Keeps old new
+    → (walk : Walk Open) → IsWalking old walk
+    → IsWalking new walk
+kept_walking keeps walk =
+    subst (λ (f : Function). HasBody f walk.rest × All (CanResume f) walk.open) (sym keeps.function)
+
+writes_first : {old new : Emitter} (first : Scene → Option Mir.Body)
+    → Writes old new first
+    → (s : Scene) (next : Option Mir.Body) (walk : Walk Open) → Fits s old
+    → outcome s old (followed_by (first s) next) walk ≡ outcome s new next walk
+writes_first {old} _ writes s next walk fits =
+    let (more, is_more, adds) = writes.1 s fits in
+    let out = some (body_of old.work.out) in
+    ap (λ it. unwound s walk.open (followed_by it (lowering s walk.rest.field-0)))
+      (ap (λ it. followed_by out (followed_by it next)) is_more
+        ∙ sym (followed_by_assoc out (some more) next)
+        ∙ ap (λ it. followed_by (some it) next) (sym adds))
+
+-- ## What is left to the walk
+
+mod _ (before after : Walk Open) where
+  pub defers_as : (old new : Emitter) (was spec : Scene → Option Mir.Body)
+      → ((s : Scene) → Fits s old → spec s ≡ was s)
+      → Defers old new before after was
+      → Defers old new before after spec
+  defers_as old _ _ _ same defers =
+      (defers.0, λ s fits. ap (λ it. outcome s old it before) (same s fits) ∙ defers.1 s fits)
+
+  pub defers_after : (a b c : Emitter) (first rest : Scene → Option Mir.Body)
+      → Writes a b first
+      → Defers b c before after rest
+      → Defers a c before after λ s. followed_by (first s) (rest s)
+  defers_after _ _ _ first rest writes defers =
+      (λ walking. defers.0 (kept_walking writes.0 before walking),
+        λ s fits.
+          writes_first first writes s (rest s) before fits ∙ defers.1 s (kept_fits writes.0 s fits))
+
+  pub defers_later : (a b c : Emitter) (spec : Scene → Option Mir.Body)
+      → Stays a b
+      → Defers b c before after spec
+      → Defers a c before after spec
+  defers_later a b c spec stays defers =
+      defers_as a c _ spec (λ s _. sym (skip_first (spec s)))
+        (defers_after a b c (λ _. some Mir.skip) spec (stays_writes stays) defers)
+
+pub defers_nothing : (old new : Emitter) (walk : Walk Open) (spec : Scene → Option Mir.Body)
+    → Writes old new spec
+    → Defers old new walk walk spec
+defers_nothing old new walk spec writes =
+    defers_as walk walk old new _ spec (λ s _. sym (in_order_one (spec s)))
+      (defers_after walk walk old new new spec (λ _. some Mir.skip) writes (λ it. it, λ _ _. refl))
+
+mod _ {old new : Emitter} {before after : Walk Open} {body : Body} {part : Part}
+    (enters : Enters old new before after body part) where
+  pub walks_inside :
+      IsNested old body
+      → HasNested old.function.function.now part
+      → IsWalking old before
+      → IsWalking new after
+  walks_inside nested later (rest, frames) =
+      kept_walking enters.keeps after (subst (IsNested old) (sym enters.rest) nested,
+        subst (All (CanResume old.function.function.now)) (sym enters.frames) (
+          all_with (CanResume old.function.function.now) (Open.Part part old.work.out, before.rest)
+            before.open frames (rest, later)))
+
+  pub writes_inside : (s : Scene) (inner : Option Mir.Body)
+      → outcome s old (bind inner (completed s part)) before ≡ unwound s after.open inner
+  writes_inside s inner =
+      ap (λ it. unwound s before.open (followed_by it (lowering s before.rest.field-0)))
+        (after_outer (body_of old.work.out) inner (completed s part))
+      ∙ sym (unwound-push s before.open (Open.Part part old.work.out) before.rest inner)
+      ∙ ap (λ frames. unwound s frames inner) (sym enters.frames)
+
+  pub defers_part :
+      IsNested old body
+      → HasNested old.function.function.now part
+      → Defers old new before after λ s. bind (lowering s body.field-0) (completed s part)
+  defers_part nested later = (walks_inside nested later,
+      λ s _.
+        writes_inside s (lowering s body.field-0)
+        ∙ ap (unwound s after.open) (
+            sym (skip_first (lowering s body.field-0))
+            ∙ ap₂
+                (λ out (rest : Body).
+                  followed_by (followed_by (some out) (some Mir.skip)) (lowering s rest.field-0))
+                (sym enters.out) (sym enters.rest)))
+
+-- At the exit of a `?`.
+pub begins_with_refusal :
+    (old new : Emitter) (before after : Walk Open) (statement : Statement)
+    (result : Result (Unit {0}) Error) (error : Error)
+    → IsErrAnd result (λ it. it ≡ error)
+    → Refuses old (λ s. lowering_one s statement) error
+    → Begins old new before after statement result
+begins_with_refusal _ _ _ _ _ (Ok _) _ never _ = absurd never
+begins_with_refusal old _ _ _ statement (Err _) _ same refuses =
+    subst (Refuses old λ s. lowering_one s statement) (sym same) refuses
+
+-- ## The loop over points
+
+abbrev left : Scene → Emitter → Walk Open → Option Mir.Body
+left s it = outcome s it (some Mir.skip)
+
+abbrev pub IsFinishing : (old now : Emitter) (first walk : Walk Open) → Type 0
+IsFinishing old now first walk =
+    Keeps old now
+    × (IsWalking old first
+        → IsWalking now walk
+          × ((s : Scene)
+              → Fits s old
+              → outcome s old (some Mir.skip) first ≡ outcome s now (some Mir.skip) walk))
+
+pub still_finishing : (old now next : Emitter) (first walk later : Walk Open)
+    → IsFinishing old now first walk
+    → IsFinishing now next walk later
+    → IsFinishing old next first later
+still_finishing _ _ _ _ _ _ (keeps, so_far) (then_keeps, step) = (keeps_then keeps then_keeps,
+    λ walking.
+      let (still, same) = so_far walking in
+      ((step still).0, λ s fits. same s fits ∙ (step still).1 s (kept_fits keeps s fits)))
+
+mod _ (now : Emitter) (walk : Walk Open)
+    (is_over : walk.rest.field-0.end ≤ walk.rest.field-0.start) where
+  is_written : (s : Scene) → left s now walk ≡ unwound s walk.open (some (body_of now.work.out))
+  is_written s =
+      let out = body_of now.work.out in
+      ap (unwound s walk.open) (
+        ap (followed_by (some (append out Mir.skip))) (lowers_nothing s walk.rest.field-0 is_over)
+        ∙ ap some (append_skip (append out Mir.skip) ∙ append_skip out))
+
+  pub has_finished : (old : Emitter) (first : Walk Open)
+      → IsFinishing old now first walk
+      → walk.open ≡ []
+      → IsWalking old first
+      → Finishes old now first (Ok tt)
+  has_finished _ _ (_, so_far) outermost walking s fits =
+      (so_far walking).1 s fits
+      ∙ is_written s
+      ∙ ap (λ frames. unwound s frames (some (body_of now.work.out))) outermost
+
+  mod _ (outer : Walk Open) (last : Open)
+      (leaves : walk.open ≡ outer.open ++ [ (last, outer.rest) ]) where
+    closes : (s : Scene)
+        → left s now walk
+          ≡ unwound s outer.open
+              (followed_by (closed s last (body_of now.work.out)) (lowering s outer.rest.field-0))
+    closes s =
+        is_written s
+        ∙ ap (λ frames. unwound s frames (some (body_of now.work.out))) leaves
+        ∙ unwound-push s outer.open last outer.rest (some (body_of now.work.out))
+
+    resumes :
+        IsWalking now walk
+        → All (CanResume now.function.function.now) outer.open
+          × CanResume now.function.function.now (last, outer.rest)
+    resumes (_, frames) =
+        all_apart (CanResume now.function.function.now) (last, outer.rest) outer.open
+          (subst (All (CanResume now.function.function.now)) leaves frames)
+
+  pub leaves_scope : (outer : Walk Open)
+      → walk.open ≡ outer.open ++ [ (Open.Scope, outer.rest) ]
+      → IsFinishing now now walk outer
+  leaves_scope outer leaves = (keeps_itself now,
+      λ walking.
+        let (frames, rest) = resumes outer Open.Scope leaves walking in
+        ((rest, frames),
+          λ s _.
+            closes outer Open.Scope leaves s
+            ∙ ap
+                (λ out.
+                  unwound s outer.open (followed_by (some out) (lowering s outer.rest.field-0)))
+                (sym (append_skip (body_of now.work.out)))))
+
+  pub leaves_part : (shut next : Emitter) (outer later : Walk Open) (part : Part)
+      → walk.open ≡ outer.open ++ [ (Open.Part part shut.work.out, outer.rest) ]
+      → Keeps now shut
+      → Keeps shut next
+      → (HasNested shut.function.function.now part
+          → Defers shut next outer later λ s. completed s part (body_of now.work.out))
+      → IsFinishing now next walk later
+  leaves_part shut _ outer _ part leaves shuts keeps defers = (keeps_then shuts keeps,
+      λ walking.
+        let last = Open.Part part shut.work.out in
+        let (frames, (rest, nested)) = resumes outer last leaves walking in
+        let (walks, same) =
+          defers (subst (λ (f : Function). HasNested f part) (sym shuts.function) nested) in
+        (walks (kept_walking shuts outer (rest, frames)),
+          λ s fits. closes outer last leaves s ∙ same s (kept_fits shuts s fits)))
+
+regroup : (out : Mir.Body) (before own after rest : Option Mir.Body)
+    → followed_by
+        (followed_by (some out) (some Mir.skip))
+        (followed_by before (followed_by own (followed_by after rest)))
+      ≡ followed_by (followed_by (some out) (followed_by before (followed_by own after))) rest
+regroup out before own after rest =
+    ap₂ (λ first last. followed_by (some first) (followed_by before last)) (append_skip out)
+      (sym (followed_by_assoc own after rest))
+    ∙ ap (followed_by (some out)) (sym (followed_by_assoc before (followed_by own after) rest))
+    ∙ sym (followed_by_assoc (some out) (followed_by before (followed_by own after)) rest)
+
+mod _ (now : Emitter) (walk : Walk Open) (node : Node)
+    (inside : walk.rest.field-0.start < walk.rest.field-0.end)
+    (found : get_elem? now.function.function.now.tables.nodes walk.rest.field-0.start
+      ≡ Some node) where
+  found_in :
+      {s : Scene} → Fits s now → get_elem? (tables s).nodes walk.rest.field-0.start ≡ Some node
+  found_in fits =
+      subst (λ (f : Function). get_elem? f.tables.nodes walk.rest.field-0.start ≡ Some node)
+        fits.erasure.0 found
+
+  pub joins_scope : (xs : Variables) (inner : Body)
+      → node.statement ≡ Statement.Scope xs inner
+      → ((s : Scene)
+          → Fits s now
+          → ArePlainLocals s
+              (numbers (within now.function.function.now.tables.variables xs.field-0)))
+      → IsFinishing now now walk (record walk { rest.field-0.start = inner.field-0.start })
+  joins_scope xs inner is plain = (keeps_itself now,
+      λ (whole, frames).
+        let (_, joined, _) =
+          scope_joins (λ _. 0) (stored now.function.function.now.tables) walk.rest.field-0 node xs
+            inner inside found is whole in
+        ((joined, frames),
+          λ s fits.
+            ap
+              (λ rest.
+                unwound s walk.open
+                  (followed_by (some (append (body_of now.work.out) Mir.skip)) rest))
+              (steps_inside s walk.rest.field-0 node inside (found_in fits) xs inner is
+                (subst
+                  (λ (f : Function).
+                    ArePlainLocals s (numbers (within f.tables.variables xs.field-0)))
+                  fits.erasure.0 (plain s fits))
+                (subst (λ (f : Function). IsBody (stored f.tables) walk.rest.field-0) fits.erasure.0
+                  whole))))
+
+  abbrev own : Scene → Syntax.Statement
+  own s = statement_of (number s) (tables s) node.statement
+
+  abbrev passed : Walk Open
+  passed = record walk { rest.field-0.start = node.end.field-0 }
+
+  mod _ (cleared : Emitter) (before : Writes now cleared λ s. flags_before s (own s)) where
+    is_at_point : IsAtPoint cleared node.statement
+    is_at_point = (walk.rest.field-0.start, node, rw before.0.function found, refl)
+
+    is_next : (s : Scene)
+        → Fits s now
+        → left s now walk
+          ≡ outcome s cleared
+              (followed_by (lowering_one s node.statement) (flags_after s (own s)))
+              passed
+    is_next s fits =
+        let out = body_of now.work.out in
+        ap (unwound s walk.open) (
+          ap (followed_by (some (append out Mir.skip)))
+            (lowers_first s walk.rest.field-0 node inside (found_in fits))
+          ∙ regroup out (flags_before s (own s)) (lowering_one s node.statement)
+              (flags_after s (own s)) (lowering s passed.rest.field-0))
+        ∙ writes_first (λ s. flags_before s (own s)) before s _ passed fits
+
+    pub refuses_statement : (error : Error)
+        → (IsAtPoint cleared node.statement
+            → Refuses cleared (λ s. lowering_one s node.statement) error)
+        → Refuses now (λ s. outcome s now (some Mir.skip) walk) error
+    refuses_statement error refuses =
+        let spec = λ (s : Scene). lowering_one s node.statement in
+        refuses_more now spec (λ s. left s now walk) error
+          (λ s fits fails.
+            is_next s fits
+            ∙ ap (λ it. outcome s cleared (followed_by it (flags_after s (own s))) passed) fails
+            ∙ unwound_fails s walk.open)
+          (refuses_sooner spec error before.0 (refuses is_at_point))
+
+    with_flags : (lowered next : Emitter) (later : Walk Open)
+        → Keeps cleared lowered
+        → Begins cleared lowered passed later node.statement (Ok tt)
+        → Writes lowered next (λ s. flags_after s (own s))
+        → Defers cleared next passed later
+            λ s. followed_by (lowering_one s node.statement) (flags_after s (own s))
+    with_flags lowered next _ _ (inl (same, writes)) after =
+        let spec = λ (s : Scene). lowering_one s node.statement in
+        let flags = λ (s : Scene). flags_after s (own s) in
+        subst (λ it. Defers cleared next passed it λ s. followed_by (spec s) (flags s)) (sym same)
+          (defers_after passed passed cleared lowered next spec flags writes
+            (defers_nothing lowered next passed flags after))
+    with_flags lowered next later keeps (inr (entered, defers)) after =
+        let (walks, same) = defers_nothing lowered next later (λ s. flags_after s (own s)) after in
+        (λ walking. walks (defers.0 walking),
+          λ s fits.
+            let spec = lowering_one s node.statement in
+            let unflagged = no_flags_after_entered s node.statement entered in
+            ap (λ it. outcome s cleared it passed)
+              (ap (followed_by spec) unflagged ∙ in_order_one spec)
+            ∙ defers.1 s fits
+            ∙ ap (λ it. outcome s lowered it later) (sym unflagged)
+            ∙ same s (kept_fits keeps s fits))
+
+    pub begins_statement : (lowered next : Emitter) (later : Walk Open)
+        → Keeps cleared lowered
+        → (IsAtPoint cleared node.statement
+            → Begins cleared lowered
+                (record walk { rest.field-0.start = node.end.field-0 })
+                later node.statement
+                (Ok tt))
+        → Writes lowered next (λ s. flags_after s (own s))
+        → IsFinishing now next walk later
+    begins_statement lowered next later keeps begins after =
+        let (walks, same) = with_flags lowered next later keeps (begins is_at_point) after in
+        (keeps_then before.0 (keeps_then keeps after.0),
+          λ (whole, frames).
+            let rest =
+              rest_is_body (λ _. 0) (stored now.function.function.now.tables) walk.rest.field-0 node
+                whole inside found in
+            (walks (kept_walking before.0 passed (rest, frames)),
+              λ s fits. is_next s fits ∙ same s (kept_fits before.0 s fits)))
+
+pub finishes_with_refusal :
+    (old now new : Emitter) (first walk : Walk Open) (result : Result (Unit {0}) Error)
+    (error : Error)
+    → IsFinishing old now first walk
+    → IsErrAnd result (λ it. it ≡ error)
+    → Refuses now (λ s. outcome s now (some Mir.skip) walk) error
+    → IsWalking old first
+    → Finishes old new first result
+finishes_with_refusal _ _ _ _ _ (Ok _) _ _ never _ _ = absurd never
+finishes_with_refusal old now _ first walk (Err _) error (keeps, so_far) same refuses walking =
+    subst (Refuses old λ s. left s old first) (sym same) (
+      refuses_more old (λ s. left s now walk) (λ s. left s old first) error
+        (λ s fits fails. (so_far walking).1 s fits ∙ fails)
+        (refuses_sooner (λ s. left s now walk) error keeps refuses))
+
+-- ## A whole body
+
+mod _ (old : Emitter) (walk : Walk Open) (body : Body) (starts : walk.rest ≡ body)
+    (outermost : walk.open ≡ []) where
+  pub starts_walking : IsNested old body → IsWalking old walk
+  starts_walking nested = (subst (IsNested old) (sym starts) nested,
+      subst (All (CanResume old.function.function.now)) (sym outermost) (All-nil _))
+
+  is_whole : (s : Scene)
+      → left s old walk ≡ followed_by (some (body_of old.work.out)) (lowering s body.field-0)
+  is_whole s = rw (outermost, starts, append_skip (body_of old.work.out))
+
+  fails_inside :
+      (out : Mir.Body) (rest : Option Mir.Body) → followed_by (some out) rest ≡ none → rest ≡ none
+  fails_inside _ none _ = refl
+  fails_inside _ (some _) never = cc only never
+
+  pub refuses_body : (error : Error)
+      → Refuses old (λ s. outcome s old (some Mir.skip) walk) error
+      → Refuses old (λ s. lowering s body.field-0) error
+  refuses_body error =
+      refuses_more old (λ s. left s old walk) (λ s. lowering s body.field-0) error
+        λ s _ fails. fails_inside _ _ (sym (is_whole s) ∙ fails)
+
+  pub writes_body : (new : Emitter)
+      → Keeps old new
+      → Finishes old new walk (Ok tt)
+      → Writes old new λ s. lowering s body.field-0
+  writes_body _ keeps finishes = (keeps,
+      λ s fits.
+        let (more, is_more, adds) =
+          bind_found (lowering s body.field-0) (λ it. some (append (body_of old.work.out) it))
+            (sym (is_whole s) ∙ finishes s fits) in
+        (more, is_more, sym (some-injective _ _ adds)))

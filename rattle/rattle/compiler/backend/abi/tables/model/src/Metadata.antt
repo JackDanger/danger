@@ -1,0 +1,169 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The words that hold a type's layout.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use modulo, pos
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Layout use layout_of, layout_within, shape_of
+from RattleLanguage.Layout.Scalars use Layout, Niche
+from RattleLanguage.Layout.Shapes use Field, Shape, tag_of_variant, variant_of_tag
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Syntax use Repr, TypeDefinition
+from RattleLanguage.Target use max_type_size, x86_64
+from RattleLanguage.Types use Concrete, Declarations, instance_of, scalar
+from RattleLanguage.Value use is_signed, width
+from RattleTables.Format use
+    enum_flag, explicit_flag, info_at, layout_slots, niche_count_at, niche_offset_at,
+    niche_start_at, scalar_flag, signed_flag, size_at, uninhabited_flag
+from RattleTables.Table use slot_at
+from RattleTables.View use Settles
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+abbrev pub digit_of : (n position width : ℕ) → ℕ
+digit_of n position width = n / 2 ^ position % 2 ^ width
+
+abbrev pub has_flag : (info flag : ℕ) → Bool
+has_flag info flag = eqb (digit_of info 24 8 / flag % 2) 1
+
+abbrev pub is_scalar_type : Concrete → Bool
+is_scalar_type (scalar _) = true
+is_scalar_type _ = false
+
+-- How many bytes a tag or a niche can have.
+abbrev pub IsWidth : ℕ → Type 0
+IsWidth n = (n ≡ 0) ⊎ (n ≡ 1) ⊎ (n ≡ 2) ⊎ (n ≡ 4) ⊎ (n ≡ 8)
+
+mod _ {A : Type 0} where
+  abbrev pub all_fields : (variants : List (List A)) → List A
+  all_fields [] = []
+  all_fields (fields ∷ rest) = fields ++ all_fields rest
+
+  -- How many fields come before a variant's.
+  abbrev pub first_field : (variants : List (List A)) (variant : ℕ) → ℕ
+  first_field [] _ = 0
+  first_field (_ ∷ _) zero = 0
+  first_field (fields ∷ rest) (suc variant) = length fields + first_field rest variant
+
+-- ## Tags
+
+-- `first` and `packed` are an enum's tag words.
+mod _ (size first packed : ℕ) where
+  abbrev pub decode_tag : (tag : ℕ) → ℕ
+  decode_tag tag =
+      let steps = (tag + 2 ^ 64 - first) % 256 ^ size in
+      cond (ltb steps (digit_of packed 16 16)) (digit_of packed 0 16 + steps)
+        (digit_of packed 32 16)
+
+  abbrev pub encode_tag : (variant : ℕ) → Option ℕ
+  encode_tag variant =
+      only_if
+        (in_range (range (digit_of packed 0 16) (digit_of packed 16 16)) variant
+          && not (eqb variant (digit_of packed 32 16)))
+        ((first + (variant - digit_of packed 0 16)) % 256 ^ size)
+
+  pub record AreTagWords (shape : Shape) : Type 0 where
+    pub decodes : (tag variant : ℕ)
+        → tag < 256 ^ size
+        → variant_of_tag shape tag ≡ some variant
+        → decode_tag tag ≡ variant
+    -- With the tag in front, a variant that has no values still gets one.
+    pub encodes : (variant : ℕ)
+        → variant < length shape.variants
+        → (encode_tag variant ≡ tag_of_variant shape variant)
+          ⊎ ((shape.untagged ≡ none) × (tag_of_variant shape variant ≡ none))
+    pub skips : (variant : ℕ) → shape.untagged ≡ some variant → variant ≡ digit_of packed 32 16
+
+abbrev pub discriminant_word : Repr → (variant : ℕ) → ℕ
+discriminant_word repr variant = modulo (get_or repr.discriminants variant (pos variant)) (2 ^ 64)
+
+abbrev pub extended : (is_signed : Bool) (size tag : ℕ) → ℕ
+extended is_signed size tag =
+    cond (is_signed && leb (256 ^ size / 2) tag) (tag + 2 ^ 64 - 256 ^ size) tag
+
+pub record HasDiscriminants (repr : Repr) (shape : Shape) (is_signed : Bool) : Type 0 where
+  pub is_in_front : (shape.untagged ≡ none) × 0 < shape.tag.size
+  pub decodes : (tag variant other : ℕ)
+      → variant_of_tag shape tag ≡ some variant
+      → other < length shape.variants
+      → cond
+          (is_some repr.tag)
+          (eqb (discriminant_word repr other % 256 ^ shape.tag.size) tag)
+          (eqb (discriminant_word repr other) (extended is_signed shape.tag.size tag))
+        ≡ eqb other variant
+  pub encodes : (variant tag : ℕ)
+      → tag_of_variant shape variant ≡ some tag
+      → discriminant_word repr variant % 256 ^ shape.tag.size ≡ tag
+
+-- ## Layouts
+
+-- The words may be the cache's or the executable's.
+mod _ (declarations : Declarations) (word : (address : ℕ) → Option ℕ) (table : ℕ) where
+  abbrev pub Has : (slot n : ℕ) → Type 0
+  Has slot n = word (slot_at table slot) ≡ some n
+
+  pub record HasMembers (info : ℕ) (definition : TypeDefinition) (shape : Shape) : Type 0 where
+    pub offsets : (variant index : ℕ) (field : Field)
+        → bind (get_elem? shape.variants variant) (λ fields. get_elem? fields index) ≡ some field
+        → Has (layout_slots + first_field definition.variants variant + index) field.offset
+    pub if_explicit :
+        has_flag info explicit_flag ≡ true
+        → HasDiscriminants definition.repr shape (has_flag info signed_flag)
+
+  pub record HasTag (info : ℕ) (shape : Shape) : Type 0 where
+    pub size : (digit_of info 8 8 ≡ shape.tag.size) × IsWidth shape.tag.size
+    pub offset : (n : ℕ) × Has niche_offset_at n × (0 < shape.tag.size → n ≡ shape.tag.start)
+    pub unless_enum :
+        has_flag info enum_flag ≡ false
+        → (shape.tag.size ≡ 0)
+          × ((variant : ℕ) → variant_of_tag shape 0 ≡ some variant → variant ≡ 0)
+    pub if_enum :
+        has_flag info enum_flag ≡ true
+        → has_flag info explicit_flag ≡ false
+        → (first : ℕ) × (packed : ℕ) × Has (layout_slots + digit_of info 48 16) first
+          × Has (layout_slots + digit_of info 48 16 + 1) packed
+          × AreTagWords shape.tag.size first packed shape
+
+  -- Only the runtime reads this.
+  pub record HasNiche (info : ℕ) (gap : Niche) : Type 0 where
+    pub offset : ℕ
+    pub start : ℕ
+    pub words :
+        Has niche_offset_at offset × Has niche_start_at start × Has niche_count_at gap.numbers.size
+    pub if_any :
+        0 < gap.numbers.size
+        → (offset ≡ gap.bytes.start)
+          × (digit_of info 16 8 ≡ gap.bytes.size)
+          × (start ≡ gap.numbers.start % 256 ^ gap.bytes.size)
+
+  abbrev pub definition_of : Concrete → Option TypeDefinition
+  definition_of (instance_of id _) = declarations.types id
+  definition_of _ = none
+
+  pub record HasLayout (ty : Concrete) : Type 0 where
+    pub layout : Layout
+    pub info : ℕ
+    pub has_layout : layout_of declarations ty ≡ some layout
+    pub words : Has size_at layout.size × Has info_at info
+    pub is_small : layout.size ≤ max_type_size x86_64 × layout.align ≤ max_type_size x86_64
+    pub align : 2 ^ digit_of info 0 8 ≡ layout.align
+    pub flags :
+        (has_flag info scalar_flag ≡ is_scalar_type ty)
+        × (has_flag info uninhabited_flag ≡ not layout.inhabited)
+    pub explicit_is_named :
+        has_flag info explicit_flag ≡ true
+        → has_flag info enum_flag && is_some (definition_of ty) ≡ true
+    pub depth : Settles (λ limit. layout_within declarations limit ty) (digit_of info 32 16) layout
+    pub has_niche : HasNiche info layout.niche
+    pub tag : (shape : Shape) → shape_of declarations ty ≡ some shape → HasTag info shape
+    pub members : (definition : TypeDefinition) (shape : Shape)
+        → definition_of ty ≡ some definition
+        → shape_of declarations ty ≡ some shape
+        → HasMembers info definition shape

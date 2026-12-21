@@ -1,0 +1,211 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A build goes in waves. Each attempts every slot that is ready, and then stores the outcomes.
+
+ghost { from Rattle.engine.specs.Inputs use AreInputs };
+ghost { from Rattle.engine.specs.Internal.Invariant use Grows };
+ghost { from Rattle.engine.specs.Internal.Provided use MayAsk };
+ghost {
+  from Rattle.engine.specs.Internal.Schedule use AreStale, AreTaken, KeepsTaken, status, taken
+};
+ghost { from Rattle.engine.specs.Internal.Store use IsStale, build_of };
+ghost {
+  from Rattle.engine.specs.Internal.Update use AllJustified, FindsInputs, IsJustified, slots_of
+};
+ghost { from Rattle.engine.specs.Panics use MayPanic, NeverPanics };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::key::SlotId;
+use crate::queries::Queries;
+use crate::rules::Rules;
+use crate::schedule::Schedule;
+use crate::store::Store;
+use crate::update::{Outcome, attempt, is_red};
+use pool::Pool;
+
+pub(crate) fn request_all<R: Rules>(store: &mut Store<R>, schedule: &mut Schedule, keys: &[R::Key])
+    requires presumed { All (MayAsk R-Rules.presumes store.old) keys.now }
+    requires stale { AreStale store.old schedule.old }
+    ensures stale { AreStale store.new schedule.new }
+    ensures grows { Grows store.old store.new }
+    ensures kept { KeepsTaken schedule.old schedule.new }
+{
+    for &key in keys {
+        request::<R>(store, schedule, key);
+    }
+}
+
+/// Schedules the key, unless it is built.
+fn request<R: Rules>(store: &mut Store<R>, schedule: &mut Schedule, key: R::Key) -> SlotId
+    requires presumed { MayAsk R-Rules.presumes store.old key }
+    requires stale { AreStale store.old schedule.old }
+    ensures stale { AreStale store.new schedule.new }
+    ensures grows { Grows store.old store.new }
+    ensures kept { KeepsTaken schedule.old schedule.new }
+{
+    let slot = store.intern(key);
+    if !store.entries().is_current(slot) {
+        schedule.start(slot);
+    }
+    slot
+}
+
+#[partial]
+#[never_panics]
+pub(crate) fn run_wave<R: Queries<Q>, Q: Send + Sync>(
+    queries: &Q,
+    store: &mut Store<R>,
+    schedule: &mut Schedule,
+    executed: &mut Vec<R::Key>,
+    pool: &Pool,
+)
+    requires used { AreInputs (build_of store.old).inputs (R-Queries.uses queries.now) }
+    requires stale { AreStale store.old schedule.old }
+    requires never_panics {
+        NeverPanics R-Queries.run-allows R-Rules.is_unchanged-allows R-Value-Drop.drop-allows
+          R-Key-Drop.drop-allows
+    }
+    ensures stale { AreStale store.new schedule.new }
+    ensures grows { Grows store.old store.new }
+{
+    let ready = schedule.take_ready();
+    let red = settle_unless_red::<R, Q>(queries, store, schedule, executed, ready);
+    settle_in_parallel::<R, Q>(queries, store, schedule, executed, &red, pool);
+}
+
+/// Returns the red slots. After an edit most aren't, and take less time than starting a thread.
+#[partial]
+#[never_panics]
+fn settle_unless_red<R: Queries<Q>, Q: Send + Sync>(
+    queries: &Q,
+    store: &mut Store<R>,
+    schedule: &mut Schedule,
+    executed: &mut Vec<R::Key>,
+    slots: Vec<SlotId>,
+) -> Vec<SlotId>
+    requires used { AreInputs (build_of store.old).inputs (R-Queries.uses queries.now) }
+    requires stale { AreStale store.old schedule.old }
+    requires ours { AreTaken schedule.old slots }
+    requires never_panics {
+        NeverPanics R-Queries.run-allows R-Rules.is_unchanged-allows R-Value-Drop.drop-allows
+          R-Key-Drop.drop-allows
+    }
+    ensures stale { AreStale store.new schedule.new }
+    ensures grows { Grows store.old store.new }
+    ensures ours { AreTaken schedule.new result }
+{
+    let mut red = Vec::new();
+    for slot in slots {
+        if is_red(store, slot) {
+            red.push(slot);
+            continue;
+        }
+        let outcome = attempt::<R, Q>(queries, store, slot);
+        commit::<R>(store, schedule, executed, slot, outcome);
+    }
+    red
+}
+
+#[partial]
+#[never_panics]
+fn settle_in_parallel<R: Queries<Q>, Q: Send + Sync>(
+    queries: &Q,
+    store: &mut Store<R>,
+    schedule: &mut Schedule,
+    executed: &mut Vec<R::Key>,
+    slots: &[SlotId],
+    pool: &Pool,
+)
+    requires used { AreInputs (build_of store.old).inputs (R-Queries.uses queries.now) }
+    requires stale { AreStale store.old schedule.old }
+    requires ours { AreTaken schedule.old slots.now }
+    requires never_panics {
+        NeverPanics R-Queries.run-allows R-Rules.is_unchanged-allows R-Value-Drop.drop-allows
+          R-Key-Drop.drop-allows
+    }
+    ensures stale { AreStale store.new schedule.new }
+    ensures grows { Grows store.old store.new }
+{
+    let outcomes = attempt_all::<R, Q>(queries, store, slots, pool);
+    for (slot, outcome) in outcomes {
+        commit::<R>(store, schedule, executed, slot, outcome);
+    }
+}
+
+#[partial]
+#[never_panics]
+fn attempt_all<R: Queries<Q>, Q: Send + Sync>(
+    queries: &Q,
+    store: &Store<R>,
+    slots: &[SlotId],
+    pool: &Pool,
+) -> Vec<(SlotId, Outcome<R::Key, R::Value>)>
+    requires used { AreInputs (build_of store.now).inputs (R-Queries.uses queries.now) }
+    requires stale { All (IsStale store.now) slots.now }
+    requires never_panics {
+        NeverPanics R-Queries.run-allows R-Rules.is_unchanged-allows R-Value-Drop.drop-allows
+          R-Key-Drop.drop-allows
+    }
+    ensures justified { AllJustified R-Rules.computes store.now result }
+    ensures finds { All (FindsInputs R-Rules.presumes R-Rules.names store.now) result }
+    ensures in_order { slots_of result ≡ slots.now }
+{
+    pool.map(
+        slots,
+        |slot: &SlotId| -> (SlotId, Outcome<R::Key, R::Value>)
+            requires used { AreInputs (build_of store.now).inputs (R-Queries.uses queries.now) }
+            requires stale { IsStale store.now slot.now }
+            ensures slot { result.0 ≡ slot.now }
+            ensures justified { IsJustified R-Rules.computes store.now result.0 result.1 }
+            ensures finds { FindsInputs R-Rules.presumes R-Rules.names store.now result }
+            panics_only_if {
+                MayPanic R-Queries.run-allows R-Rules.is_unchanged-allows R-Value-Drop.drop-allows
+                  R-Key-Drop.drop-allows
+            }
+        { (*slot, attempt::<R, Q>(queries, store, *slot)) },
+    )
+}
+
+fn commit<R: Rules>(
+    store: &mut Store<R>,
+    schedule: &mut Schedule,
+    executed: &mut Vec<R::Key>,
+    slot: SlotId,
+    outcome: Outcome<R::Key, R::Value>,
+)
+    requires stale { AreStale store.old schedule.old }
+    requires ours { status schedule.old slot ≡ taken }
+    requires justified { IsJustified R-Rules.computes store.old slot outcome }
+    requires finds { FindsInputs R-Rules.presumes R-Rules.names store.old (slot, outcome) }
+    ensures stale { AreStale store.new schedule.new }
+    ensures grows { Grows store.old store.new }
+    ensures kept {
+        (other : ℕ)
+        → other ≢ slot
+        → status schedule.old other ≡ taken
+        → status schedule.new other ≡ taken
+    }
+{
+    match outcome {
+        Outcome::Reuse => {
+            store.reuse(slot);
+            schedule.finish(slot);
+        }
+        Outcome::Unchanged { log } => {
+            executed.push(store.entries().key(slot));
+            store.keep_value(slot, log);
+            schedule.finish(slot);
+        }
+        Outcome::Changed { value, log } => {
+            executed.push(store.entries().key(slot));
+            store.store_value(slot, value, log);
+            schedule.finish(slot);
+        }
+        Outcome::Blocked { key, later } => {
+            let blocker = request::<R>(store, schedule, key);
+            schedule.wait(slot, blocker);
+            request_all::<R>(store, schedule, &later);
+        }
+    }
+}

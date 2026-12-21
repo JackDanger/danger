@@ -1,0 +1,122 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A deflate stream with fields around it.
+
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.common.specs.Claims use Deflates, Inflates
+from Rattle.common.types use Error
+from Rattle.core.specs.Traits.Cmp use is_eq, list_eq, nat_cmp
+from Rattle.format.specs.Adler32 use adler32
+from Rattle.format.specs.Bytes use big_endian
+from Rattle.format.specs.Deflate use inflate
+from Rattle.format.specs.Parser use and_then, ◌==◌
+use Rattle.format.specs.Zlib as zlib
+from Rattle.lemmas.specs.Chained.Bits use pick
+from Rattle.lemmas.specs.Chained.Deflate use Decoded
+from Rattle.lemmas.specs.Chained.Frames use expect, zlib_decode
+from Rattle.lemmas.specs.SameFrames use zlib_same
+from RattleGenerated.Prelude use Err
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+mod _ {X : Type 0} where
+  unfolding pick expect and_then
+
+  pick_true : {c : Bool} (x y : X) → c ≡ true → pick c x y ≡ x
+  pick_true x y is = ap (λ c. pick c x y) is
+
+  pick_false : {c : Bool} (x y : X) → c ≡ false → pick c x y ≡ y
+  pick_false x y is = ap (λ c. pick c x y) is
+
+  then_some : {d : Decoded} {out rest : List ℕ} (K : List ℕ → List ℕ → Option X)
+      → d ≡ some (out, rest)
+      → and_then d K ≡ K out rest
+  then_some K is = ap (λ d. and_then d K) is
+
+  then_none : {d : Decoded} (K : List ℕ → List ℕ → Option X) → d ≡ none → and_then d K ≡ none
+  then_none K is = ap (λ d. and_then d K) is
+
+  expect_own : (expected rest : List ℕ) (K : List ℕ → Option X)
+      → expect expected (expected ++ rest) K ≡ K rest
+  expect_own [] _ _ = refl
+  expect_own (e ∷ es) rest K = grind_qf (expect_own es rest K)
+
+abbrev ends : (out rest : List ℕ) → Option (List ℕ)
+ends out rest = pick (length rest == 0) (some out) none
+
+abbrev checked : (out trailer : List ℕ) → Option (List ℕ)
+checked out trailer = expect (big_endian 4 (adler32 out)) trailer (ends out)
+
+expect_all : (expected input out : List ℕ)
+    → expect expected input (ends out)
+      ≡ cond (list_eq (λ x y. is_eq (nat_cmp x y)) input expected) (some out) none
+unfolding expect pick
+expect_all [] [] _ = refl
+expect_all [] (_ ∷ _) _ = grind_qf
+expect_all (_ ∷ _) [] _ = refl
+expect_all (e ∷ es) (b ∷ input) out = grind_qf (expect_all es input out)
+
+zlib_body : (cmf flg : ℕ) (body : List ℕ)
+    → zlib.decode (cmf ∷ flg ∷ body)
+      ≡ pick (zlib.is_header cmf flg) (and_then (inflate body) checked) none
+unfolding zlib_decode
+zlib_body cmf flg body = zlib_same (cmf ∷ flg ∷ body)
+
+pub zlib_encoded : (cmf flg : ℕ) (content stream : List ℕ)
+    → zlib.is_header cmf flg ≡ true
+    → Deflates content stream
+    → zlib.decode (cmf ∷ flg ∷ (stream ++ big_endian 4 (adler32 content))) ≡ some content
+zlib_encoded _ _ content stream is it =
+    let trailer = big_endian 4 (adler32 content) in
+    zlib_body _ _ _
+    ∙ pick_true _ _ is
+    ∙ then_some checked (it trailer)
+    ∙ expect_own trailer [] (ends content)
+    ∙ pick_true _ _ refl
+
+pub zlib_short : (input : List ℕ) → length input < 2 → zlib.decode input ≡ none
+unfolding zlib_decode
+zlib_short [] _ = zlib_same []
+zlib_short [ x ] _ = zlib_same [ x ]
+zlib_short (_ ∷ _ ∷ _) few = absurd omega
+
+mod _ {input : List ℕ} (cmf flg : ℕ) (body : List ℕ) (parts : input ≡ cmf ∷ flg ∷ body) where
+  pub zlib_unknown : zlib.is_header cmf flg ≡ false → zlib.decode input ≡ none
+  zlib_unknown is = ap zlib.decode parts ∙ zlib_body cmf flg body ∙ pick_false _ _ is
+
+  mod _ (is : zlib.is_header cmf flg ≡ true) where
+    known : zlib.decode input ≡ and_then (inflate body) checked
+    known = ap zlib.decode parts ∙ zlib_body cmf flg body ∙ pick_true _ _ is
+
+    zlib_fails : inflate body ≡ none → zlib.decode input ≡ none
+    zlib_fails it = known ∙ then_none checked it
+
+    pub zlib_ends : (out rest : List ℕ)
+        → inflate body ≡ some (out, rest)
+        → zlib.decode input
+          ≡ cond
+              (list_eq (λ x y. is_eq (nat_cmp x y)) rest (big_endian 4 (adler32 out)))
+              (some out)
+              none
+    zlib_ends out rest it = known ∙ then_some checked it ∙ expect_all _ _ out
+
+    zlib_long : (room : ℕ)
+        → ((p : List ℕ × List ℕ) → inflate body ≡ some p → room < length p.0)
+        → (all : List ℕ) → zlib.decode input ≡ some all
+        → room < length all
+    zlib_long room long all gives = by (inflate body) refl
+      where
+        by : (d : Decoded) → inflate body ≡ d → room < length all
+        by none it = absurd (cc (zlib_fails it))
+        by (some p) it = grind_qf (zlib_ends p.0 p.1 it, long p it)
+
+    pub zlib_errs : (out : List ℕ) (e : Error) → Inflates body out (Err e) → elim e [
+      | Error.Invalid ↦ zlib.decode input ≡ none
+      | Error.TooSmall ↦ (all : List ℕ) → zlib.decode input ≡ some all → length out < length all
+    ]
+    zlib_errs _ Error.Invalid = zlib_fails
+    zlib_errs _ Error.TooSmall = zlib_long _

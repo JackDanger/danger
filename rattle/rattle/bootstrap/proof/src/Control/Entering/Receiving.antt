@@ -1,0 +1,383 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The prologue copies each argument to its home.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Bits64, Rsp
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, load
+from Rattle.x64_refinement.specs.Convention use
+    HasArgument, Holds, IsStart, Signature, arguments_end, by_address, bytes_from, in_word,
+    next_word, signature_by, slot_word, type_of, word_bytes, word_passing
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, value_size, word_bytes-load
+from RattleDenotation.Context use have_types
+from RattleFunction.Agreement use IsWellFormed, is_private
+from RattleFunction.Processor use function
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use grows_reflexive
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds
+from RattleLanguage.Syntax use Local
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value
+from RattleMini.Frames use Home, spare_depth
+from RattleMini.Statements.Calls use incoming, is_word, receive, receive_all
+use RattleMini.Words as Words
+from RattleMini.Words use Command, Word, below, skip, ◌⨾◌
+from RattleMiniProof.Activation.Changes use
+    IsHome, arguments_top, frame_is_readable, home_address, home_facts, home_is_writable,
+    homes_are_apart, in_frame_after, is_ordered, same_load, scene_of, still_has_value,
+    still_laid_out
+from RattleMiniProof.Control.Entering.Opening use IsOpen, first_heap, is_laid_out
+from RattleMiniProof.Control.Entering.Slots use
+    argument_at, passing_of, same_count, taken_at, takes_all, typed_at, word_in_slot, word_is_small
+from RattleMiniProof.Control.Entering.Start use outermost
+from RattleMiniProof.Host use any_view, signature_for
+from RattleMiniProof.Invariant use
+    Activation, HasValue, HoldsAt, IsFrame, IsLaidOut, encoding_in, entry_core, frame_pointer,
+    is_temporary, rights_in, the_frame
+from RattleMiniProof.Machine.Meaning use AllIn, CanCompute, CanRun, after, value as value_of
+from RattleMiniProof.Machine.Scene use Is, Scene
+from RattleMiniProof.Objects.Building use copy_copies
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Typing use is_of_type, same_passing, size_of_value
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {linked : Linked} (this : Activation linked)
+    (typed : have_types this.context this.site.arguments this.f.parameters ≡ true) (s : Core)
+    (opened : IsOpen this (length this.f.parameters) s)
+    (well_formed : IsWellFormed this.host.setting this.start.memory s.bytes) where
+  abbrev signature : Signature
+  signature = signature_by word_passing this.site.arguments this.site.result_type
+
+  same_signature :
+      signature_for this.host.setting
+        (function this.site.callee this.site.result_type this.site.way)
+        this.site.arguments
+      ≡ signature
+  same_signature =
+      ap
+        (λ way.
+          signature_for this.host.setting (function this.site.callee this.site.result_type way)
+            this.site.arguments)
+        this.by_words
+
+  abbrev StartsAs : Signature → Type 0
+  StartsAs it =
+      IsStart this.host.setting it (entry_core this) (encoding_in this this.start.memory)
+        (is_private this.host.setting this.start.memory) (any_view this.site.callee)
+        this.site.callee this.site.arguments this.site.result_type
+
+  passed : StartsAs signature
+  passed = subst StartsAs same_signature this.is_entry.is_call.passes
+
+  same_top : arguments_top this ≡ arguments_end this.host.setting signature (entry_core this)
+  same_top = ap (λ it. arguments_end this.host.setting it (entry_core this)) same_signature
+
+  has_top :
+      arguments_top this ≡ (entry_core this).register Rsp + 8 + 8 * (length this.f.parameters - 6)
+  has_top =
+      same_top
+      ∙ ap (λ it. (entry_core this).register Rsp + 8 + 8 * it.stack) {y = taken_at _}
+          (takes_all this.site.arguments 0
+            ∙ ap taken_at {y = length this.f.parameters}
+                (omega only (same_count this.context this.site.arguments this.f.parameters typed)))
+
+  abbrev slot : (index : ℕ) → ℕ
+  slot index =
+      cond (ltb index 6) (frame_pointer this - spare_depth index)
+        (frame_pointer this + (16 + 8 * (index - 6)))
+
+  abbrev word_for : (index : ℕ) → ℕ
+  word_for index =
+      slot_word this.host.setting signature (entry_core this) (next_word (taken_at index))
+
+  abbrev IsAbove : (address : ℕ) → Type 0
+  IsAbove address = frame_pointer this ≤ address + 64
+
+  slot_is_inside : (index : ℕ)
+      → index < length this.f.parameters
+      → IsAbove (slot index)
+        × ((slot index + 24 ≤ frame_pointer this)
+            ⊎ ((frame_pointer this + 16 ≤ slot index) × (slot index + 8 ≤ arguments_top this)))
+  slot_is_inside index inside =
+      let order = is_ordered this in
+      grind_qf only (inside, has_top, order.has_frame, order.has_plan, order.has_reserve)
+
+  slot_has_word :
+      (index : ℕ) → index < length this.f.parameters → load 8 (slot index) s.bytes ≡ word_for index
+  slot_has_word index inside =
+      let order = is_ordered this in
+      let is_word_there = word_in_slot this.host.setting signature (entry_core this) index in
+      by_test (ltb index 6)
+        (λ holds.
+          rw holds
+            (opened.spilled index inside (grind_qf only holds) ∙ sym (rw holds at is_word_there)))
+        λ fails.
+          let same : frame_pointer this + (16 + 8 * (index - 6))
+              ≡ (entry_core this).register Rsp + 8 + 8 * (index - 6) =
+            omega only (order.has_frame, order.has_reserve) in
+          rw fails (
+            same_load 8 _ s.bytes this.start.cpu.bytes
+              (λ a low _. opened.keeps_rest a (inr (omega only low)))
+            ∙ ap (λ a. load 8 a this.start.cpu.bytes) same
+            ∙ sym (rw fails at is_word_there))
+
+  record Received (count : ℕ) (bytes : ℕ → ℕ) : Type 0 where
+    are_bytes : (address : ℕ) → bytes address < 256
+    frame : IsLaidOut this (outermost this) this.start.memory bytes
+    keeps : (address : ℕ) → IsAbove address → bytes address ≡ s.bytes address
+    values : (local : Local) (value : Value)
+        → local < count
+        → get_elem? this.site.arguments local ≡ some value
+        → HasValue this this.start.memory bytes local value
+
+  mod _ (index : ℕ) (inside : index < length this.f.parameters) (bytes : ℕ → ℕ)
+      (so_far : Received index bytes) where
+    abbrev scene : Scene
+    scene = scene_of this (first_heap this) bytes so_far.are_bytes
+
+    finds_slot : Is scene (incoming index) (slot index)
+    unfolding CanCompute value_of
+    finds_slot =
+        let order = is_ordered this in
+        let facts = slot_is_inside index inside in
+        by_test (ltb index 6)
+          (λ holds. rw holds (record {
+            can_compute = grind_qf only (holds, order.has_frame, order.has_plan);
+            has_value = refl;
+          }))
+          λ fails. rw fails (record {
+            can_compute = grind_qf only (fails, facts, order.is_inside, order.is_low,
+                well_formed.is_mapped (arguments_top this - 1) (
+                  grind_qf only
+                    (order.has_reserve, order.has_frame, order.has_return, order.is_inside)));
+            has_value = refl;
+          })
+
+    reads_slot : (count : ℕ) → count ≤ 8 → AllIn scene.rights.may_read (slot index) count
+    reads_slot count is_small =
+        let order = is_ordered this in
+        let facts = slot_is_inside index inside in
+        frame_is_readable so_far.frame well_formed (first_heap this) refl _ _
+          (omega only (facts, order.has_frame, order.has_plan))
+          λ a low high. elim facts.1 [
+            | inl spare ↦ inr (inr (omega only (facts.0, spare, low, high, is_small)))
+            | inr stacked ↦ inl (inr (omega only (stacked, low, high, is_small)))
+          ]
+
+    still_has_word : load 8 (slot index) bytes ≡ word_for index
+    still_has_word =
+        same_load 8 _ bytes s.bytes
+          (λ a low _. so_far.keeps a (omega only (low, (slot_is_inside index inside).0)))
+        ∙ slot_has_word index inside
+
+    -- Where the value's bytes are.
+    record Source (home : Home) (value : Value) (command : Command) : Type 0 where
+      word : Word
+      address : ℕ
+      is_copy : command ≡ Words.copy home.size (below home.depth) word
+      is_found : Is scene word address
+      is_readable : AllIn scene.rights.may_read address home.size
+      is_above : IsAbove address
+      holds : HoldsAt this this.start.memory bytes address value
+
+    mod _ (home : Home) (facts : IsHome this home) (value : Value)
+        (is_of : IsOf this.context.declarations value home.type) where
+      abbrev IsPassed : Bool → Type 0
+      IsPassed test =
+          HasArgument this.host.setting signature (entry_core this)
+            (encoding_in this this.start.memory) (is_private this.host.setting this.start.memory)
+            (cond test in_word by_address) value (taken_at index)
+
+      sized : value_size this.context.declarations value ≡ home.size
+      sized = size_of_value this.context.declarations value home.type home.size is_of facts.has_size
+
+      in_context : {actual : ℕ → ℕ}
+          → Holds this.host.setting.program.declarations
+              (encoding_in this this.start.memory)
+              value actual
+          → Holds this.context.declarations (encoding_in this this.start.memory) value actual
+      in_context {actual} =
+          subst⁻¹ (λ it. Holds it (encoding_in this this.start.memory) value actual)
+            this.same_declarations
+
+      by_passing : (test : Bool)
+          → is_word home.type ≡ test
+          → IsPassed test
+          → Source home value (elim test [
+            | true ↦ Words.copy home.size (below home.depth) (incoming index)
+            | false ↦ Words.copy home.size (below home.depth) (Words.load Bits64 (incoming index))
+          ])
+      unfolding CanCompute value_of
+      by_passing true is has =
+          let is_for_x86 : this.context.declarations.target ≡ x86_64 =
+            rw this.same_declarations this.host.is_for_x86 in
+          let is_small =
+            word_is_small this.context.declarations is_for_x86 home.type home.size is
+              facts.has_size in
+          record {
+            word = incoming index;
+            address = slot index;
+            is_copy = refl;
+            is_found = finds_slot;
+            is_readable = reads_slot home.size is_small;
+            is_above = (slot_is_inside index inside).0;
+            holds = holds_moves (bytes_from (slot index) bytes) (in_context has) λ i within.
+                omega only (so_far.are_bytes (slot index + i),
+                  word_bytes-load 8 (slot index) i bytes (omega only (within, sized, is_small)),
+                  ap (λ word. word_bytes word i) still_has_word);
+          }
+      by_passing false _ (in_caller, has) =
+          let order = is_ordered this in
+          let address = word_for index in
+          let same_size : value_size this.host.setting.program.declarations value ≡ home.size =
+            rw (← this.same_declarations) sized in
+          let is_high : arguments_top this ≤ address =
+            omega only (same_top, in_caller.is_above.0) in
+          record {
+            word = Words.load Bits64 (incoming index);
+            address = address;
+            is_copy = refl;
+            is_found = record {
+              can_compute = (finds_slot.can_compute, rw finds_slot.has_value (reads_slot 8 omega));
+              has_value = ap (λ a. load 8 a bytes) finds_slot.has_value ∙ still_has_word;
+            };
+            is_readable = λ a low high.
+                let is_hidden = in_caller.each a (grind_qf only (low, high, same_size)) in
+                let is_not : is_temporary this a ≡ false =
+                  grind_qf only
+                    (low, is_high, order.has_return, order.has_frame, order.has_reserve) in
+                grind_qf only (is_hidden, is_not);
+            is_above = omega only (is_high, order.has_return);
+            holds = holds_moves (bytes_from address bytes) (in_context has) λ i _.
+                so_far.keeps (address + i) (omega only (is_high, order.has_return))
+                ∙ opened.keeps_rest (address + i) (inr (omega only (is_high, order.has_return)));
+          }
+
+    receives : (home : Home)
+        → this.plan.home index ≡ some home
+        → CanRun (the_frame this) (rights_in this (first_heap this)) bytes (receive index home)
+          × Received (suc index) (after (the_frame this) (receive index home) bytes)
+    unfolding receive CanCompute value_of
+    receives home is_home =
+        let order = is_ordered this in
+        let facts = home_facts this index home is_home in
+        let (value, ty, found, listed, is_typed) =
+          typed_at this.context this.site.arguments this.f.parameters this.f.variables index typed
+            inside in
+        let (own, _, is_own, is_concrete, _, _, _, _) =
+          this.is_planned.is_home index home is_home in
+        let is_of =
+          is_of_type this.context value ty home.type
+            (rw (some-injective ty own (sym listed ∙ is_own)) is_concrete) is_typed in
+        let Has = λ (passing : _) (n : ℕ).
+          HasArgument this.host.setting signature (entry_core this)
+            (encoding_in this this.start.memory) (is_private this.host.setting this.start.memory)
+            passing value (taken_at n) in
+        let has =
+          subst (λ passing. Has passing index)
+            (same_passing this.context.declarations value home.type is_of ∙ passing_of home.type)
+            (subst (Has (word_passing (type_of value))) {y = index} (omega only) (
+              argument_at this.host.setting signature (entry_core this) _ _ this.site.arguments 0
+                index value passed.has_arguments found)) in
+        let source = by_passing home facts value is_of (is_word home.type) refl has in
+        let target = home_address this home in
+        let command = Words.copy home.size (below home.depth) source.word in
+        let (changes, copied) =
+          copy_copies scene (below home.depth) source.word target source.address home.size
+            (record { can_compute = omega only facts.is_inside; has_value = refl }) source.is_found
+            (home_is_writable so_far.frame well_formed (first_heap this) refl home facts)
+            source.is_readable (inr (inl (omega only (facts.is_inside, source.is_above)))) in
+        let new = after (the_frame this) command bytes in
+        let Goal = λ (it : Command).
+          CanRun (the_frame this) (rights_in this (first_heap this)) bytes it
+          × Received (suc index) (after (the_frame this) it bytes) in
+        let stays = λ (a : ℕ) (is_above : IsAbove a).
+          changes.only a (inr (omega only (is_above, facts.is_inside))) in
+        subst⁻¹ Goal source.is_copy (changes.can_run,
+          record {
+            are_bytes = changes.are_bytes;
+            frame =
+                still_laid_out so_far.frame this.start.memory new
+                  (in_frame_after so_far.frame well_formed new λ a.
+                    let cases : ((a < target) ⊎ (target + home.size ≤ a))
+                        ⊎ ((target ≤ a) × (a < target + home.size)) =
+                      omega only in
+                    elim cases [
+                      | inl outside ↦ inl (changes.only a outside)
+                      | inr within ↦ inr (inl (inl (omega only (within, facts.is_inside))))
+                    ])
+                  λ a low _. stays a (omega only low);
+            keeps = λ a is_above. stays a is_above ∙ so_far.keeps a is_above;
+            values = λ local other before is_other.
+                let cases : (local < index) ⊎ (local ≡ index) = omega only before in
+                elim cases [
+                  | inl earlier ↦
+                      let old = so_far.values local other earlier is_other in
+                      let apart =
+                        homes_are_apart this local index old.home home (omega only earlier)
+                          old.is_home is_home in
+                      still_has_value this new old grows_reflexive
+                        λ a low high. changes.only a (omega only (low, high, apart))
+                  | inr same ↦
+                      let is_value : value ≡ other =
+                        some-injective value other (sym found ∙ rw (← same) is_other) in
+                      rw (same, ← is_value)
+                        (record {
+                          type = ty;
+                          home = home;
+                          has_type_listed = listed;
+                          is_home = is_home;
+                          is_typed = is_typed;
+                          holds = holds_moves (bytes_from target new) source.holds λ i within.
+                              copied i (omega only (within, sized home facts value is_of));
+                        })
+                ];
+          })
+
+  receives_first : (count : ℕ) (command : Command)
+      → count ≤ length this.f.parameters
+      → receive_all this.plan count ≡ some command
+      → CanRun (the_frame this) (rights_in this (first_heap this)) s.bytes command
+        × Received count (after (the_frame this) command s.bytes)
+  unfolding receive_all CanRun after
+  receives_first zero command _ found = rw (← some-injective skip command found) (tt,
+      record {
+        are_bytes = well_formed.has_bytes;
+        frame = is_laid_out this opened;
+        keeps = λ _ _. refl;
+        values = λ _ _ never. absurd (omega only never);
+      })
+  receives_first (suc index) command inside found =
+      let (earlier, is_earlier, rest) = bind_found (receive_all this.plan index) _ found in
+      let (home, is_home, same) = bind_found (this.plan.home index) _ rest in
+      let (can_first, first) = receives_first index earlier (omega only inside) is_earlier in
+      let (can_next, next) = receives index inside _ first home is_home in
+      rw (← some-injective (earlier ⨾ receive index home) command same)
+        ((can_first, can_next), next)
+
+  pub receives_all : (command : Command)
+      → receive_all this.plan (length this.f.parameters) ≡ some command
+      → CanRun (the_frame this) (rights_in this (first_heap this)) s.bytes command
+        × IsFrame this
+            (outermost this)
+            (get_elem? this.site.arguments)
+            this.start.memory
+            (after (the_frame this) command s.bytes)
+  receives_all command found =
+      let (can_run, it) = receives_first _ command omega found in
+      (can_run,
+        record {
+          is_laid_out = it.frame;
+          has_values = λ local value is_set.
+              it.values local value
+                (omega only (index_in_bounds this.site.arguments local value is_set,
+                  same_count this.context this.site.arguments this.f.parameters typed))
+                is_set;
+        })

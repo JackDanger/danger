@@ -1,0 +1,802 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A system call's registers name the transfer that its operands stand for.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.linux.specs.Executable use are_clear
+from Rattle.linux.specs.Lemmas.Follows.Transfers.Words use length_of_bytes_in
+from Rattle.linux.specs.Lemmas.Operands use
+    Operand, arguments_of, count_for, counts_in, find_transfer, for_rows, has_its_forms, is_absent,
+    is_clear, is_lendable, itself, may_ask, operand_at, operands_from, path_has_bytes, path_size,
+    resolved, rooms_of, sent_by, span, stays_joined, was_joined, word_of
+from Rattle.object.specs.Object use Object
+from Rattle.runtime.specs.Lemmas.Lists use all_alike
+from Rattle.runtime.specs.Object use HasAllowedCalls, HasIfWanted
+from Rattle.runtime_theory.specs.Lemmas.Runs use passes
+from RattleCallTable.Linux.External.Signature use Extent
+from RattleDenotation.Platform use Buffer, Footprint
+from RattleFunction.Operations use IsShared
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, Range, range
+from RattleLanguage.Options use all, any, bind, only_if
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLanguage.Syntax use IntTy, u32, u64, u8
+from RattleLanguage.Value use Pointer, Value, int, ptr
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Text use codes
+from RattleLinux.Proofs use Row, all_rows, call_of, call_table, kinds_of, rows
+from RattleLinux.Row use narrow_bits, routine_of
+from RattleLinux.SystemCalls use address_at, allowed, exit_operands, is_joined, may_take
+from RattleLinux.Translation use
+    Form, Kind, add_operand, add_operands, any_bytes, buffer_at, ends_at_first_zero, has_forms,
+    input, is_missing, keeps_apart, may_be_null, may_lend, narrow, number_at, output, path, size_of,
+    updated, wide
+from RattleMemory.Memory use Memory
+from RattleThreads.Kernel use bytes_in, sent_from
+from RattleThreads.Stubs use AllShared, transfer_of
+from X86.Std.List use ◌∈◌
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length, take
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], append-nil, append_assoc, drop, map, ◌++◌, ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev numbered : (among : List Row) → List (String × ℕ × ℕ)
+numbered among =
+    map (λ (it : Row). (it.name, it.number, narrow_bits it.params)) among
+    ++ [ ("exit_group", 231, 0) ]
+
+mod _ (wanted : ℕ → Bool) (object : Object) where
+  abbrev pub ProvidesCall : String × ℕ × ℕ → Type 0
+  ProvidesCall it = HasIfWanted wanted object.definitions (codes it.0, it.1, it.2)
+
+  has_row : {row : Row} (among : List Row)
+      → row ∈ among
+      → All ProvidesCall (numbered among)
+      → ProvidesCall (row.name, row.number, narrow_bits row.params)
+  has_row _ ◌∈◌.head each = each 0 ("", 0, 0) omega
+  has_row (_ ∷ rest) (◌∈◌.tail member) each =
+      has_row rest member λ k default inside. each (suc k) default (omega only inside)
+
+  has_exit :
+      (among : List Row) → All ProvidesCall (numbered among) → ProvidesCall ("exit_group", 231, 0)
+  has_exit [] each = each 0 ("", 0, 0) omega
+  has_exit (_ ∷ rest) each =
+      has_exit rest λ k default inside. each (suc k) default (omega only inside)
+
+  pub provides_calls :
+      HasAllowedCalls wanted object.definitions
+      → ((row : Row) → row ∈ all_rows → ProvidesCall (row.name, row.number, narrow_bits row.params))
+        × ProvidesCall ("exit_group", 231, 0)
+  unfolding call_table
+  provides_calls has_allowed =
+      let each =
+        all_alike ProvidesCall routine_of (λ it. it) allowed (numbered all_rows) refl has_allowed in
+      (λ _ member. has_row all_rows member each, has_exit all_rows each)
+
+abbrev lowered : List Kind → List ℕ → List ℕ
+lowered (narrow ∷ kinds) (word ∷ words) = word % 2 ^ 32 ∷ lowered kinds words
+lowered (_ ∷ kinds) (word ∷ words) = word ∷ lowered kinds words
+lowered _ _ = []
+
+all_lowered : (kinds : List Kind) (words : List ℕ) → are_clear kinds (lowered kinds words) ≡ true
+all_lowered (narrow ∷ kinds) (_ ∷ words) = grind_qf only (all_lowered kinds words)
+all_lowered (_ ∷ kinds) (_ ∷ words) = all_lowered kinds words
+all_lowered _ _ = refl
+
+pub is_cleared :
+    {row : Row} (word : ℕ → ℕ) → row ∈ rows → is_clear row (counts_in (kinds_of row) word) ≡ true
+is_cleared {row} word member =
+    let words = map word [ 0, 1, 2, 3, 4, 5 ] in
+    for_rows member (λ it. is_clear it (counts_in (kinds_of it) word))
+      (λ it. are_clear (kinds_of it) (lowered (kinds_of it) words)) refl
+    ∙ all_lowered (kinds_of row) words
+
+pub data IsExit : (operands : List Value) → Footprint → Type 0 where
+  is_exit : (code : ℕ)
+      → IsExit [ int u8 (pos code) ] (record { arguments = [ code ]; sent = []; filled = [] })
+
+pub which_exit : (operands : List Value) (footprint : Footprint)
+    → exit_operands operands ≡ some footprint
+    → IsExit operands footprint
+which_exit [ int u8 (pos code) ] _ found = subst (IsExit _) (cc only found) (is_exit code)
+which_exit _ _ found = cc only found
+
+-- A register holds the operand. The upper half of a `u32`'s may be anything.
+abbrev pub IsHeldAs : Memory → (word : ℕ) → Value → Type 0
+IsHeldAs _ word (int u32 (pos n)) = word % 2 ^ 32 ≡ n
+IsHeldAs _ word (int u64 (pos n)) = word ≡ n
+IsHeldAs memory word (ptr p) = (word ≡ p.address) × IsShared memory p
+IsHeldAs _ _ _ = Unit
+
+abbrev no_footprint : Footprint
+no_footprint = record { arguments = []; sent = []; filled = [] }
+
+abbrev joined : Footprint → Footprint → Footprint
+joined a b = record {
+  arguments = a.arguments ++ b.arguments;
+  sent = a.sent ++ b.sent;
+  filled = a.filled ++ b.filled;
+}
+
+joins_nothing : (it : Footprint) → joined it no_footprint ≡ it
+joins_nothing it i = record {
+  arguments = append-nil it.arguments i;
+  sent = append-nil it.sent i;
+  filled = append-nil it.filled i;
+}
+
+pub one_more_shared : (memory : Memory) (first : Buffer) (rest : List Buffer)
+    → IsShared memory first.start
+    → AllShared memory rest
+    → AllShared memory (first ∷ rest)
+one_more_shared memory first _ is_shared _ zero it found =
+    subst (λ (own : Buffer). IsShared memory own.start) (some-injective first it found) is_shared
+one_more_shared _ _ _ _ are_shared (suc i) it found = are_shared i it found
+
+was_checked : (test : Footprint → Bool) (it : Footprint) (found : Option Footprint)
+    → bind found (λ own. only_if (test own) own) ≡ some it
+    → (found ≡ some it) × (test it ≡ true)
+was_checked _ it none never = absurd (none-ne-some it never)
+was_checked test it (some own) same =
+    let (passes, is_it) = only_if_found (test own) own same in (ap some is_it, rw is_it at passes)
+
+pub at_front : (count : ℕ) (values : List Value) (k : ℕ)
+    → get_elem? (take count values) k ≡ cond (ltb k count) (get_elem? values k) none
+at_front zero _ _ = grind_qf
+at_front (suc _) [] _ = grind_qf
+at_front (suc _) (_ ∷ _) zero = grind_qf
+at_front (suc count) (_ ∷ rest) (suc k) = grind_qf only (at_front count rest k)
+
+pub same_front :
+    (count : ℕ) (values : List Value) → take count (take count values) ≡ take count values
+same_front (suc count) (first ∷ rest) = ap (first ∷◌) (same_front count rest)
+same_front _ _ = refl
+
+pub still_exits :
+    {operands : List Value} {it : Footprint} → IsExit operands it → IsExit (take 6 operands) it
+still_exits (is_exit code) = is_exit code
+
+abbrev is_checked : Kind → Bool
+is_checked path = true
+is_checked (updated extent form) = not (may_be_null (updated extent form))
+is_checked _ = false
+
+abbrev is_number : Kind → Bool
+is_number narrow = true
+is_number wide = true
+is_number _ = false
+
+mod _ (held : ℕ) (kinds : List Kind) where
+  abbrev has_its_count : Extent → Bool
+  has_its_count (Extent.items j _) = ltb j held && is_number (get_or kinds j Kind.unknown)
+  has_its_count _ = true
+
+  -- Linux needs only the first few operands. Nothing is checked after a buffer that may be null.
+  abbrev pub are_passed : (index : ℕ) → List Kind → Bool
+  are_passed _ [] = true
+  are_passed i (input extent _ ∷ rest) =
+      ltb i held && has_its_count extent && not (any is_checked rest) && are_passed (suc i) rest
+  are_passed i (output extent _ ∷ rest) =
+      ltb i held && has_its_count extent && are_passed (suc i) rest
+  are_passed i (updated extent form ∷ rest) =
+      ltb i held
+      && has_its_count extent
+      && (is_checked (updated extent form) || not (any is_checked rest))
+      && are_passed (suc i) rest
+  are_passed i (_ ∷ rest) = ltb i held && are_passed (suc i) rest
+
+pub by_bool : {A : Type 0} (test : Bool) → (test ≡ true → A) → (test ≡ false → A) → A
+by_bool true if_so _ = if_so refl
+by_bool false _ if_not = if_not refl
+
+no_paths : (kinds : List Kind) (sent : List (List ℕ))
+    → not (any is_checked kinds) ≡ true
+    → has_forms kinds sent ≡ true
+no_paths [] _ _ = refl
+no_paths (path ∷ _) _ never = absurd (false≢true never)
+no_paths (input _ _ ∷ rest) sent none_left = no_paths rest (drop 1 sent) none_left
+no_paths (updated _ any_bytes ∷ rest) sent none_left = no_paths rest (drop 1 sent) none_left
+no_paths (updated _ _ ∷ _) _ never = absurd (false≢true never)
+no_paths (_ ∷ rest) sent none_left = no_paths rest sent none_left
+
+has_path_size : (bytes : ℕ → ℕ) (size left start : ℕ)
+    → ends_at_first_zero (bytes_in bytes start size) ≡ true
+    → size ≤ left
+    → path_size bytes left start ≡ size
+unfolding path_size
+has_path_size _ zero _ _ never _ = cc only never
+has_path_size _ (suc _) zero _ _ never = absurd (omega only never)
+has_path_size bytes (suc size) (suc left) start ends is_short = grind_qf only (ends,
+    length_of_bytes_in bytes (suc start) size, has_path_size bytes size left (suc start), is_short)
+
+abbrev marked : (is_counted : Bool) → Footprint → Footprint
+marked is_counted it = record it {
+  arguments = cond (not is_counted) (it.arguments ++ [ 1 ]) it.arguments;
+}
+
+abbrev after_mark : (is_counted : Bool) → Footprint → Footprint
+after_mark is_counted it = record it { arguments = cond is_counted it.arguments (1 ∷ it.arguments) }
+
+moves_mark : (is_counted : Bool) (before it : Footprint)
+    → joined before (after_mark is_counted it) ≡ joined (marked is_counted before) it
+moves_mark true _ _ = refl
+moves_mark false before it = rw (append_assoc before.arguments [ 1 ] it.arguments)
+
+mod _ (operands : List Value) where
+  abbrev pub HasAt : (index : ℕ) → Value → Type 0
+  HasAt index value = get_elem? operands index ≡ some value
+
+  abbrev size_in : Extent → ℕ
+  size_in extent = size_of extent (count_for (number_at operands) extent)
+
+  abbrev HasBuffer : (index : ℕ) → Extent → Buffer → Type 0
+  HasBuffer index extent it =
+      HasAt index (ptr it.start)
+      × (size_in extent ≡ it.size)
+      × (may_lend extent it.start.address it.size ≡ true)
+
+  -- The operands from this index on give this footprint.
+  data Gives : (index size_index : ℕ) → List Kind → Footprint → Type 0 where
+    at_end : {i s : ℕ} → length operands ≡ s → Gives i s [] no_footprint
+    by_int : {i s : ℕ} {rest : List Kind} {it : Footprint} (n : ℕ)
+        → HasAt i (int u32 (pos n))
+        → Gives (suc i) s rest it
+        → Gives i s (narrow ∷ rest) (record it { arguments = n ∷ it.arguments })
+    by_long : {i s : ℕ} {rest : List Kind} {it : Footprint} (n : ℕ)
+        → HasAt i (int u64 (pos n))
+        → Gives (suc i) s rest it
+        → Gives i s (wide ∷ rest) (record it { arguments = n ∷ it.arguments })
+    by_path : {i s : ℕ} {rest : List Kind} {it : Footprint} (buffer : Buffer)
+        → HasBuffer i (Extent.items s 1) buffer
+        → Gives (suc i) (suc s) rest it
+        → Gives i s (path ∷ rest) (record it { sent = buffer ∷ it.sent })
+    by_input :
+        {i s : ℕ} {extent : Extent} {is_counted : Bool} {rest : List Kind} {it : Footprint}
+        (buffer : Buffer)
+        → HasBuffer i extent buffer
+          × (is_missing (input extent is_counted) (ptr buffer.start) ≡ false)
+        → Gives (suc i) s rest it
+        → Gives i s
+            (input extent is_counted ∷ rest)
+            (after_mark is_counted (record it { sent = buffer ∷ it.sent }))
+    by_output :
+        {i s : ℕ} {extent : Extent} {is_counted : Bool} {rest : List Kind} {it : Footprint}
+        (buffer : Buffer)
+        → HasBuffer i extent buffer
+          × (is_missing (output extent is_counted) (ptr buffer.start) ≡ false)
+        → Gives (suc i) s rest it
+        → Gives i s
+            (output extent is_counted ∷ rest)
+            (after_mark is_counted (record it { filled = buffer ∷ it.filled }))
+    by_updated :
+        {i s : ℕ} {extent : Extent} {form : Form} {rest : List Kind} {it : Footprint}
+        (buffer : Buffer)
+        → HasBuffer i extent buffer × (is_missing (updated extent form) (ptr buffer.start) ≡ false)
+        → Gives (suc i) s rest it
+        → Gives i s (updated extent form ∷ rest) (
+            after_mark
+              (is_checked (updated extent form))
+              (record it { sent = buffer ∷ it.sent; filled = buffer ∷ it.filled }))
+    by_no_update : {i s : ℕ} {extent : Extent} {rest : List Kind} {it : Footprint} (p : Pointer)
+        → HasAt i (ptr p) × (eqb p.address 0 ≡ true)
+        → Gives (suc i) s rest it
+        → Gives i s (updated extent any_bytes ∷ rest) (record it { arguments = 0 ∷ it.arguments })
+    by_no_input : {i s : ℕ} {extent : Extent} {rest : List Kind} {it : Footprint} (p : Pointer)
+        → HasAt i (ptr p) × (eqb p.address 0 ≡ true)
+        → Gives (suc i) s rest it
+        → Gives i s (input extent false ∷ rest) (record it { arguments = 0 ∷ it.arguments })
+    by_no_output : {i s : ℕ} {extent : Extent} {rest : List Kind} {it : Footprint} (p : Pointer)
+        → HasAt i (ptr p) × (eqb p.address 0 ≡ true)
+        → Gives (suc i) s rest it
+        → Gives i s (output extent false ∷ rest) (record it { arguments = 0 ∷ it.arguments })
+
+  record AreFrom (index : ℕ) (values : List Value) : Type 0 where
+    each : (j k : ℕ) → k ≡ index + j → get_elem? operands k ≡ get_elem? values j
+
+  next_of : {index : ℕ} {first : Value} {rest : List Value}
+      → AreFrom index (first ∷ rest)
+      → HasAt index first × AreFrom (suc index) rest
+  next_of {index} from =
+      (from.each 0 index omega, record { each = λ j k same. from.each (suc j) k (omega only same) })
+
+  has_size :
+      (start : Pointer) (extent : Extent) (add : Buffer → Footprint)
+      (next : Footprint → Option Footprint) (last : Footprint)
+      → bind (bind (buffer_at operands start extent) λ it. some (add it)) next ≡ some last
+      → (may_lend extent start.address (size_in extent) ≡ true)
+        × (next (add (record { start = start; size = size_in extent })) ≡ some last)
+  has_size start extent add next last =
+      by_test (may_lend extent start.address (size_in extent))
+        (record { start = start; size = size_in extent })
+    where
+      by_test : (test : Bool) (buffer : Buffer)
+          → bind (bind (only_if test buffer) λ it. some (add it)) next ≡ some last
+          → (test ≡ true) × (next (add buffer) ≡ some last)
+      by_test true _ found = (refl, found)
+      by_test false _ never = absurd (none-ne-some last never)
+
+  abbrev Derived : (index size_index : ℕ) → List Kind → (before last : Footprint) → Type 0
+  Derived i s params before last =
+      (it : Footprint) × Gives i s params it × (joined before it ≡ last)
+
+  with_input : (i s : ℕ) (extent : Extent) (is_counted : Bool) (params : List Kind) (p : Pointer)
+      → HasAt i (ptr p)
+      → is_missing (input extent is_counted) (ptr p) ≡ false
+      → (before last : Footprint) (next : Footprint → Option Footprint)
+      → ((now : Footprint) → next now ≡ some last → Derived (suc i) s params now last)
+      → bind
+          (add_operand operands (input extent is_counted) (ptr p) (marked is_counted before))
+          next
+        ≡ some last
+      → Derived i s (input extent is_counted ∷ params) before last
+  with_input _ _ extent is_counted _ p is_at is_there before last next later found =
+      let add =
+        λ (it : Buffer). record (marked is_counted before) { sent = before.sent ++ [ it ] } in
+      let size = has_size p extent add next last found in
+      let buffer : Buffer = record { start = p; size = size_in extent } in
+      let (it, gives, same) = later (add buffer) size.1 in
+      (_, by_input buffer ((is_at, refl, size.0), is_there) gives,
+        moves_mark is_counted before (record it { sent = buffer ∷ it.sent })
+          ∙ rw (append_assoc before.sent [ buffer ] it.sent) at same)
+
+  with_output : (i s : ℕ) (extent : Extent) (is_counted : Bool) (params : List Kind) (p : Pointer)
+      → HasAt i (ptr p)
+      → is_missing (output extent is_counted) (ptr p) ≡ false
+      → (before last : Footprint) (next : Footprint → Option Footprint)
+      → ((now : Footprint) → next now ≡ some last → Derived (suc i) s params now last)
+      → bind
+          (add_operand operands (output extent is_counted) (ptr p) (marked is_counted before))
+          next
+        ≡ some last
+      → Derived i s (output extent is_counted ∷ params) before last
+  with_output _ _ extent is_counted _ p is_at is_there before last next later found =
+      let add =
+        λ (it : Buffer). record (marked is_counted before) { filled = before.filled ++ [ it ] } in
+      let size = has_size p extent add next last found in
+      let buffer : Buffer = record { start = p; size = size_in extent } in
+      let (it, gives, same) = later (add buffer) size.1 in
+      (_, by_output buffer ((is_at, refl, size.0), is_there) gives,
+        moves_mark is_counted before (record it { filled = buffer ∷ it.filled })
+          ∙ rw (append_assoc before.filled [ buffer ] it.filled) at same)
+
+  with_update : (i s : ℕ) (extent : Extent) (form : Form) (params : List Kind) (p : Pointer)
+      → HasAt i (ptr p)
+      → is_missing (updated extent form) (ptr p) ≡ false
+      → (before last : Footprint) (next : Footprint → Option Footprint)
+      → ((now : Footprint) → next now ≡ some last → Derived (suc i) s params now last)
+      → bind
+          (add_operand operands
+            (updated extent form)
+            (ptr p)
+            (marked (is_checked (updated extent form)) before))
+          next
+        ≡ some last
+      → Derived i s (updated extent form ∷ params) before last
+  with_update _ _ extent form _ p is_at is_there before last next later found =
+      let checked = is_checked (updated extent form) in
+      let add = λ (it : Buffer). record (marked checked before) {
+        sent = before.sent ++ [ it ];
+        filled = before.filled ++ [ it ];
+      } in
+      let size = has_size p extent add next last found in
+      let buffer : Buffer = record { start = p; size = size_in extent } in
+      let (it, gives, same) = later (add buffer) size.1 in
+      (_, by_updated buffer ((is_at, refl, size.0), is_there) gives,
+        moves_mark checked before
+            (record it { sent = buffer ∷ it.sent; filled = buffer ∷ it.filled })
+          ∙ rw (append_assoc before.sent [ buffer ] it.sent,
+                append_assoc before.filled [ buffer ] it.filled)
+              at same)
+
+  derives : (params : List Kind) (values : List Value) (i s : ℕ) (before last : Footprint)
+      → AreFrom i values
+      → add_operands operands s params values before ≡ some last
+      → Derived i s params before last
+  derives [] _ _ s before last _ found =
+      let (has_length, same) = only_if_found (eqb (length operands) s) before found in
+      (_, at_end (grind_qf only has_length), joins_nothing before ∙ same)
+  derives (narrow ∷ params) (int u32 (pos n) ∷ values) i s before last from found =
+      let (it, gives, same) =
+        derives params values (suc i) s (record before { arguments = before.arguments ++ [ n ] })
+          last (next_of from).1 found in
+      (_, by_int n (next_of from).0 gives,
+        rw (append_assoc before.arguments [ n ] it.arguments) at same)
+  derives (wide ∷ params) (int u64 (pos n) ∷ values) i s before last from found =
+      let (it, gives, same) =
+        derives params values (suc i) s (record before { arguments = before.arguments ++ [ n ] })
+          last (next_of from).1 found in
+      (_, by_long n (next_of from).0 gives,
+        rw (append_assoc before.arguments [ n ] it.arguments) at same)
+  derives (path ∷ params) (ptr p ∷ values) i s before last from found =
+      let add = λ (it : Buffer). record before { sent = before.sent ++ [ it ] } in
+      let size =
+        has_size p (Extent.items s 1) add (add_operands operands (suc s) params values) last
+          found in
+      let buffer : Buffer = record { start = p; size = size_in (Extent.items s 1) } in
+      let (it, gives, same) =
+        derives params values (suc i) (suc s) (add buffer) last (next_of from).1 size.1 in
+      (_, by_path buffer ((next_of from).0, refl, size.0) gives,
+        rw (append_assoc before.sent [ buffer ] it.sent) at same)
+  derives (input extent true ∷ params) (ptr p ∷ values) i s before last from found =
+      with_input i s extent true params p (next_of from).0 refl before last
+        (add_operands operands s params values)
+        (λ now. derives params values (suc i) s now last (next_of from).1) found
+  derives (input extent false ∷ params) (ptr p ∷ values) i s before last from found =
+      by_bool (eqb p.address 0)
+        (λ is_null.
+          let (it, gives, same) =
+            derives params values (suc i) s
+              (record before { arguments = before.arguments ++ [ 0 ] }) last (next_of from).1
+              (rw is_null at found) in
+          (_, by_no_input p ((next_of from).0, is_null) gives,
+            rw (append_assoc before.arguments [ 0 ] it.arguments) at same))
+        λ is_there.
+          with_input i s extent false params p (next_of from).0 is_there before last
+            (add_operands operands s params values)
+            (λ now. derives params values (suc i) s now last (next_of from).1)
+            (rw is_there at found)
+  derives (output extent true ∷ params) (ptr p ∷ values) i s before last from found =
+      with_output i s extent true params p (next_of from).0 refl before last
+        (add_operands operands s params values)
+        (λ now. derives params values (suc i) s now last (next_of from).1) found
+  derives (output extent false ∷ params) (ptr p ∷ values) i s before last from found =
+      by_bool (eqb p.address 0)
+        (λ is_null.
+          let (it, gives, same) =
+            derives params values (suc i) s
+              (record before { arguments = before.arguments ++ [ 0 ] }) last (next_of from).1
+              (rw is_null at found) in
+          (_, by_no_output p ((next_of from).0, is_null) gives,
+            rw (append_assoc before.arguments [ 0 ] it.arguments) at same))
+        λ is_there.
+          with_output i s extent false params p (next_of from).0 is_there before last
+            (add_operands operands s params values)
+            (λ now. derives params values (suc i) s now last (next_of from).1)
+            (rw is_there at found)
+  derives (updated extent any_bytes ∷ params) (ptr p ∷ values) i s before last from found =
+      by_bool (eqb p.address 0)
+        (λ is_null.
+          let (it, gives, same) =
+            derives params values (suc i) s
+              (record before { arguments = before.arguments ++ [ 0 ] }) last (next_of from).1
+              (rw is_null at found) in
+          (_, by_no_update p ((next_of from).0, is_null) gives,
+            rw (append_assoc before.arguments [ 0 ] it.arguments) at same))
+        λ is_there.
+          with_update i s extent any_bytes params p (next_of from).0 is_there before last
+            (add_operands operands s params values)
+            (λ now. derives params values (suc i) s now last (next_of from).1)
+            (rw is_there at found)
+  derives (updated extent form ∷ params) (ptr p ∷ values) i s before last from found =
+      with_update i s extent form params p (next_of from).0 refl before last
+        (add_operands operands s params values)
+        (λ now. derives params values (suc i) s now last (next_of from).1) found
+  derives _ [] _ _ _ last _ never = absurd (none-ne-some last never)
+  derives _ _ _ _ _ last _ never = absurd (none-ne-some last never)
+
+  -- ## The registers give the same footprint
+
+  is_number_at :
+      {ty : IntTy} {n : ℕ} (index : ℕ) → HasAt index (int ty (pos n)) → number_at operands index ≡ n
+  is_number_at _ found = rw found
+
+  abbrev pub HoldsFirst : (most : ℕ) → Memory → (word : ℕ → ℕ) → Type 0
+  HoldsFirst most memory word =
+      (k : ℕ) (value : Value) → k < most → HasAt k value → IsHeldAs memory (word k) value
+
+  abbrev pub AreHeld : Memory → (word : ℕ → ℕ) → Type 0
+  AreHeld = HoldsFirst 6
+
+  mod _ (most : ℕ) (memory : Memory) (word : ℕ → ℕ) (holds : HoldsFirst most memory word) where
+    holds_count : {i s : ℕ} {kinds : List Kind} {it : Footprint}
+        → Gives i s kinds it
+        → (k j : ℕ) → i + k ≡ j
+        → j < most
+        → is_number (get_or kinds k Kind.unknown) ≡ true
+        → counts_in kinds (λ _. word j) k ≡ number_at operands j
+    holds_count (at_end _) _ _ _ _ never = absurd (false≢true never)
+    holds_count (by_int n found _) zero j same is_low _ =
+        let own = subst (λ k. HasAt k (int u32 (pos n))) (omega only same) found in
+        holds j (int u32 (pos n)) is_low own ∙ sym (is_number_at j own)
+    holds_count (by_long n found _) zero j same is_low _ =
+        let own = subst (λ k. HasAt k (int u64 (pos n))) (omega only same) found in
+        holds j (int u64 (pos n)) is_low own ∙ sym (is_number_at j own)
+    holds_count _ zero _ _ _ never = absurd (false≢true never)
+    holds_count (by_int _ _ rest) (suc k) j same is_low is_one =
+        holds_count rest k j (omega only same) is_low is_one
+    holds_count (by_long _ _ rest) (suc k) j same is_low is_one =
+        holds_count rest k j (omega only same) is_low is_one
+    holds_count (by_no_input _ _ rest) (suc k) j same is_low is_one =
+        holds_count rest k j (omega only same) is_low is_one
+    holds_count (by_no_output _ _ rest) (suc k) j same is_low is_one =
+        holds_count rest k j (omega only same) is_low is_one
+    holds_count (by_updated _ _ rest) (suc k) j same is_low is_one =
+        holds_count rest k j (omega only same) is_low is_one
+    holds_count (by_no_update _ _ rest) (suc k) j same is_low is_one =
+        holds_count rest k j (omega only same) is_low is_one
+    holds_count (by_path _ _ rest) (suc k) j same is_low is_one =
+        holds_count rest k j (omega only same) is_low is_one
+    holds_count (by_input _ _ rest) (suc k) j same is_low is_one =
+        holds_count rest k j (omega only same) is_low is_one
+    holds_count (by_output _ _ rest) (suc k) j same is_low is_one =
+        holds_count rest k j (omega only same) is_low is_one
+
+    is_a_u32 : {i s : ℕ} {kinds : List Kind} {it : Footprint}
+        → Gives i s kinds it
+        → (k j : ℕ) → i + k ≡ j
+        → get_or kinds k Kind.unknown ≡ narrow
+        → (n : ℕ) × HasAt j (int u32 (pos n))
+    is_a_u32 (at_end _) _ _ _ never = absurd (cc only never)
+    is_a_u32 (by_int n found _) zero _ same _ =
+        (n, subst (λ k. HasAt k (int u32 (pos n))) (omega only same) found)
+    is_a_u32 _ zero _ _ never = absurd (cc only never)
+    is_a_u32 (by_int _ _ rest) (suc k) j same is = is_a_u32 rest k j (omega only same) is
+    is_a_u32 (by_long _ _ rest) (suc k) j same is = is_a_u32 rest k j (omega only same) is
+    is_a_u32 (by_no_input _ _ rest) (suc k) j same is = is_a_u32 rest k j (omega only same) is
+    is_a_u32 (by_no_output _ _ rest) (suc k) j same is = is_a_u32 rest k j (omega only same) is
+    is_a_u32 (by_updated _ _ rest) (suc k) j same is = is_a_u32 rest k j (omega only same) is
+    is_a_u32 (by_no_update _ _ rest) (suc k) j same is = is_a_u32 rest k j (omega only same) is
+    is_a_u32 (by_path _ _ rest) (suc k) j same is = is_a_u32 rest k j (omega only same) is
+    is_a_u32 (by_input _ _ rest) (suc k) j same is = is_a_u32 rest k j (omega only same) is
+    is_a_u32 (by_output _ _ rest) (suc k) j same is = is_a_u32 rest k j (omega only same) is
+
+    still_held : {s : ℕ} {kinds : List Kind} {it : Footprint}
+        → Gives 0 s kinds it
+        → HoldsFirst most memory (counts_in kinds word)
+    still_held {kinds} gives k value is_low found = by_kind (get_or kinds k Kind.unknown) refl
+      where
+        by_kind : (kind : Kind)
+            → get_or kinds k Kind.unknown ≡ kind
+            → IsHeldAs memory (counts_in [ kind ] (λ _. word k) 0) value
+        by_kind narrow is =
+            let (n, has) = is_a_u32 gives k k omega is in
+            subst (IsHeldAs memory (word k % 2 ^ 32))
+              (some-injective (int u32 (pos n)) value (sym has ∙ found))
+              (omega only (holds k (int u32 (pos n)) is_low has))
+        by_kind _ _ = holds k value is_low found
+
+    abbrev HoldsCounts : List Kind → Type 0
+    HoldsCounts kinds =
+        (extent : Extent)
+        → has_its_count most kinds extent ≡ true
+        → count_for (counts_in kinds word) extent ≡ count_for (number_at operands) extent
+
+    holds_counts :
+        {s : ℕ} {kinds : List Kind} {it : Footprint} → Gives 0 s kinds it → HoldsCounts kinds
+    holds_counts gives (Extent.items j _) passed =
+        holds_count gives j j omega (grind_qf only passed) (grind_qf only passed)
+    holds_counts _ _ _ = refl
+
+  mod _ (most : ℕ) (memory : Memory) (word bytes : ℕ → ℕ) (holds : HoldsFirst most memory word)
+      (kinds : List Kind) (counts : HoldsCounts most memory word holds kinds) where
+    record Agree (params : List Kind) (held : List (Operand ℕ)) (it : Footprint) : Type 0 where
+      arguments : arguments_of itself held ≡ it.arguments
+      rooms : map (span itself) (rooms_of itself held) ≡ (transfer_of "" it).filled
+      if_accepted :
+          has_forms params (sent_from bytes (transfer_of "" it)) ≡ true
+          → (sent_by itself held ≡ (transfer_of "" it).sent)
+            × (all (is_lendable itself) held ≡ true)
+      shared : AllShared memory it.sent × AllShared memory it.filled
+
+    holds_buffer : (i : ℕ) (extent : Extent) (it : Buffer)
+        → i < most
+        → has_its_count most kinds extent ≡ true
+        → HasBuffer i extent it
+        → let size = size_of extent (count_for (counts_in kinds word) extent) in
+          (range (word i) size ≡ range it.start.address it.size)
+          × (may_lend extent (word i) size ≡ true)
+          × IsShared memory it.start
+    holds_buffer i extent it is_low passed found =
+        let start = holds i (ptr it.start) is_low found.0 in
+        let size = ap (size_of extent) (counts extent passed) ∙ found.1 in
+        (λ k. range (start.0 k) (size k), (λ k. may_lend extent (start.0 k) (size k)) ∙ found.2,
+          start.1)
+
+    abbrev held_from : (index : ℕ) → List Kind → List (Operand ℕ)
+    held_from i params =
+        map (resolved itself) (operands_from itself word bytes (counts_in kinds word) i params)
+
+    by_its_address : {params : List Kind} {it : Footprint} (i : ℕ) (kind : Kind) (is_null : Bool)
+        → let first = operand_at itself word bytes (counts_in kinds word) i kind in
+          is_absent itself first ≡ is_null
+          → Agree
+              (kind ∷ params)
+              (cond is_null (Operand.wide (word_of first)) first ∷ held_from (suc i) params)
+              it
+          → Agree (kind ∷ params) (held_from i (kind ∷ params)) it
+    by_its_address {params} {it} i kind _ same =
+        let first = operand_at itself word bytes (counts_in kinds word) i kind in
+        subst
+          (λ test.
+            Agree (kind ∷ params)
+              (cond test (Operand.wide (word_of first)) first ∷ held_from (suc i) params) it)
+          (sym same)
+
+    same_test : (i : ℕ) (kind : Kind) (p : Pointer)
+        → word i ≡ p.address
+        → is_absent itself (operand_at itself word bytes (counts_in kinds word) i kind)
+          ≡ is_missing kind (ptr p)
+    same_test _ (input _ false) _ same = λ k. eqb (same k) 0
+    same_test _ (output _ false) _ same = λ k. eqb (same k) 0
+    same_test _ (updated _ any_bytes) _ same = λ k. eqb (same k) 0
+    same_test _ _ _ _ = refl
+
+    agrees : {i s : ℕ} {params : List Kind} {it : Footprint}
+        → Gives i s params it
+        → are_passed most kinds i params ≡ true
+        → Agree params (held_from i params) it
+    agrees (at_end _) _ = record {
+      arguments = refl;
+      rooms = refl;
+      if_accepted = λ _. (refl, refl);
+      shared = (λ _ _ never. cc only never, λ _ _ never. cc only never);
+    }
+    agrees {i} (by_int n found rest) passed =
+        let old = agrees rest (grind_qf only passed) in
+        let new = holds i (int u32 (pos n)) (grind_qf only passed) found in
+        record {
+          arguments = λ k. new k ∷ old.arguments k;
+          rooms = old.rooms;
+          if_accepted = old.if_accepted;
+          shared = old.shared;
+        }
+    agrees {i} (by_long n found rest) passed =
+        let old = agrees rest (grind_qf only passed) in
+        let new = holds i (int u64 (pos n)) (grind_qf only passed) found in
+        record {
+          arguments = λ k. new k ∷ old.arguments k;
+          rooms = old.rooms;
+          if_accepted = old.if_accepted;
+          shared = old.shared;
+        }
+    agrees {i} (by_path buffer found rest) passed =
+        let old = agrees rest (grind_qf only passed) in
+        let start = holds i (ptr buffer.start) (grind_qf only passed) found.0 in
+        let address = buffer.start.address in
+        record {
+          arguments = old.arguments;
+          rooms = old.rooms;
+          if_accepted = λ accepted.
+              let others = old.if_accepted (grind_qf only accepted) in
+              let size =
+                ap (path_size bytes 4096) start.0
+                ∙ has_path_size bytes buffer.size 4096 address (grind_qf only accepted)
+                    (grind_qf only (accepted, length_of_bytes_in bytes address buffer.size)) in
+              let has_bytes =
+                ap (ltb 0) size
+                ∙ path_has_bytes bytes address buffer.size (grind_qf only accepted) in
+              (λ k. range (start.0 k) (size k) ∷ others.0 k, λ k. has_bytes k && others.1 k);
+          shared = (one_more_shared memory buffer _ start.1 old.shared.0, old.shared.1);
+        }
+    agrees {i} (by_input {extent} {is_counted} buffer found rest) passed =
+        let old = agrees rest (grind_qf only passed) in
+        let new =
+          holds_buffer i extent buffer (grind_qf only passed) (grind_qf only passed) found.0 in
+        let kind = input extent is_counted in
+        by_its_address i kind false (same_test i kind buffer.start (λ k. (new.0 k).start) ∙ found.1)
+          (record {
+            arguments = ap (λ (later : List ℕ). cond is_counted later (1 ∷ later)) old.arguments;
+            rooms = old.rooms;
+            if_accepted = λ accepted.
+                let others = old.if_accepted accepted in
+                (λ k. new.0 k ∷ others.0 k, λ k. new.1 k && others.1 k);
+            shared = (one_more_shared memory buffer _ new.2 old.shared.0, old.shared.1);
+          })
+    agrees {i} (by_no_input {extent} {rest = later} p found rest) passed =
+        let old = agrees rest (grind_qf only passed) in
+        let start = (holds i (ptr p) (grind_qf only passed) found.0).0 in
+        let is_zero : word i ≡ 0 = grind_qf only (start, found.1) in
+        by_its_address i (input extent false) true (λ k. eqb (is_zero k) 0)
+          (record {
+            arguments = λ k. is_zero k ∷ old.arguments k;
+            rooms = old.rooms;
+            if_accepted = λ _. old.if_accepted (no_paths later _ (grind_qf only passed));
+            shared = old.shared;
+          })
+    agrees {i} (by_output {extent} {is_counted} buffer found rest) passed =
+        let old = agrees rest (grind_qf only passed) in
+        let new =
+          holds_buffer i extent buffer (grind_qf only passed) (grind_qf only passed) found.0 in
+        let kind = output extent is_counted in
+        by_its_address i kind false (same_test i kind buffer.start (λ k. (new.0 k).start) ∙ found.1)
+          (record {
+            arguments = ap (λ (later : List ℕ). cond is_counted later (1 ∷ later)) old.arguments;
+            rooms = λ k. new.0 k ∷ old.rooms k;
+            if_accepted = λ accepted.
+                let others = old.if_accepted accepted in (others.0, λ k. new.1 k && others.1 k);
+            shared = (old.shared.0, one_more_shared memory buffer _ new.2 old.shared.1);
+          })
+    agrees {i} (by_updated {extent} {form} buffer found rest) passed =
+        let old = agrees rest (grind_qf only passed) in
+        let new =
+          holds_buffer i extent buffer (grind_qf only passed) (grind_qf only passed) found.0 in
+        let kind = updated extent form in
+        by_its_address i kind false (same_test i kind buffer.start (λ k. (new.0 k).start) ∙ found.1)
+          (record {
+            arguments = grind_qf only old.arguments;
+            rooms = λ k. new.0 k ∷ old.rooms k;
+            if_accepted = λ accepted.
+                let others = old.if_accepted (grind_qf only accepted) in
+                (λ k. new.0 k ∷ others.0 k, λ k. new.1 k && others.1 k);
+            shared = (one_more_shared memory buffer _ new.2 old.shared.0,
+                one_more_shared memory buffer _ new.2 old.shared.1);
+          })
+    agrees {i} (by_no_update {extent} {rest = later} p found rest) passed =
+        let old = agrees rest (grind_qf only passed) in
+        let start = (holds i (ptr p) (grind_qf only passed) found.0).0 in
+        let is_zero : word i ≡ 0 = grind_qf only (start, found.1) in
+        by_its_address i (updated extent any_bytes) true (λ k. eqb (is_zero k) 0)
+          (record {
+            arguments = λ k. is_zero k ∷ old.arguments k;
+            rooms = old.rooms;
+            if_accepted = λ _. old.if_accepted (no_paths later _ (grind_qf only passed));
+            shared = old.shared;
+          })
+    agrees {i} (by_no_output {extent} {rest = later} p found rest) passed =
+        let old = agrees rest (grind_qf only passed) in
+        let start = (holds i (ptr p) (grind_qf only passed) found.0).0 in
+        let is_zero : word i ≡ 0 = grind_qf only (start, found.1) in
+        by_its_address i (output extent false) true (λ k. eqb (is_zero k) 0)
+          (record {
+            arguments = λ k. is_zero k ∷ old.arguments k;
+            rooms = old.rooms;
+            if_accepted = old.if_accepted;
+            shared = old.shared;
+          })
+
+  -- What a routine needs to know of a call that has a footprint.
+  pub record IsTransfer (most : ℕ) (row : Row) (footprint : Footprint) : Type 0 where
+    pub stays_held : (memory : Memory) (word : ℕ → ℕ)
+        → HoldsFirst most memory word
+        → HoldsFirst most memory (counts_in (kinds_of row) word)
+    pub is_named : (memory : Memory) (word : ℕ → ℕ)
+        → HoldsFirst most memory word
+        → (may_ask row word ≡ true)
+          × (AllShared memory footprint.sent × AllShared memory footprint.filled)
+          × ((bytes : ℕ → ℕ)
+              → (call_of row).accepts (sent_from bytes (transfer_of row.name footprint)) ≡ true
+              → find_transfer itself row word bytes ≡ some (transfer_of row.name footprint))
+
+  pub is_a_transfer : (most : ℕ) (row : Row) (header listed : Bytes) (footprint : Footprint)
+      → are_passed most (kinds_of row) 0 (kinds_of row) ≡ true
+      → 6 ≤ most
+      → (call_of row).footprint header listed operands ≡ some footprint
+      → IsTransfer most row footprint
+  is_a_transfer most row _ _ footprint passed enough is_defined =
+      let (joined, found) =
+        was_joined (is_joined row.call (address_at operands)) _ footprint is_defined in
+      let count = length (kinds_of row) in
+      let test = λ (filled : List Range) (arguments : List ℕ).
+        keeps_apart (kinds_of row) filled && may_take (row.name, row.call) arguments in
+      let (added, passes) =
+        was_checked (λ it. test (transfer_of "" it).filled it.arguments) footprint
+          (add_operands operands count (kinds_of row) operands no_footprint) found in
+      let derived =
+        derives (kinds_of row) operands 0 count no_footprint footprint
+          (record { each = λ j k same. ap (get_elem? operands) (omega only same) }) added in
+      let gives = subst (Gives 0 count (kinds_of row)) derived.2 derived.1 in
+      record {
+        stays_held = λ memory word holds. still_held most memory word holds gives;
+        is_named = λ memory word holds.
+            let any_bytes =
+              agrees most memory word (λ _. 0) holds (kinds_of row)
+                (holds_counts most memory word holds gives) gives passed in
+            ((λ k.
+                  (stays_joined operands word
+                      (λ i p is_low has. (holds i (ptr p) (omega only (is_low, enough)) has).0)
+                      row.call joined k
+                    && keeps_apart (kinds_of row) (any_bytes.rooms k))
+                  && may_take (row.name, row.call) (any_bytes.arguments k))
+                ∙ passes,
+              any_bytes.shared,
+              λ bytes accepted.
+                let it =
+                  agrees most memory word bytes holds (kinds_of row)
+                    (holds_counts most memory word holds gives) gives passed in
+                let (same_sent, have_bytes) = it.if_accepted (has_its_forms row _ accepted) in
+                rw (have_bytes, it.arguments, it.rooms, same_sent, accepted));
+      }

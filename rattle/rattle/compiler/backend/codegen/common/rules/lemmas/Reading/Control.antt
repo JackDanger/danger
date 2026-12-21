@@ -1,0 +1,614 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for control flow.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌
+from Rattle.o3_interface.specs.Lowered use MirState, Points
+use Rattle.o3_rules.specs.Lemmas.Machine.Accesses
+from Rattle.o3_rules.specs.Lemmas.Reading.Following use
+    as_code, as_tree, at_fault, by_computing, by_silent_step, by_steps, in_loop, is_now, knowing,
+    later_again, later_still, still_settled, still_shows, unless_fault, unless_faults
+from Rattle.o3_tracking.specs.Known use Known, Scope, lending, with_loans
+from Rattle.o3_tracking.specs.Reading.Laws use Obeys
+from Rattle.o3_tracking.specs.Reading.Reader use IsLater, Reader, Shows, steady, types
+from Rattle.o3_tracking.specs.Reading.Statements use
+    At, Computes, ContinuesWith, Does, DoesBody, DoesStatement, IsAt, Leaves, Left, Passes,
+    run_reserved, target_at
+pub from Rattle.o3_tracking.specs.Reading.Statements use Idles
+from Rattle.o3_tracking.specs.Shared.Loans use AreAmong, Loans
+from Rattle.o3_tracking.specs.Tracks use Tracks, either
+from Rattle.wide_run.specs.Run use Bytes
+from RattleDenotation.Context use as_bits, as_bool, has_type
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, and_then, exiting, normally, reserving, returning, run_arms,
+    run_body
+from RattleDenotation.Expressions use Locals, read
+use RattleDenotation.Operations
+from RattleDenotation.Operations use Call, Op, for_tables
+from RattleFunction.Operations use resumed
+from RattleInstances.Thread use chooses, reserves
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Computation
+from RattleTrees.Node use choose, fin, op, ◌⊕◌
+from RattleTrees.Proofs.Tree use
+    again, bind_assoc, fault-bind, iterate_unfold, node-bind, pure-bind, root-node, step-bind
+from RattleTrees.Tree use Tree, iterate, node, pure, ◌>>=◌
+from native.List use get_or-append, get_or-append_right, length, length-append
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Running : Type 0
+Running = Locals → Tree (Op ⊕ Call) Flow
+
+innermost : (targets : List ℕ) (label : ℕ) → target_at (targets ++ [ label ]) 0 ≡ label
+innermost targets label = grind (length-append, get_or-append_right)
+
+further_out : (targets : List ℕ) (label depth : ℕ)
+    → suc depth < length (targets ++ [ label ])
+    → (depth < length targets)
+      × (target_at (targets ++ [ label ]) (suc depth) ≡ target_at targets depth)
+further_out targets label depth is_inside = grind (length-append, get_or-append)
+
+-- A continuation stays good as the statement goes on.
+pub continues_later :
+    (it : Reader) (scope : Scope) (targets : List ℕ) {left : Flow → Loans}
+    (points : Points it.call.mid) (rest : Flow → Computation) (to : it.Code) (first : Known)
+    (start : MirState) (known : Known) (now : MirState)
+    → IsLater it first start known now
+    → ContinuesWith it scope targets left points rest first start to
+    → ContinuesWith it scope targets left points rest known now to
+continues_later _ _ _ _ _ _ _ _ _ _ so_far continues flow code last later is_later =
+    continues flow code last later (later_again so_far is_later)
+
+abbrev pub until : (middle : Loans) (left : Flow → Loans) → Flow → Loans
+until middle _ (normally _) = middle
+until _ left flow = left flow
+
+-- A jump to the label gets to this code.
+abbrev pub Lands : (it : Reader) → Scope → (label : ℕ) → it.Code → Type 0
+Lands it scope label to =
+    (from : it.Code) (known : Known) (now : MirState)
+    → it.Exits label from
+    → it.IsSettled scope known now
+    → it.Steps now from to (Shows it known now) (Shows it known now)
+
+abbrev pub GoesTo : (it : Reader) → Scope → (from to : it.Code) → Type 0
+GoesTo it scope from to =
+    (known : Known) (now : MirState)
+    → it.IsSettled scope known now
+    → it.Steps now from to (Shows it known now) (Shows it known now)
+
+-- The code changes nothing that is known, though MIR's state may move on.
+abbrev pub Advances : (it : Reader) → Scope → Known → MirState → (from to : it.Code) → Type 1
+Advances it scope known now from to =
+    (points : Points it.call.mid) (tree : Computation)
+    → ((later : MirState)
+        → IsLater it known now known later
+        → it.IsSettled scope known later
+        → At it points tree later to (Shows it known later))
+    → At it points tree now from (Shows it known now)
+
+pub advances :
+    (it : Reader) ⦃laws : Obeys it⦄ (scope : Scope) {known : Known} {now : MirState}
+    {from to : it.Code}
+    → it.IsSettled scope known now
+    → Computes it now from to (Shows it known now) (Shows it known now)
+    → Advances it scope known now from to
+advances _ _ {now} settled computes _ _ then = by_computing computes (then now is_now settled)
+
+mod _ (it : Reader) where
+  pub later_from_loans : {first known : Known} {start now : MirState} (loans : Loans)
+      → IsLater it (with_loans first loans) start known now
+      → IsLater it first start known now
+  later_from_loans _ later = record {
+    slots = later.slots;
+    frames = later.frames;
+    memory = later.memory;
+    tables = later.tables;
+  }
+
+  pub later_with_loans : {first known : Known} {start now : MirState} (loans : Loans)
+      → IsLater it first start known now
+      → IsLater it first start (with_loans known loans) now
+  later_with_loans _ later = record {
+    slots = later.slots;
+    frames = later.frames;
+    memory = later.memory;
+    tables = later.tables;
+  }
+
+  pub leaves_with_loans :
+      (targets : List ℕ) (next code : it.Code) (known : Known) (loans : Loans) (flow : Flow)
+      → Leaves it targets next known flow code
+      → Leaves it targets next (with_loans known loans) flow code
+  leaves_with_loans _ _ _ _ _ (normally _) leaves = leaves
+  leaves_with_loans _ _ _ _ _ _ leaves = leaves
+
+  left_with_fewer : ⦃laws : Obeys it⦄ (known : Known) (now : MirState) (fewer : Loans)
+      → AreAmong fewer known.loans
+      → (flow : Flow) (code : it.Code) (regs : it.Regs) (bytes : Bytes)
+      → Left it flow known now code regs bytes
+      → Left it flow (with_loans known fewer) now code regs bytes
+  left_with_fewer _ _ _ _ (returning _) _ _ _ gives = gives
+  left_with_fewer ⦃laws⦄ known now fewer among _ _ regs bytes shows =
+      (shows.0, laws.has_with_fewer known now fewer regs bytes among shows.1)
+
+mod _ {it : Reader} ⦃laws : Obeys it⦄ {scope : Scope} {targets : List ℕ} {left : Flow → Loans} where
+  pub as_run : {run same : Running} {from to : it.Code}
+      → ((locals : Locals) → run locals ≡ same locals)
+      → Passes it scope targets left same from to
+      → Passes it scope targets left run from to
+  as_run equal does = record {
+    runs = λ points rest known now settled continues.
+        as_tree (ap (λ t. t >>= rest) (equal known.locals))
+          (does.runs points rest known now settled continues);
+  }
+
+  -- The code forgets loans as it leaves.
+  pub leaving_fewer :
+      ⦃forgets : it.Forgets⦄ {run : Running} {from to : it.Code} (more : Flow → Loans)
+      → ((flow : Flow) (code : it.Code) (known : Known)
+          → Leaves it targets to known flow code
+          → AreAmong (left flow) (more flow))
+      → Passes it scope targets more run from to
+      → Passes it scope targets left run from to
+  leaving_fewer ⦃forgets⦄ {to} more among passes = record {
+    runs = λ points rest known now settled continues.
+        passes.runs points rest known now settled λ flow code last later is_later is_settled leaves.
+          let fewer : AreAmong (left flow) last.loans =
+            rw (steady it is_settled).has_loans (among flow code last leaves) in
+          knowing _ (left_with_fewer it last later (left flow) fewer flow code) (
+            continues flow code (with_loans last (left flow)) later (later_with_loans it _ is_later)
+              (laws.settled_with_fewer _ last later _ forgets fewer is_settled)
+              (leaves_with_loans it targets to code last (left flow) flow leaves));
+  }
+
+  -- Or as it starts.
+  pub starting_fewer : ⦃forgets : it.Forgets⦄ {run : Running} {from to : it.Code} (fewer : Loans)
+      → AreAmong fewer scope.loans
+      → Passes it (lending scope fewer) targets left run from to
+      → Passes it scope targets left run from to
+  starting_fewer ⦃forgets⦄ fewer among passes = record {
+    runs = λ points rest known now settled continues.
+        let listed : AreAmong fewer known.loans = rw (steady it settled).has_loans among in
+        knowing _
+          (λ regs bytes shows.
+            (shows.0, laws.has_with_fewer known now fewer regs bytes listed shows.1))
+          (passes.runs points rest (with_loans known fewer) now
+            (laws.settled_with_fewer scope known now fewer forgets listed settled)
+            λ flow code last later is_later.
+              continues flow code last later (later_from_loans it fewer is_later));
+  }
+
+  -- Code that has no target to exit to does the same among any targets.
+  pub never_exits : {run : Running} {from to : it.Code} (plain : Flow → Loans)
+      → ((locals : Locals) → plain (normally locals) ≡ left (normally locals))
+      → ((value : Value) → plain (returning value) ≡ left (returning value))
+      → Passes it scope [] plain run from to
+      → Passes it scope targets left run from to
+  never_exits _ ends returns passes = record {
+    runs = λ points rest known now settled continues.
+        passes.runs points rest known now settled (elim [
+          | normally locals ↦ λ code last later is_later is_settled.
+              continues (normally locals) code last later is_later (rw (← ends locals) is_settled)
+          | exiting _ _ ↦ λ _ _ _ _ _ leaves. absurd (omega only leaves.1)
+          | returning value ↦ λ code last later is_later is_settled.
+              continues (returning value) code last later is_later (rw (← returns value) is_settled)
+        ]);
+  }
+
+  pub then_passes : (first second : Running) (between : Loans) {from middle to : it.Code}
+      → Passes it scope targets (until between left) first from middle
+      → Passes it (lending scope between) targets left second middle to
+      → Passes it scope targets left (λ locals. first locals >>= and_then second) from to
+  then_passes first second between {middle} {to} is_first is_second = record {
+    runs = λ points rest known now settled continues.
+        let next : Flow → Computation = λ flow. and_then second flow >>= rest in
+        let goes_on : ContinuesWith it scope targets (until between left) points next known now
+            middle =
+          elim [
+            | normally locals ↦ λ _ last later is_later is_settled leaves. as_code leaves.1 (
+                as_tree (ap (λ own. second own >>= rest) (sym leaves.0)) (
+                  is_second.runs points rest last later is_settled (
+                    continues_later it scope targets {left = left} points rest to known now last
+                      later is_later continues)))
+            | exiting out locals ↦ λ code last later is_later is_settled leaves.
+                as_tree (pure-bind (exiting out locals) rest)
+                  (continues (exiting out locals) code last later is_later is_settled leaves)
+            | returning value ↦ λ code last later is_later is_settled leaves.
+                as_tree (pure-bind (returning value) rest)
+                  (continues (returning value) code last later is_later is_settled leaves)
+          ] in
+        as_tree (bind_assoc (first known.locals) (and_then second) rest)
+          (is_first.runs points next known now settled goes_on);
+  }
+
+  -- The code builds no table here.
+  pub reserving_rule : (is_needed : Bool) (run : Running) {from to : it.Code}
+      → Passes it scope targets left run from to
+      → Passes it scope targets left (λ locals. reserving is_needed for_tables (run locals)) from to
+  reserving_rule false _ does = does
+  reserving_rule true run does = record {
+    runs = λ points rest known now settled continues.
+        let room = for_tables in
+        let waiting = op (inl (Operations.reserve room)) λ _. run known.locals >>= rest in
+        as_tree {now = now}
+          (node-bind (op (inl (Operations.reserve room)) λ _. run known.locals) rest)
+          (record {
+            goes = λ is_running.
+                (by_silent_step {it = it} {points = points} {now = now} {tree = node waiting}
+                    (run known.locals >>= rest) (steady it settled).is_laid_out
+                    (rw (root-node waiting)
+                      (reserves room (λ _. run known.locals >>= rest) it.call.site.callers))
+                    λ later stepped.
+                      let frames : later.frames ≡ now.frames =
+                        stepped.frames ∙ rw (is_running, root-node waiting) refl in
+                      knowing _ (still_shows now later stepped.memory stepped.tables it) (
+                        does.runs points rest known later
+                          (still_settled now later stepped.memory stepped.tables it frames
+                            stepped.holds_more settled)
+                          λ flow code last final is_later.
+                            continues flow code last final (
+                              later_still now later stepped.memory stepped.tables it
+                                is_later))).goes
+                  is_running;
+          });
+  }
+
+  pub unreachable_rule :
+      {from to : it.Code} → Passes it scope targets left (run_reserved it Mir.unreachable) from to
+  unreachable_rule = record { runs = λ _ rest _ _ _ _. as_tree (fault-bind rest) at_fault }
+
+  -- The code falls into a label, or jumps to it.
+  pub then_idles : {run : Running} {from middle to : it.Code}
+      → Passes it scope targets left run from middle
+      → ((locals : Locals) → Idles it (lending scope (left (normally locals))) middle to)
+      → Passes it scope targets left run from to
+  then_idles {middle} {to} does idles = record {
+    runs = λ points rest known now settled continues.
+        let goes_on : ContinuesWith it scope targets left points rest known now middle = elim [
+          | normally locals ↦ λ _ last later is_later is_settled leaves. as_code leaves.1 (
+              by_computing (idles locals last later is_settled)
+                (continues (normally locals) to last later is_later is_settled (leaves.0, refl)))
+          | exiting out locals ↦ continues (exiting out locals)
+          | returning value ↦ continues (returning value)
+        ] in
+        does.runs points rest known now settled goes_on;
+  }
+
+  -- Code that changes nothing that is known, such as a jump.
+  pub after_idling : {run : Running} {from middle to : it.Code}
+      → Idles it scope from middle
+      → Passes it scope targets left run middle to
+      → Passes it scope targets left run from to
+  after_idling idles does = record {
+    runs = λ points rest known now settled continues.
+        by_computing (idles known now settled) (does.runs points rest known now settled continues);
+  }
+
+  passes_after :
+      {run : Running} {from middle to : it.Code} {points : Points it.call.mid}
+      {rest : Flow → Computation} {known : Known} {now : MirState}
+      → Advances it scope known now from middle
+      → Passes it scope targets left run middle to
+      → ContinuesWith it scope targets left points rest known now to
+      → At it points (run known.locals >>= rest) now from (Shows it known now)
+  passes_after {to} {points} {rest} {known} {now} goes does continues =
+      goes points _ λ later is_later settled. does.runs points rest known later settled (
+        continues_later it scope targets {left = left} points rest to known now known later is_later
+          continues)
+
+  pub cond_rule :
+      (condition : Mir.Operand) (on_true on_false : Mir.Body) {from first second to : it.Code}
+      → ((known : Known) (now : MirState) (flag : Bool)
+          → it.IsSettled scope known now
+          → bind (read it.context known.locals condition) as_bool ≡ some flag
+          → Advances it scope known now from (cond flag first second))
+      → Passes it scope targets left (run_body it.context (types it) on_true) first to
+      → Passes it scope targets left (run_body it.context (types it) on_false) second to
+      → Passes it scope targets left (run_reserved it (Mir.cond condition on_true on_false)) from to
+  cond_rule condition on_true on_false {from} {first} {second} tests is_true is_false = record {
+    runs = λ points rest known now settled continues.
+        let arm : Bool → Tree (Op ⊕ Call) Flow = λ b.
+          cond b (run_body it.context (types it) on_true known.locals)
+            (run_body it.context (types it) on_false known.locals) in
+        let takes : (b : Bool)
+            → Advances it scope known now from (cond b first second)
+            → At it points (arm b >>= rest) now from (Shows it known now) =
+          elim [
+            | true ↦ λ goes. passes_after goes is_true continues
+            | false ↦ λ goes. passes_after goes is_false continues
+          ] in
+        unless_faults (bind (read it.context known.locals condition) as_bool) arm rest
+          λ b found. takes b (tests known now b settled found);
+  }
+
+  -- `entry bits` is the code of the arm that these bits pick.
+  pub switch_rule :
+      (source : Mir.Operand) (arms : Mir.Arms) (entry : ℕ → it.Code) {from to : it.Code}
+      → ((bits : ℕ)
+          → Passes it scope targets left (run_arms it.context (types it) arms bits) (entry bits) to)
+      → ((known : Known) (now : MirState) (bits : ℕ)
+          → it.IsSettled scope known now
+          → bind (read it.context known.locals source) as_bits ≡ some bits
+          → (points : Points it.call.mid) (rest : Flow → Computation)
+          → let tree = run_arms it.context (types it) arms bits known.locals >>= rest in
+            ((later : MirState)
+              → IsLater it known now known later
+              → it.IsSettled scope known later
+              → At it points tree later (entry bits) (Shows it known later))
+            → At it points tree now from (Shows it known now))
+      → Passes it scope targets left (run_reserved it (Mir.switch source arms)) from to
+  switch_rule source arms _ each dispatches = record {
+    runs = λ points rest known now settled continues.
+        unless_faults (bind (read it.context known.locals source) as_bits)
+          (λ bits. run_arms it.context (types it) arms bits known.locals) rest
+          λ bits found. dispatches known now bits settled found points rest λ later is_later still.
+            (each bits).runs points rest known later still (
+              continues_later it scope targets {left = left} points rest _ known now known later
+                is_later continues);
+  }
+
+  pub block_rule : (body : Mir.Body) (done : ℕ) {from middle to : it.Code}
+      → Passes it scope
+          (targets ++ [ done ])
+          (λ flow. left (after_block flow))
+          (run_body it.context (types it) body)
+          from middle
+      → ((locals : Locals) → Idles it (lending scope (left (normally locals))) middle to)
+      → ((locals : Locals) → Lands it (lending scope (left (normally locals))) done to)
+      → Passes it scope targets left (run_reserved it (Mir.block body)) from to
+  block_rule body done {middle} {to} is_body idles lands = record {
+    runs = λ points rest known now settled continues.
+        let leaving : ContinuesWith it scope (targets ++ [ done ]) (λ flow. left (after_block flow))
+            points (λ flow. rest (after_block flow)) known now middle =
+          elim [
+            | normally locals ↦ λ _ last later is_later is_settled leaves. as_code leaves.1 (
+                by_computing (idles locals last later is_settled)
+                  (continues (normally locals) to last later is_later is_settled (leaves.0, refl)))
+            | exiting zero locals ↦ λ code last later is_later is_settled leaves.
+                by_steps
+                  (lands locals code last later (rw (innermost targets done) at leaves.2)
+                    is_settled)
+                  (continues (normally locals) to last later is_later is_settled (leaves.0, refl))
+            | exiting (suc out) locals ↦ λ code last later is_later is_settled leaves.
+                let outer = further_out targets done out leaves.1 in
+                continues (exiting out locals) code last later is_later is_settled
+                  (leaves.0, outer.0, rw outer.1 at leaves.2)
+            | returning value ↦ continues (returning value)
+          ] in
+        as_tree
+          (bind_assoc (run_body it.context (types it) body known.locals)
+            (λ flow. pure (after_block flow)) rest)
+          (is_body.runs points (λ flow. pure (after_block flow) >>= rest) known now settled
+            λ flow code last later is_later is_settled leaves.
+              as_tree (pure-bind (after_block flow) rest)
+                (leaving flow code last later is_later is_settled leaves));
+  }
+
+mod _ {it : Reader} ⦃laws : Obeys it⦄ ⦃forgets : it.Forgets⦄ {scope : Scope}
+    {targets : List ℕ} where
+  pub skip_rule : {from to : it.Code} → from ≡ to → DoesBody it scope targets Mir.skip from to
+  skip_rule {from} same = record {
+    runs = λ _ rest known now settled continues.
+        as_tree (pure-bind (normally known.locals) rest)
+          (continues (normally known.locals) from known now is_now settled (refl, same));
+  }
+
+  pub label_rule : (number : ℕ) {from to : it.Code}
+      → from ≡ to
+      → DoesStatement it scope targets (Mir.label number) from to
+  label_rule _ same = record { runs = (skip_rule same).runs }
+
+  pub then_rule : (first second : Running) {from middle to : it.Code}
+      → Does it scope targets first from middle
+      → Does it scope targets second middle to
+      → Does it scope targets (λ locals. first locals >>= and_then second) from to
+  then_rule first second is_first =
+      then_passes first second scope.loans
+        (leaving_fewer _ (λ flow _ _ _. same_loans flow) is_first)
+    where
+      same_loans : (flow : Flow) → AreAmong (until scope.loans (λ _. scope.loans) flow) scope.loans
+      same_loans (normally _) _ listed = listed
+      same_loans _ _ listed = listed
+
+  pub sequence_rule : (first : Mir.Statement) (rest : Mir.Body) {from middle to : it.Code}
+      → DoesStatement it scope targets first from middle
+      → DoesBody it scope targets rest middle to
+      → DoesBody it scope targets (Mir.◌⨾◌ first rest) from to
+  sequence_rule first rest is_first = then_rule _ (run_body it.context (types it) rest) is_first
+
+  pub exit_rule : (out : ℕ) {from to : it.Code}
+      → out < length targets
+      → it.Exits (target_at targets out) from
+      → DoesStatement it scope targets (Mir.exit out) from to
+  exit_rule out {from} is_inside jumps_out = record {
+    runs = λ _ rest known now settled continues.
+        as_tree (pure-bind (exiting out known.locals) rest) (
+          continues (exiting out known.locals) from known now is_now settled
+            (refl, is_inside, jumps_out));
+  }
+
+  -- The code before `last` puts the result where it goes.
+  pub return_rule : (source : Mir.Operand) {from last to : it.Code}
+      → ((known : Known) (now : MirState) (value : Value)
+          → it.IsSettled scope known now
+          → read it.context known.locals source ≡ some value
+          → has_type it.context value it.call.function.result ≡ true
+          → (points : Points it.call.mid) (tree : Computation)
+          → At it points tree now last (it.Gives now last value)
+          → At it points tree now from (Shows it known now))
+      → DoesStatement it scope targets (Mir.return source) from to
+  return_rule source {from} {last} gives = record {
+    runs = λ points rest known now settled continues.
+        let leaving : Value → Option Flow = λ value. some (returning value) in
+        unless_fault (bind (read it.context known.locals source) leaving) rest λ flow found.
+          let got = bind_found (read it.context known.locals source) leaving found in
+          let same : flow ≡ returning got.0 = grind_qf only got.2 in
+          let leaves =
+            λ (code : it.Code). continues (returning got.0) code known now is_now settled tt in
+          let test = has_type it.context got.0 it.call.function.result in
+          as_tree (ap rest same) (
+            (elim test
+                as (λ b.
+                  test ≡ b → At it points (rest (returning got.0)) now from (Shows it known now)) [
+                    | true ↦ λ is_typed.
+                        gives known now got.0 settled got.1 is_typed points _
+                          (knowing _ (λ _ _ given _. given) (leaves last))
+                    | false ↦ λ is_not.
+                        knowing _ (λ _ _ _ is_typed. absurd (false≢true (sym is_not ∙ is_typed)))
+                          (leaves from)
+                  ])
+              refl);
+  }
+
+-- The loop's head has these loans.
+abbrev pub turning : (head : Loans) (left : Flow → Loans) → Flow → Loans
+turning head left flow = elim (after_iteration flow) [ inl _ ↦ head | inr out ↦ left out ]
+
+mod _ (it : Reader) ⦃laws : Obeys it⦄ (scope : Scope) (targets : List ℕ) (left : Flow → Loans)
+    (body : Mir.Body) (start : ℕ) (top bottom to : it.Code) (is_top : Lands it scope start top)
+    (is_body : Passes it scope
+      (targets ++ [ start ])
+      (turning scope.loans left)
+      (run_body it.context (types it) body)
+      top bottom)
+    (goes_back : GoesTo it scope bottom top) where
+  abbrev turn : Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+  turn current = run_body it.context (types it) body current >>= λ flow. pure (after_iteration flow)
+
+  mod _ (points : Points it.call.mid) (rest : Flow → Computation) (first : Known)
+      (origin : MirState)
+      (continues : ContinuesWith it scope targets left points rest first origin to) where
+    record AtHead (now : MirState) : Type 0 where
+      known : Known
+      is_later : IsLater it first origin known now
+      is_settled : it.IsSettled scope known now
+      is_running : now.thread ≡ resumed (iterate turn known.locals >>= rest) it.call.site.callers
+
+    abbrev head : Points it.call.mid
+    head = record { At = AtHead; Related = λ {now} point. IsAt it top (Shows it point.known now) }
+
+    abbrev next : Locals ⊎ Flow → Computation
+    next outcome = again turn outcome >>= rest
+
+    repeats : (code : it.Code) (known : Known) (now : MirState)
+        → GoesTo it scope code top
+        → IsLater it first origin known now
+        → it.IsSettled scope known now
+        → At it (either points head) (next (inl known.locals)) now code (Shows it known now)
+    repeats code known now goes is_later settled =
+        let again_tree = iterate turn known.locals >>= rest in
+        let ticking = choose (fin 0) λ _. again_tree in
+        as_tree {it = it} {now = now} (step-bind (iterate turn known.locals) rest) (record {
+          goes = λ is_running.
+              Accesses.by_step it.call (resumed again_tree it.call.site.callers)
+                (steady it settled).is_laid_out
+                (rw (is_running, root-node ticking)
+                  (chooses (fin 0) (λ _. again_tree) it.call.site.callers (0, omega)))
+                λ later stepped.
+                  let frames : later.frames ≡ now.frames =
+                    stepped.frames ∙ rw (is_running, root-node ticking) refl in
+                  let point : AtHead later = record {
+                    known = known;
+                    is_later = record {
+                      slots = is_later.slots;
+                      frames = is_later.frames;
+                      memory = rw stepped.memory is_later.memory;
+                      tables = rw stepped.tables is_later.tables;
+                    };
+                    is_settled =
+                        still_settled now later stepped.memory stepped.tables it frames
+                          stepped.holds_more settled;
+                    is_running = stepped.thread;
+                  } in
+                  laws.by_steps _ true false later code top _ (Shows it known later)
+                    (laws.steps_given later code top _ _ _
+                      (still_shows now later stepped.memory stepped.tables it)
+                      (goes known later point.is_settled))
+                    (Tracks.arrives (inr point) λ _ _ holds. holds);
+        })
+
+    turns : (now : MirState) (point : AtHead now)
+        → At it
+            (either points head)
+            (iterate turn point.known.locals >>= rest)
+            now top
+            (Shows it point.known now)
+    turns now point =
+        let known = point.known in
+        let leaving : ContinuesWith it scope (targets ++ [ start ]) (turning scope.loans left)
+            (either points head) (λ flow. next (after_iteration flow)) known now bottom =
+          elim [
+            | normally locals ↦ λ _ last later is_later is_settled leaves. as_code leaves.1 (
+                as_tree (ap (λ own. next (inl own)) (sym leaves.0)) (
+                  repeats bottom last later goes_back (later_again point.is_later is_later)
+                    is_settled))
+            | exiting zero locals ↦ λ code last later is_later is_settled leaves.
+                as_tree (ap (λ own. next (inl own)) (sym leaves.0)) (
+                  repeats code last later
+                    (λ own state. is_top code own state (rw (innermost targets start) at leaves.2))
+                    (later_again point.is_later is_later) is_settled)
+            | exiting (suc out) locals ↦ λ code last later is_later is_settled leaves.
+                let outer = further_out targets start out leaves.1 in
+                as_tree (pure-bind (exiting out locals) rest) (
+                  in_loop head (
+                    continues (exiting out locals) code last later
+                      (later_again point.is_later is_later) is_settled
+                      (leaves.0, outer.0, rw outer.1 at leaves.2)))
+            | returning value ↦ λ code last later is_later is_settled leaves.
+                as_tree (pure-bind (returning value) rest) (
+                  in_loop head (
+                    continues (returning value) code last later
+                      (later_again point.is_later is_later) is_settled leaves))
+          ] in
+        as_tree
+          (ap (λ t. t >>= rest) (iterate_unfold turn known.locals)
+            ∙ bind_assoc (turn known.locals) (again turn) rest
+            ∙ bind_assoc (run_body it.context (types it) body known.locals)
+                (λ flow. pure (after_iteration flow)) next)
+          (is_body.runs (either points head) (λ flow. pure (after_iteration flow) >>= next) known
+            now point.is_settled
+            λ flow code last later is_later is_settled leaves.
+              as_tree (pure-bind (after_iteration flow) next)
+                (leaving flow code last later is_later is_settled leaves))
+
+  pub passes_from_top : Passes it scope targets left (run_reserved it (Mir.loop body)) top to
+  passes_from_top = record {
+    runs = λ points rest known now settled continues. record {
+      goes = λ is_running.
+          Tracks.by_loop (head points rest known now continues)
+            (record {
+              known = known;
+              is_later = is_now;
+              is_settled = settled;
+              is_running = is_running;
+            })
+            (λ _ _ holds. holds)
+            λ later point.
+              (turns points rest known now continues later point).goes point.is_running;
+    };
+  }
+
+pub loop_from_top :
+    (it : Reader) ⦃laws : Obeys it⦄ ⦃forgets : it.Forgets⦄ (scope : Scope) (targets : List ℕ)
+    (body : Mir.Body) (start : ℕ) (top bottom to : it.Code)
+    → Lands it scope start top
+    → DoesBody it scope (targets ++ [ start ]) body top bottom
+    → GoesTo it scope bottom top
+    → DoesStatement it scope targets (Mir.loop body) top to
+loop_from_top it scope targets body start top bottom to is_top is_body =
+    passes_from_top it scope targets _ body start top bottom to is_top
+      (leaving_fewer _ (λ flow _ _ _. same_loans flow) is_body)
+  where
+    same_loans : (flow : Flow) → AreAmong (turning scope.loans (λ _. scope.loans) flow) scope.loans
+    same_loans (exiting zero _) _ listed = listed
+    same_loans (exiting (suc _) _) _ listed = listed
+    same_loans _ _ listed = listed

@@ -1,0 +1,342 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! `Read` and `Write` under a claim.
+
+pub(super) mod access;
+
+use core::marker::Model;
+use crate::fs::File;
+use crate::fs::file::permits::{AnyPrint, AnyRead, AnyScan, AnyWrite};
+use crate::fs::logged::Logged;
+use crate::guard::{Finish, Guard};
+use crate::io::{self, Read, StdinSession, StdoutSession, Write};
+use crate::string::String;
+use crate::vec::Vec;
+
+/// A file or a session whose claim allows every read, or every write. `Read` and `Write` have no
+/// precondition, so a claim that limits which bytes are written can't use this.
+pub struct Stream<P>(Guard<Option<P>>);
+
+pub type Reader = Stream<AnyRead>;
+
+pub type Writer = Stream<AnyWrite>;
+
+/// Standard input. It has no buffer, so wrap it in a `BufReader` to read lines.
+pub type Scanner = Stream<AnyScan>;
+
+pub type Printer = Stream<AnyPrint>;
+
+impl<P> Model for Stream<P> {
+    ghost Value = { Option P };
+
+    ghost Stream = { λ guard. guard.field-0.value };
+}
+
+impl<P> Stream<P> {
+    fn take(&mut self) -> P
+        ensures { (self.old ≡ Some result) × (self.new ≡ None) }
+        total_if { ¬ (self.old ≡ None) }
+        panics_only_if { self.old ≡ None }
+    {
+        self.0.take().unwrap()
+    }
+
+    fn put(&mut self, permit: P)
+    where
+        P: Drop,
+        ensures { self.new ≡ Some permit }
+    {
+        *self.0 = Some(permit);
+    }
+
+    fn into_permit(self) -> P
+        ensures { self ≡ Some result }
+        total_if { ¬ (self ≡ None) }
+        panics_only_if { self ≡ None }
+    {
+        let Stream(guard) = self;
+        guard.into_inner().unwrap()
+    }
+}
+
+impl Stream<AnyRead> {
+    pub fn new(file: File) -> Stream<AnyRead>
+        requires agree { specs.fs.Agree File-ghosts.allows AnyRead-ghosts.allows }
+        requires allowed { specs.fs.MayGoOn File-ghosts.allows file.session (specs.fs.IsAnyRead file.descriptor) }
+        ensures { result ≡ Some file }
+    {
+        Stream(Guard::new(Some(AnyRead::new(file))))
+    }
+
+    pub fn into_inner(self) -> File
+        requires { specs.fs.Agree AnyRead-ghosts.allows File-ghosts.allows }
+        ensures { self ≡ Some result }
+        total_if { ¬ (self ≡ None) }
+        panics_only_if { self ≡ None }
+    {
+        self.into_permit().into_file()
+    }
+}
+
+impl<level l> Finish<l> for Option<AnyRead> {
+    ghost finish_gives = { λ it. Lift {0, l} (specs.fs.ClosesHeld it) };
+
+    #[partial]
+    fn finish(self) {
+        if let Some(permit) = self {
+            let _closes = permit.into_file();
+        }
+    }
+}
+
+impl<level l> Drop<l> for Stream<AnyRead> logic l {
+    ghost dropped = { λ it. Lift {0, l} (specs.fs.ClosesHeld it) };
+
+    #[partial]
+    fn drop(&mut self);
+}
+
+impl Read for Stream<AnyRead> {
+    ghost read_gives = { specs.fs.ReadsHeld };
+
+    ghost read_to_end_gives = { specs.streams.ReadsToEnd (specs.fs.ReadsHeld) };
+
+    ghost read_to_string_gives = { specs.streams.AsText (specs.streams.ReadsToEnd (specs.fs.ReadsHeld)) };
+
+    ghost read_exact_gives = { specs.streams.ReadsExact (specs.fs.ReadsHeld) };
+
+    #[partial]
+    fn read_to_end(&mut self, bytes: &mut Vec<u8>) -> io::Result<usize> {
+        io::append_rest(self, bytes)
+    }
+
+    #[partial]
+    fn read_to_string(&mut self, text: &mut String) -> io::Result<usize> {
+        io::append_rest_as_text(self, text)
+    }
+
+    #[partial]
+    fn read_exact(&mut self, buffer: &mut [u8]) -> io::Result<()> {
+        io::fill_by_reading(self, buffer)
+    }
+
+    #[partial]
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize>
+        panics_only_if { self.old ≡ None }
+    {
+        let mut inner = self.take().into_file();
+        let answer = if buffer.len() == 0 {
+            Ok(0)
+        } else {
+            Logged::read(&mut inner, buffer)
+        };
+        self.put(AnyRead::new(inner));
+        answer
+    }
+}
+
+impl Stream<AnyWrite> {
+    pub fn new(file: File) -> Stream<AnyWrite>
+        requires agree { specs.fs.Agree File-ghosts.allows AnyWrite-ghosts.allows }
+        requires allowed { specs.fs.MayGoOn File-ghosts.allows file.session (specs.mapped.IsAnyCheckedWrite file.descriptor) }
+        ensures { result ≡ Some file }
+    {
+        Stream(Guard::new(Some(AnyWrite::new(file))))
+    }
+
+    pub fn into_inner(self) -> File
+        requires { specs.fs.Agree AnyWrite-ghosts.allows File-ghosts.allows }
+        ensures { self ≡ Some result }
+        total_if { ¬ (self ≡ None) }
+        panics_only_if { self ≡ None }
+    {
+        self.into_permit().into_file()
+    }
+}
+
+impl<level l> Finish<l> for Option<AnyWrite> {
+    ghost finish_gives = { λ it. Lift {0, l} (specs.fs.ClosesHeld it) };
+
+    #[partial]
+    fn finish(self) {
+        if let Some(permit) = self {
+            let _closes = permit.into_file();
+        }
+    }
+}
+
+impl<level l> Drop<l> for Stream<AnyWrite> logic l {
+    ghost dropped = { λ it. Lift {0, l} (specs.fs.ClosesHeld it) };
+
+    #[partial]
+    fn drop(&mut self);
+}
+
+impl Write for Stream<AnyWrite> {
+    ghost write_gives = { specs.fs.WritesHeld specs.mapped.WritesCheckedOnce };
+
+    ghost flush_gives = { specs.memory.Stays };
+
+    ghost write_all_gives = { specs.streams.WritesAll (specs.fs.WritesHeld specs.mapped.WritesCheckedOnce) };
+
+    #[partial]
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize>
+        panics_only_if { self.old ≡ None }
+    {
+        let mut inner = self.take().into_file();
+        let answer = if bytes.len() == 0 {
+            Ok(0)
+        } else {
+            Logged::write(&mut inner, bytes)
+        };
+        self.put(AnyWrite::new(inner));
+        answer
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    #[partial]
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        io::write_whole(self, bytes)
+    }
+}
+
+impl Stream<AnyScan> {
+    pub fn new(session: StdinSession) -> Stream<AnyScan>
+        requires agree { specs.fs.Agree StdinSession-ghosts.allows AnyScan-ghosts.allows }
+        requires allowed { specs.fs.MayGoOn StdinSession-ghosts.allows session (specs.fs.IsAnyRead 0) }
+        ensures { result ≡ Some session }
+    {
+        Stream(Guard::new(Some(AnyScan::new(session))))
+    }
+
+    pub fn into_inner(self) -> StdinSession
+        requires { specs.fs.Agree AnyScan-ghosts.allows StdinSession-ghosts.allows }
+        ensures { self ≡ Some result }
+        total_if { ¬ (self ≡ None) }
+        panics_only_if { self ≡ None }
+    {
+        self.into_permit().into_session()
+    }
+}
+
+impl Finish for Option<AnyScan> {
+    #[partial]
+    fn finish(self) {
+        if let Some(permit) = self {
+            let _closes = permit.into_session();
+        }
+    }
+}
+
+impl Drop for Stream<AnyScan> {
+    #[partial]
+    fn drop(&mut self);
+}
+
+impl Read for Stream<AnyScan> {
+    ghost read_gives = { specs.fs.ScansHeld };
+
+    ghost read_to_end_gives = { specs.streams.ReadsToEnd (specs.fs.ScansHeld) };
+
+    ghost read_to_string_gives = { specs.streams.AsText (specs.streams.ReadsToEnd (specs.fs.ScansHeld)) };
+
+    ghost read_exact_gives = { specs.streams.ReadsExact (specs.fs.ScansHeld) };
+
+    #[partial]
+    fn read_to_end(&mut self, bytes: &mut Vec<u8>) -> io::Result<usize> {
+        io::append_rest(self, bytes)
+    }
+
+    #[partial]
+    fn read_to_string(&mut self, text: &mut String) -> io::Result<usize> {
+        io::append_rest_as_text(self, text)
+    }
+
+    #[partial]
+    fn read_exact(&mut self, buffer: &mut [u8]) -> io::Result<()> {
+        io::fill_by_reading(self, buffer)
+    }
+
+    #[partial]
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize>
+        panics_only_if { self.old ≡ None }
+    {
+        let mut inner = self.take().into_session();
+        let answer = if buffer.len() == 0 {
+            Ok(0)
+        } else {
+            StdinSession::read(&mut inner, buffer)
+        };
+        self.put(AnyScan::new(inner));
+        answer
+    }
+}
+
+impl Stream<AnyPrint> {
+    pub fn new(session: StdoutSession) -> Stream<AnyPrint>
+        requires agree { specs.fs.Agree StdoutSession-ghosts.allows AnyPrint-ghosts.allows }
+        requires allowed { specs.fs.MayGoOn StdoutSession-ghosts.allows session (specs.fs.IsAnyWrite 1) }
+        ensures { result ≡ Some session }
+    {
+        Stream(Guard::new(Some(AnyPrint::new(session))))
+    }
+
+    pub fn into_inner(self) -> StdoutSession
+        requires { specs.fs.Agree AnyPrint-ghosts.allows StdoutSession-ghosts.allows }
+        ensures { self ≡ Some result }
+        total_if { ¬ (self ≡ None) }
+        panics_only_if { self ≡ None }
+    {
+        self.into_permit().into_session()
+    }
+}
+
+impl Finish for Option<AnyPrint> {
+    #[partial]
+    fn finish(self) {
+        if let Some(permit) = self {
+            let _closes = permit.into_session();
+        }
+    }
+}
+
+impl Drop for Stream<AnyPrint> {
+    #[partial]
+    fn drop(&mut self);
+}
+
+impl Write for Stream<AnyPrint> {
+    ghost write_gives = { specs.fs.WritesHeld specs.fs.PrintsOnce };
+
+    ghost flush_gives = { specs.memory.Stays };
+
+    ghost write_all_gives = { specs.streams.WritesAll (specs.fs.WritesHeld specs.fs.PrintsOnce) };
+
+    #[partial]
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize>
+        panics_only_if { self.old ≡ None }
+    {
+        let mut inner = self.take().into_session();
+        let answer = if bytes.len() == 0 {
+            Ok(0)
+        } else {
+            StdoutSession::write(&mut inner, bytes)
+        };
+        self.put(AnyPrint::new(inner));
+        answer
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+
+    #[partial]
+    fn write_all(&mut self, bytes: &[u8]) -> io::Result<()> {
+        io::write_whole(self, bytes)
+    }
+}

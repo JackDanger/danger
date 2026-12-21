@@ -1,0 +1,355 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Slices. A contract sees a reference to the list of their elements.
+//!
+//! The logic says what they own, as it does for other references.
+
+mod arrays;
+pub(crate) mod ascii;
+mod back_chunks;
+mod boundaries;
+mod bounds;
+pub(crate) mod comparing;
+mod copying;
+mod disjoint;
+mod edit;
+mod ends;
+pub(crate) mod index;
+mod iter;
+pub(crate) mod loading;
+mod moves;
+mod nested;
+mod parts;
+pub mod patterns;
+mod picking;
+mod places;
+mod search;
+pub mod sort;
+mod sortedness;
+mod shrinking;
+pub(crate) mod slots;
+mod split;
+mod split_mut;
+mod traits;
+mod views;
+pub mod words;
+
+use crate::intrinsics;
+use crate::ptr::NonNull;
+pub use crate::ascii::EscapeAscii;
+pub use arrays::{chunk_at_mut, copy_chunk_at};
+pub use back_chunks::{RChunks, RChunksExact, RChunksExactMut, RChunksMut};
+pub use copying::{copy_run, copy_to_raw, fill_bytes, fill_copies};
+pub use disjoint::{GetDisjointMutError, GetDisjointMutIndex, PairsMut, pairs_mut};
+pub use iter::{Chunks, Iter, IterMut, Windows};
+pub use parts::{ChunksExact, ChunksExactMut, ChunksMut, range};
+pub use places::ArrayWindows;
+pub use shrinking::OneSidedRange;
+pub use split::{ChunkBy, RSplit, RSplitN, Split, SplitInclusive, SplitN};
+pub use split_mut::{ChunkByMut, RSplitMut, RSplitNMut, SplitInclusiveMut, SplitMut, SplitNMut};
+pub use views::{are_bytes, empty, empty_mut, from_mut, from_ref};
+pub(crate) use copying::read_array;
+pub(crate) use views::{array_of_one, as_cells, to_mut_array};
+pub use index::{SliceIndex, checked_subslice};
+
+/// `&'a [T]`
+#[lang = "ref_slice"]
+pub struct RefSlice<'a, T> {
+    pub(crate) start: NonNull<T>,
+    pub(crate) len: usize,
+}
+
+impl<T> Copy for RefSlice<'_, T> {}
+
+unsafe impl<T: Sync> Send for RefSlice<'_, T> {}
+
+unsafe impl<T: Sync> Sync for RefSlice<'_, T> {}
+
+impl<'a, T> RefSlice<'a, T> {
+    pub const fn as_ptr(self) -> *const T
+        spec rows { specs.fields.Reads 0 self-source.name result-source.name }
+    {
+        unsafe { intrinsics::retype(self.start) }
+    }
+
+    /// `&slice[index]`. It has no receiver, so that it hides no trait's method of this name.
+    #[lang = "slice_index"]
+    #[inline]
+    pub const fn index(slice: Self, index: usize) -> &'a T
+        requires { index < length slice.now }
+        ensures { specs.slice.HasAt slice.now index result.now }
+    {
+        unsafe { intrinsics::retype(element(slice.start, index)) }
+    }
+
+    #[inline]
+    pub fn get<I: SliceIndex<Self>>(self, index: I) -> Option<I::Output>
+        ensures { specs.slice.Gets (I-SliceIndex.fits index self) (I-SliceIndex.picks index self) result }
+    {
+        index.get(self)
+    }
+
+    #[inline]
+    pub const fn split_at(self, middle: usize) -> (&'a [T], &'a [T])
+        requires { middle ≤ length self.now }
+        ensures front { result.0.now ≡ take middle self.now }
+        ensures rest { result.1.now ≡ drop middle self.now }
+    {
+        let RefSlice { start, len } = self;
+        let rest = unsafe { element(start, middle) };
+        (
+            RefSlice { start, len: middle },
+            RefSlice {
+                start: rest,
+                len: len - middle,
+            },
+        )
+    }
+}
+
+/// `&'a mut [T]`
+#[lang = "mut_slice"]
+pub struct MutSlice<'a, T> {
+    start: NonNull<T>,
+    len: usize,
+}
+
+unsafe impl<T: Send> Send for MutSlice<'_, T> {}
+
+unsafe impl<T: Sync> Sync for MutSlice<'_, T> {}
+
+unsafe impl<#[may_dangle] 'a, level m, #[may_dangle] T> Drop<m> for MutSlice<'a, T> {
+    ghost dropped = { λ it. Lift {0, m} (it.new ≡ it.old) };
+
+    #[inline]
+    fn drop(&mut self);
+}
+
+impl<'a, T> MutSlice<'a, T> {
+    pub const fn as_mut_ptr(self) -> *mut T
+        spec rows { specs.fields.Reads 0 self-source.name result-source.name }
+    {
+        let MutSlice { start, len: _ } = self;
+        unsafe { intrinsics::retype(start) }
+    }
+
+    #[inline]
+    pub fn get_mut<I: SliceIndex<Self>>(self, index: I) -> Option<I::Output>
+        ensures {
+            specs.slice.GetsOr (I-SliceIndex.fits index self) (I-SliceIndex.picks index self)
+                (I-SliceIndex.is_kept self) result
+        }
+    {
+        index.get(self)
+    }
+
+    #[inline]
+    pub const fn split_at_mut(self, middle: usize) -> (&'a mut [T], &'a mut [T])
+        requires { middle ≤ length self.old }
+        ensures front { result.0.old ≡ take middle self.old }
+        ensures rest { result.1.old ≡ drop middle self.old }
+        ensures writes_back { self.new ≡ result.0.new ++ result.1.new }
+    {
+        let MutSlice { start, len } = self;
+        let rest = unsafe { element(start, middle) };
+        (
+            MutSlice { start, len: middle },
+            MutSlice {
+                start: rest,
+                len: len - middle,
+            },
+        )
+    }
+}
+
+impl<'a, T> Default for &'a [T] {
+    ghost is_default = { λ it. it.now ≡ [] };
+
+    fn default() -> &'a [T] {
+        empty()
+    }
+}
+
+impl<'a, T> Default for &'a mut [T] {
+    ghost is_default = { λ it. (it.old ≡ []) × (it.new ≡ []) };
+
+    fn default() -> &'a mut [T] {
+        empty_mut()
+    }
+}
+
+#[inline]
+pub const unsafe fn from_raw_parts<'a, T>(start: *const T, len: usize) -> &'a [T]
+    ghost models: { List specs.Model }
+    requires { length models ≡ len }
+    requires* { specs.fact (specs.slice.AreParts T-name start (length models)) }
+    requires* { specs.slice.shared_values_at T-name lifetime-a start models }
+    ensures* { specs.fact (result-model ≡ specs.slice.ref_model models) }
+{
+    RefSlice {
+        start: unsafe { intrinsics::retype(start) },
+        len,
+    }
+}
+
+#[inline]
+pub const unsafe fn from_raw_parts_mut<'a, #[may_dangle] T>(
+    start: *mut T,
+    len: usize,
+) -> &'a mut [T]
+    ghost name: { ℕ }
+    ghost models: { List specs.Model }
+    requires { length models ≡ len }
+    requires* { specs.fact (specs.slice.AreParts T-name start (length models)) }
+    requires* { specs.slice.borrowed_values_at T-name lifetime-a name start models }
+    ensures* { specs.fact (result-model ≡ specs.slice.mut_model name models) }
+{
+    // The logic sees an array here. This aborts if `T` nests too deeply to be in one.
+    intrinsics::size_of::<[T; 0]>();
+
+    MutSlice {
+        start: unsafe { intrinsics::retype(start) },
+        len,
+    }
+}
+
+#[inline]
+const unsafe fn element<#[may_dangle] T>(start: NonNull<T>, index: usize) -> NonNull<T>
+    requires* { specs.fact (specs.IsAddressable (specs.element T-name start index)) }
+    ensures* { specs.fact (result ≡ specs.element T-name start index) }
+{
+    let start: *const T = unsafe { intrinsics::retype(start) };
+    let address = intrinsics::addr(start) + index * intrinsics::size_of::<T>();
+    unsafe { intrinsics::retype(intrinsics::with_addr(start, address)) }
+}
+
+// ---- The Rust dialect, which panics where Rattle has a precondition
+
+/// Runs before an element is used.
+#[lang = "checked_index"]
+#[inline]
+#[track_caller]
+pub const fn check_bound(index: usize, len: usize)
+    ensures { index < len }
+    panics_only_if { len ≤ index }
+{
+    if index >= len {
+        out_of_bounds();
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+const fn out_of_bounds() -> !
+    ensures { ⊥ }
+    panics_only_if { ⊤ }
+{
+    crate::panicking::abort("index out of bounds")
+}
+
+/// `&slice[index]`
+#[inline]
+pub const fn checked_index<'a, T>(slice: &'a [T], index: usize) -> &'a T
+    ensures { specs.slice.HasAt slice.now index result.now }
+    panics_only_if { length slice.now ≤ index }
+{
+    if index >= slice.len() {
+        crate::panicking::abort("index out of bounds");
+    }
+    &slice[index]
+}
+
+/// `&mut slice[index]`
+#[lang = "checked_index_mut"]
+#[inline]
+pub const fn checked_index_mut<'a, T>(slice: &'a mut [T], index: usize) -> &'a mut T
+    ensures value { specs.slice.HasAt slice.old index result.old }
+    ensures writes_back { slice.new ≡ specs.slice.set slice.old index result.new }
+    panics_only_if { length slice.old ≤ index }
+{
+    if index >= slice.len() {
+        crate::panicking::abort("index out of bounds");
+    }
+    MutSlice::index_mut(slice, index)
+}
+
+#[lang = "rust_ref_slice"]
+impl<'a, T> RefSlice<'a, T> {
+    /// `<[T]>::index`
+    #[inline]
+    #[track_caller]
+    pub fn index<I: SliceIndex<Self>>(slice: Self, index: I) -> I::Output
+        ensures fits { I-SliceIndex.fits index slice }
+        ensures picks { I-SliceIndex.picks index slice result }
+        panics_only_if { ¬ I-SliceIndex.fits index slice ⊎ bounds-panic }
+    {
+        checked_subslice(index, slice)
+    }
+
+    #[track_caller]
+    pub const fn split_at(self, middle: usize) -> (&'a [T], &'a [T])
+        ensures fits { middle ≤ length self.now }
+        ensures front { result.0.now ≡ take middle self.now }
+        ensures rest { result.1.now ≡ drop middle self.now }
+        panics_only_if { length self.now < middle }
+    {
+        if middle > self.len() {
+            crate::panicking::abort("mid > len");
+        }
+        self.split_at(middle)
+    }
+}
+
+impl<'a, #[may_dangle] T> RefSlice<'a, T> {
+    #[inline]
+    pub const fn len(self) -> usize
+        ensures { result ≡ length self.now }
+        spec rows { specs.fields.Reads 1 self-source.name result-source.name }
+    {
+        self.len
+    }
+}
+
+#[lang = "rust_mut_slice"]
+impl<'a, T> MutSlice<'a, T> {
+    /// `<[T]>::index_mut`
+    #[inline]
+    #[track_caller]
+    pub fn index_mut<I: SliceIndex<Self>>(slice: Self, index: I) -> I::Output
+        ensures fits { I-SliceIndex.fits index slice }
+        ensures picks { I-SliceIndex.picks index slice result }
+        panics_only_if { ¬ I-SliceIndex.fits index slice ⊎ bounds-panic }
+    {
+        checked_subslice(index, slice)
+    }
+
+    #[track_caller]
+    pub const fn split_at_mut(self, middle: usize) -> (&'a mut [T], &'a mut [T])
+        ensures fits { middle ≤ length self.old }
+        ensures front { result.0.old ≡ take middle self.old }
+        ensures rest { result.1.old ≡ drop middle self.old }
+        ensures writes_back { self.new ≡ result.0.new ++ result.1.new }
+        panics_only_if { length self.old < middle }
+    {
+        if middle > self.len() {
+            crate::panicking::abort("mid > len");
+        }
+        self.split_at_mut(middle)
+    }
+}
+
+impl<'a, #[may_dangle] T> MutSlice<'a, T> {
+    /// `&mut slice[index]`
+    #[lang = "slice_index_mut"]
+    #[inline]
+    pub const fn index_mut(slice: Self, index: usize) -> &'a mut T
+        requires { index < length slice.old }
+        ensures value { specs.slice.HasAt slice.old index result.old }
+        ensures writes_back { slice.new ≡ specs.slice.set slice.old index result.new }
+    {
+        let MutSlice { start, len: _ } = slice;
+        unsafe { intrinsics::retype(element(start, index)) }
+    }
+}

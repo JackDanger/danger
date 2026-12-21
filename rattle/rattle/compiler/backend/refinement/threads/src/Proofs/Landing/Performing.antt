@@ -1,0 +1,499 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What MIR's atomics and waits do at a given age.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Operations use AtomicAnswer, AtomicOp, atomic, atomic_load, wait
+from RattleLanguage.Bytes use Bytes, overwrite, range, read_number
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Syntax use Ordering, acquire_release, seq_cst
+from RattleLanguage.Target use little_endian, x86_64
+from RattleLanguage.Value use BlockId, Pointer, uninit
+from RattleMachine.History use
+    Access, History, Location, Message, View, collide, conflict, insert_message, join, learn,
+    message_at_age, messages_at, record_access, same_location, set_messages, view_if
+from RattleMachine.World use
+    Sleeper, World, after_seq_cst, atomic_answer, before_seq_cst, latest_writes, may_write,
+    needs_a_number, perform, perform_atomic, reads, skips_nothing_fenced, written
+from RattleMemory.Memory use Memory, ThreadId, block_id, load_bytes, store_bytes
+from RattleMemory.Result use Result, assume, done, impossible, require, required, undefined, ◌>>=◌
+from RattleThreads.Proofs.Landing.Facts use
+    IsAmong, Recorded, Succeeds, both_true, either_true, eqb_same, found_after, is_false, learned,
+    learns_nothing, record_succeeds, remembered
+from RattleThreads.Proofs.Landing.Ledger use atomic_at, location_at
+from native.Bool use eqb, eqb-eq-true_iff
+from native.List use drop_left, get_elem?, length, take, take_left
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub succeeds_then :
+    {A B : Type 0} (first : Result A) (next : A → Result B) (Middle : A → Type 0)
+    (Then : B → Type 0)
+    → Succeeds first Middle
+    → ((a : A) → Middle a → Succeeds (next a) Then)
+    → Succeeds (first >>= next) Then
+succeeds_then (done a) _ _ _ holds rest = rest a holds
+succeeds_then undefined _ _ _ _ _ = tt
+succeeds_then impossible _ _ _ never _ = never
+
+pub succeeded : {A : Type 0} (result : Result A) (Then : A → Type 0)
+    → Succeeds result Then
+    → ¬ (result ≡ undefined)
+    → (a : A) × (result ≡ done a) × Then a
+succeeded (done a) _ holds _ = (a, refl, holds)
+succeeded undefined _ _ defined = absurd (defined refl)
+succeeded impossible _ never _ = absurd never
+
+unless_impossible : {A : Type 0} (result : Result A)
+    → ¬ (result ≡ impossible)
+    → Succeeds result λ a. result ≡ done a
+unless_impossible (done _) _ = refl
+unless_impossible undefined _ = tt
+unless_impossible impossible never = never refl
+
+require_succeeds : (holds : Bool) → Succeeds (require holds) λ _. Unit {0}
+require_succeeds true = tt
+require_succeeds false = tt
+
+store_succeeds : (memory : Memory) (pointer : Pointer) (size : ℕ) (bytes : Bytes)
+    → Succeeds
+        (store_bytes memory pointer size size bytes)
+        λ after. store_bytes memory pointer size size bytes ≡ done after
+store_succeeds memory pointer size bytes = unless_impossible _ λ never. grind_qf only never
+
+mod _ {A : Type 0} where
+  all_among : (test : A → Bool) (list : List A)
+      → ((it : A) → IsAmong it list → test it ≡ true)
+      → all test list ≡ true
+  all_among _ [] _ = refl
+  all_among test (first ∷ rest) each =
+      ap₂ ◌&&◌ (each first (inl refl)) (all_among test rest λ it later. each it (inr later))
+
+  last_of_front : (first : A) (rest back : List A)
+      → (it : A) × IsAmong it (first ∷ rest)
+        × (get_elem? (first ∷ rest ++ back) (length rest) ≡ some it)
+  last_of_front first [] _ = (first, inl refl, refl)
+  last_of_front _ (second ∷ rest) back =
+      let found = last_of_front second rest back in (found.0, inr found.1, found.2)
+
+finds_message : (view : View) (newer : List Message) (found : Message) (older : List Message)
+    → ((it : Message) → IsAmong it newer → ¬ (view it.access ≡ true))
+    → message_at_age view (length newer) (newer ++ found ∷ older) ≡ done found
+finds_message view newer found older unseen = rw (take_left newer (found ∷ older),
+    all_among (λ (it : Message). not (view it.access)) newer
+      λ it among. ap not (is_false _ (unseen it among)),
+    found_after newer found older)
+
+inserts_message : (new : Message) (newer older : List Message)
+    → ((it : Message) → IsAmong it newer → it.is_update ≡ false)
+    → insert_message new (length newer) (newer ++ older) ≡ done (newer ++ new ∷ older)
+inserts_message _ [] _ _ = refl
+inserts_message new (first ∷ rest) older are_stores =
+    let last = last_of_front first rest older in
+    rw (last.2, are_stores last.0 last.1, take_left rest older, drop_left rest older)
+
+mod _ (landed : View) (id : ThreadId) (before : History) where
+  abbrev pub MayKnow : (number : ℕ) → Type 0
+  MayKnow number = (before.views id number ≡ true) ⊎ (landed number ≡ true)
+
+  -- The thread has learned some of what has landed.
+  record Gains (after : History) : Type 0 where
+    rest : after ≡ record before { views = after.views }
+    own : (number : ℕ) → after.views id number ≡ true → MayKnow number
+    others : (other : ThreadId) (number : ℕ)
+        → ¬ (other ≡ id)
+        → after.views other number ≡ before.views other number
+    keeps : (other : ThreadId) (number : ℕ)
+        → before.views other number ≡ true
+        → after.views other number ≡ true
+
+  gains_nothing : Gains before
+  gains_nothing = record {
+    rest = refl;
+    own = λ _ it. inl it;
+    others = λ _ _ _. refl;
+    keeps = λ _ _ it. it;
+  }
+
+  gains_more : (now : History) (view : View)
+      → Gains now
+      → ((number : ℕ) → view number ≡ true → MayKnow number)
+      → Gains (learn id view now)
+  gains_more now view gains may = record {
+    rest = ap (λ (it : History). record it { views = (learn id view now).views }) gains.rest;
+    own = λ number it. elim (learned id view now id number it) [
+      | inl old ↦ gains.own number old
+      | inr new ↦ may number new.1
+    ];
+    others = λ other number differs.
+        learns_nothing id view now other number differs ∙ gains.others other number differs;
+    keeps = λ other number it. remembered id view now other number (gains.keeps other number it);
+  }
+
+  -- It has then made this access.
+  pub record Accessed (new : Access) (accesses : List Access) (views : ThreadId → View)
+      (woken : ℕ → View) : Type 0 where
+    pub sees : (number : ℕ) (old : Access)
+        → get_elem? before.accesses number ≡ some old
+        → conflict old new ≡ true
+        → MayKnow number
+    pub appends : accesses ≡ before.accesses ++ [ new ]
+    pub own :
+        (number : ℕ) → views id number ≡ true → MayKnow number ⊎ (number ≡ length before.accesses)
+    pub others : (other : ThreadId) (number : ℕ)
+        → ¬ (other ≡ id)
+        → views other number ≡ before.views other number
+    pub keeps : (other : ThreadId) (number : ℕ)
+        → before.views other number ≡ true
+        → views other number ≡ true
+    pub same_woken : woken ≡ before.woken
+
+  abbrev pub HasRecorded : Access → History → Type 0
+  HasRecorded new after =
+      Accessed new after.accesses after.views after.woken
+      × (after.fenced ≡ before.fenced)
+      × ((other : Location)
+          → after.messages other
+            ≡ cond (new.writes && collide other new.location) [] (before.messages other))
+
+  records : (new : Access) (now after : History)
+      → Gains now
+      → Recorded id new now after
+      → HasRecorded new after
+  records new now after gains went =
+      let same : History = record before { views = now.views } in
+      let it : Recorded id new same after =
+        subst (λ history. Recorded id new history after) gains.rest went in
+      let own = eqb (length before.accesses) in
+      subst⁻¹ (HasRecorded new) it.result
+        (record {
+          sees = λ number old found clash. gains.own number (it.sees number old found clash);
+          appends = refl;
+          own = λ number knows. elim (learned id own same id number knows) [
+            | inl old ↦ inl (gains.own number old)
+            | inr fresh ↦ inr (sym ((eqb-eq-true_iff (length before.accesses) number).0 fresh.1))
+          ];
+          others = λ other number differs.
+              learns_nothing id own same other number differs ∙ gains.others other number differs;
+          keeps = λ other number knows.
+              remembered id own same other number (gains.keeps other number knows);
+          same_woken = refl;
+        },
+          refl, λ _. refl)
+
+  pub plainly_recorded :
+      (new : Access) (after : History) → Recorded id new before after → HasRecorded new after
+  plainly_recorded new after = records new before after gains_nothing
+
+-- A message that a thread may read or write after, passing over the newer ones.
+pub record Pick (landed : View) (id : ThreadId) (history : History) (location : Location)
+    (current : Bytes) : Type 0 where
+  pub newer : List Message
+  pub found : Message
+  pub older : List Message
+  pub splits : messages_at location current history ≡ newer ++ found ∷ older
+  pub are_listed : take (length newer) (history.messages location) ≡ newer
+  pub are_unseen : (it : Message) → IsAmong it newer → ¬ (MayKnow landed id history it.access)
+  pub are_stores : (it : Message) → IsAmong it newer → it.is_update ≡ false
+
+abbrev pub new_message : History → AtomicOp → (size : ℕ) → Bytes → View → Message
+new_message history o size bytes view = record {
+  access = length history.accesses;
+  bytes = overwrite (range 0 size) bytes λ _. uninit;
+  view = view;
+  is_update = reads o;
+}
+
+mod _ (landed : View) (id : ThreadId) (world : World) (pointer : Pointer) (block : BlockId)
+    (size : ℕ) (current : Bytes)
+    (choice : Pick landed id world.history (location_at block (range pointer.address size)) current)
+    (o : AtomicOp) where
+  abbrev pub HasWrittenAs : (wrote : Option Bytes) → World → Type 0
+  HasWrittenAs none after =
+      (after.memory ≡ world.memory)
+      × ((other : Location) → after.history.messages other ≡ world.history.messages other)
+  HasWrittenAs (some bytes) after =
+      let location = location_at block (range pointer.address size) in
+      (store_bytes world.memory pointer size size (cond (eqb (length choice.newer) 0) bytes current)
+        ≡ done after.memory)
+      × ((other : Location)
+          → after.history.messages other
+            ≡ cond (same_location other location)
+                (choice.newer
+                  ++ new_message world.history o size bytes (after.history.views id)
+                    ∷ choice.found
+                    ∷ choice.older)
+                (cond (collide other location) [] (world.history.messages other)))
+
+  abbrev pub HasPerformed : (wrote : Option Bytes) → World → Type 0
+  HasPerformed wrote after =
+      Accessed landed id world.history
+        (atomic_at (location_at block (range pointer.address size)) (is_some wrote))
+        after.history.accesses after.history.views after.history.woken
+      × HasWrittenAs wrote after
+
+mod _ {landed : View} {id : ThreadId} (world : World) (pointer : Pointer) (block : BlockId)
+    (size : ℕ) {current : Bytes}
+    (choice : Pick landed id world.history (location_at block (range pointer.address size)) current)
+    (has_block : block_id pointer ≡ some block)
+    (is_fenced : (number : ℕ) → world.history.fenced number ≡ true → landed number ≡ true) where
+  pub passes_newer : latest_writes world pointer size (length choice.newer) ≡ choice.newer
+  passes_newer = rw has_block choice.are_listed
+
+  skips_no_fence : skips_nothing_fenced world pointer size (length choice.newer) ≡ true
+  skips_no_fence =
+      ap (all λ (it : Message). not (world.history.fenced it.access)) passes_newer
+      ∙ all_among _ choice.newer λ it among.
+        ap not (is_false _ λ fenced. choice.are_unseen it among (inr (is_fenced _ fenced)))
+
+  mod _ (is_loaded : load_bytes world.memory pointer size size ≡ done current) (o : AtomicOp)
+      (has_view : reads o ≡ true
+        → (number : ℕ) → choice.found.view number ≡ true
+        → MayKnow landed id world.history number) where
+    abbrev Outcome : Option Bytes → Bytes × World → Type 0
+    Outcome wrote result =
+        (result.0 ≡ choice.found.bytes)
+        × HasPerformed landed id world pointer block size current choice o wrote result.1
+        × (result.1.history.fenced ≡ world.history.fenced)
+
+    atomic_by_cases : (views : ThreadId → View)
+        → Gains landed id world.history (record world.history { views = views })
+        → (wrote : Option Bytes) → written little_endian o size choice.found.bytes ≡ wrote
+        → Succeeds
+            (perform_atomic x86_64 id o pointer size
+              (length choice.newer)
+              (record world { history.views = views }))
+            (Outcome wrote)
+    atomic_by_cases views gains wrote =
+        let location = location_at block (range pointer.address size) in
+        let age = length choice.newer in
+        let now : History = record world.history { views = views } in
+        let acquired = cond (reads o) (learn id choice.found.view now) now in
+        let has_acquired : Gains landed id world.history acquired =
+          (elim (reads o)
+              as (λ b.
+                reads o ≡ b
+                → Gains landed id world.history (cond b (learn id choice.found.view now) now)) [
+                  | true ↦
+                      λ is_read. gains_more landed id world.history now _ gains (has_view is_read)
+                  | false ↦ λ _. gains
+                ])
+            refl in
+        let finds =
+          finds_message (views id) choice.newer choice.found choice.older
+            λ it among seen. choice.are_unseen it among (gains.own _ seen) in
+        let inserts = λ (new : Message).
+          inserts_message new choice.newer (choice.found ∷ choice.older) choice.are_stores in
+        let check =
+          cond (may_write o) (store_bytes world.memory pointer size size current)
+            (done world.memory) in
+        let checks : Succeeds check (λ it. check ≡ done it) =
+          elim (may_write o)
+            as (λ b.
+              Succeeds
+                (cond b (store_bytes world.memory pointer size size current) (done world.memory))
+                λ it.
+                  cond b (store_bytes world.memory pointer size size current) (done world.memory)
+                  ≡ done it) [
+                    | true ↦ store_succeeds world.memory pointer size current
+                    | false ↦ refl
+                  ] in
+        let guard =
+          require (
+            not (needs_a_number o)
+            || is_some (read_number little_endian size choice.found.bytes)) in
+        let after_checks : (rest : Result (Bytes × World)) (Then : Bytes × World → Type 0)
+            → Succeeds rest Then
+            → Succeeds (guard >>= λ _. check >>= λ _. rest) Then =
+          λ rest Then holds.
+            succeeds_then guard (λ _. check >>= λ _. rest) (λ _. Unit {0}) Then
+              (require_succeeds (
+                not (needs_a_number o)
+                || is_some (read_number little_endian size choice.found.bytes)))
+              λ _ _. succeeds_then check (λ _. rest) _ Then checks λ _ _. holds in
+        let whole =
+          perform_atomic x86_64 id o pointer size age (record world { history.views = views }) in
+        elim wrote
+          as (λ it.
+            written little_endian o size choice.found.bytes ≡ it → Succeeds whole (Outcome it)) [
+              | none ↦ λ writes.
+                  let finish : History → Result (Bytes × World) =
+                    λ history. done (choice.found.bytes, record world { history = history }) in
+                  let rest = record_access id (atomic_at location false) acquired >>= finish in
+                  let same : whole ≡ (guard >>= λ _. check >>= λ _. rest) =
+                    rw (is_loaded, has_block, choice.splits, finds, writes) in
+                  subst⁻¹ (λ it. Succeeds it (Outcome none)) same
+                    (after_checks rest (Outcome none) (
+                      succeeds_then _ finish _ (Outcome none)
+                        (record_succeeds id (atomic_at location false) acquired)
+                        λ history went.
+                          let facts =
+                            records landed id world.history _ acquired history has_acquired went in
+                          (refl, (facts.0, (refl, facts.2)), facts.1)))
+              | some bytes ↦ λ writes.
+                  let put =
+                    store_bytes world.memory pointer size size (cond (eqb age 0) bytes current) in
+                  let inserted : History → List Message = λ history.
+                    choice.newer
+                    ++ new_message world.history o size bytes (history.views id)
+                      ∷ choice.found
+                      ∷ choice.older in
+                  let finish : History → Memory → Result (Bytes × World) = λ history memory.
+                    done (choice.found.bytes,
+                      record world {
+                        memory = memory;
+                        history = set_messages location (inserted history) history;
+                      }) in
+                  let rest = record_access id (atomic_at location true) acquired >>= λ history.
+                  put >>= finish history in
+                  let same : whole ≡ (guard >>= λ _. check >>= λ _. rest) =
+                    rw (is_loaded, has_block, choice.splits, finds, writes) (simp inserts) in
+                  subst⁻¹ (λ it. Succeeds it (Outcome (some bytes))) same
+                    (after_checks rest (Outcome (some bytes)) (
+                      succeeds_then _ (λ history. put >>= finish history) _ (Outcome (some bytes))
+                        (record_succeeds id (atomic_at location true) acquired)
+                        λ history went.
+                          succeeds_then put (finish history) _ (Outcome (some bytes))
+                            (store_succeeds world.memory pointer size
+                              (cond (eqb age 0) bytes current))
+                            λ _ stored.
+                              let facts =
+                                records landed id world.history _ acquired history has_acquired
+                                  went in
+                              (refl, (facts.0, (stored,
+                                  λ other.
+                                    ap (cond (same_location other location) (inserted history))
+                                      (facts.2 other))),
+                                facts.1)))
+            ]
+
+    abbrev pub AtomicOutcome : Ordering → AtomicAnswer o × World → Type 0
+    AtomicOutcome order result =
+        let wrote = written little_endian o size choice.found.bytes in
+        (result.0 ≡ atomic_answer o choice.found.bytes)
+        × HasPerformed landed id world pointer block size current choice o wrote result.1
+        × ((number : ℕ)
+            → result.1.history.fenced number ≡ true
+            → (landed number ≡ true)
+              ⊎ ((order ≡ seq_cst)
+                  × (is_some wrote ≡ true)
+                  × (result.1.history.views id number ≡ true)))
+
+    pub atomic_succeeds : (order : Ordering)
+        → Succeeds
+            (perform x86_64 id (atomic order o pointer size) (length choice.newer) world)
+            (AtomicOutcome order)
+    atomic_succeeds acquire_release =
+        succeeds_then (perform_atomic x86_64 id o pointer size (length choice.newer) world)
+          (λ result. done (atomic_answer o result.0, result.1))
+          (Outcome (written little_endian o size choice.found.bytes))
+          (AtomicOutcome acquire_release)
+          (atomic_by_cases world.history.views (gains_nothing landed id world.history) _ refl)
+          λ _ it. (ap (atomic_answer o) it.0, it.1,
+            λ number fenced.
+              inl (is_fenced number (ap (λ (view : View). view number) (sym it.2) ∙ fenced)))
+    atomic_succeeds seq_cst =
+        let now = before_seq_cst x86_64 id o world in
+        let first = perform_atomic x86_64 id o pointer size (length choice.newer) now in
+        let finish : Bytes × World → Result (AtomicAnswer o × World) = λ result.
+          done (atomic_answer o result.0,
+            after_seq_cst x86_64 id (is_some (written little_endian o size result.0)) result.1) in
+        let same : perform x86_64 id (atomic seq_cst o pointer size) (length choice.newer) world
+            ≡ (first >>= finish) =
+          ap (λ b. assume b >>= λ _. first >>= finish) skips_no_fence in
+        subst⁻¹ (λ it. Succeeds it (AtomicOutcome seq_cst)) same
+          (succeeds_then first finish (Outcome (written little_endian o size choice.found.bytes))
+            (AtomicOutcome seq_cst)
+            (atomic_by_cases now.history.views
+              (gains_more landed id world.history world.history
+                (view_if (reads o) world.history.fenced) (gains_nothing landed id world.history)
+                λ number it. inr (is_fenced number (both_true _ _ it).1))
+              _ refl)
+            λ result it. (ap (atomic_answer o) it.0, (it.1.0, unpublished _ result.1 _ it.1.1),
+              λ number fenced. elim (either_true _ _ fenced) [
+                | inl new ↦
+                    let parts = both_true _ _ new in
+                    inr (refl,
+                      ap (λ old. is_some (written little_endian o size old)) (sym it.0) ∙ parts.0,
+                      parts.1)
+                | inr old ↦
+                    inl (is_fenced number (ap (λ (view : View). view number) (sym it.2) ∙ old))
+              ]))
+      where
+        unpublished : (wrote : Option Bytes) (after : World) (fenced : View)
+            → HasWrittenAs landed id world pointer block size current choice o wrote after
+            → HasWrittenAs landed id world pointer block size current choice o wrote
+                (record after { history.fenced = fenced })
+        unpublished none _ _ it = it
+        unpublished (some _) _ _ it = it
+
+mod _ {landed : View} {id : ThreadId} (world : World) (pointer : Pointer) (block : BlockId)
+    {current : Bytes}
+    (choice : Pick landed id world.history (location_at block (range pointer.address 4)) current)
+    (expected : ℕ) (has_timeout : Bool) where
+  abbrev pub WaitOutcome : Unit {0} × World → Type 0
+  WaitOutcome result =
+      HasPerformed landed id world pointer block 4 current choice atomic_load none result.1
+      × (result.1.history.fenced ≡ world.history.fenced)
+      × (held : ℕ) × (read_number little_endian 4 choice.found.bytes ≡ some held)
+      × (held ≡ expected
+          → result.1.sleepers ≡ record {
+            thread = id;
+            address = pointer.address;
+            has_timeout = has_timeout;
+          }
+              ∷ world.sleepers)
+
+  pub wait_succeeds :
+      block_id pointer ≡ some block
+      → ((number : ℕ) → world.history.fenced number ≡ true → landed number ≡ true)
+      → ((number : ℕ) → world.history.woken pointer.address number ≡ true → landed number ≡ true)
+      → load_bytes world.memory pointer 4 4 ≡ done current
+      → Succeeds
+          (perform x86_64 id (wait pointer expected has_timeout) (length choice.newer) world)
+          WaitOutcome
+  wait_succeeds has_block is_fenced is_woken is_loaded =
+      let new = atomic_at (location_at block (range pointer.address 4)) false in
+      let sleeper : Sleeper = record {
+        thread = id;
+        address = pointer.address;
+        has_timeout = has_timeout;
+      } in
+      let finds =
+        finds_message (join (world.history.views id) (world.history.woken pointer.address))
+          choice.newer choice.found choice.older
+          λ it among seen. choice.are_unseen it among (elim (either_true _ _ seen) [
+            | inl own ↦ inl own
+            | inr woken ↦ inr (is_woken _ woken)
+          ]) in
+      let finish : ℕ → History → Result (Unit {0} × World) = λ held history. done (tt,
+        record world {
+          history = history;
+          sleepers = cond (eqb held expected) (sleeper ∷ world.sleepers) world.sleepers;
+        }) in
+      let rest : ℕ → Result (Unit {0} × World) =
+        λ held. record_access id new world.history >>= finish held in
+      let number = read_number little_endian 4 choice.found.bytes in
+      let same : perform x86_64 id (wait pointer expected has_timeout) (length choice.newer) world
+          ≡ (required number >>= rest) =
+        rw (skips_no_fence world pointer block 4 choice has_block is_fenced, is_loaded, has_block,
+          choice.splits, finds) in
+      subst⁻¹ (λ it. Succeeds it WaitOutcome) same
+        (succeeds_then (required number) rest (λ held. number ≡ some held) WaitOutcome
+          (elim number as (λ it. Succeeds (required it) λ held. it ≡ some held) [
+            | none ↦ tt
+            | some _ ↦ refl
+          ])
+          λ held is_held.
+            succeeds_then _ (finish held) _ WaitOutcome (record_succeeds id new world.history)
+              λ history went.
+                let facts =
+                  records landed id world.history new world.history history
+                    (gains_nothing landed id world.history) went in
+                ((facts.0, (refl, facts.2)), facts.1, held, is_held,
+                  λ equal.
+                    ap (λ b. cond b (sleeper ∷ world.sleepers) world.sleepers) (eqb_same equal)))

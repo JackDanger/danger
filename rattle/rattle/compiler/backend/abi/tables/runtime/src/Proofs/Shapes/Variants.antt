@@ -1,0 +1,481 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The contracts of `Layouts/Variants.antt`.
+
+from Prim.Native.Nat use bit_and, max, min, suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIntegers.Integer use modulo, negative_part, negsuc, pos, positive_part, ℤ
+from RattleLanguage.Layout.Rules use Case, Extent, round_up, takes_no_room
+from RattleLanguage.Options use all
+from RattleLanguage.Target use max_type_size, x86_64
+from RattleTableRuntime.Language use
+    Name, count_fields, count_variants, discriminant, end_of_fields, first_with_niche, front_tag,
+    has_values, in_field, largest_in_fields, last_with_niche, magnitude_if, missing_room,
+    niche_offset, rank_from_end, rank_from_start, rank_if_present, variant_align, variant_end,
+    variant_size
+from RattleTableRuntime.Layouts.Variants use largest_procedure
+from RattleTableRuntime.Meaning use Caller, HasWord, Memory, Postcondition
+from RattleTableRuntime.Procedures use procedure_named
+from RattleTableRuntime.Proofs.Rules use counts, enter
+from RattleTableRuntime.Proofs.Shapes.Cases use
+    align_by_fields, align_is_small, field_of, fields_are_small, first_align, first_align_is,
+    from_end, from_start, niche_at, niche_count, no_room_by_fields, no_values_by_fields,
+    number_count, size_by_fields
+from RattleTableRuntime.Proofs.Shapes.Enums use
+    IsEnum, end_from, is_empty, magnitude_of, present_rank, tag_among, values_in
+from RattleTableRuntime.Proofs.Shapes.Fields use
+    end_after, end_after_more, end_after_none, ends_ascend, round_up_is_capped
+from RattleTableRuntime.Proofs.Shapes.Most use flag, most, most_of_more, most_of_none
+from RattleTableRuntime.Proofs.Shapes.Numbers use Yields, aligned_spec, yields
+from RattleTableRuntime.Runtime use Calls, Enters, Tries
+from RattleTableRuntime.Scratch use
+    align_slot, item_frame, niche_count_slot, niche_offset_slot, size_slot, tag_offset_slot,
+    uninhabited_slot
+from RattleTables.Encoding use HasUnit, past
+from RattleTables.Format use align_unit, first_power, variant_count_unit
+from RattleTables.Metadata use IsWidth
+from RattleTables.Table use word_at
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use eqb, ltb
+from native.Decide use ℕ_discrete
+from native.List use get_or, length
+from native.Nat use mod-eq_of_lt, mod-lt
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub masked_is : (n width : ℕ) → IsWidth width → bit_and n (256 ^ width - 1) ≡ n % 256 ^ width
+masked_is n width = elim [
+  | inl same ↦ rw same (bit_and-two-pow-sub-one 0 n)
+  | inr (inl same) ↦ rw same (bit_and-two-pow-sub-one 8 n)
+  | inr (inr (inl same)) ↦ rw same (bit_and-two-pow-sub-one 16 n)
+  | inr (inr (inr (inl same))) ↦ rw same (bit_and-two-pow-sub-one 32 n)
+  | inr (inr (inr (inr same))) ↦ rw same (bit_and-two-pow-sub-one 64 n)
+]
+
+abbrev pub extent_word : Extent → (slot : ℕ) → ℕ
+extent_word it index =
+    let gap = it.niche in
+    get_or [ 0, it.size, it.align, cond it.inhabited 0 1, gap.bytes.start, gap.bytes.size,
+        gap.numbers.start % 256 ^ gap.bytes.size, gap.numbers.size ]
+      index 0
+
+-- A table doesn't say where an empty niche is.
+abbrev pub IsKnown : Extent → (slot : ℕ) → Type 0
+IsKnown it index =
+    0 < index
+    × index < tag_offset_slot
+    × (index < niche_offset_slot ⊎ (index ≡ niche_count_slot) ⊎ 0 < it.niche.numbers.size)
+
+-- The word is this number in two's complement.
+abbrev pub IsWordFor : ℤ → (word : ℕ) → Type 0
+IsWordFor number n =
+    n < 2 ^ 64
+    × (positive_part number ≡ cond (ltb n (2 ^ 63)) n 0)
+    × (negative_part number ≡ cond (ltb n (2 ^ 63)) 0 (2 ^ 64 - n))
+
+-- A type's variants, as the rules see them.
+pub record Enum : Type 0 where
+  pub least : ℕ
+  pub cases : List Case
+  pub count : ℕ
+  pub at : ℕ → Case
+  pub is_enum : IsEnum least cases count at
+
+-- The type is in the item frame.
+pub record HasEnum (caller : Caller) (memory : Memory) (table : ℕ) (enum : Enum) : Type 1 where
+  pub recipe : ℕ
+  pub has_recipe : HasWord caller memory (word_at caller.scratch_address (suc item_frame)) recipe
+  pub has_count : HasUnit caller.executable (past recipe variant_count_unit) enum.count
+  pub has_least :
+      (exponent : ℕ) × HasUnit caller.executable (past recipe align_unit) exponent
+      × HasWord caller memory
+          (word_at caller.executable.built_in_address (exponent + first_power))
+          enum.least
+      × 0 < enum.least
+  pub counts_fields : {room : ℕ} (v : ℕ)
+      → v < enum.count
+      → 0 < room
+      → Yields caller memory room count_fields [ table, v ] (length (enum.at v).extents)
+  pub reads_field : {room : ℕ} (v k index : ℕ)
+      → v < enum.count
+      → k < length (enum.at v).extents
+      → 1 < room × IsKnown (field_of (enum.at v) k) index
+      → Yields caller memory room in_field
+          [ table, k, v, index ]
+          (extent_word (field_of (enum.at v) k) index)
+  pub word_for : (variant : ℕ) → ℕ
+  pub is_word : (v : ℕ) → v < enum.count → IsWordFor (enum.at v).discriminant (word_for v)
+  pub reads_word : {room : ℕ} (v : ℕ)
+      → v < enum.count
+      → 1 < room
+      → Yields caller memory room discriminant [ recipe, v ] (word_for v)
+  pub if_too_large :
+      (v : ℕ) → v < enum.count → max_type_size x86_64 < end_from enum.at 0 v → caller.MayAbort
+
+mod _ (caller : Caller) {memory : Memory} {table : ℕ} where
+  pub largest_spec : {room a b : ℕ} {name : Name} (counter measure : Name) (count : ℕ) (f : ℕ → ℕ)
+      → 0 < room
+      → procedure_named name ≡ largest_procedure counter measure
+      → Yields caller memory (room - 1) counter [ table, a ] count
+      → ((i : ℕ) → i < count → Yields caller memory (room - 1) measure [ table, i, a, b ] (f i))
+      → Yields caller memory room name [ table, a, b ] (most f count)
+  largest_spec {room} {a} {b} _ _ count f deep is_largest counted measured =
+      yields caller deep λ Then done.
+        subst⁻¹
+          (λ it.
+            Enters caller (Calls caller (room - 1)) (Tries caller (room - 1)) it [ table, a, b ]
+              memory Then)
+          is_largest (refl,
+            λ _ any_index any_value _. counted.next (
+              counts count (λ i. ℕ × (best : ℕ) × (best ≡ most f i))
+                (λ _ it. ([ table, a, b, count, any_index, it.0, it.1 ], memory))
+                (any_value, 0, sym (most_of_none f)) (λ _ _ _ limit. limit)
+                (λ i it inside _ again.
+                  (measured i inside).next
+                    (again (f i, max it.1 (f i), omega only (it.2, most_of_more f i))))
+                λ it. done _ it.2))
+
+mod _ {caller : Caller} {memory : Memory} {table : ℕ} {enum : Enum}
+    (known : HasEnum caller memory table enum) where
+  pub count_variants_spec :
+      {room a : ℕ} → 0 < room → Yields caller memory room count_variants [ table, a ] enum.count
+  count_variants_spec deep =
+      yields caller deep λ _ done. (refl, (_, known.has_recipe, (_, known.has_count, done _ refl)))
+
+  pub over_variants : {room a b : ℕ} {name : Name} (measure : Name) (f : ℕ → ℕ)
+      → 1 < room
+      → procedure_named name ≡ largest_procedure count_variants measure
+      → ((v : ℕ)
+          → v < enum.count
+          → Yields caller memory (room - 1) measure [ table, v, a, b ] (f v))
+      → Yields caller memory room name [ table, a, b ] (most f enum.count)
+  over_variants measure f deep is_largest =
+      largest_spec caller count_variants measure enum.count f (omega only deep) is_largest
+        (count_variants_spec (omega only deep))
+
+  mod _ (v : ℕ) (inside : v < enum.count) where
+    pub count_fields_spec : {room : ℕ}
+        → 0 < room
+        → Yields caller memory room count_fields [ table, v ] (length (enum.at v).extents)
+    count_fields_spec = known.counts_fields v inside
+
+    pub in_field_spec : {room : ℕ} (k index : ℕ)
+        → k < length (enum.at v).extents
+        → 1 < room × IsKnown (field_of (enum.at v) k) index
+        → Yields caller memory room in_field
+            [ table, k, v, index ]
+            (extent_word (field_of (enum.at v) k) index)
+    in_field_spec k index = known.reads_field v k index inside
+
+    pub largest_in_fields_spec : {room : ℕ} (index : ℕ)
+        → 2 < room × 0 < index × (index < niche_offset_slot ⊎ (index ≡ niche_count_slot))
+        → Yields caller memory room largest_in_fields
+            [ table, v, index ]
+            (most (λ k. extent_word (field_of (enum.at v) k) index) (length (enum.at v).extents))
+    largest_in_fields_spec index deep =
+        largest_spec caller count_fields in_field _
+          (λ k. extent_word (field_of (enum.at v) k) index) (omega only deep) refl
+          (count_fields_spec (omega only deep))
+          λ k within. in_field_spec k index within (omega only deep)
+
+    pub last_with_niche_spec : {room count : ℕ}
+        → 3 < room
+        → Yields caller memory room last_with_niche
+            [ table, v, count ]
+            (most (from_start (enum.at v) count) (length (enum.at v).extents))
+    last_with_niche_spec {count} deep =
+        largest_spec caller count_fields rank_from_start _ (from_start (enum.at v) count)
+          (omega only deep) refl (count_fields_spec (omega only deep))
+          λ k within. yields caller (omega only deep) λ _ done. (refl,
+            λ _.
+              (in_field_spec k niche_count_slot within (omega only deep)).next
+                (λ other. done _ (grind_qf only other), λ same. done _ (grind_qf only same)))
+
+    pub first_with_niche_spec : {room count : ℕ}
+        → 3 < room
+        → Yields caller memory room first_with_niche
+            [ table, v, count ]
+            (most (from_end (enum.at v) count) (length (enum.at v).extents))
+    first_with_niche_spec {count} deep =
+        largest_spec caller count_fields rank_from_end _ (from_end (enum.at v) count)
+          (omega only deep) refl (count_fields_spec (omega only deep))
+          λ k within. yields caller (omega only deep) λ _ done. (refl,
+            λ _.
+              (in_field_spec k niche_count_slot within (omega only deep)).next
+                (λ other. done _ (grind_qf only other),
+                  λ same. (omega only (within, (enum.is_enum.is_case v inside).is_small),
+                    done _ (grind_qf only same))))
+
+    pub end_of_fields_spec : {room : ℕ} (start count : ℕ)
+        → 2 < room × start ≤ 2 ^ 63 × count ≤ length (enum.at v).extents
+        → Yields caller memory room end_of_fields
+            [ table, v, start, count ]
+            (min (end_after (enum.at v).order (enum.at v).extents start count) (2 ^ 63))
+    end_of_fields_spec start count deep = yields caller (omega only deep) λ _ done.
+        let case = enum.at v in
+        (refl,
+          λ any_index any_n.
+            counts count
+              (λ i.
+                ℕ × (end : ℕ) × (end ≡ min (end_after case.order case.extents start i) (2 ^ 63)))
+              (λ _ it. ([ table, v, it.1, count, any_index, it.0 ], memory))
+              (any_n, start, omega only (deep, end_after_none case.order case.extents start))
+              (λ _ _ _ limit. limit)
+              (λ i it below _ again.
+                let within : i < length case.extents = omega only (deep, below) in
+                let field = field_of case i in
+                let bounded = (enum.is_enum.is_case v inside).is_bounded i within in
+                let small = bounded.is_small in
+                let step =
+                  capped it.1 _ _ field.align field.size it.2
+                    (end_after_more case.order case.extents start i) in
+                (in_field_spec i align_slot within (omega only deep)).next (
+                  (aligned_spec caller (omega only (deep, small, it.2))).next (
+                    (in_field_spec i size_slot within (omega only deep)).next
+                      (omega only (small,
+                          round_up_is_capped it.1 field.align bounded.is_power
+                            (omega only (small, it.2))),
+                        (λ over. again (field.size, 2 ^ 63, omega only (over, step)),
+                        λ under. again (field.size, round_up it.1 field.align + field.size,
+                          omega only (under, step)))))))
+              λ it. done _ it.2)
+      where
+        capped : (end real next align size : ℕ)
+            → end ≡ min real (2 ^ 63)
+            → next ≡ round_up real align + size
+            → min (round_up end align + size) (2 ^ 63) ≡ min next (2 ^ 63)
+        capped end real next align size is_end is_next = elim (ℕ_discrete end real) [
+          | yes same ↦ λ j. min ((ap (λ n. round_up n align + size) same ∙ sym is_next) j) (2 ^ 63)
+          | no other ↦ omega only (is_end, is_next, other)
+        ]
+
+    pub variant_end_spec : {room b : ℕ} (start : ℕ)
+        → 3 < room × start ≤ 2 ^ 63
+        → Yields caller memory room variant_end
+            [ table, v, start, b ]
+            (min (end_from enum.at start v) (2 ^ 63))
+    variant_end_spec start deep = yields caller (omega only deep) λ _ done. (refl,
+        λ _.
+          (count_fields_spec (omega only deep)).next
+            ((end_of_fields_spec start _ (omega only deep)).next (done _ refl)))
+
+    pub variant_align_spec : {room a b : ℕ}
+        → 3 < room
+        → Yields caller memory room variant_align [ table, v, a, b ] (enum.at v).align
+    variant_align_spec deep = yields caller (omega only deep) λ _ done. (refl,
+        λ _. (largest_in_fields_spec align_slot (omega only deep)).next (_, known.has_recipe, (_,
+          known.has_least.1, (_, known.has_least.2,
+          done _
+            (omega only (known.has_least.3, align_by_fields (enum.is_enum.is_case v inside)))))))
+
+    -- This is where a type that is too large aborts.
+    pub variant_size_checks : {room a b : ℕ} {Then : Postcondition}
+        → 4 < room
+        → (end_from enum.at 0 v ≤ max_type_size x86_64 → Then (enum.at v).size memory)
+        → Calls caller room variant_size [ table, v, a, b ] memory Then
+    variant_size_checks {Then} deep done =
+        let is_case = enum.is_enum.is_case v inside in
+        enter caller (omega only deep) (refl,
+          λ _ _.
+            (variant_end_spec 0 (omega only deep)).next
+              (λ large. known.if_too_large v inside (omega only large),
+                λ small.
+                  let same : end_from enum.at 0 v ≡ min (end_from enum.at 0 v) (2 ^ 63) =
+                    omega only small in
+                  (variant_align_spec (omega only deep)).next (
+                    (aligned_spec caller (omega only (deep, small, align_is_small is_case))).next (
+                      subst (λ n. Then n memory)
+                        (size_by_fields is_case ∙ ap (λ n. round_up n (enum.at v).align) same)
+                        (done (omega only small))))))
+
+    pub variant_size_spec : {room a b : ℕ}
+        → 4 < room
+        → Yields caller memory room variant_size [ table, v, a, b ] (enum.at v).size
+    variant_size_spec deep = record { next = λ done. variant_size_checks deep λ _. done }
+
+    pub niche_offset_spec : {room : ℕ} (k : ℕ)
+        → k < length (enum.at v).extents
+        → (3 < room × 0 < niche_count (enum.at v) k) × end_from enum.at 0 v ≤ max_type_size x86_64
+        → Yields caller memory room niche_offset
+            [ table, v, k ]
+            (niche_at (enum.at v) k).bytes.start
+    niche_offset_spec k within deep = yields caller (omega only deep) λ _ done.
+        let case = enum.at v in
+        let bounded = (enum.is_enum.is_case v inside).is_bounded k within in
+        let end = end_after case.order case.extents 0 k in
+        let low : end ≤ max_type_size x86_64 = omega only (deep,
+          ends_ascend case.order case.extents 0 k (length case.extents) (omega only within)) in
+        let same : min end (2 ^ 63) ≡ end = omega only low in
+        (refl,
+          λ _ _. (end_of_fields_spec 0 k (omega only (deep, within))).next (
+            (in_field_spec k align_slot within (omega only deep)).next (
+              (aligned_spec caller (omega only (deep, bounded.is_small))).next (
+                (in_field_spec k niche_offset_slot within (omega only deep)).next
+                  (omega only (bounded.is_small, bounded.has_niche.is_inside,
+                      round_up_is_capped (min end (2 ^ 63)) _ bounded.is_power
+                        (omega only bounded.is_small)),
+                    done _ (
+                      ap
+                        (λ n.
+                          round_up n (field_of case k).align + (field_of case k).niche.bytes.start)
+                        same))))))
+
+    pub missing_room_spec : {room a b : ℕ}
+        → 2 < room
+        → Yields caller memory room missing_room [ table, v, a, b ] (32 - first_align (enum.at v))
+    missing_room_spec {a} {b} deep = yields caller (omega only deep) λ _ done.
+        let case = enum.at v in
+        let is_case = enum.is_enum.is_case v inside in
+        (refl,
+          λ _ any_index any_size any_align. (count_fields_spec (omega only deep)).next (
+            counts (length case.extents)
+              (λ i.
+                ℕ × ℕ × ((k : ℕ) → k < i → (field_of case k).size + (field_of case k).align ≡ 1))
+              (λ _ it. ([ table, v, a, b, length case.extents, any_index, it.0, it.1 ], memory))
+              (any_size, any_align, λ _ before. absurd (omega only before)) (λ _ _ _ limit. limit)
+              (λ i it within _ again. (in_field_spec i size_slot within (omega only deep)).next (
+                (in_field_spec i align_slot within (omega only deep)).next
+                  (omega only (is_case.is_bounded i within).is_small,
+                    (λ takes. (omega only deep,
+                      done _ (at_field i _ _ _ within (first_align_is is_case i it.2 λ _. takes))),
+                    λ empty. again ((field_of case i).size, (field_of case i).align,
+                      λ k before. elim (ℕ_discrete k i) [
+                        | yes same ↦
+                            ap (λ j. (field_of case j).size + (field_of case j).align) same ∙ empty
+                        | no other ↦ it.2 k (omega only (before, other))
+                      ])))))
+              λ it. done _ (
+                at_end (length case.extents) (field_of case (length case.extents)).align _ (
+                  first_align_is is_case (length case.extents) it.2
+                    λ beyond. absurd (omega only beyond)))))
+      where
+        at_field : (i count align found : ℕ)
+            → i < count
+            → found ≡ cond (ltb i count) align 32
+            → max 32 align - align ≡ 32 - found
+        at_field i count align found within same = grind_qf only (within, same)
+
+        at_end : (count align found : ℕ) → found ≡ cond (ltb count count) align 32 → 0 ≡ 32 - found
+        at_end count align found same = grind_qf only same
+
+    pub has_values_spec : {room a b : ℕ}
+        → 3 < room
+        → Yields caller memory room has_values [ table, v, a, b ] (values_in enum.at v)
+    has_values_spec deep = yields caller (omega only deep) λ _ done.
+        let (low, same) =
+          flipped (is_empty enum.at v) _ (no_values_by_fields (enum.is_enum.is_case v inside)) in
+        (refl,
+          λ _. (largest_in_fields_spec uninhabited_slot (omega only deep)).next (low, done _ same))
+      where
+        flipped : (empty : Bool) (n : ℕ) → n ≡ flag empty → n ≤ 1 × (1 - n ≡ cond empty 0 1)
+        flipped empty n same = grind_qf only same
+
+    pub rank_if_present_spec : {room except backwards : ℕ}
+        → 5 < room
+        → Yields caller memory room rank_if_present
+            [ table, v, except, backwards ]
+            (present_rank enum.at except backwards v)
+    rank_if_present_spec {except} {backwards} deep = yields caller (omega only deep) λ _ done.
+        let is_case = enum.is_enum.is_case v inside in
+        let case = enum.at v in
+        let rule =
+          by_sum (is_empty enum.at v) (all takes_no_room case.extents)
+            (most (λ k. (field_of case k).size) (length case.extents))
+            (max 1 (most (λ k. (field_of case k).align) (length case.extents))) (omega only deep)
+            (no_room_by_fields is_case) in
+        (refl,
+          λ _ _ _. (largest_in_fields_spec size_slot (omega only deep)).next (
+            (largest_in_fields_spec align_slot (omega only deep)).next (
+              (has_values_spec (omega only deep)).next
+                (omega only (rule.0, fields_are_small is_case), (λ absent. done _ (rule.1 absent),
+                  λ is_present. (λ same. done _ (rule.2 same),
+                    λ other.
+                      (λ forwards. (omega only (inside, enum.is_enum.are_few),
+                          done _ (rule.3 is_present other forwards)),
+                        λ reversed. (omega only (inside, enum.is_enum.are_few),
+                          done _ (rule.4 is_present other reversed)))))))))
+      where
+        by_sum : (empty no_room : Bool) (size align : ℕ)
+            → 0 < align
+            → no_room ≡ eqb (size + align) 1
+            → let values : ℕ = cond empty 0 1 in
+              let rank : ℕ =
+                cond
+                  (empty && no_room || eqb v except)
+                  0
+                  (cond (eqb backwards 0) (v + 1) (2 ^ 32 - v)) in
+              values ≤ 1
+              × (size + align + values ≡ 1 → 0 ≡ rank)
+              × (v ≡ except → 0 ≡ rank)
+              × (¬ (size + align + values ≡ 1) → ¬ (v ≡ except) → backwards ≡ 0 → v + 1 ≡ rank)
+              × (¬ (size + align + values ≡ 1)
+                  → ¬ (v ≡ except)
+                  → ¬ (backwards ≡ 0)
+                  → 2 ^ 32 - v ≡ rank)
+        by_sum empty no_room size align positive same = grind_qf only (positive, same)
+
+    pub magnitude_if_spec : {room b : ℕ} (wanted : ℕ)
+        → 4 < room × wanted < 2
+        → Yields caller memory room magnitude_if
+            [ table, v, wanted, b ]
+            (magnitude_of enum.at wanted v)
+    magnitude_if_spec wanted deep = yields caller (omega only deep) λ _ done.
+        let rule = by_word (known.word_for v) _ _ (is_empty enum.at v) (known.is_word v inside) in
+        (refl,
+          λ _. (has_values_spec (omega only deep)).next (λ empty. done _ (grind_qf only empty),
+            λ inhabited. (_, known.has_recipe,
+              (known.reads_word v inside (omega only deep)).next (omega only deep,
+                (λ other. done _ (rule.0 other),
+                λ same. (λ positive. done _ (rule.1 inhabited same positive),
+                  λ negative. (omega only (known.is_word v inside).0, (omega only (same, negative),
+                    done _ (rule.2 inhabited same negative)))))))))
+      where
+        by_word : (n above under : ℕ) (empty : Bool)
+            → n < 2 ^ 64
+              × (above ≡ cond (ltb n (2 ^ 63)) n 0)
+              × (under ≡ cond (ltb n (2 ^ 63)) 0 (2 ^ 64 - n))
+            → let size : ℕ = cond empty 0 (cond (eqb wanted 0) above under) in
+              let values : ℕ = cond empty 0 1 in
+              (¬ (n / 2 ^ 63 ≡ wanted) → 0 ≡ size)
+              × (¬ (values ≡ 0) → n / 2 ^ 63 ≡ wanted → wanted ≡ 0 → n ≡ size)
+              × (¬ (values ≡ 0)
+                  → n / 2 ^ 63 ≡ wanted
+                  → ¬ (wanted ≡ 0)
+                  → 0xFFFFFFFFFFFFFFFF - n + 1 ≡ size)
+        by_word n above under empty is_word = grind_qf only (is_word, deep.1)
+
+    pub front_tag_spec : {room b width : ℕ}
+        → 5 < room
+        → IsWidth width
+        → Yields caller memory room front_tag
+            [ table, v, 256 ^ width - 1, b ]
+            (cond (is_empty enum.at v) 0 (tag_among enum.at (256 ^ width) v))
+    front_tag_spec {width} deep is_width = yields caller (omega only deep) λ _ done.
+        let rule = by_sign (is_empty enum.at v) (enum.at v).discriminant in
+        (refl,
+          λ _.
+            (magnitude_if_spec 1 (omega only deep)).next
+              (λ negative. (omega only negative, ((rule.0 negative).0, done _ (rule.0 negative).1)),
+                λ positive.
+                  (magnitude_if_spec 0 (omega only deep)).next (done _ (rule.1 positive))))
+      where
+        by_sign : (empty : Bool) (n : ℤ)
+            → let below : ℕ = cond empty 0 (negative_part n) in
+              let mask = 256 ^ width - 1 in
+              let tag : ℕ = cond empty 0 (modulo n (256 ^ width)) in
+              (¬ (below ≡ 0)
+                → bit_and (below - 1) mask ≤ mask × (mask - bit_and (below - 1) mask ≡ tag))
+              × (below ≡ 0 → bit_and (cond empty 0 (positive_part n)) mask ≡ tag)
+        by_sign true _ = (λ negative. absurd (negative refl),
+            λ _. masked_is 0 width is_width ∙ mod-eq_of_lt (number_count width is_width).2)
+        by_sign false (pos n) =
+            (λ negative. absurd (negative refl), λ _. masked_is n width is_width)
+        by_sign false (negsuc n) =
+            let same : suc n - 1 ≡ n = omega only deep in
+            (λ _.
+                rw same (
+                  omega only
+                    (masked_is n width is_width, mod-lt n (number_count width is_width).2)),
+              λ positive. absurd (omega only positive))

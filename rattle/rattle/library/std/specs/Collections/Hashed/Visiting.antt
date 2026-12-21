@@ -1,0 +1,110 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The methods of a hash map that lend or test many of its entries.
+from Prim.Native.Nat use ℕ, ◌<◌
+from Rattle.core.specs.Sequences.Slice use HasAt
+from Rattle.core.specs.Traits.Iterator.Counted use firsts, seconds
+from Rattle.std.specs.Collections.Hashed use Map, Passes, lookup
+from Rattle.std.specs.Collections.Sifting use Keeper
+from RattleOwnership.References use MutValue, RefValue
+from std.Bool use Bool, cond, false, true
+from std.List use List, Permᴰ, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- ---- Lending
+
+mod _ {K V : Type 0} where
+  abbrev pub values_in : MutValue (Map K V) → MutValue (List V)
+  values_in it = record { old = seconds it.old; new = seconds it.new }
+
+  abbrev pub IsLoanOf : MutValue (Map K V) → (test : K → Bool) → Option (MutValue V) → Type 0
+  IsLoanOf it test none = lookup it.old test ≡ none
+  IsLoanOf it test (some value) =
+      (lookup it.old test ≡ some value.old) × (lookup it.new test ≡ some value.new)
+
+  -- Each query gets its key's value, and the other values stay.
+  pub record LendsEach {Q : Type 0} (test : Q → K → Bool) (queries : List Q)
+      (it : MutValue (Map K V)) (values : List (Option (MutValue V))) : Type 0 where
+    pub each : (index : ℕ) (query : Q) (value : Option (MutValue V))
+        → HasAt queries index query
+        → HasAt values index value
+        → IsLoanOf it (test query) value
+    pub keys : firsts it.new ≡ firsts it.old
+    pub others : (position : ℕ) (entry : K × V)
+        → HasAt it.old position entry
+        → ((index : ℕ) (query : Q) → HasAt queries index query → test query entry.0 ≡ false)
+        → HasAt it.new position entry
+
+  -- Two of the queries find one entry.
+  abbrev pub Overlap : {Q : Type 0} (test : Q → K → Bool) (queries : List Q) → Map K V → Type 0
+  Overlap {Q} test queries it =
+      let Finds = λ (index position : ℕ). (query : Q) × HasAt queries index query × Passes it (test query) position in
+      (first : ℕ) × (second : ℕ) × (position : ℕ) × first < second × Finds first position × Finds second position
+
+-- ---- Retaining
+
+-- The items are visited in some order, and what that leaves may then be put in another.
+abbrev pub InAnyOrder {κ} :
+    {A : Type 0} (leaves : List A → List A → Type κ) (old new : List A) → Type κ
+InAnyOrder {A} leaves old new =
+    (visited : List A) × (left : List A) × Permᴰ old visited × leaves visited left × Permᴰ left new
+
+-- ---- Extracting
+
+pub record Progress (K V F : Type 0) : Type 0 where
+  pub map : Map K V
+  -- Its entries that are still to be tested.
+  pub rest : List (K × V)
+  pub test : F
+
+pub record Extracting (K V F : Type 0) : Type 0 where
+  pub now : Progress K V F
+  -- What the map's owner gets back.
+  pub new : Map K V
+
+abbrev pub extracting : {K V F : Type 0} → MutValue (Map K V) → (test : F) → Extracting K V F
+extracting it test = record {
+  now = record { map = it.old; rest = it.old; test = test };
+  new = it.new;
+}
+
+mod _ {𝓁} {K V F : Type 0} (gives : Keeper {𝓁} F K V) where
+  -- One of the rest is tested, which leaves this value. The map loses it if it passes.
+  pub record Tests (before : Progress K V F) (entry : K × V) (value : V) (passes : Bool)
+      (after : Progress K V F) : Type 𝓁 where
+    pub rest : Permᴰ before.rest (entry ∷ after.rest)
+    pub answer :
+        gives before.test
+          (record { now = entry.0 }, record { old = entry.1; new = value })
+          passes after.test
+    pub others : List (K × V)
+    pub was : Permᴰ before.map (entry ∷ others)
+    pub is : Permᴰ (cond passes others ((entry.0, value) ∷ others)) after.map
+
+  pub data Seeks : Progress K V F → Option (K × V) → Progress K V F → Type 𝓁 where
+    ends : (it : Progress K V F) → it.rest ≡ [] → Seeks it none it
+    takes : (before : Progress K V F) (entry : K × V) (value : V) (after : Progress K V F)
+        → Tests before entry value true after
+        → Seeks before (some (entry.0, value)) after
+    keeps :
+        (before : Progress K V F) (entry : K × V) (value : V) (next : Progress K V F)
+        (item : Option (K × V)) (after : Progress K V F)
+        → Tests before entry value false next
+        → Seeks next item after
+        → Seeks before item after
+
+  abbrev pub Extracts : Extracting K V F → Option (K × V) → Extracting K V F → Type 𝓁
+  Extracts before item after = Seeks before.now item after.now × (after.new ≡ before.new)
+
+abbrev pub as_entry : {K : Type 0} → Option K → Option (K × Unit {0})
+as_entry none = none
+as_entry (some key) = some (key, tt)
+
+mod _ {𝓁} {K F : Type 0} (gives : F → RefValue K → Bool → F → Type 𝓁) where
+  abbrev pub OnKeys : Keeper {𝓁} F K (Unit {0})
+  OnKeys test entry = gives test entry.0
+
+  abbrev pub ExtractsKey : Extracting K (Unit {0}) F → Option K → Extracting K (Unit {0}) F → Type 𝓁
+  ExtractsKey before key = Extracts OnKeys before (as_entry key)

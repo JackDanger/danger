@@ -1,0 +1,144 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Locks that Linux gives up for a thread that ends. An error ends the walk of the robust list.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Init.{
+  Bool, List, Nat, Option, [], addBits, eqBits, eqNat, false, none, some, suc, true, zero, !◌,
+  if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌&&&◌, ◌&&◌, ◌+◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.State.Translation.AccessKind.{read, write}
+use X86.Std.List
+use X86.Std.Option
+use X86User.Abi.Errno.{EFAULT, EINVAL}
+use X86User.Abi.Flags.{FUTEX_WAKE, ROBUST_LIST_LIMIT}
+use X86User.Abi.Sysno.{Sysno}
+use X86User.Linux.Futex.{
+  FutexKey-malformed, FutexKey-shared, State-futexFileArg, State-hasWaiters, State-isExternalFutex,
+  State-isInternalFutex, State-queuedAt, State-validKey, heldBy, lockWord, onPiLock, wakeWaiters,
+}
+use X86User.Linux.Interface.{Arg, Chance, Request}
+use X86User.Linux.Mm.FileMap.{demandCopiesStay}
+use X86User.Linux.Mm.PageRange
+use X86User.Linux.Mm.Pages.{MmState-mapsAny, MmState-mustFault, demandUserAddress}
+use X86User.Linux.Mm.UserCopy.{copyToUser}
+use X86User.Linux.Monad.{
+  M, askEvenIfDying, chance, change32, demand, drain, failIf, forM, inAnyOrder, modifyState, orFail,
+  peek, toWord, void, when,
+}
+use X86User.Linux.State
+use X86User.Linux.State.{FutexKey, KernelTask, PiLock, State, updateTask}
+use X86User.Machine.Interface.{U64}
+use X86User.Machine.KernelOps.{get}
+use X86User.Machine.KernelProg
+use X86User.Machine.KernelProg.{pure, ◌>>=◌, ◌>>◌}
+
+-- The bytes, if they can be read, and the state. Bytes that may or may not fault must be in a free
+-- page, unless `reused`.
+unfoldable pub probe : (a : U64) (size : Nat) (reused : Bool) → M (Option (List Byte) × State)
+probe a size reused = do
+  found ← peek (record { start = a; size = size; kind = read })
+  when (Option.isNone found.0 && ! MmState-mustFault found.1.mm read a)
+      do demand (reused || ! MmState-mapsAny found.1.mm (PageRange.around a size) λ _. true)
+  pure found
+
+-- An aligned word. One that is not known counts as a fault.
+unfoldable pub loadWord : (a : U64) → M U64
+loadWord a = do
+  demand (Bits.field a 0 3 == 0)
+  found ← probe a 8 false
+  failIf (Option.isNone found.0) EFAULT
+  pure (Bits.ofBytes 64 (Option.getD found.0 []))
+
+-- Mark the owner as dead if it is still thread `id`. The result is the value found.
+unfoldable pub markOwnerDied : (id a : U64) (x : State) → M (Bits 32)
+markOwnerDied id a x = do
+  failIf (MmState-mustFault x.mm write a) EFAULT
+  change32 a λ v. if heldBy id v then lockWord (0 # 64) true (Bits.msb v) else v
+
+-- The wake at the end of a thread.
+unfoldable pub wakeOne : (key : FutexKey) → M Unit
+wakeOne key = do
+  drain
+  x ← get
+  let args : List Arg =
+      List.map (λ k. Arg.value (Bits.ofNat 64 k)) [ FUTEX_WAKE, 1, 0, 0, Bits.toNat key.mask ]
+  let q = Request.syscall Sysno.futex (State-futexFileArg x key ∷ args) false
+  demand (State-isInternalFutex x key || ! List.any x.waitingOnMany λ j. State-queuedAt x j key)
+  when (! State-validKey x key) (demandCopiesStay (PageRange.around key.address 4))
+  if State-isExternalFutex x key then askEvenIfDying q else void (toWord (wakeWaiters key 1))
+
+-- A lock that is `pending` was being taken or given up.
+unfoldable pub handleFutexDeath : (id a : U64) (pending inherits : Bool) → M Unit
+handleFutexDeath id a pending inherits = do
+  let key = FutexKey-shared a
+  let wake = when (! inherits) (wakeOne key)
+  failIf (FutexKey-malformed key) EINVAL
+  found ← probe a 4 pending
+  demand ((Option.isSome found.0 && State-validKey found.1 key) || ! State-hasWaiters found.1 key)
+  elim (Option.map (Bits.ofBytes 32) found.0) [
+    | none ↦ do
+      failIf (! pending || MmState-mustFault found.1.mm read a) EFAULT
+      when (← chance Chance.countsAsMapped) wake
+    | some first ↦ do
+      v ← if heldBy id first then markOwnerDied id a found.1 else pure first
+      when (if heldBy id v then Bits.msb v else pending && (Bits.field v 0 30 == 0 || ! Bits.msb v))
+          wake
+  ]
+
+-- Bit 0 of an entry says that its lock inherits priorities.
+abbrev pub entryAddress : (entry : U64) → U64
+entryAddress entry = entry &&& ~~~ 1 # 64
+
+-- An entry is visited even if its link faults.
+unfoldable pub walkRobustList : (entry head : U64) (visit : U64 → M Unit) (left : Nat) → M Unit
+walkRobustList entry head visit zero = pure tt
+walkRobustList entry head visit (suc left) = when (entryAddress entry != head) do
+  next ← KernelProg.attempt (loadWord (entryAddress entry))
+  visit entry
+  walkRobustList (← orFail next) head visit left
+
+-- The head of the list is three words: the first entry, the distance from an entry to its lock,
+-- and the pending entry or zero.
+unfoldable pub releaseRobustList : (id head : U64) → M Unit
+releaseRobustList id head = do
+  first ← loadWord head
+  offset ← loadWord (head + 8 # 64)
+  pending ← loadWord (head + 16 # 64)
+  let release : U64 → Bool → M Unit =
+      λ entry taking. handleFutexDeath id (entryAddress entry + offset) taking (Bits.bit entry 0)
+  let visit : U64 → M Unit =
+      λ entry. when (entryAddress entry != entryAddress pending) (release entry false)
+  walkRobustList first head visit ROBUST_LIST_LIMIT
+  when (entryAddress pending != 0 # 64) (release pending true)
+
+unfoldable pub exitRobustList : (t : KernelTask) → M Unit
+exitRobustList t =
+    when (t.robustList != 0 # 64) (void (KernelProg.attempt (releaseRobustList t.tid t.robustList)))
+
+-- One by one, the locks that inherit priorities lose their owner, which then leaves `ending`.
+unfoldable pub releasePiLocks : (i : Nat) → M Unit
+releasePiLocks i = do
+  let disown = λ (l : PiLock). record l { owner = Option.filter (λ j. j != i) l.owner }
+  let keys = List.map (λ (l : PiLock). l.key) (← get).piLocks
+  let release : Nat → M Unit =
+      λ k. forM (λ key. modifyState (onPiLock key disown)) (List.take 1 (List.drop k keys))
+  inAnyOrder release (List.range (List.length keys)) (List.length keys)
+  modifyState λ x. record x {
+    piLocks = List.map disown x.piLocks;
+    ending = List.filter (λ t. t.thread != i) x.ending;
+  }
+
+unfoldable pub setRobustList : (i : Nat) (head size : U64) → M Unit
+setRobustList i head size = do
+  demandUserAddress head
+  failIf (size != 24 # 64) EINVAL
+  modifyState (updateTask i λ t. record t { robustList = head })
+
+-- Only the caller's list may be asked for, and only by the number zero.
+unfoldable pub getRobustList : (i : Nat) (thread head size : U64) → M Unit
+getRobustList i thread head size = do
+  x ← get
+  demand (Bits.field thread 0 32 == 0)
+  copyToUser size (Bits.toBytes (24 # 64))
+  copyToUser head (Bits.toBytes (State.task x i).robustList)

@@ -1,0 +1,443 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Intrinsics: addresses, atomics, and calls to the runtime.
+
+ghost { from Rattle.assembler.specs.Assembler use When };
+ghost { from Rattle.assembler.specs.Machine use bit };
+ghost {
+  from Rattle.assembler.types use
+    instruction-Condition as Condition, instruction-Register as Register
+};
+ghost { from Rattle.mir.specs.Meaning use binary_op_of, intrinsic_of, name_of, operand_of, ty_of };
+ghost { from Rattle.x64_backend.specs.Emits use Adds, Agrees, Emits, EmitsUsing };
+ghost { from Rattle.x64_backend.specs.Statements.Forms use is_on_scalars };
+ghost { from Rattle.x64_backend.specs.Meaning use repr_from, scalar_from };
+ghost { from Rattle.x64_backend.specs.SystemCalls use system_call_id };
+ghost { from Rattle.x64_backend.types use frame-Repr as Repr };
+ghost { from Rattle.x64_refinement.specs.Convention use word_register };
+ghost { from Rattle.x64_refinement.specs.Internal.Codegen use LoadWord, has_sign, small };
+ghost { from Rattle.x64_refinement.specs.Internal.Frame use Plan, local_repr, repr_of };
+ghost { use Rattle.x64_refinement.specs.Internal.Intrinsic as spec };
+ghost { use Rattle.x64_refinement.specs.Internal.Value as values };
+ghost { from RattleLemmas.Results use IfOk, OnOk };
+ghost { from std.List use map };
+
+use crate::call::WORD_REGISTERS;
+use crate::codegen::Codegen;
+use crate::frame::{Repr, Scalar, TABLES, at};
+use crate::long::wide::{gives_two, on_two_words};
+use crate::refusal::Refusal;
+use assembler::Instruction::*;
+use assembler::Register::*;
+use assembler::Source::{Imm, Reg};
+use assembler::{AluOp, Condition, LockedOp, Register, RelativeOp, Source, Width};
+use base::ItemId;
+use mir::{BinaryOp, Intrinsic, List, Local, Mode, Operand, Ordering, Ty, UnaryOp};
+use object::Runtime;
+
+impl<'a> Codegen<'a> {
+    pub fn intrinsic(
+        &mut self,
+        local: Local,
+        intrinsic: Intrinsic<'_>,
+        operands: List<'_, Operand>,
+    ) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              EmitsUsing self.old self.new (λ plan.
+                spec.IntrinsicCode plan self.old.depth local
+                  (intrinsic_of intrinsic)
+                  (map operand_of operands)))
+        }
+    {
+        if is_repeat(&intrinsic) {
+            self.repeat(local, operands)?;
+        } else if retries(&intrinsic) {
+            self.fetch_by_retrying(local, &intrinsic, operands)?;
+        } else if moves_value(&intrinsic) {
+            self.move_value(local, &intrinsic, operands)?;
+        } else if gives_two(&intrinsic) {
+            on_two_words(self, local, &intrinsic, operands)?;
+        } else {
+            self.scalar_intrinsic(local, &intrinsic, operands)?;
+        }
+        Ok(())
+    }
+
+    fn scalar_intrinsic(
+        &mut self,
+        local: Local,
+        intrinsic: &Intrinsic<'_>,
+        operands: List<'_, Operand>,
+    ) -> Result<(), Refusal>
+        requires { is_on_scalars intrinsic.now ≡ true }
+        ensures {
+            OnOk result (
+              Emits self.old self.new (λ plan.
+                spec.ScalarIntrinsic plan local
+                  (intrinsic_of intrinsic.now)
+                  (map operand_of operands)))
+        }
+    {
+        // The operands of a wider atomic don't fit the registers.
+        if let Some(ty) = stored_type(intrinsic) {
+            self.atomic_scalar(ty)?;
+        }
+
+        let count = operands.len();
+        self.load_operands(operands)?;
+        self.operate(intrinsic, count)?;
+        self.take_answer(local)?;
+        Ok(())
+    }
+
+    fn fetch_by_retrying(
+        &mut self,
+        local: Local,
+        intrinsic: &Intrinsic<'_>,
+        mut operands: List<'_, Operand>,
+    ) -> Result<(), Refusal>
+        requires { spec.retries (intrinsic_of intrinsic.now) ≡ true }
+        ensures {
+            OnOk result (
+              Emits self.old self.new (λ plan.
+                spec.FetchByRetrying plan local
+                  (intrinsic_of intrinsic.now)
+                  (map operand_of operands)))
+        }
+    {
+        let Intrinsic::Fetch(op, _, ty) = *intrinsic else {
+            unreachable!()
+        };
+        let Some(pointer) = operands.next() else {
+            return Err(Refusal::IllTyped);
+        };
+        let Some(value) = operands.next() else {
+            return Err(Refusal::IllTyped);
+        };
+
+        let scalar = self.atomic_scalar(ty)?;
+        retry_loop(self, op, scalar, pointer, value)?;
+        self.take_answer(local)?;
+        Ok(())
+    }
+
+    /// From the guess in `rax`, this leaves the new value in `rdx`.
+    fn prepare_try(
+        &mut self,
+        op: BinaryOp,
+        scalar: Scalar,
+        pointer: Operand,
+        value: Operand,
+    ) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              Emits self.old self.new (λ plan.
+                spec.PrepareTry plan
+                  (binary_op_of op)
+                  (scalar_from scalar)
+                  (operand_of pointer)
+                  (operand_of value)))
+        }
+    {
+        self.extend(scalar);
+        self.emit(Mov(R8, Reg(Rax)));
+        self.fetch_operator(op, scalar, value)?;
+
+        self.emit(Mov(Rdx, Reg(Rax)));
+        self.emit(Mov(Rax, Reg(R8)));
+        self.load_scalar(Rdi, pointer)?;
+        Ok(())
+    }
+
+    fn fetch_operator(
+        &mut self,
+        op: BinaryOp,
+        scalar: Scalar,
+        value: Operand,
+    ) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              Emits self.old self.new (λ plan.
+                spec.FetchOperator plan (binary_op_of op) (scalar_from scalar) (operand_of value)))
+        }
+    {
+        match op {
+            BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor => {
+                self.word_binary(op, scalar, value)?
+            }
+            BinaryOp::BitNand => {
+                self.load_scalar(Rcx, value)?;
+                self.emit(Alu(AluOp::And, Rax, Reg(Rcx)));
+                self.unary(UnaryOp::Not, scalar)?;
+            }
+            BinaryOp::Min(_) => {
+                self.load_scalar(Rcx, value)?;
+                self.emit(Alu(AluOp::Cmp, Rcx, Reg(Rax)));
+                self.emit(Cmov(less(scalar), Rax, Rcx));
+            }
+            BinaryOp::Max(_) => {
+                self.load_scalar(Rcx, value)?;
+                self.emit(Alu(AluOp::Cmp, Rax, Reg(Rcx)));
+                self.emit(Cmov(less(scalar), Rax, Rcx));
+            }
+            _ => return Err(Refusal::Unsupported),
+        }
+        Ok(())
+    }
+
+    /// Loads the first six operands into the argument registers. Only a system call has more, and
+    /// Linux doesn't take such a call.
+    pub fn load_operands(&mut self, mut operands: List<'_, Operand>) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              Emits self.old self.new
+                (λ plan. spec.LoadOperands plan 0 (map operand_of operands)))
+        }
+    {
+        for index in 0..6usize {
+            let Some(operand) = operands.next() else {
+                return Ok(());
+            };
+            self.load_scalar(operand_register(index), operand)?;
+        }
+        Ok(())
+    }
+
+    pub fn operate(&mut self, intrinsic: &Intrinsic<'_>, count: usize) -> Result<(), Refusal>
+        requires { is_on_scalars intrinsic.now ≡ true }
+        ensures {
+            OnOk result (
+              Emits self.old self.new
+                (λ plan. spec.Operate plan (intrinsic_of intrinsic.now) count))
+        }
+    {
+        match *intrinsic {
+            Intrinsic::Addr | Intrinsic::ExposeProvenance | Intrinsic::WithExposedProvenance => {
+                self.emit(Mov(Rax, Reg(Rdi)))
+            }
+            Intrinsic::Prefetch => {}
+            Intrinsic::SpinLoop => self.emit(Pause),
+            Intrinsic::Offset => {
+                self.emit(Mov(Rax, Reg(Rdi)));
+                self.emit(Alu(AluOp::Add, Rax, Reg(Rsi)));
+            }
+            Intrinsic::Distance => {
+                self.emit(Mov(Rax, Reg(Rdi)));
+                self.emit(Alu(AluOp::Sub, Rax, Reg(Rsi)));
+            }
+            Intrinsic::WithAddr => self.emit(Mov(Rax, Reg(Rsi))),
+
+            // x86 already orders a load as an acquire, and a store as a release.
+            Intrinsic::AtomicLoad(_, ty) => self.emit(Load(
+                Rax,
+                self.atomic_scalar(ty)?.width(),
+                at(Rdi, 0),
+            )),
+            Intrinsic::AtomicStore(Ordering::AcquireRelease, ty) => self.emit(Store(
+                self.atomic_scalar(ty)?.width(),
+                at(Rdi, 0),
+                Rsi,
+            )),
+            Intrinsic::AtomicStore(Ordering::SeqCst, ty) | Intrinsic::Swap(_, ty) => {
+                self.update(LockedOp::Swap, ty, Rax)?
+            }
+            Intrinsic::Fetch(BinaryOp::Add(Mode::Wrapping), _, ty) => {
+                self.update(LockedOp::Add, ty, Rax)?
+            }
+            Intrinsic::Fetch(BinaryOp::Sub(_), _, ty) => {
+                self.emit(Imul(Rsi, Imm(-1)));
+                self.update(LockedOp::Add, ty, Rax)?;
+            }
+            Intrinsic::CompareExchange(_, ty) => self.update(LockedOp::CompareSwap, ty, Rdx)?,
+            Intrinsic::Fence => {
+                self.emit(Mov(Rax, Imm(0)));
+                self.emit(Locked(LockedOp::Add, Width::Bits8, TABLES, Rax));
+            }
+
+            Intrinsic::MapPages => self.call_runtime(Runtime::MapPages),
+            Intrinsic::UnmapPages => self.call_runtime(Runtime::UnmapPages),
+            Intrinsic::RemapPages => self.call_runtime(Runtime::RemapPages),
+            Intrinsic::MapFile => self.call_runtime(Runtime::SystemCall(ItemId::root("map_file"))),
+            Intrinsic::AdviseFile => {
+                self.call_runtime(Runtime::SystemCall(ItemId::root("advise_file")))
+            }
+            Intrinsic::Spawn => self.call_runtime(Runtime::Spawn),
+            Intrinsic::Wake => {
+                self.default_to_all(count);
+                self.call_runtime(Runtime::Wake);
+            }
+            Intrinsic::Wait => {
+                // The routine takes whether there is a timeout, and then its length.
+                self.emit(Mov(Rcx, Reg(Rdx)));
+                self.emit(Mov(Rdx, flag(count == 3)));
+                self.call_runtime(Runtime::Wait);
+            }
+            Intrinsic::SystemCall(ref call) => self.call_runtime(Runtime::SystemCall(routine_id(
+                call.name(),
+            )?)),
+            Intrinsic::Fetch(..) => return Err(Refusal::Unsupported),
+            _ => unreachable!(),
+        }
+        Ok(())
+    }
+
+    /// A `wake` with no count wakes every waiter.
+    fn default_to_all(&mut self, count: usize)
+        ensures { Adds self.old self.new (When (eqb count 1) (LoadWord Register.Rsi 0xFFFF_FFFF)) }
+    {
+        if count == 1 {
+            self.load_word(Rsi, u32::MAX as u64);
+        }
+    }
+
+    fn take_answer(&mut self, local: Local) -> Result<(), Refusal>
+        ensures {
+            OnOk result
+              (Emits self.old self.new (λ plan. spec.TakeAnswer plan (local_repr plan local) local))
+        }
+    {
+        let home = self.local_home(local)?;
+
+        match home.repr {
+            Repr::Unit => {}
+            Repr::Scalar(scalar) => {
+                self.extend(scalar);
+                self.store(home.address, Rax);
+            }
+            _ => return Err(Refusal::IllTyped),
+        }
+        Ok(())
+    }
+
+    fn atomic_scalar(&self, ty: Ty) -> Result<Scalar, Refusal>
+        ensures {
+            IfOk result λ it. (plan : Plan)
+              → Agrees plan self.now
+              → repr_from (Repr.Scalar it) ≡ repr_of plan.shapes (ty_of ty)
+        }
+    {
+        match self.repr(ty) {
+            Repr::Scalar(scalar) => Ok(scalar),
+            _ => Err(Refusal::Unsupported),
+        }
+    }
+
+    /// A locked update at `rdi`, which starts with `rsi` in `rax` and leaves the old value there.
+    fn update(&mut self, op: LockedOp, ty: Ty, operand: Register) -> Result<(), Refusal>
+        ensures {
+            OnOk result (
+              Emits self.old self.new
+                (λ plan. spec.AtWidth plan (ty_of ty) λ width. spec.LockedUpdate op width operand))
+        }
+    {
+        self.emit(Mov(Rax, Reg(Rsi)));
+        self.emit(Locked(op, self.atomic_scalar(ty)?.width(), at(Rdi, 0), operand));
+        Ok(())
+    }
+}
+
+/// A load, and then compare-exchanges until one succeeds. The old value is left in `rax`.
+fn retry_loop(
+    pass: &mut Codegen<'_>,
+    op: BinaryOp,
+    scalar: Scalar,
+    pointer: Operand,
+    value: Operand,
+) -> Result<(), Refusal>
+    ensures {
+        OnOk result (
+          Emits pass.old pass.new (λ plan.
+            spec.RetryLoop plan
+              (binary_op_of op)
+              (scalar_from scalar)
+              (operand_of pointer)
+              (operand_of value)))
+    }
+{
+    let retry = pass.fresh_label();
+    let to_retry = retry.label();
+    let width = scalar.width();
+    let word = at(Rdi, 0);
+
+    pass.load_scalar(Rdi, pointer)?;
+    pass.emit(Load(Rax, width, word));
+
+    pass.bind_label(retry);
+    pass.prepare_try(op, scalar, pointer, value)?;
+    pass.emit(Locked(LockedOp::CompareSwap, width, word, Rdx));
+    pass.asm
+        .jump(RelativeOp::JumpIf(Condition::NotEqual), to_retry);
+    Ok(())
+}
+
+fn is_repeat(intrinsic: &Intrinsic<'_>) -> bool
+    ensures { result ≡ spec.is_repeat (intrinsic_of intrinsic.now) }
+{
+    matches!(intrinsic, Intrinsic::Repeat(_))
+}
+
+/// x86 has an instruction for only two of the `fetch`es.
+fn retries(intrinsic: &Intrinsic<'_>) -> bool
+    ensures { result ≡ spec.retries (intrinsic_of intrinsic.now) }
+{
+    match *intrinsic {
+        Intrinsic::Fetch(BinaryOp::Add(_) | BinaryOp::Sub(_), _, _) => false,
+        Intrinsic::Fetch(..) => true,
+        _ => false,
+    }
+}
+
+/// The type of the value that an atomic operation stores.
+fn stored_type(intrinsic: &Intrinsic<'_>) -> Option<Ty> {
+    match *intrinsic {
+        Intrinsic::AtomicStore(_, ty)
+        | Intrinsic::Swap(_, ty)
+        | Intrinsic::CompareExchange(_, ty)
+        | Intrinsic::Fetch(_, _, ty) => Some(ty),
+        _ => None,
+    }
+}
+
+fn less(scalar: Scalar) -> Condition
+    ensures { result ≡ cond (has_sign (scalar_from scalar)) Condition.Less Condition.Below }
+{
+    if scalar.is_signed() {
+        Condition::Less
+    } else {
+        Condition::Below
+    }
+}
+
+fn moves_value(intrinsic: &Intrinsic<'_>) -> bool
+    ensures { result ≡ values.moves_value (intrinsic_of intrinsic.now) }
+{
+    matches!(
+        intrinsic,
+        Intrinsic::Select(_) | Intrinsic::BlackBox(_) | Intrinsic::Transmute(..)
+    )
+}
+
+fn operand_register(index: usize) -> Register
+    requires { index < 6 }
+    ensures { result ≡ word_register index }
+{
+    WORD_REGISTERS[index]
+}
+
+fn flag(holds: bool) -> Source
+    ensures { result ≡ small (bit holds) }
+{
+    if holds { Imm(1) } else { Imm(0) }
+}
+
+fn routine_id(name: &[u8]) -> Result<ItemId, Refusal>
+    ensures { IfOk result λ it. it ≡ system_call_id (name_of name.now) }
+{
+    let Ok(text) = std::str::from_utf8(name) else {
+        return Err(Refusal::IllTyped);
+    };
+    Ok(ItemId::root(text))
+}

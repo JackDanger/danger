@@ -1,0 +1,448 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each step finds its inputs where `allocate.rt` put them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.recipes.specs.Cells use
+    AreAtMost, AreClosed, AreReserved, Each, IfNode, IsAtCell, IsAtStep, IsSet, Outlast, OwnSlots,
+    Serve, Sets, TakeTurns, at, numbered
+from Rattle.recipes.specs.Graphs use Call
+from Rattle.recipes.specs.Lemmas.Marks use
+    are_inside, each_and_last, each_of_none, each_then, if_among
+from Rattle.recipes.specs.Lemmas.Order use nodes_among
+from Rattle.recipes.specs.Order use uses_of
+from Rattle.recipes.specs.Plans use IsMarked, Planned, unplanned
+from Rattle.recipes.types use graph-Value as Value
+from RattleLists.Cases use same_found, same_or_not
+from RattleLists.Elements use at_other, at_set, is_below
+from native.List use get_elem?, length, length-set, replicate, set
+from std.Bool use Bool
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+at_after : (numbers : List ℕ) (index number other : ℕ)
+    → index < length numbers
+    → ((other ≡ index) × (at (set numbers index number) other ≡ number))
+      ⊎ (¬ (other ≡ index) × (at (set numbers index number) other ≡ at numbers other))
+at_after [] _ _ _ never = absurd (omega only never)
+at_after (_ ∷ _) zero _ zero _ = inl (refl, refl)
+at_after (_ ∷ _) zero _ (suc _) _ = inr (λ same. omega only same, refl)
+at_after (_ ∷ _) (suc _) _ zero _ = inr (λ same. omega only same, refl)
+at_after (_ ∷ rest) (suc index) number (suc other) inside =
+    elim (at_after rest index number other (omega only inside)) [
+      | inl (same, now) ↦ inl (omega only same, now)
+      | inr (differs, now) ↦ inr (λ same. differs (omega only same), now)
+    ]
+
+at_zeros : (count index : ℕ) → at (replicate count 0) index ≡ 0
+unfolding replicate
+at_zeros zero _ = refl
+at_zeros (suc _) zero = refl
+at_zeros (suc count) (suc index) = at_zeros count index
+
+pub as_many : {A : Type 0} (count : ℕ) (filler : A) → length (replicate count filler) ≡ count
+unfolding replicate
+as_many zero _ = refl
+as_many (suc count) filler = ap suc (as_many count filler)
+
+has_filler : {A : Type 0} (count index : ℕ) (filler : A)
+    → index < count
+    → get_elem? (replicate count filler) index ≡ some filler
+unfolding replicate
+has_filler zero _ _ never = absurd (omega only never)
+has_filler (suc _) zero _ _ = refl
+has_filler (suc count) (suc index) filler inside = has_filler count index filler (omega only inside)
+
+-- ## Last uses
+
+pub sets_none : {number : ℕ} {numbers : List ℕ} → Sets [] number numbers numbers
+sets_none = record { size = refl; those = each_of_none; all = λ _. inr refl }
+
+pub sets_one_more : {values : List Value} {number : ℕ} {old before : List ℕ} (last : Value)
+    → Sets values number old before
+    → IfNode (λ index. index < length before) last
+    → Sets (values ++ [ last ]) number old (numbered before last number)
+sets_one_more {number = number} {before = before} (Value.Node index) earlier inside = record {
+  size = length-set before index number ∙ earlier.size;
+  those =
+      each_and_last
+        (each_then
+          (λ other was. elim (at_after before index number other inside) [
+            | inl (_, now) ↦ now
+            | inr (_, now) ↦ now ∙ was
+          ])
+          earlier.those)
+        (elim (at_after before index number index inside) [
+          | inl (_, now) ↦ now
+          | inr (differs, _) ↦ absurd (differs refl)
+        ]);
+  all = λ other. elim (at_after before index number other inside) [
+    | inl (_, now) ↦ inl now
+    | inr (_, now) ↦ rw now (earlier.all other)
+  ];
+}
+sets_one_more (Value.Scalar _) earlier _ = record {
+  size = earlier.size;
+  those = each_and_last earlier.those tt;
+  all = earlier.all;
+}
+sets_one_more (Value.Argument _) earlier _ = record {
+  size = earlier.size;
+  those = each_and_last earlier.those tt;
+  all = earlier.all;
+}
+sets_one_more (Value.Plain _) earlier _ = record {
+  size = earlier.size;
+  those = each_and_last earlier.those tt;
+  all = earlier.all;
+}
+
+sets_both : {first : Value} {rest : List Value} {number : ℕ} {old between new : List ℕ}
+    → Sets [ first ] number old between
+    → Sets rest number between new
+    → Sets (first ∷ rest) number old new
+sets_both one others = record {
+  size = others.size ∙ one.size;
+  those = record {
+    node = λ index is_in. elim is_in [
+      | inl same ↦ elim (others.all index) [
+        | inl now ↦ now
+        | inr now ↦ now ∙ one.those.node index (inl same)
+      ]
+      | inr later ↦ others.those.node index later
+    ];
+  };
+  all = λ index. elim (others.all index) [ inl now ↦ inl now | inr now ↦ rw now (one.all index) ];
+}
+
+pub uses_inside : {nodes : List Call} {marks : List Bool} {index count : ℕ} (call : Call)
+    → AreClosed nodes marks 0
+    → IsMarked nodes marks index call
+    → length marks ≤ count
+    → Each (λ used. used < count) (uses_of call)
+uses_inside {index = index} call closed marked enough =
+    are_inside enough (closed.each index call omega marked)
+
+pub sets_uses : {number : ℕ} {old between new : List ℕ} (call : Call)
+    → Each (λ used. used < length old) (uses_of call)
+    → between ≡ numbered old call.subject number
+    → Sets call.inputs number between new
+    → Sets (uses_of call) number old new
+sets_uses call inside first rest =
+    sets_both (sets_one_more call.subject sets_none (if_among inside call.subject (inl refl)))
+      (rw (← first) rest)
+
+pub zeros_at_most : (count most : ℕ) → AreAtMost (replicate count 0) most
+zeros_at_most count _ = record { each = λ index. omega only (at_zeros count index) }
+
+pub at_most_more : {numbers : List ℕ} {most more : ℕ}
+    → most ≤ more
+    → AreAtMost numbers most
+    → AreAtMost numbers more
+at_most_more enough before = record { each = λ index. omega only (enough, before.each index) }
+
+pub still_at_most : {values : List Value} {most : ℕ} {old new : List ℕ}
+    → Sets values most old new
+    → AreAtMost old most
+    → AreAtMost new most
+still_at_most sets before = record {
+  each = λ index. elim (sets.all index) [
+    | inl now ↦ omega only now
+    | inr now ↦ omega only (now, before.each index)
+  ];
+}
+
+mod _ {nodes : List Call} {marks : List Bool} where
+  pub outlast_none : {last : List ℕ} → Outlast nodes marks last 0
+  outlast_none = record { each = λ _ _ never _. absurd (omega only never) }
+
+  pub still_outlast : {values : List Value} {high number : ℕ} {old new : List ℕ}
+      → high ≤ number
+      → Sets values number old new
+      → Outlast nodes marks old high
+      → Outlast nodes marks new high
+  still_outlast late sets before = record {
+    each = λ index call early marked.
+        each_then
+          (λ used was. elim (sets.all used) [
+            | inl now ↦ omega only (now, late, early)
+            | inr now ↦ omega only (now, was)
+          ])
+          (before.each index call early marked);
+  }
+
+  pub outlast_unmarked : {last : List ℕ} {high : ℕ}
+      → Outlast nodes marks last high
+      → ¬ IsSet marks high
+      → Outlast nodes marks last (high + 1)
+  outlast_unmarked {high = high} before unmarked = record {
+    each = λ index call early marked. elim (same_or_not index high) [
+      | inl same ↦ absurd (unmarked (subst (IsSet marks) same marked.1))
+      | inr differs ↦ before.each index call (omega only (early, differs)) marked
+    ];
+  }
+
+  pub outlast_marked : {old new : List ℕ} {high : ℕ} {call : Call}
+      → Outlast nodes marks old high
+      → IsMarked nodes marks high call
+      → Sets (uses_of call) high old new
+      → Outlast nodes marks new (high + 1)
+  outlast_marked {new = new} {high = high} before marked sets = record {
+    each = λ index found early now. elim (same_or_not index high) [
+      | inl same ↦
+          subst (λ (it : Call). Each (λ used. index ≤ at new used) (uses_of it))
+            (same_found marked.0 (rw same at now.0))
+            (each_then (λ _ is. omega only (is, same)) sets.those)
+      | inr differs ↦
+          (still_outlast omega sets before).each index found (omega only (early, differs)) now
+    ];
+  }
+
+-- ## Cells
+
+pub no_slots : (count : ℕ) → OwnSlots (replicate count 0) 0
+no_slots count = record {
+  inside = λ index is_slot. absurd (omega only (is_slot, at_zeros count index));
+  alone = λ index _ is_slot _. absurd (omega only (is_slot, at_zeros count index));
+}
+
+mod _ {cells : List ℕ} {count : ℕ} (slots : OwnSlots cells count) where
+  slots_among_more : {more : ℕ} → count ≤ more → OwnSlots cells more
+  slots_among_more enough = record {
+    inside = λ index is_slot. omega only (enough, slots.inside index is_slot);
+    alone = slots.alone;
+  }
+
+  -- The cell is a register, or a slot past all others.
+  pub slots_after : {index cell more : ℕ}
+      → index < length cells
+      → (cell < 32) ⊎ (count ≤ cell)
+      → count ≤ more × cell < more
+      → OwnSlots (set cells index cell) more
+  slots_after {index} {cell} inside is_new enough = record {
+    inside = λ other is_slot. elim (at_after cells index cell other inside) [
+      | inl (_, now) ↦ omega only (now, enough)
+      | inr (_, now) ↦ omega only (now, enough, slots.inside other (rw (← now) is_slot))
+    ];
+    alone = λ one other is_slot same. elim (at_after cells index cell one inside) [
+      | inl (is_one, first) ↦ elim (at_after cells index cell other inside) [
+        | inl (is_other, _) ↦ is_one ∙ sym is_other
+        | inr (_, second) ↦
+            let taken = slots.inside other (omega only (is_slot, same, second)) in
+            absurd (omega only (is_new, is_slot, same, first, second, taken))
+      ]
+      | inr (_, first) ↦ elim (at_after cells index cell other inside) [
+        | inl (_, second) ↦
+            let taken = slots.inside one (omega only (is_slot, first)) in
+            absurd (omega only (is_new, is_slot, same, first, second, taken))
+        | inr (_, second) ↦
+            slots.alone one other (omega only (is_slot, first)) (omega only (same, first, second))
+      ]
+    ];
+  }
+
+  pub slots_with_kept : (it : Value) (slot : ℕ)
+      → count ≤ slot
+      → IfNode (λ index. index < length cells) it
+      → OwnSlots (numbered cells it slot) (slot + 1)
+  slots_with_kept (Value.Node _) _ is_new inside = slots_after inside (inr is_new) (omega, omega)
+  slots_with_kept (Value.Scalar _) _ is_new _ = slots_among_more (omega only is_new)
+  slots_with_kept (Value.Argument _) _ is_new _ = slots_among_more (omega only is_new)
+  slots_with_kept (Value.Plain _) _ is_new _ = slots_among_more (omega only is_new)
+
+pub same_count : (numbers : List ℕ) (it : Value) (number : ℕ)
+    → length (numbered numbers it number) ≡ length numbers
+same_count numbers (Value.Node index) number = length-set numbers index number
+same_count _ (Value.Scalar _) _ = refl
+same_count _ (Value.Argument _) _ = refl
+same_count _ (Value.Plain _) _ = refl
+
+mod _ {marks : List Bool} {cells last : List ℕ} where
+  pub no_turns : {count : ℕ} → TakeTurns marks cells last count 0
+  no_turns = record {
+    inside = λ _ never _. absurd (omega only never);
+    apart = λ _ _ never _ _. absurd (omega only never);
+  }
+
+  pub none_reserved : {free_from : List ℕ} → AreReserved marks cells last free_from 0
+  none_reserved = record { each = λ _ never _ _. absurd (omega only never) }
+
+  mod _ {count step : ℕ} {free_from : List ℕ} (slots : OwnSlots cells count)
+      (turns : TakeTurns marks cells last count step)
+      (reserved : AreReserved marks cells last free_from step) where
+    -- It isn't needed, or it has its slot.
+    mod _ (passes : IsSet marks step → 32 ≤ at cells step) where
+      pub turns_past : TakeTurns marks cells last count (step + 1)
+      turns_past = record {
+        inside = λ index early is_set. elim (same_or_not index step) [
+          | inl same ↦ rw same (slots.inside step (passes (rw (← same) is_set)))
+          | inr differs ↦ turns.inside index (omega only (early, differs)) is_set
+        ];
+        apart = λ early late order are_set same_cell. elim (same_or_not late step) [
+          | inl same ↦
+              let is_slot : 32 ≤ at cells late = rw same (passes (rw (← same) are_set.1)) in
+              absurd (omega only (order, slots.alone late early is_slot (sym same_cell)))
+          | inr differs ↦ turns.apart early late (omega only (order, differs)) are_set same_cell
+        ];
+      }
+
+      pub reserved_past : AreReserved marks cells last free_from (step + 1)
+      reserved_past = record {
+        each = λ index early is_set is_register. elim (same_or_not index step) [
+          | inl same ↦
+              let is_slot : 32 ≤ at cells index = rw same (passes (rw (← same) is_set)) in
+              absurd (omega only (is_slot, is_register))
+          | inr differs ↦ reserved.each index (omega only (early, differs)) is_set is_register
+        ];
+      }
+
+    -- It takes a register that is free by now, or a slot past all others.
+    pub turns_with : {cell more : ℕ}
+        → step < length cells
+        → (cell < 32 × at free_from cell ≤ step) ⊎ (32 ≤ cell × count ≤ cell)
+        → count ≤ more × cell < more
+        → TakeTurns marks (set cells step cell) last more (step + 1)
+    turns_with {cell} inside is_free enough = record {
+      inside = λ index early is_set. elim (at_after cells step cell index inside) [
+        | inl (_, now) ↦ omega only (now, enough)
+        | inr (differs, now) ↦
+            omega only (now, enough, turns.inside index (omega only (early, differs)) is_set)
+      ];
+      apart = λ early late order are_set same_cell. elim (at_after cells step cell early inside) [
+        | inl (same, _) ↦ absurd (omega only (same, order))
+        | inr (_, first) ↦ elim (at_after cells step cell late inside) [
+          | inr (differs, second) ↦ rw first (
+              turns.apart early late (omega only (order, differs)) are_set
+                (sym first ∙ same_cell ∙ second))
+          | inl (is_step, second) ↦
+              let had : at cells early ≡ cell = sym first ∙ same_cell ∙ second in
+              let before : early < step = omega only (order, is_step) in
+              elim is_free [
+                | inl (is_register, free) ↦
+                    let until : at last early < at free_from cell =
+                      rw (← had) (reserved.each early before are_set.0 (rw had is_register)) in
+                    omega only (first, had, is_register, until, free, is_step)
+                | inr is_new ↦
+                    absurd (omega only (had, is_new, turns.inside early before are_set.0))
+              ]
+        ]
+      ];
+    }
+
+    pub reserved_with_slot : (cell : ℕ)
+        → step < length cells
+        → 32 ≤ cell
+        → AreReserved marks (set cells step cell) last free_from (step + 1)
+    reserved_with_slot cell inside is_slot = record {
+      each = λ index early is_set is_register. elim (at_after cells step cell index inside) [
+        | inl (_, now) ↦ absurd (omega only (now, is_slot, is_register))
+        | inr (differs, now) ↦
+            rw now
+              (reserved.each index (omega only (early, differs)) is_set (rw (← now) is_register))
+      ];
+    }
+
+    pub reserved_with_register : (cell until : ℕ)
+        → step < length cells × cell < length free_from
+        → at free_from cell ≤ step × step < until × at last step < until
+        → AreReserved marks (set cells step cell) last (set free_from cell until) (step + 1)
+    reserved_with_register cell until inside taken = record {
+      each = λ index early is_set is_register. elim (at_after cells step cell index inside.0) [
+        | inl (same, now) ↦ elim (at_after free_from cell until cell inside.1) [
+          | inl (_, later) ↦ rw (now, later, same) taken.2
+          | inr (differs, _) ↦ absurd (differs refl)
+        ]
+        | inr (differs, now) ↦
+            let was =
+              reserved.each index (omega only (early, differs)) is_set (rw (← now) is_register) in
+            elim (at_after free_from cell until (at cells index) inside.1) [
+              | inl (same, later) ↦
+                  let freed : at last index < at free_from cell = rw (← same) was in
+                  rw (now, later) (omega only (freed, taken))
+              | inr (_, later) ↦ rw (now, later) was
+            ]
+      ];
+    }
+
+-- ## Steps
+
+mod _ {marks : List Bool} {cells last : List ℕ} where
+  pub at_first_step : (first count : ℕ)
+      → TakeTurns marks cells last count (length marks)
+      → IsAtStep marks cells last 0 (unplanned first count)
+  at_first_step _ count turns = record {
+    held = λ _ never _. absurd (omega only never);
+    free = λ index _ is_set _.
+        has_filler count _ _ (turns.inside index (is_below marks index is_set) is_set);
+  }
+
+  mod _ {step : ℕ} {it : Planned} (now : IsAtStep marks cells last step it) where
+    pub step_past : ¬ IsSet marks step → IsAtStep marks cells last (step + 1) it
+    step_past unmarked = record {
+      held = λ index lives is_set. elim (same_or_not index step) [
+        | inl same ↦ absurd (unmarked (subst (IsSet marks) same is_set))
+        | inr differs ↦ now.held index (omega only (lives, differs)) is_set
+      ];
+      free = λ index late. now.free index (omega only late);
+    }
+
+    mod _ {nodes : List Call} (serve : Serve nodes marks cells last (length it.holders)) where
+      pub finds_uses :
+          {call : Call} → IsMarked nodes marks step call → Each (IsAtCell it cells) (uses_of call)
+      finds_uses {call} marked = record {
+        node = λ index is_in.
+            let is_set = (serve.closed.each step call omega marked).node index is_in in
+            let earlier = (nodes_among (serve.ordered.each step call marked.0)).node index is_in in
+            let lasts =
+              (serve.outlast.each step call (is_below marks step marked.1) marked).node index
+                is_in in
+            (omega only (is_below marks index is_set, serve.sizes),
+              now.held index (earlier, lasts) is_set);
+      }
+
+      pub step_with : {new : Planned}
+          → IsSet marks step
+          → new.holders ≡ set it.holders (at cells step) (Value.Node step)
+          → IsAtStep marks cells last (step + 1) new
+      step_with is_step sets =
+          let is_early = is_below marks step is_step in
+          record {
+            held = λ index lives is_set. elim (same_or_not index step) [
+              | inl same ↦
+                  rw (sets, same) (at_set it.holders _ _ (serve.turns.inside step is_early is_step))
+              | inr differs ↦
+                  let before : index < step = omega only (lives, differs) in
+                  let is_apart : ¬ (at cells index ≡ at cells step) = λ same.
+                    let turn =
+                      serve.turns.apart index step (before, is_early) (is_set, is_step) same in
+                    omega only (turn, lives) in
+                  rw sets (
+                    at_other it.holders _ _ _ is_apart
+                    ∙ now.held index (before, omega only lives) is_set)
+            ];
+            free = λ index late is_set is_slot.
+                let is_apart : ¬ (at cells index ≡ at cells step) = λ same.
+                  let turn =
+                    serve.turns.apart step index (omega only late, is_below marks index is_set)
+                      (is_step, is_set) (sym same) in
+                  omega only (turn, same, is_slot) in
+                rw sets (
+                  at_other it.holders _ _ _ is_apart
+                  ∙ now.free index (omega only late) is_set is_slot);
+          }
+
+  pub finds_roots : {it : Planned} {roots : List Value}
+      → length cells ≡ length marks
+      → IsAtStep marks cells last (length marks) it
+      → Each (IsSet marks) roots
+      → Each (λ root. length marks ≤ at last root) roots
+      → Each (IsAtCell it cells) roots
+  finds_roots size now are_set lasting = record {
+    node = λ index is_in.
+        let is_set = are_set.node index is_in in
+        let inside = is_below marks index is_set in
+        (omega only (inside, size), now.held index (inside, lasting.node index is_in) is_set);
+  }

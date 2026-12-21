@@ -1,0 +1,213 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What the macros that print build. It is public only for them.
+//!
+//! Unlike `pieces`, it writes each hole as it is given, so its type is the same for every print.
+
+use crate::fmt::eager::option_methods;
+use crate::fmt::formatter::{GATHERED_BYTES, Options};
+use crate::fmt::integer::Radix;
+use crate::fmt::{Alignment, Binary, Debug, Display, Error, Formatter, LowerExp, LowerHex, Octal, Result};
+use crate::fmt::{Pointer, UpperExp, UpperHex, Write};
+use crate::io::shared_stream::{self, Stream};
+use crate::string::String;
+
+const BATCH_BYTES: usize = 128;
+
+/// Defines the module that the compiler starts a print from.
+macro_rules! start {
+    ($module:ident, $stream:ident) => {
+        pub mod $module {
+            pub use crate::fmt::Alignment;
+            pub use core::option::Option;
+
+            pub struct Arguments;
+
+            impl Arguments {
+                #[inline(never)]
+                #[partial]
+                #[unconfined]
+                pub fn begin<'a>(room: &'a mut Option<super::Printer>, start: &str) -> &'a mut super::Printer {
+                    let printer = room.insert(super::Printer::new(&crate::io::shared_stream::$stream));
+                    printer.close_hole(Ok(()), start);
+                    printer
+                }
+            }
+        }
+    };
+}
+
+start!(output, OUTPUT);
+start!(error, ERROR);
+
+/// One print. No other thread's text comes between its pieces.
+#[derive(Drop)]
+pub struct Printer {
+    /// Pieces wait here, so that most prints lock the stream only once. It comes first, so that a
+    /// new value is moved in the same pieces as it was cleared.
+    batch: [u8; BATCH_BYTES],
+    stream: &'static Stream,
+    len: usize,
+    has_hold: bool,
+    written: shared_stream::Result<()>,
+    /// Those of the next hole.
+    options: Options,
+    /// Nothing is shown after an error.
+    shown: Result,
+    ghost fits: { len ≤ length batch },
+}
+
+// ---- Passing text to the stream
+
+impl Printer {
+    pub(crate) fn new(stream: &'static Stream) -> Printer {
+        let (written, options) = (Ok(()), Options::new());
+        Printer { stream, batch: [0; BATCH_BYTES], len: 0, has_hold: false, written, options, shown: Ok(()) }
+    }
+
+    /// Ends a print. Writing to a closed stream does nothing, and any other failure panics.
+    #[inline(never)]
+    #[partial]
+    #[unconfined]
+    pub fn print(&mut self) {
+        if let Err(errno) = self.finish() {
+            core::panicking::abort(self.stream.failure_text(errno));
+        }
+        if self.shown.is_err() {
+            super::impl_failed();
+        }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    pub(crate) fn finish(&mut self) -> shared_stream::Result<()>
+        ensures { specs.fmt.is_ok result ≡ true → specs.fmt.is_ok self.old.written ≡ true }
+    {
+        self.pass_on();
+        if self.has_hold {
+            self.stream.release();
+        }
+        self.written
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn pass_on(&mut self)
+        ensures { specs.fmt.is_ok self.new.written ≡ true → specs.fmt.is_ok self.old.written ≡ true }
+    {
+        if self.written.is_ok() {
+            self.written = self.stream.write_all(&self.batch[..self.len]);
+        }
+        self.len = 0;
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn pass_on_early(&mut self) {
+        if !self.has_hold {
+            self.stream.hold();
+            self.has_hold = true;
+        }
+        if self.len > 0 {
+            self.pass_on();
+        }
+    }
+}
+
+impl Write for Printer {
+    ghost failed = { λ it. Some (not (specs.fmt.is_ok it.written)) };
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn write_str(&mut self, text: &str) -> Result {
+        let end = self.len.saturating_add(text.len());
+        if let Some(room) = self.batch.as_mut_slice().get_mut(self.len..end) {
+            room.copy_from_slice(text.as_bytes());
+            self.len = end;
+            return Ok(());
+        }
+
+        self.pass_on_early();
+        if self.written.is_ok() {
+            self.written = self.stream.write_all(text.as_bytes());
+        }
+        if self.written.is_ok() { Ok(()) } else { Err(Error) }
+    }
+
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn write_char(&mut self, character: char) -> Result {
+        self.write_str(character.encode_utf8(&mut [0; 4]))
+    }
+
+    /// The `fmt` that is about to run may print or take a lock, so the stream has to be held and up to date.
+    #[partial]
+    #[never_panics]
+    #[unconfined]
+    fn string_for_fmt(&mut self) -> Option<&mut String> {
+        self.pass_on_early();
+        None
+    }
+
+    fn joins_pieces(&self) -> bool {
+        true
+    }
+}
+
+// ---- Holes
+//
+// These pass a reference along, since at O0 each value would have its own place in the caller's frame.
+
+option_methods!(Printer, [&mut] -> &mut Self);
+
+impl Printer {
+    /// `after` is the text up to the next hole.
+    #[inline(never)]
+    #[partial]
+    #[unconfined]
+    pub fn display<T: Display>(&mut self, value: &T, after: &str) -> &mut Printer {
+        if self.shown.is_ok() {
+            let options = self.options;
+            let shown = T::fmt_to(value, &mut Formatter::new(&mut *self, options));
+            self.close_hole(shown, after);
+        }
+        self
+    }
+
+    #[partial]
+    #[unconfined]
+    fn close_hole(&mut self, shown: Result, after: &str) {
+        self.options = Options::new();
+        self.shown = if shown.is_ok() && !after.is_empty() { self.write_str(after) } else { shown };
+    }
+}
+
+/// The same as `display`, for a trait that has only `fmt`.
+macro_rules! show_by {
+    ($($trait_name:ident $method:ident),*) => {$(
+        impl Printer {
+            #[inline(never)]
+            #[partial]
+            #[unconfined]
+            pub fn $method<T: $trait_name>(&mut self, value: &T, after: &str) -> &mut Printer {
+                if self.shown.is_ok() {
+                    self.string_for_fmt();
+                    let mut gathered = String::with_capacity(GATHERED_BYTES);
+                    let shown = T::fmt(value, &mut Formatter::new(&mut gathered, self.options));
+                    let passed = self.write_str(gathered.as_str());
+                    self.close_hole(passed.and(shown), after);
+                }
+                self
+            }
+        }
+    )*};
+}
+
+show_by!(Debug debug, Binary binary, Octal octal, LowerHex lower_hex, UpperHex upper_hex);
+show_by!(LowerExp lower_exp, UpperExp upper_exp, Pointer pointer);

@@ -1,0 +1,306 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for an intrinsic loads its operands, operates on them, and assigns the answer.
+
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, set_register
+from Rattle.x64_refinement.specs.Convention use bytes_from, word_bytes
+from Rattle.x64_refinement.specs.Instructions use Rax
+from Rattle.x64_refinement.specs.Internal.Codegen use as_scalar
+from Rattle.x64_refinement.specs.Internal.Frame use Repr, local_repr, scalar_repr, unit_repr
+from Rattle.x64_refinement.specs.Internal.Intrinsic use
+    FetchByRetrying, IntrinsicCode, LoadOperands, Operate, ScalarIntrinsic, TakeAnswer, retries
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, DescribedIn, Heap, HoldsIn, advances_reflexive, along, assuming,
+    at_address, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Changes use Performs, with_changes, with_value
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Addresses use
+    addr_operates, expose_operates, with_addr_operates, with_exposed_operates
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use
+    Operates, Poised, TakesAnswer, if_available, if_found, no_action, no_answer, run_load_operands
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Atomics use
+    atomic_load_operates, atomic_store_operates, compare_exchange_operates, fence_operates,
+    fetch_add_operates, fetch_sub_operates, swap_operates
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.FetchLoop use
+    MayGoRound, if_fetching, run_retry_loop
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Funnels use funnel_performs
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Locked use with_frame
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Moving use move_value_performs
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Offsets use
+    distance_operates, offset_operates, prefetch_operates, spin_loop_operates
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Repeat use repeat_performs
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Routines use
+    map_pages_operates, remap_pages_operates, spawn_operates, system_call_operates,
+    unmap_pages_operates, wait_operates, wake_operates
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Wide use wide_performs
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    CanHold, Ready, Scope, housed_is_unlent, kept, local_place, stays_in, typed_repr
+from Rattle.x64_refinement.specs.Lemmas.Operands use finishing, run_extend, run_store_scalar
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr
+from Rattle.x64_refinement.specs.Lemmas.Tables.Routines use IsRunning
+from Rattle.x64_refinement.specs.Lemmas.Values use extend, represents_of_holds
+from RattleDenotation.Context use Action
+from RattleDenotation.Denotation use Flow, finish_with, normally, run_action, run_fetch, run_rvalue
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, update
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleFunction.Cache use no_updates
+from RattleLanguage.Options use traverse
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use
+    BinaryOp, Intrinsic, Local, Mode, Operand, Ordering, Rvalue, Ty, assign, expose_provenance,
+    intrinsic, local_types, with_addr, with_exposed_provenance
+from RattleLanguage.Target use has_intrinsic, x86_64
+from RattleLanguage.Value use Value, ptr
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc
+from RattleTrees.Tree use ◌>>=◌
+from native.List use length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {h : Heap} (from : ℕ) {to : ℕ}
+    {s : Core} {next : Value → Computation} (poised : Poised aim h s to next) where
+  operates : (name : Intrinsic) (values : List Value) → Operates at aim h from to s next name values
+  operates Intrinsic.addr = addr_operates at from poised
+  operates with_addr = with_addr_operates at from poised
+  operates expose_provenance = expose_operates at from poised
+  operates with_exposed_provenance = with_exposed_operates at from poised
+  operates Intrinsic.offset = offset_operates at from poised
+  operates Intrinsic.distance = distance_operates at from poised
+  operates Intrinsic.prefetch = prefetch_operates at from poised
+  operates Intrinsic.spin_loop = spin_loop_operates at from poised
+  operates (Intrinsic.atomic_load order ty) = atomic_load_operates at from poised order ty
+  operates (Intrinsic.atomic_store order ty) = atomic_store_operates at from poised order ty
+  operates (Intrinsic.swap order ty) = swap_operates at from poised order ty
+  operates (Intrinsic.compare_exchange order ty) = compare_exchange_operates at from poised order ty
+  operates (Intrinsic.fetch (BinaryOp.add Mode.wrapping) order ty) =
+      fetch_add_operates at from poised order ty
+  operates (Intrinsic.fetch (BinaryOp.sub mode) order ty) =
+      fetch_sub_operates at from poised mode order ty
+  operates Intrinsic.fence = fence_operates at from poised
+  operates Intrinsic.map_pages = map_pages_operates at from poised
+  operates Intrinsic.unmap_pages = unmap_pages_operates at from poised
+  operates Intrinsic.remap_pages = remap_pages_operates at from poised
+  operates Intrinsic.spawn = spawn_operates at from poised
+  operates Intrinsic.wait = wait_operates at from poised
+  operates Intrinsic.wake = wake_operates at from poised
+  operates (Intrinsic.system_call name) = system_call_operates at from poised name
+  operates _ = λ _ never. absurd never
+
+pub has_local_repr : {linked : Linked} {this : Activation linked} {local : Local} {value : Value}
+    → CanHold this local value
+    → HasRepr this (local_repr this.plan local) value
+has_local_repr {this} {local} {value} can_hold = typed_repr this local value can_hold.is_typed
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {s : Core} {scope : Scope this} {locals : Locals} (from to : ℕ)
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) (target : Local) (value : Value)
+    (can_hold : CanHold this target value) where
+  run_take_answer : (repr : Repr)
+      → local_repr this.plan target ≡ repr
+      → HasRepr this repr value
+      → TakeAnswer this.plan repr target at from to
+      → HoldsIn this h.shared value (word_bytes (s.register Rax))
+      → ((t : Core)
+          → Ready scope scope.bottom (update locals target value) h.shared (kept t)
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_take_answer unit_repr is_unit has_repr is_empty _ rest =
+      let emptied =
+        with_changes ready.frame target h.shared s.bytes advances_reflexive ready.frame.in_frame
+          no_updates λ _ _ _. refl in
+      at_address is_empty (
+        rest s (
+          with_frame ready (
+            with_value locals target value emptied (record {
+              can_hold = can_hold;
+              holds = λ _.
+                  subst⁻¹
+                    (λ it.
+                      HoldsIn this h.shared it
+                        (bytes_from (local_place scope target).start s.bytes))
+                    has_repr (no_answer this h.shared _);
+              is_extended = λ is_scalar _. absurd (cc only (is_scalar, is_unit));
+              is_out = stays_in scope emptied.is_scope λ never. cc only (is_unit, never);
+              is_away = housed_is_unlent this.plan λ never. cc only (is_unit, never);
+            }))))
+  run_take_answer (scalar_repr kind) is_scalar has_repr code holds rest =
+      assuming {aim = aim} {h = h} {s = s} λ _ words.
+        let t = set_register Rax (extend kind (s.register Rax)) s in
+        run_extend at code.middle kind code.first (
+          run_store_scalar at to {s = t} ready target value
+            (record {
+              fact = is_scalar ∙ ap (λ repr. scalar_repr (as_scalar repr)) (sym is_scalar);
+              code = code.rest;
+            })
+            can_hold
+            (represents_of_holds (the_declarations this) this.host.is_linked.is_for_x86
+              (DescribedIn this h.shared.tables) h.shared.memory (s.register Rax) value kind
+              has_repr (words.register Rax) holds)
+            λ bytes. rest (record t { bytes = bytes }))
+  run_take_answer _ _ _ code _ _ = absurd code
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (locals : Locals) (next : Value → Computation) (middle to : ℕ)
+    (takes_answer : TakesAnswer aim scope locals to next) (is_running : IsRunning this aim.frames)
+    (h : Heap) (from : ℕ) (s : Core)
+    (ready : Ready scope scope.bottom locals h.shared (kept s)) where
+  poised_at : (now : Heap) (t : Core)
+      → Ready scope scope.bottom locals now.shared (kept t)
+      → Poised aim now t to next
+  poised_at _ _ is_ready = record {
+    scope = scope;
+    locals = locals;
+    ready = is_ready;
+    takes_answer = takes_answer;
+  }
+
+  pub loads_and_operates : (name : Intrinsic) (operands : List Operand) (values : List Value)
+      → LoadOperands this.plan 0 operands at from middle
+      → Operate this.plan name (length operands) at middle to
+      → traverse (Expressions.read (the_context this) locals) operands ≡ some values
+      → At aim (run_action (intrinsic_action (the_context this) name values) >>= next) h from s
+  loads_and_operates name operands values loading code found =
+      run_load_operands at operands values 0 6 from middle s refl ready loading found
+        λ t facts _ given.
+          operates at middle
+            (poised_at h t (subst⁻¹ (Ready scope scope.bottom locals h.shared) facts.0 ready)) name
+            values (subst (λ count. Operate this.plan name count at middle to) facts.1 code) given
+
+scalar_performs :
+    (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (target : Local) (name : Intrinsic) (operands : List Operand)
+    → ((action : Option Action)
+        → run_rvalue (the_context this).declarations.target (intrinsic name operands) action
+          ≡ run_action action)
+    → ScalarIntrinsic this.plan target name operands at from to
+    → Performs aim scope from to (assign target (intrinsic name operands))
+scalar_performs at {this} aim scope from to target name operands is_one_step code locals h s rest
+      budget ready afterwards =
+    let next = λ (value : Value).
+      finish_with (the_context this) (local_types this.plan.f) locals target value >>= rest in
+    along (bind_assoc _ _ rest ∙ ap (λ tree. tree >>= next) (is_one_step _)) (
+      if_available next (has_intrinsic (the_context this).declarations.target name) _ (
+        if_found next (traverse (Expressions.read (the_context this) locals) operands)
+          (intrinsic_action (the_context this) name)
+          λ values found.
+            loads_and_operates at aim scope locals next code.middle code.rest.middle
+              (λ value after u is_ready holds. finishing locals target value rest λ can_hold.
+                run_take_answer at code.rest.middle to is_ready target value can_hold _ refl
+                  (has_local_repr can_hold) code.rest.rest holds (afterwards _ after))
+              budget.0 h from s ready name operands values code.first code.rest.first found))
+
+abbrev pub assigning : {linked : Linked}
+    → Activation linked
+    → Locals
+    → Local
+    → (Flow → Computation)
+    → Value
+    → Computation
+assigning this locals target rest value =
+    finish_with (the_context this) (local_types this.plan.f) locals target value >>= rest
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this) (to : ℕ)
+    (target : Local) (locals : Locals) (rest : Flow → Computation)
+    (afterwards : (changed : Locals) (after : Heap) (t : Core)
+      → Ready scope scope.bottom changed after.shared (kept t)
+      → At aim (rest (normally changed)) after to t) where
+  pub takes_old_value : (middle : ℕ)
+      → TakeAnswer this.plan (local_repr this.plan target) target at middle to
+      → TakesAnswer aim scope locals middle (assigning this locals target rest)
+  takes_old_value middle code answer after u is_ready holds =
+      finishing locals target answer rest λ can_hold.
+        run_take_answer at middle to is_ready target answer can_hold _ refl
+          (has_local_repr can_hold) code holds (afterwards _ after)
+
+  pub run_retrying :
+      (operator : BinaryOp) (order : Ordering) (ty : Ty) (from : ℕ) (h : Heap) (s : Core)
+      → Ready scope scope.bottom locals h.shared (kept s)
+      → ((middle : ℕ)
+          → TakeAnswer this.plan (local_repr this.plan target) target at middle to
+          → MayGoRound at scope locals middle (assigning this locals target rest) aim)
+      → (operands : List Operand)
+      → FetchByRetrying this.plan target (Intrinsic.fetch operator order ty) operands at from to
+      → At aim
+          (run_fetch x86_64 operator (
+              Expressions.evaluate
+                (the_context this)
+                locals
+                (intrinsic (Intrinsic.fetch operator order ty) operands))
+            >>= assigning this locals target rest)
+          h from s
+  run_retrying operator order ty from h s ready may_go_round (first ∷ second ∷ others) code =
+      let reading = Expressions.read (the_context this) locals in
+      let next = assigning this locals target rest in
+      let Fetches = λ (values : List Value).
+        At aim
+          (run_fetch x86_64 operator
+              (intrinsic_action (the_context this) (Intrinsic.fetch operator order ty) values)
+            >>= next)
+          h from s in
+      if_fetching operator next (traverse reading (first ∷ second ∷ others))
+        (intrinsic_action (the_context this) (Intrinsic.fetch operator order ty))
+        λ values found.
+          let (place, has_place, after_first) = bind_found (reading first) _ found in
+          let (tail, has_tail, joins) =
+            bind_found (traverse reading (second ∷ others)) _ after_first in
+          let (value, has_value, after_second) = bind_found (reading second) _ has_tail in
+          let (extra, _, joins_tail) = bind_found (traverse reading others) _ after_second in
+          let are_values : place ∷ value ∷ extra ≡ values = cc only (joins, joins_tail) in
+          subst Fetches are_values (
+            (elim place as (λ it. reading first ≡ some it → Fetches (it ∷ value ∷ extra)) [
+              | ptr pointer ↦ λ is_pointer.
+                  elim extra as (λ more. Fetches (ptr pointer ∷ value ∷ more)) [
+                    | [] ↦
+                        run_retry_loop at aim h s ready operator order ty _ code.fact first second
+                          pointer value is_pointer has_value from code.code.middle code.code.first
+                          next (may_go_round _ code.code.rest) (takes_old_value _ code.code.rest)
+                    | _ ∷ _ ↦ no_action next
+                  ]
+              | _ ↦ λ _. no_action next
+            ])
+              has_place)
+  run_retrying _ _ _ _ _ _ _ _ _ never = absurd never
+
+pub intrinsic_performs :
+    (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (target : Local) (name : Intrinsic) (operands : List Operand)
+    → IntrinsicCode this.plan scope.depth target name operands at from to
+    → retries name ≡ false
+    → Performs aim scope from to (assign target (intrinsic name operands))
+intrinsic_performs at aim scope from to target (Intrinsic.repeat ty) operands code _ =
+    repeat_performs at aim scope from to target ty operands code
+intrinsic_performs at aim scope from to target (Intrinsic.fetch (BinaryOp.add mode) order ty)
+      operands code _ =
+    scalar_performs at aim scope from to target (Intrinsic.fetch (BinaryOp.add mode) order ty)
+      operands (λ _. refl) code
+intrinsic_performs at aim scope from to target (Intrinsic.fetch (BinaryOp.sub mode) order ty)
+      operands code _ =
+    scalar_performs at aim scope from to target (Intrinsic.fetch (BinaryOp.sub mode) order ty)
+      operands (λ _. refl) code
+intrinsic_performs _ _ _ _ _ _ (Intrinsic.fetch _ _ _) _ _ is_straight =
+    absurd (cc only is_straight)
+intrinsic_performs at aim scope from to target (Intrinsic.select ty) operands code _ =
+    move_value_performs at aim scope from to target (Intrinsic.select ty) operands code
+intrinsic_performs at aim scope from to target (Intrinsic.black_box ty) operands code _ =
+    move_value_performs at aim scope from to target (Intrinsic.black_box ty) operands code
+intrinsic_performs at aim scope from to target (Intrinsic.transmute old new) operands code _ =
+    move_value_performs at aim scope from to target (Intrinsic.transmute old new) operands code
+intrinsic_performs at aim scope from to target (Intrinsic.wide operator pair) operands code _ =
+    wide_performs at aim scope from to target operator pair operands code
+intrinsic_performs at aim scope from to target Intrinsic.funnel_shl operands code _ =
+    funnel_performs at aim scope from to target true operands code
+intrinsic_performs at aim scope from to target Intrinsic.funnel_shr operands code _ =
+    funnel_performs at aim scope from to target false operands code
+intrinsic_performs at aim scope from to target name operands code _ =
+    scalar_performs at aim scope from to target name operands (λ _. refl) code
+
+abbrev pub is_loop : Rvalue → Bool
+is_loop (intrinsic name _) = retries name
+is_loop _ = false

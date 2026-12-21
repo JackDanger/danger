@@ -1,0 +1,587 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Memory only ever holds numbers below 256.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌
+from Prim.Native.String use String
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Operations use
+    AtomicOp, Request, RequestAnswer, atomic, atomic_load, atomic_store, await_reply,
+    compare_exchange, fence, find_thread_local, on_memory, on_world, plain, remap_pages, swap,
+    update, update_if, wait, wake
+from RattleDenotation.Platform use Buffer, OpenCall, SystemCall
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use
+    Bytes, Range, end_of, from_list, from_offset, in_range, is_inside, overlap, overwrite, range,
+    read_number
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, expose, find_exposed, find_static, free_stack,
+    free_thread_local, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all, any, bind, is_some, only_if
+from RattleLanguage.Proofs.Copying use stores_bytes
+from RattleLanguage.Proofs.Information use AreBytes
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Syntax use Ordering, Static, StaticId, acquire_release, seq_cst
+from RattleLanguage.Target use Endianness, Target, address_space, signed_word
+from RattleLanguage.Value use BlockId, Byte, Pointer, Value, byte, fits, no_provenance, uninit
+from RattleMachine.History use
+    Access, History, Message, insert_message, join, learn, message_at_age, messages_at,
+    record_access, set_messages
+from RattleMachine.Statics use Placement, add_static, add_statics, initial_memory, value_of_constant
+from RattleMachine.World use
+    RequestChoice, World, access_at, before_seq_cst, fill_buffers, may_write, needs_a_number,
+    perform, perform_atomic, perform_plain, plain_access, reads, send_buffers, skips_nothing_fenced,
+    start_call, written
+from RattleMemory.Memory use
+    Block, BlockKind, Memory, MemoryChoice, ThreadId, access, allocate, block_id, deallocate,
+    find_block, holds_static, is_clear_of, is_pages, is_stack, is_thread_local, load_bytes,
+    mark_exposed, new_block, pages, perform_memory, pointer_into, stack, static, store_bytes,
+    thread_local, unmap, write_block
+from RattleMemory.Proofs.Memory use IfDone
+from RattleMemory.Result use Result, assume, assumed, done, require, required, ◌>>=◌
+from RattleMemory.ThreadLocals use cleanup, is_copy_of, own_copy
+from RattleOneThread.Proofs.Following use GivesBytes, WritesBytes
+from RattlePruning.Proofs.Live use Every, IfSome
+from RattlePruning.Proofs.Machine.Results use after, after_any, after_found, either_done
+from RattlePruning.Proofs.Options use
+    every_at, every_both, every_cons, every_head, every_tail, found_holds, no_element, only_if_holds
+from RattlePruning.Pruned use context_in, static_terms
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, get_or, length, set
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+any_number : (found : Option ℕ) (expected : ℕ) (new : Bytes)
+    → AreBytes new
+    → IfSome AreBytes (bind found λ n. only_if (eqb n expected) new)
+any_number (some n) expected new it = only_if_holds AreBytes (eqb n expected) new it
+any_number none _ _ _ = tt
+
+second_holds : (a b : Bool) → a && b ≡ true → b ≡ true
+second_holds true _ it = it
+second_holds false _ never = absurd (false≢true never)
+
+every_set : {A : Type 0} {P : A → Type 0} (list : List A) (index : ℕ) (a : A)
+    → Every P list
+    → P a
+    → Every P (set list index a)
+every_set [] _ _ it _ = it
+every_set (_ ∷ _) zero _ it holds = every_cons holds (every_tail it)
+every_set (_ ∷ rest) (suc index) a it holds =
+    every_cons (every_head it) (every_set rest index a (every_tail it) holds)
+
+abbrev pub HasBytes : Memory → Type 0
+HasBytes = Every λ (block : Block). AreBytes block.contents
+
+overwritten :
+    (r : Range) (new old : Bytes) → AreBytes new → AreBytes old → AreBytes (overwrite r new old)
+overwritten r new old first second i =
+    elim (in_range r i)
+      as (λ test. is_byte (elim test [ true ↦ new (i - r.start) | false ↦ old i ]) ≡ true) [
+        | true ↦ first _
+        | false ↦ second i
+      ]
+
+mod _ (memory : Memory) (valid : HasBytes memory) where
+  abbrev IsValid : Block → Type 0
+  IsValid block = AreBytes block.contents
+
+  found_has_bytes :
+      (id : BlockId) (block : Block) → get_elem? memory id ≡ some block → IsValid block
+  found_has_bytes id _ found = found_holds IsValid found (every_at memory id valid)
+
+  abbrev Accessed : BlockId × Block → Type 0
+  Accessed found = IsValid found.1
+
+  access_has_bytes : (pointer : Pointer) (size : ℕ) → IfDone (access memory pointer size) Accessed
+  access_has_bytes pointer size = after_any Accessed (required (block_id pointer)) _ λ id.
+      after_found Accessed (get_elem? memory id) _ λ block found.
+        after_any Accessed
+          (require (block.live && is_inside (range pointer.address size) block.addresses)) _
+          λ _.
+            after_any Accessed
+              (require (not (any (overlap (range pointer.address size)) block.holes))) _
+              λ _. found_has_bytes id block found
+
+  pub load_has_bytes :
+      (pointer : Pointer) (size align : ℕ) → IfDone (load_bytes memory pointer size align) AreBytes
+  load_has_bytes pointer size align =
+      after_any AreBytes (require (eqb (pointer.address % align) 0)) _ λ _.
+        either_done AreBytes (eqb size 0) (done λ _. uninit) _ (λ _. refl)
+          (after AreBytes Accessed (access memory pointer size) _ (access_has_bytes pointer size)
+            λ found it.
+              overwritten (range 0 size) (from_offset pointer.address found.1.contents)
+                (λ _. uninit) (λ i. it (pointer.address + i)) λ _. refl)
+
+  pub store_has_bytes : (pointer : Pointer) (size align : ℕ) (bytes : Bytes)
+      → AreBytes bytes
+      → IfDone (store_bytes memory pointer size align bytes) HasBytes
+  store_has_bytes pointer size align bytes holds =
+      after_any HasBytes (require (eqb (pointer.address % align) 0)) _ λ _.
+        either_done HasBytes (eqb size 0) (done memory) _ valid (
+          after HasBytes Accessed (access memory pointer size)
+            (write_block memory pointer size bytes) (access_has_bytes pointer size)
+            λ found it. after_any HasBytes (require found.1.writable) _ λ _.
+              every_set memory found.0 _ valid
+                (overwritten (range pointer.address size) bytes found.1.contents holds it))
+
+  abbrev pub Allocated : Pointer × Memory → Type 0
+  Allocated it = Unit {0} × HasBytes it.1
+
+  pub allocate_has_bytes : (target : Target) (new : Block) (align : ℕ)
+      → AreBytes new.contents
+      → IfDone (allocate target new align memory) Allocated
+  allocate_has_bytes target new align contents =
+      after_any Allocated
+        (assume (ltb 0 new.addresses.start && eqb (new.addresses.start % align) 0)) _
+        λ _. after_any Allocated (assume (ltb (end_of new.addresses) (address_space target))) _ λ _.
+          after_any Allocated (assume (all (is_clear_of new.addresses) memory)) _
+            λ _. (tt, every_both memory [ new ] valid (every_cons contents no_element))
+
+  free_has_bytes : (pointer : Pointer) (size : ℕ) (may_free : BlockKind → Bool)
+      → IfDone (deallocate memory pointer size may_free) HasBytes
+  free_has_bytes pointer size may_free =
+      after HasBytes Accessed (access memory pointer size) _ (access_has_bytes pointer size)
+        λ found it.
+          after_any HasBytes (require (eqb size found.1.addresses.size && may_free found.1.kind)) _
+            λ _. every_set memory found.0 _ valid it
+
+  unmap_has_bytes : (pointer : Pointer) (page_size size : ℕ)
+      → IfDone (unmap memory pointer page_size size) HasBytes
+  unmap_has_bytes pointer page_size size =
+      after HasBytes Accessed (access memory pointer size) _ (access_has_bytes pointer size)
+        λ found it.
+          after_any HasBytes
+            (require (
+              is_pages found.1.kind
+              && eqb (pointer.address % page_size) 0
+              && (eqb (size % page_size) 0
+                  || eqb (pointer.address + size) (end_of found.1.addresses))))
+            _ λ _. every_set memory found.0 _ valid it
+
+  expose_has_bytes : (found : Option BlockId) → HasBytes (mark_exposed found memory)
+  expose_has_bytes none = valid
+  expose_has_bytes (some id) = by_block (get_elem? memory id) (every_at memory id valid)
+    where
+      by_block : (found : Option Block)
+          → IfSome IsValid found
+          → HasBytes (elim found [
+            | some block ↦ set memory id (record block { exposed = true })
+            | none ↦ memory
+          ])
+      by_block (some block) holds = every_set memory id _ valid holds
+      by_block none _ = valid
+
+  pub own_copy_has_bytes :
+      (target : Target) (me : ThreadId) (id : StaticId) (size align address : ℕ)
+      → IfDone (own_copy target me id size align address memory) Allocated
+  own_copy_has_bytes target me id size align address =
+      by_search (find_block (is_copy_of id me) 0 memory)
+    where
+      by_search : (found : Option (BlockId × Block))
+          → IfDone
+              (elim found as (λ _. Result (Pointer × Memory)) [
+                | some it ↦ done (pointer_into it.0 it.1.addresses.start, memory)
+                | none ↦
+                    allocate target
+                      (new_block
+                        (thread_local id me)
+                        (range address size)
+                        λ _. byte 0 no_provenance)
+                      align memory
+              ])
+              Allocated
+      by_search (some _) = (tt, valid)
+      by_search none = allocate_has_bytes target _ align λ _. refl
+
+  abbrev pub Performed : (o : MemoryOp) → MemoryAnswer o × Memory → Type 0
+  Performed o it = GivesBytes (inl (on_memory o)) it.0 × HasBytes it.1
+
+  pub memory_op_has_bytes : (target : Target) (o : MemoryOp) (choice : MemoryChoice o)
+      → WritesBytes (inl (on_memory o))
+      → IfDone (perform_memory target o choice memory) (Performed o)
+  memory_op_has_bytes _ (load pointer size align) _ _ =
+      after (Performed (load pointer size align)) AreBytes (load_bytes memory pointer size align) _
+        (load_has_bytes pointer size align) λ _ it. (it, valid)
+  memory_op_has_bytes _ (store pointer size align bytes) _ holds =
+      after (Performed (store pointer size align bytes)) HasBytes
+        (store_bytes memory pointer size align bytes) _
+        (store_has_bytes pointer size align bytes holds) λ _ it. (tt, it)
+  memory_op_has_bytes target (allocate_stack size align) address _ =
+      allocate_has_bytes target (new_block stack (range address size) λ _. uninit) align λ _. refl
+  memory_op_has_bytes _ (free_stack pointer size) _ _ =
+      after (Performed (free_stack pointer size)) HasBytes (deallocate memory pointer size is_stack)
+        _ (free_has_bytes pointer size is_stack) λ _ it. (tt, it)
+  memory_op_has_bytes _ (free_thread_local pointer size) _ _ =
+      after (Performed (free_thread_local pointer size)) HasBytes
+        (deallocate memory pointer size is_thread_local) _
+        (free_has_bytes pointer size is_thread_local) λ _ it. (tt, it)
+  memory_op_has_bytes _ (map_pages _) none _ = (tt, valid)
+  memory_op_has_bytes target (map_pages size) (some address) _ =
+      let new = new_block pages (range address size) λ _. byte 0 no_provenance in
+      after (Performed (map_pages size)) Allocated (allocate target new target.page_size memory) _
+        (allocate_has_bytes target new target.page_size λ _. refl) λ _ it. it
+  memory_op_has_bytes target (unmap_pages pointer size) _ _ =
+      after (Performed (unmap_pages pointer size)) HasBytes
+        (unmap memory pointer target.page_size size) _
+        (unmap_has_bytes pointer target.page_size size) λ _ it. (tt, it)
+  memory_op_has_bytes _ (expose pointer) _ _ = (tt, expose_has_bytes (block_id pointer))
+  memory_op_has_bytes _ (find_exposed address) _ _ = (tt, valid)
+  memory_op_has_bytes _ (find_static id) _ _ =
+      after_any (Performed (find_static id)) (required (find_block (holds_static id) 0 memory)) _
+        λ _. (tt, valid)
+
+written_has_bytes :
+    (order : Endianness) (ordering : Ordering) (o : AtomicOp) (pointer : Pointer) (size : ℕ)
+    (old : Bytes)
+    → WritesBytes (inl (on_world (atomic ordering o pointer size)))
+    → IfSome AreBytes (written order o size old)
+written_has_bytes _ _ atomic_load _ _ _ _ = tt
+written_has_bytes _ _ (atomic_store _) _ _ _ holds = holds
+written_has_bytes _ _ (swap _) _ _ _ holds = holds
+written_has_bytes order _ (compare_exchange expected new) _ size old holds =
+    any_number (read_number order size old) expected new holds
+written_has_bytes _ _ (update _) _ _ old holds = holds old
+written_has_bytes order _ (update_if expected change) _ size old holds =
+    any_number (read_number order size old) expected (change old) (holds old)
+
+either_bytes : (test : Bool) (a b : Bytes) → AreBytes a → AreBytes b → AreBytes (cond test a b)
+either_bytes true _ _ first _ = first
+either_bytes false _ _ _ second = second
+
+listed_bytes : (list : List Byte) → all is_byte list ≡ true → AreBytes (from_list list)
+listed_bytes [] _ _ = refl
+listed_bytes (_ ∷ _) holds zero = grind_qf only holds
+listed_bytes (_ ∷ rest) holds (suc i) = listed_bytes rest (grind_qf only holds) i
+
+after_assuming : {B : Type 0} (P : B → Type 0) (test : Bool) (next : Unit {0} → Result B)
+    → (test ≡ true → IfDone (next tt) P)
+    → IfDone (assume test >>= next) P
+after_assuming _ true _ rest = rest refl
+after_assuming _ false _ _ = tt
+
+abbrev pub InBytes : World → Type 0
+InBytes world = HasBytes world.memory
+
+mod _ (target : Target) (me : ThreadId) where
+  plain_by_memory :
+      (o : MemoryOp) (choice : MemoryChoice o) (world : World) (Q : MemoryAnswer o → Type 0)
+      → IfDone (perform_memory target o choice world.memory) (λ it. Q it.0 × HasBytes it.1)
+      → IfDone (perform_plain target me o choice world) λ it. Q it.0 × InBytes it.1
+  plain_by_memory o choice world Q performed =
+      after (λ (it : MemoryAnswer o × World). Q it.0 × InBytes it.1) _
+        (perform_memory target o choice world.memory) _ performed
+        λ result holds.
+          after_any (λ (it : MemoryAnswer o × World). Q it.0 × InBytes it.1)
+            (elim (plain_access o result.0) as (λ _. Result History) [
+              | some new ↦ record_access me new world.history
+              | none ↦ done world.history
+            ])
+            _ λ _. holds
+
+  abbrev Found : Bytes × World → Type 0
+  Found it = InBytes it.1
+
+  mod _ (pointer : Pointer) (size age : ℕ) (world : World) (valid : InBytes world)
+      (is_update : Bool) (current : Bytes) (as_read : Access) (messages : List Message)
+      (found : Message) (acquired : History) where
+    abbrev finish : Option Bytes → Result (Bytes × World)
+    finish result = elim result [
+      | none ↦ do
+        history ← record_access me as_read acquired
+        done (found.bytes, record world { history = history })
+      | some bytes ↦ do
+        _ ← insert_message found age messages
+        history ← record_access me (record as_read { writes = true }) acquired
+        let new : Message = record {
+          access = length world.history.accesses;
+          bytes = overwrite (range 0 size) bytes λ _. uninit;
+          view = history.views me;
+          is_update = is_update;
+        }
+        inserted ← insert_message new age messages
+        memory ← store_bytes world.memory pointer size size (cond (eqb age 0) bytes current)
+        done (found.bytes,
+            record world {
+              memory = memory;
+              history = set_messages as_read.location inserted history;
+            })
+    ]
+
+    finish_has_bytes : (result : Option Bytes)
+        → IfSome AreBytes result
+        → AreBytes current
+        → IfDone (finish result) Found
+    finish_has_bytes none _ _ = after_any Found (record_access me as_read acquired) _ λ _. valid
+    finish_has_bytes (some bytes) holds is_current =
+        after_any Found (insert_message found age messages) _ λ _.
+          after_any Found (record_access me (record as_read { writes = true }) acquired) _
+            λ history.
+              let new : Message = record {
+                access = length world.history.accesses;
+                bytes = overwrite (range 0 size) bytes λ _. uninit;
+                view = history.views me;
+                is_update = is_update;
+              } in
+              after_any Found (insert_message new age messages) _ λ _.
+                after Found HasBytes
+                  (store_bytes world.memory pointer size size (cond (eqb age 0) bytes current)) _
+                  (store_has_bytes world.memory valid pointer size size
+                    (cond (eqb age 0) bytes current)
+                    (either_bytes (eqb age 0) bytes current holds is_current))
+                  λ _ memory. memory
+
+  atomic_has_bytes :
+      (order : Ordering) (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (world : World)
+      → InBytes world
+      → WritesBytes (inl (on_world (atomic order o pointer size)))
+      → IfDone (perform_atomic target me o pointer size age world) Found
+  atomic_has_bytes order o pointer size age world valid holds =
+      after Found AreBytes (load_bytes world.memory pointer size size) _
+        (load_has_bytes world.memory valid pointer size size)
+        λ current is_current.
+          after_any Found (required (access_at pointer size false true)) _ λ as_read.
+            let messages = messages_at as_read.location current world.history in
+            after_any Found (message_at_age (world.history.views me) age messages) _ λ found.
+              after_any Found
+                (require (
+                  not (needs_a_number o)
+                  || is_some (read_number target.endianness size found.bytes)))
+                _
+                λ _.
+                  after_any Found
+                    (cond (may_write o) (store_bytes world.memory pointer size size current)
+                      (done world.memory))
+                    _
+                    λ _.
+                      finish_has_bytes pointer size age world valid (reads o) current as_read
+                        messages found
+                        (cond (reads o) (learn me found.view world.history) world.history)
+                        (written target.endianness o size found.bytes)
+                        (written_has_bytes target.endianness order o pointer size found.bytes holds)
+                        is_current
+
+  loading_has_bytes : (buffer : Buffer) (world : World)
+      → InBytes world
+      → IfDone
+          (perform_plain target me (load buffer.start buffer.size 1) tt world)
+          λ it. Unit {0} × InBytes it.1
+  loading_has_bytes buffer world valid =
+      plain_by_memory (load buffer.start buffer.size 1) tt world (λ _. Unit)
+        (after_any (λ (it : Bytes × Memory). Unit × HasBytes it.1)
+          (load_bytes world.memory buffer.start buffer.size 1) _ λ _. (tt, valid))
+
+  send_has_bytes : (junk : ℕ → ℕ) (buffers : List Buffer) (world : World)
+      → InBytes world
+      → IfDone (send_buffers target me junk buffers world) λ it. InBytes it.1
+  send_has_bytes _ [] _ valid = valid
+  send_has_bytes junk (buffer ∷ rest) world valid =
+      after (λ (it : List (List ℕ) × World). InBytes it.1)
+        (λ (it : Bytes × World). Unit × InBytes it.1)
+        (perform_plain target me (load buffer.start buffer.size 1) tt world) _
+        (loading_has_bytes buffer world valid)
+        λ loaded later.
+          after (λ (it : List (List ℕ) × World). InBytes it.1)
+            (λ (it : List (List ℕ) × World). InBytes it.1)
+            (send_buffers target me junk rest loaded.1) _
+            (send_has_bytes junk rest loaded.1 later.1) λ _ it. it
+
+  fill_has_bytes : (buffers : List Buffer) (received : List (List ℕ)) (world : World)
+      → InBytes world
+      → IfDone (fill_buffers target me buffers received world) InBytes
+  fill_has_bytes [] received _ valid =
+      after_any InBytes (assume (eqb (length received) 0)) _ λ _. valid
+  fill_has_bytes (buffer ∷ rest) received world valid =
+      let new = map (λ n. byte n no_provenance) (get_or received 0 []) in
+      let later = λ (it : World). fill_has_bytes rest (drop 1 received) it in
+      after_assuming InBytes (leb (length new) buffer.size && all is_byte new) _ λ fitting.
+        after InBytes AreBytes (load_bytes world.memory buffer.start buffer.size 1) _
+          (load_has_bytes world.memory valid buffer.start buffer.size 1)
+          λ old held.
+            let bytes = overwrite (range 0 (length new)) (from_list new) old in
+            after InBytes (λ (it : Unit {0} × World). Unit × InBytes it.1)
+              (perform_plain target me (store buffer.start buffer.size 1 bytes) tt world) _
+              (plain_by_memory (store buffer.start buffer.size 1 bytes) tt world (λ _. Unit)
+                (after (λ (it : Unit {0} × Memory). Unit × HasBytes it.1) HasBytes
+                  (store_bytes world.memory buffer.start buffer.size 1 bytes) _
+                  (store_has_bytes world.memory valid buffer.start buffer.size 1 bytes (
+                    overwritten (range 0 (length new)) (from_list new) old
+                      (listed_bytes new (second_holds (leb (length new) buffer.size) _ fitting))
+                      held))
+                  λ _ it. (tt, it)))
+              λ stored it. later stored.1 it.1
+
+  pub call_has_bytes :
+      (row : Option SystemCall) (name : String) (operands : List Value) (junk : ℕ → ℕ)
+      (world : World)
+      → InBytes world
+      → IfDone (start_call target me row name operands junk world) λ it. InBytes it.1
+  call_has_bytes found name operands junk world valid =
+      let P = λ (it : OpenCall × World). InBytes it.1 in
+      after_any P (required found) _ λ row.
+        let first = row.header operands in
+        after P (λ (it : Bytes × World). Unit × InBytes it.1)
+          (perform_plain target me (load first.start first.size 1) tt world) _
+          (loading_has_bytes first world valid)
+          λ header held.
+            let list = row.list header.0 operands in
+            after P (λ (it : Bytes × World). Unit × InBytes it.1)
+              (perform_plain target me (load list.start list.size 1) tt header.1) _
+              (loading_has_bytes list header.1 held.1)
+              λ loaded still.
+                after_any P (required (row.footprint header.0 loaded.0 operands)) _ λ footprint.
+                  after P (λ (it : List (List ℕ) × World). InBytes it.1)
+                    (send_buffers target me junk footprint.sent loaded.1) _
+                    (send_has_bytes junk footprint.sent loaded.1 still.1)
+                    λ sent later. after_any P (require (row.accepts sent.0)) _ λ _. later
+
+  abbrev pub Replied : (request : Request) → RequestAnswer request × World → Type 0
+  Replied request it = GivesBytes (inl (on_world request)) it.0 × InBytes it.1
+
+  plain_has_bytes : (o : MemoryOp) (choice : MemoryChoice o) (world : World)
+      → InBytes world
+      → WritesBytes (inl (on_memory o))
+      → IfDone (perform_plain target me o choice world) (Replied (plain o))
+  plain_has_bytes o choice world valid holds =
+      plain_by_memory o choice world (GivesBytes (inl (on_memory o)))
+        (memory_op_has_bytes world.memory valid target o choice holds)
+
+  pub request_has_bytes : (request : Request) (choice : RequestChoice request) (world : World)
+      → InBytes world
+      → WritesBytes (inl (on_world request))
+      → IfDone (perform target me request choice world) (Replied request)
+  request_has_bytes (plain o) choice world valid holds = plain_has_bytes o choice world valid holds
+  request_has_bytes (remap_pages _ _ _) none _ valid _ = (tt, valid)
+  request_has_bytes (remap_pages pointer size new_size) (some address) world valid _ =
+      let P = Replied (remap_pages pointer size new_size) in
+      let first = load pointer size 1 in
+      after P _ (perform_plain target me first tt world) _ (plain_has_bytes first tt world valid tt)
+        λ loaded a.
+          let old = unmap_pages pointer size in
+          after P _ (perform_plain target me old tt loaded.1) _
+            (plain_has_bytes old tt loaded.1 a.1 tt)
+            λ freed b.
+              let new = map_pages new_size in
+              after P _ (perform_plain target me new (some address) freed.1) _
+                (plain_has_bytes new (some address) freed.1 b.1 tt)
+                λ mapped c. after_any P (assumed mapped.0) _ λ moved.
+                  let last = store moved new_size 1 loaded.0 in
+                  after P _ (perform_plain target me last tt mapped.1) _
+                    (plain_has_bytes last tt mapped.1 c.1 a.0) λ _ d. (tt, d.1)
+  request_has_bytes (atomic acquire_release o pointer size) age world valid holds =
+      after (Replied (atomic acquire_release o pointer size)) Found
+        (perform_atomic target me o pointer size age world) _
+        (atomic_has_bytes acquire_release o pointer size age world valid holds) λ _ it. (tt, it)
+  request_has_bytes (atomic seq_cst o pointer size) age world valid holds =
+      after_any (Replied (atomic seq_cst o pointer size))
+        (assume (skips_nothing_fenced world pointer size age)) _
+        λ _.
+          after (Replied (atomic seq_cst o pointer size)) Found
+            (perform_atomic target me o pointer size age (before_seq_cst target me o world)) _
+            (atomic_has_bytes seq_cst o pointer size age (before_seq_cst target me o world) valid
+              holds)
+            λ _ it. (tt, it)
+  request_has_bytes (find_thread_local id size align) address world valid _ =
+      after (Replied (find_thread_local id size align)) _
+        (own_copy target me id size align address world.memory) _
+        (own_copy_has_bytes world.memory valid target me id size align address) λ _ it. it
+  request_has_bytes fence _ _ valid _ = (tt, valid)
+  request_has_bytes (wait pointer expected has_timeout) age world valid _ =
+      let P = Replied (wait pointer expected has_timeout) in
+      after_any P (assume (skips_nothing_fenced world pointer 4 age)) _ λ _.
+        after_any P (load_bytes world.memory pointer 4 4) _ λ current.
+          after_any P (required (access_at pointer 4 false true)) _ λ new.
+            after_any P
+              (message_at_age (join (world.history.views me) (world.history.woken pointer.address))
+                age (messages_at new.location current world.history))
+              _
+              λ found.
+                after_any P (required (read_number target.endianness 4 found.bytes)) _
+                  λ _. after_any P (record_access me new world.history) _ λ _. (tt, valid)
+  request_has_bytes (wake _ _) _ _ valid _ = (tt, valid)
+  request_has_bytes (await_reply it) (received, result) world valid _ =
+      let P = Replied (await_reply it) in
+      after P InBytes (fill_buffers target me it.filled received world) _
+        (fill_has_bytes it.filled received world valid)
+        λ _ last.
+          after_any P
+            (assume (
+              fits (signed_word target) result
+              && it.row.allows world.trace
+                  (record { request = it.request; received = received; result = result })))
+            _ λ _. (tt, last)
+
+pub cleanup_writes_nothing : (me id : ℕ) (found : Option Block)
+    → IfSome (λ o. WritesBytes (inl (on_memory o))) (bind found (cleanup me id))
+cleanup_writes_nothing _ _ none = tt
+cleanup_writes_nothing me id (some block) = by_kind block.kind
+  where
+    by_kind : (kind : BlockKind)
+        → IfSome
+            (λ o. WritesBytes (inl (on_memory o)))
+            (elim kind as (λ _. Option MemoryOp) [
+              | thread_local _ owner ↦
+                  only_if
+                    (eqb owner me && block.live)
+                    (free_thread_local (pointer_into id block.addresses.start) block.addresses.size)
+              | _ ↦ none
+            ])
+    by_kind (thread_local _ owner) =
+        only_if_holds (λ o. WritesBytes (inl (on_memory o))) (eqb owner me && block.live)
+          (free_thread_local (pointer_into id block.addresses.start) block.addresses.size) tt
+    by_kind _ = tt
+
+mod _ (program : Program) (placement : Placement program.declarations.target) where
+  abbrev contents : Static → Context → Layout → Option Bytes
+  contents item context layout =
+      bind (value_of_constant program placement item.id context item.initial)
+        (layout.encode (placement.of_nans item.id))
+
+  adds_one : (item : Static) (memory : Memory)
+      → HasBytes memory
+      → IfDone (add_static program placement contents item memory) HasBytes
+  adds_one item memory valid =
+      after_any HasBytes (require (all (λ block. not (holds_static item.id block)) memory)) _ λ _.
+        after_found HasBytes (static_terms program item) _ λ terms _.
+          let context = context_in program terms in
+          after_found HasBytes (type_layout context item.type) _ λ layout has_layout.
+            after_found HasBytes (contents item context layout) _ λ bytes has_bytes.
+              let addresses = range (placement.of_static item.id) layout.size in
+              let block =
+                record (new_block (static item.id) addresses
+                  (overwrite addresses bytes λ _. uninit)) { writable = item.writable } in
+              let (ty, _, laid_out) =
+                bind_found (concrete context item.type) (layout_of program.declarations)
+                  has_layout in
+              let (value, _, encoded) =
+                bind_found (value_of_constant program placement item.id context item.initial)
+                  (layout.encode (placement.of_nans item.id)) has_bytes in
+              after HasBytes (Allocated memory valid)
+                (allocate program.declarations.target block layout.align memory)
+                (λ allocated. done allocated.1)
+                (allocate_has_bytes memory valid program.declarations.target block layout.align (
+                  overwritten addresses bytes (λ _. uninit)
+                    (stores_bytes program.declarations ty layout laid_out
+                      (placement.of_nans item.id) value bytes encoded)
+                    λ _. refl))
+                λ _ it. it.1
+
+  adds_all : (items : List Static) (memory : Memory)
+      → HasBytes memory
+      → IfDone (add_statics program placement contents items memory) HasBytes
+  adds_all [] _ valid = valid
+  adds_all (item ∷ rest) memory valid =
+      after HasBytes HasBytes (add_static program placement contents item memory) _
+        (adds_one item memory valid) (adds_all rest)
+
+  pub starts_in_bytes : IfDone (initial_memory program placement) HasBytes
+  starts_in_bytes =
+      after_any HasBytes
+        (add_statics program placement (λ _ _ _. some λ _. uninit) program.statics []) _
+        λ _. adds_all program.statics [] no_element

@@ -1,0 +1,605 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- An expression with no effect has the value and type that `Symbolic.antt` finds.
+mod Expressions {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌^◌
+from RattleDenotation.Context use Action, gives, has_type
+from RattleDenotation.Expressions use Locals, cast_by, evaluate, gives_in, read, read_as
+from RattleDenotation.Intrinsics use intrinsic_action
+from RattleIeee.Convert use to_signed
+from RattleIeee.Float use Float
+from RattleIntegers.Integer use
+    eqb_ℤ, floor_div, ltb_ℤ, magnitude, neg_ℤ, negsuc, pos, ℤ, ◌%ℤ◌, ◌*ℤ◌, ◌+ℤ◌, ◌-ℤ◌, ◌/ℤ◌
+from RattleLanguage.Operators use
+    binary_mode, binary_value, bool_binary, cast_value, exact, int_binary, int_result, is_shift,
+    quotient, saturated_value, shift, truncated_value, unary_mode, unary_value, wrap
+from RattleLanguage.Layout use has_overlaid_fields
+from RattleLanguage.Options use bind, only_if, traverse, ◌>>=◌
+from RattleLanguage.Proofs.Options use bind_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, eqb_IntTy_refl
+from RattleLanguage.Syntax use
+    BinaryOp, IntTy, Mode, Operand, Rvalue, Ty, UnaryOp, abs, add, addr, any_nan, binary, bit_and,
+    bit_deposit, bit_extract, bit_nand, bit_or, bit_xor, carryless_mul, cast, const_value,
+    construct, copy_sign, count_ones, div, extract, i8, int, intrinsic, leading_zeros, max, min,
+    mul, neg, operand, rem, reverse_bits, rotate_left, rotate_right, saturating, saturating_cast,
+    shl, shr, strict, sub, swap_bytes, three_way, trailing_zeros, truncating_cast, u32, u8, unary,
+    variant_of, with_addr, wrapping
+from RattleLanguage.Target use unsigned_word
+from RattleLanguage.Types use Concrete, Declarations, as_const, lookup, scalar
+from RattleLanguage.Value use
+    Pointer, Value, aggregate, bool, eqb_IntTy, fits, from_values, int, is_signed, next_value, ptr,
+    to_values, width
+from RattleOwnership.Values use
+    FieldValues, HasLayout, HasType, IsVariant, a_usize, bool_type, int_type, integer_of, number_of,
+    or_else, pointer_of, raw_pointer_type, unit_type
+from RattleSep.Places.Typing use
+    aggregate_typed, bool_typed, int_typed, is_aggregate, raw_pointer_typed
+from RattleSep.Proofs.Operators use
+    count_places-le, fits-bit_and, fits-bit_or, fits-bit_xor, fits-clamp, fits-complement,
+    fits-extracted, fits-floor_div, fits-from_places, fits-not, fits-rem, fits-small, fits-wrap
+from RattleDenotation.Expressions use union_value
+from RattleSep.Statements.Control {𝓁} use Knows, Started, context_for
+from RattleSep.Statements.Operands {𝓁} use
+    AllRead, IfSome, IsKind, ReadsAs, all_values, bind_as, has_kind, if_bound, if_only, is_shown,
+    next_read, none_read, operands_read, own_number, passes, pointer_value, present, variant_known,
+    when_some
+from RattleSep.Statements.Scalars use
+    bool_of, typed_bool, typed_int, typed_usize, usize_type, usize_typed
+from RattleSep.Statements.Symbolic use
+    AllTyped, Assigned, Frame, Kind, Outcome, Typed, a_bool, an_int, assignment, binary_outcome,
+    cast_outcome, field_of_value, field_type, field_types, is_pointer, kind_of, known_flat,
+    local_type, operand_in, operands_of, outcome_of, result_type, shown_value, type_in, types_of,
+    unary_outcome, values_of, variant_of_value
+from RattleSep.Typing use HaveTypes, field_values
+from RattleSpecs.Proofs.SepAssertion {𝓁} use same
+from native.Bool use eqb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+bit_fits : (t : IntTy) (b : Bool) → fits t (pos (cond b 1 0)) ≡ true
+bit_fits u8 b = grind_qf
+bit_fits _ b = grind_qf
+
+if_weaker :
+    {A : Type 0} (o : Option A) (P Q : A → Type 0) → ((a : A) → P a → Q a) → IfSome o P → IfSome o Q
+if_weaker (some a) P Q f h = f a h
+if_weaker none P Q f h = tt
+
+-- An operation on integers or booleans chooses no NaN's bits.
+unary_is_plain : (o : UnaryOp) (t : IntTy) (a : ℤ)
+    → bind (unary_value o (int t a)) (gives_in (unary_mode o))
+      ≡ bind (unary_value o (int t a)) gives
+unary_is_plain neg _ _ = refl
+unary_is_plain _ _ _ = refl
+
+abbrev IsPlain : BinaryOp → Option Value → Type 0
+IsPlain o result = bind result (gives_in (binary_mode o)) ≡ bind result gives
+
+ints_are_plain : (o : BinaryOp) (t : IntTy) (a b : ℤ) → IsPlain o (int_binary o t a b)
+ints_are_plain (add any_nan) _ _ _ = refl
+ints_are_plain (sub any_nan) _ _ _ = refl
+ints_are_plain (mul any_nan) _ _ _ = refl
+ints_are_plain (div any_nan) _ _ b =
+    elim (eqb_ℤ b (pos 0)) as (λ z. IsPlain (div any_nan) (cond z none none)) [
+      | true ↦ refl
+      | false ↦ refl
+    ]
+ints_are_plain (rem any_nan) t a b =
+    elim (eqb_ℤ b (pos 0))
+      as (λ z.
+        IsPlain (rem any_nan) (bind {A = Value} (cond z none none) λ _. some (int t (a %ℤ b)))) [
+          | true ↦ refl
+          | false ↦ refl
+        ]
+ints_are_plain (min any_nan) _ _ _ = refl
+ints_are_plain (max any_nan) _ _ _ = refl
+ints_are_plain _ _ _ _ = refl
+
+bools_are_plain : (o : BinaryOp) (a b : Bool) → IsPlain o (binary_value o (bool a) (bool b))
+bools_are_plain (add _) _ _ = refl
+bools_are_plain _ _ _ = refl
+
+abbrev pub type_at : ℕ → List Concrete → Concrete
+type_at i types = or_else unit_type (get_elem? types i)
+
+mod _ ⦃D : Declarations⦄ where
+  exact_typed : (t : IntTy) (n : ℤ) → IfSome (exact t n) (HasType (int_type t))
+  exact_typed t n = if_only (HasType (int_type t)) (fits t n) (int t n) (int_typed t n)
+
+  result_typed :
+      (mode : Mode) (t : IntTy) (n : ℤ) → IfSome (int_result mode t n) (HasType (int_type t))
+  result_typed strict t n = exact_typed t n
+  result_typed wrapping t n = int_typed t _ (fits-wrap t n)
+  result_typed saturating t n = int_typed t _ (fits-clamp t n)
+  result_typed any_nan _ _ = tt
+
+  either_typed : (c : Concrete) (test : Bool) (a b : Option Value)
+      → IfSome a (HasType c)
+      → IfSome b (HasType c)
+      → IfSome (cond test a b) (HasType c)
+  either_typed _ true _ _ h _ = h
+  either_typed _ false _ _ _ h = h
+
+  quotient_typed :
+      (mode : Mode) (t : IntTy) (a b : ℤ) → IfSome (quotient mode t a b) (HasType (int_type t))
+  quotient_typed mode t a b =
+      either_typed (int_type t) (eqb_ℤ b (pos 0)) none (int_result mode t (a /ℤ b)) tt
+        (result_typed mode t (a /ℤ b))
+
+  shift_typed : (mode : Mode) (t : IntTy) (amount : ℤ) (f : ℕ → ℤ)
+      → ((n : ℕ) → fits t (f n) ≡ true)
+      → IfSome (shift mode t amount f) (HasType (int_type t))
+  shift_typed strict t (pos n) f each =
+      if_only (HasType (int_type t)) (ltb n (width t)) (int t (f n)) λ _. int_typed t _ (each n)
+  shift_typed wrapping t _ f each = int_typed t _ (each _)
+  shift_typed _ _ _ _ _ = tt
+
+  one_of_typed : (t : IntTy) (test : Bool) (a b : ℤ)
+      → fits t a ≡ true
+      → fits t b ≡ true
+      → HasType (int_type t) (int t (cond test a b))
+  one_of_typed t true a b h _ = int_typed t a h
+  one_of_typed t false a b _ h = int_typed t b h
+
+  -- A shift's amount may have another type.
+  pub binary_typed : (o : BinaryOp) (t : IntTy) (a b : ℤ)
+      → fits t a ≡ true
+      → (is_shift o ≡ false → fits t b ≡ true)
+      → IfSome (int_binary o t a b) (HasType (result_type o t))
+  binary_typed (add mode) t a b _ _ = result_typed mode t (a +ℤ b)
+  binary_typed (sub mode) t a b _ _ = result_typed mode t (a -ℤ b)
+  binary_typed (mul mode) t a b _ _ = result_typed mode t (a *ℤ b)
+  binary_typed (div mode) t a b _ _ = quotient_typed mode t a b
+  binary_typed (rem mode) t a b h _ =
+      if_bound (HasType (int_type t)) (quotient mode t a b) (λ _. some (int t (a %ℤ b)))
+        λ _ _. int_typed t _ (fits-rem t a b h)
+  binary_typed (min strict) t a b h k = one_of_typed t (ltb_ℤ b a) b a (k refl) h
+  binary_typed (max strict) t a b h k = one_of_typed t (ltb_ℤ a b) b a (k refl) h
+  binary_typed (min _) t a b _ _ = tt
+  binary_typed (max _) t a b _ _ = tt
+  binary_typed copy_sign t a b _ _ = tt
+  binary_typed bit_and t a b _ _ = int_typed t _ (fits-bit_and t a b)
+  binary_typed bit_or t a b _ _ = int_typed t _ (fits-bit_or t a b)
+  binary_typed (BinaryOp.minimum _) _ _ _ _ _ = tt
+  binary_typed (BinaryOp.maximum _) _ _ _ _ _ = tt
+  binary_typed bit_xor t a b _ _ = int_typed t _ (fits-bit_xor t a b)
+  binary_typed bit_nand t a b _ _ = int_typed t _ (fits-complement t _)
+  binary_typed (shl mode) t a b _ _ =
+      shift_typed mode t b (λ n. wrap t (a *ℤ pos (2 ^ n))) λ n. fits-wrap t (a *ℤ pos (2 ^ n))
+  binary_typed (shr mode) t a b h _ =
+      shift_typed mode t b (λ n. floor_div a (2 ^ n)) λ n. fits-floor_div t a (2 ^ n) h
+  binary_typed rotate_left t a b _ _ = int_typed t _ (fits-from_places t _)
+  binary_typed rotate_right t a b _ _ = int_typed t _ (fits-from_places t _)
+  binary_typed bit_deposit t a b _ _ = int_typed t _ (fits-from_places t _)
+  binary_typed bit_extract t a b _ _ = int_typed t _ (fits-extracted t a b)
+  binary_typed carryless_mul t a b _ _ = int_typed t _ (fits-from_places t _)
+  binary_typed three_way t a b _ _ =
+      one_of_typed i8 (ltb_ℤ a b) (negsuc 0) (pos (cond (ltb_ℤ b a) 1 0)) refl
+        (bit_fits i8 (ltb_ℤ b a))
+  binary_typed _ t a b _ _ = bool_typed _
+
+  unary_typed :
+      (o : UnaryOp) (t : IntTy) (a : ℤ) → IfSome (unary_value o (int t a)) (HasType (int_type t))
+  unary_typed neg t a = exact_typed t (neg_ℤ a)
+  unary_typed (abs mode) t a =
+      either_typed (int_type t) (is_signed t) (int_result mode t (pos (magnitude a))) none
+        (result_typed mode t (pos (magnitude a))) tt
+  unary_typed UnaryOp.not t a = int_typed t _ (fits-not t a)
+  unary_typed leading_zeros t a = int_typed t _ (fits-small t _ (count_places-le (width t) _))
+  unary_typed trailing_zeros t a = int_typed t _ (fits-small t _ (count_places-le (width t) _))
+  unary_typed count_ones t a = int_typed t _ (fits-small t _ (count_places-le (width t) _))
+  unary_typed swap_bytes t a = int_typed t _ (fits-from_places t _)
+  unary_typed reverse_bits t a = int_typed t _ (fits-from_places t _)
+  unary_typed _ _ _ = tt
+
+  whole_typed : (t : IntTy) (format : RattleIeee.Float.Format) (x : Float)
+      → IfSome
+          (cond (RattleIeee.Convert.whole format x) (exact t (to_signed 64 x)) none)
+          (HasType (int_type t))
+  whole_typed t format x =
+      either_typed (int_type t) (RattleIeee.Convert.whole format x) (exact t (to_signed 64 x)) none
+        (exact_typed t (to_signed 64 x)) tt
+
+  cut_typed : (t : IntTy) (x : Float)
+      → IfSome
+          (cond (RattleIeee.Float.is_nan x) none (exact t (to_signed (width t + 1) x)))
+          (HasType (int_type t))
+  cut_typed t x =
+      either_typed (int_type t) (RattleIeee.Float.is_nan x) none
+        (exact t (to_signed (width t + 1) x)) tt (exact_typed t (to_signed (width t + 1) x))
+
+  cast_typed : (t : IntTy) (v : Value) → IfSome (cast_value (int t) v) (HasType (int_type t))
+  cast_typed t (int _ n) = exact_typed t n
+  cast_typed t (bool b) = int_typed t _ (bit_fits t b)
+  cast_typed t (Value.float format bits) =
+      whole_typed t format (RattleIeee.Bits.of_bits format bits)
+  cast_typed t (Value.maybe_nan format (some bits)) =
+      whole_typed t format (RattleIeee.Bits.of_bits format bits)
+  cast_typed t _ = tt
+
+  truncated_typed :
+      (t : IntTy) (v : Value) → IfSome (truncated_value (int t) v) (HasType (int_type t))
+  truncated_typed t (int _ n) = int_typed t _ (fits-wrap t n)
+  truncated_typed t (bool b) = int_typed t _ (bit_fits t b)
+  truncated_typed t (Value.float format bits) = cut_typed t (RattleIeee.Bits.of_bits format bits)
+  truncated_typed t (Value.maybe_nan format (some bits)) =
+      cut_typed t (RattleIeee.Bits.of_bits format bits)
+  truncated_typed t _ = tt
+
+  saturated_typed :
+      (t : IntTy) (v : Value) → IfSome (saturated_value (int t) v) (HasType (int_type t))
+  saturated_typed t (int _ n) = result_typed saturating t n
+  saturated_typed t (Value.float format bits) =
+      result_typed saturating t (to_signed (width t) (RattleIeee.Bits.of_bits format bits))
+  saturated_typed t (Value.maybe_nan format (some bits)) =
+      result_typed saturating t (to_signed (width t) (RattleIeee.Bits.of_bits format bits))
+  saturated_typed t (Value.maybe_nan _ none) = result_typed saturating t (pos 0)
+  saturated_typed t _ = tt
+
+  abbrev as_fields : (found : List Typed) → FieldValues (types_of found)
+  as_fields [] = tt
+  as_fields (a ∷ rest) = (a.1, as_fields rest)
+
+  same_fields : (found : List Typed)
+      → AllTyped (types_of found) (values_of found)
+      → (field_values (types_of found) (as_fields found) ≡ to_values (values_of found))
+        × HaveTypes (types_of found) (as_fields found)
+  same_fields [] h = (refl, tt)
+  same_fields (a ∷ rest) h =
+      let later = same_fields rest h.1 in (ap (next_value a.1) later.0, (h.0, later.1))
+
+  one_field : (types : List Concrete) (values : FieldValues types) (i : ℕ) (c : Concrete)
+      → HaveTypes types values
+      → get_elem? types i ≡ some c
+      → IfSome (get_elem? (from_values (field_values types values)) i) (HasType c)
+  one_field [] values i c h e = tt
+  one_field (d ∷ types) values zero c h e =
+      subst (λ x. HasType x values.0) (some-injective d c e) h.0
+  one_field (d ∷ types) values (suc i) c h e = one_field types values.1 i c h.1 e
+
+  extracted_typed : {c : Concrete} {hides : Bool} {k : ℕ} {types : List Concrete} {v : Value}
+      → IsVariant c hides k types
+      → has_overlaid_fields D c ≡ false
+      → HasType c v
+      → (i : ℕ) (T : Concrete) → get_elem? types i ≡ some T
+      → IfSome (field_of_value k i v) (HasType T)
+  extracted_typed {k} {types} variant flat typed i T found =
+      let whole = is_aggregate variant.has_variants flat typed in
+      let field = get_elem? (from_values (field_values whole.types whole.values)) i in
+      subst (λ w. IfSome (field_of_value k i w) (HasType T)) whole.is
+        ((elim (eqb whole.variant k)
+            as (λ b. eqb whole.variant k ≡ b → IfSome (cond b field none) (HasType T)) [
+              | false ↦ λ _. tt
+              | true ↦ λ test.
+                  let same : whole.variant ≡ k = grind_qf only test in
+                  let these =
+                    some-injective whole.types types
+                      (sym whole.found ∙ ap (get_elem? variant.variants) same ∙ variant.found) in
+                  one_field whole.types whole.values i T whole.typed
+                    (ap (λ each. get_elem? each i) these ∙ found)
+            ])
+          refl)
+
+  mod _ (F : Frame) (l : Locals) where
+    -- If the operands have the types that it asks for, the outcome is right.
+    abbrev pub Right : Option Action → List Concrete → Outcome → Type 0
+    Right action types outcome =
+        types ≡ outcome.0.0
+        → HasLayout outcome.0.1
+        → IfSome outcome.1 λ v. (action ≡ gives v) × HasType outcome.0.1 v
+
+    gives_if : (action : Option Action) (c : Concrete) (result : Option Value)
+        → action ≡ bind result gives
+        → IfSome result (HasType c)
+        → IfSome result λ v. (action ≡ gives v) × HasType c v
+    gives_if action c (some v) e h = (e, h)
+    gives_if action c none e h = tt
+
+    pub typed_read : (source : Operand) (a : Typed) (ty : Ty) (c : Concrete)
+        → ReadsAs F l source a
+        → type_in F ty ≡ some c
+        → a.0 ≡ c
+        → read_as (context_for F) l ty source ≡ some a.1
+    typed_read source a ty c reads e same =
+        bind_as (λ v. only_if (has_type (context_for F) v ty) v) reads.0 ∙ λ i.
+        only_if (passes F ty c a.1 e (subst (λ d. HasType d a.1) same reads.1) i) a.1
+
+    unary_right : (o : UnaryOp) (ty : Ty) (source : Operand) (a : Typed) (c : Concrete)
+        → ReadsAs F l source a
+        → type_in F ty ≡ some c
+        → (kind : Kind) → IsKind kind a.1
+        → IfSome
+            (unary_outcome o c a.1 kind)
+            (Right (evaluate (context_for F) l (unary o ty source)) [ a.0 ])
+    unary_right o ty source a c reads e (an_int t) h = λ same _.
+        let value =
+          typed_read source a ty c reads e (ap (type_at 0) same) ∙ ap some (typed_int h).0 in
+        gives_if _ (int_type t) (unary_value o (int t (integer_of a.1)))
+          ((λ i. bind (bind (value i) (unary_value o)) (gives_in (unary_mode o)))
+            ∙ unary_is_plain o t (integer_of a.1))
+          (unary_typed o t (integer_of a.1))
+    unary_right UnaryOp.not ty source a c reads e a_bool h = λ same _.
+        (λ i.
+            bind
+              (bind
+                ((typed_read source a ty c reads e (ap (type_at 0) same) ∙ ap some (typed_bool h))
+                  i)
+                (unary_value UnaryOp.not))
+              gives,
+          bool_typed _)
+    unary_right _ _ _ _ _ _ _ a_bool _ = λ _ _. tt
+    unary_right _ _ _ _ _ _ _ _ _ = tt
+
+    both_read : (o : BinaryOp) (ty : Ty) (left right : Operand) (v w : Value)
+        → read_as (context_for F) l ty left ≡ some v
+        → read (context_for F) l right ≡ some w
+        → evaluate (context_for F) l (binary o ty left right)
+          ≡ bind (binary_value o v w) (gives_in (binary_mode o))
+    both_read o ty left right v w e f =
+        λ i. bind (e i) λ x. bind (f i) λ y. bind (binary_value o x y) (gives_in (binary_mode o))
+
+    may_operate : (shifts : Bool) (t u : IntTy) (c d : Concrete)
+        → kind_of c ≡ an_int t
+        → kind_of d ≡ an_int u
+        → d ≡ cond shifts d c
+        → (shifts || eqb_IntTy t u) ≡ true
+    may_operate true t u c d e f same = refl
+    may_operate false t u c d e f same =
+        let kinds = sym f ∙ ap kind_of same ∙ e in
+        let equal : u ≡ t = cc in ap (eqb_IntTy t) equal ∙ eqb_IntTy_refl t
+
+    binary_right : (o : BinaryOp) (ty : Ty) (left right : Operand) (a b : Typed) (c : Concrete)
+        → ReadsAs F l left a
+        → ReadsAs F l right b
+        → type_in F ty ≡ some c
+        → (j k : Kind) → kind_of a.0 ≡ j
+        → kind_of b.0 ≡ k
+        → IsKind j a.1
+        → IsKind k b.1
+        → IfSome
+            (binary_outcome o c b.0 a.1 b.1 j k)
+            (Right (evaluate (context_for F) l (binary o ty left right)) [ a.0, b.0 ])
+    binary_right o ty left right a b c reads_a reads_b e (an_int t) (an_int u) is_t is_u p q =
+        λ same _.
+          let is_c = ap (type_at 0) same in
+          let result = int_binary o t (integer_of a.1) (integer_of b.1) in
+          let allowed =
+            may_operate (is_shift o) t u c b.0 (ap kind_of (sym is_c) ∙ is_t) is_u
+              (ap (type_at 1) same) in
+          gives_if _ (result_type o t) result
+            (both_read o ty left right _ _
+                (typed_read left a ty c reads_a e is_c ∙ ap some (typed_int p).0)
+                (reads_b.0 ∙ ap some (typed_int q).0)
+              ∙ (λ i. bind (cond (allowed i) result none) (gives_in (binary_mode o)))
+              ∙ ints_are_plain o t (integer_of a.1) (integer_of b.1))
+            (binary_typed o t (integer_of a.1) (integer_of b.1) (typed_int p).1 λ no_shift.
+              subst (λ it. fits it (integer_of b.1) ≡ true)
+                (sym (eq_of_eqb_IntTy t u (sym (ap (λ z. z || eqb_IntTy t u) no_shift) ∙ allowed)))
+                (typed_int q).1)
+    binary_right o ty left right a b c reads_a reads_b e a_bool a_bool _ _ p q = λ same _.
+        gives_if _ bool_type (binary_value o (bool (bool_of a.1)) (bool (bool_of b.1)))
+          (both_read o ty left right _ _
+              (typed_read left a ty c reads_a e (ap (type_at 0) same) ∙ ap some (typed_bool p))
+              (reads_b.0 ∙ ap some (typed_bool q))
+            ∙ bools_are_plain o (bool_of a.1) (bool_of b.1))
+          (if_bound (HasType bool_type) (bool_binary o (bool_of a.1) (bool_of b.1))
+            (λ r. some (Value.bool r)) λ r _. bool_typed r)
+    binary_right _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ = tt
+
+    cast_right : (convert : Ty → Value → Option Value)
+        → ((t : IntTy) (v : Value) → IfSome (convert (int t) v) (HasType (int_type t)))
+        → (old new : Ty) (source : Operand) (a : Typed) (c d : Concrete) → ReadsAs F l source a
+        → type_in F old ≡ some c
+        → type_in F new ≡ some d
+        → IfSome
+            (cast_outcome convert c (shown_value a) d)
+            (Right (bind (cast_by (context_for F) l convert old new source) gives) [ a.0 ])
+    cast_right convert typed old new source a c (scalar (int t)) reads e f = λ same _.
+        let value =
+          typed_read source a old c reads e (ap (type_at 0) same) ∙ ap some (is_shown a reads.1) in
+        gives_if _ (int_type t) (convert (int t) (shown_value a))
+          (λ i.
+            bind
+              (bind (value i)
+                λ v. bind {B = Value} (f i) (elim [ scalar ty ↦ convert ty v | _ ↦ none ]))
+              gives)
+          (typed t (shown_value a))
+    cast_right _ _ _ _ _ _ _ _ _ _ _ = tt
+
+    abbrev extracting : ℕ → ℕ → Value → Option Action
+    extracting k i = elim [
+      | aggregate _ own fields ↦
+          cond (eqb own k) (bind (get_elem? (from_values fields) i) gives) none
+      | _ ↦ none
+    ]
+
+    extracts : (k i : ℕ) (v : Value) → extracting k i v ≡ bind (field_of_value k i v) gives
+    extracts k i (aggregate _ own fields) =
+        let field = get_elem? (from_values fields) i in
+        elim (eqb own k) as (λ b. cond b (bind field gives) none ≡ bind (cond b field none) gives) [
+          | true ↦ refl
+          | false ↦ refl
+        ]
+    extracts k i _ = refl
+
+    abbrev naming_variant : Value → Option Action
+    naming_variant = elim [ aggregate _ k _ ↦ gives (int u32 (pos k)) | _ ↦ none ]
+
+    exactly : (action : Option Action) (t : IntTy) (n : ℤ)
+        → action ≡ gives (int t n)
+        → IfSome (exact t n) λ v. (action ≡ gives v) × HasType (int_type t) v
+    exactly action t n e =
+        if_only (λ v. (action ≡ gives v) × HasType (int_type t) v) (fits t n) (int t n)
+          λ h. (e, int_typed t n h)
+
+    variant_right : (action : Option Action) (w : Value)
+        → action ≡ naming_variant w
+        → IfSome (variant_of_value w) λ v. (action ≡ gives v) × HasType (int_type u32) v
+    variant_right action (aggregate _ k _) e = exactly action u32 (pos k) e
+    variant_right action _ e = tt
+
+    pub outcome_right : (r : Rvalue) (found : List Typed)
+        → AllRead F l (operands_of r) found
+        → IfSome (outcome_of F r found) (Right (evaluate (context_for F) l r) (types_of found))
+    outcome_right (operand source) _ (next_read a reads none_read) =
+        λ _ _. (bind_as gives reads.0, reads.1)
+    outcome_right (unary o ty source) _ (next_read a reads none_read) =
+        if_bound (Right (evaluate (context_for F) l (unary o ty source)) [ a.0 ]) (type_in F ty)
+          (λ c. unary_outcome o c a.1 (kind_of a.0))
+          λ c e. unary_right o ty source a c reads e (kind_of a.0) (has_kind a.0 a.1 reads.1)
+    outcome_right (binary o ty left right) _ (next_read a reads_a (next_read b reads_b none_read)) =
+        if_bound (Right (evaluate (context_for F) l (binary o ty left right)) [ a.0, b.0 ])
+          (type_in F ty) (λ c. binary_outcome o c b.0 a.1 b.1 (kind_of a.0) (kind_of b.0))
+          λ c e.
+            binary_right o ty left right a b c reads_a reads_b e (kind_of a.0) (kind_of b.0) refl
+              refl (has_kind a.0 a.1 reads_a.1) (has_kind b.0 b.1 reads_b.1)
+    outcome_right (cast old new source) _ (next_read a reads none_read) =
+        let P = Right (evaluate (context_for F) l (cast old new source)) [ a.0 ] in
+        if_bound P (type_in F old)
+          (λ c. bind (type_in F new) (cast_outcome cast_value c (shown_value a)))
+          λ c e.
+            if_bound P (type_in F new) (cast_outcome cast_value c (shown_value a))
+              λ d. cast_right cast_value cast_typed old new source a c d reads e
+    outcome_right (truncating_cast old new source) _ (next_read a reads none_read) =
+        let P = Right (evaluate (context_for F) l (truncating_cast old new source)) [ a.0 ] in
+        if_bound P (type_in F old)
+          (λ c. bind (type_in F new) (cast_outcome truncated_value c (shown_value a)))
+          λ c e.
+            if_bound P (type_in F new) (cast_outcome truncated_value c (shown_value a))
+              λ d. cast_right truncated_value truncated_typed old new source a c d reads e
+    outcome_right (saturating_cast old new source) _ (next_read a reads none_read) =
+        let P = Right (evaluate (context_for F) l (saturating_cast old new source)) [ a.0 ] in
+        if_bound P (type_in F old)
+          (λ c. bind (type_in F new) (cast_outcome saturated_value c (shown_value a)))
+          λ c e.
+            if_bound P (type_in F new) (cast_outcome saturated_value c (shown_value a))
+              λ d. cast_right saturated_value saturated_typed old new source a c d reads e
+    outcome_right (construct ty k sources) found reads =
+        let P = Right (evaluate (context_for F) l (construct ty k sources)) (types_of found) in
+        let built = λ (c : Concrete) (types : List Concrete).
+          present {A = Outcome} ((types, c), some (aggregate c k (to_values (values_of found)))) in
+        if_bound P (type_in F ty) (λ c. bind (field_types F.known c k) (built c))
+          λ c e. if_bound P (field_types F.known c k) (built c) λ types are same has_layout.
+            let values = all_values F l reads in
+            let fields = same_fields found values.1 in
+            let flat = known_flat F.known c k types are in
+            let vs = to_values (values_of found) in
+            ((λ i. bind (e i) λ d. bind (values.0 i) λ ws.
+                cond (has_overlaid_fields D d) (union_value D d k (to_values ws) >>= gives)
+                  (gives (aggregate d k (to_values ws))))
+              ∙ ap (λ b. cond b (union_value D c k vs >>= gives) (gives (aggregate c k vs))) flat,
+              subst (λ vs. HasType c (aggregate c k vs)) fields.0
+                (aggregate_typed has_layout
+                  (variant_known F.known c k (types_of found) (are ∙ ap some (sym same))) flat
+                  (as_fields found) fields.1))
+    outcome_right (extract source k i) _ (next_read a reads none_read) =
+        let action = evaluate (context_for F) l (extract source k i) in
+        if_bound (Right action [ a.0 ]) (field_type F.known a.0 k i)
+          (λ c. present {A = Outcome} (([ a.0 ], c), field_of_value k i a.1))
+          λ c e _ _.
+            let (types, are, has) =
+              bind_found (field_types F.known a.0 k) (λ each. get_elem? each i) e in
+            gives_if action c (field_of_value k i a.1)
+              (bind_as (extracting k i) reads.0 ∙ extracts k i a.1)
+              (extracted_typed (variant_known F.known a.0 k types are)
+                (known_flat F.known a.0 k types are) reads.1 i c has)
+    outcome_right (variant_of source) _ (next_read a reads none_read) = λ _ _.
+        variant_right (evaluate (context_for F) l (variant_of source)) a.1
+          (bind_as naming_variant reads.0)
+    outcome_right (const_value i) _ none_read =
+        let action = evaluate (context_for F) l (const_value i) in
+        if_bound (Right action []) (bind (lookup F.environment i) as_const)
+          (λ n. present {A = Outcome} (([], usize_type), exact (unsigned_word D.target) (pos n)))
+          λ n e _ _.
+            exactly action (unsigned_word D.target) (pos n) (bind_as (λ m. gives (a_usize m)) e)
+    outcome_right (intrinsic addr sources) [ a ] reads =
+        if_only (Right (evaluate (context_for F) l (intrinsic addr sources)) [ a.0 ])
+          (is_pointer (kind_of a.0))
+          (([ a.0 ], usize_type), some (a_usize (pointer_of a.1).address))
+          λ test _ _.
+            let values = all_values F l reads in
+            let pointer = pointer_value a values.1.0 test in
+            (bind_as (intrinsic_action (context_for F) addr) (values.0 ∙ λ i. some [ pointer.0 i ]),
+              usize_typed pointer.1)
+    outcome_right (intrinsic with_addr sources) [ a, b ] reads =
+        let moved : Pointer = record {
+          address = number_of b.1;
+          provenance = (pointer_of a.1).provenance;
+        } in
+        if_only (Right (evaluate (context_for F) l (intrinsic with_addr sources)) [ a.0, b.0 ])
+          (is_pointer (kind_of a.0)) (([ a.0, usize_type ], raw_pointer_type), some (ptr moved))
+          λ test same _.
+            let values = all_values F l reads in
+            let pointer = pointer_value a values.1.0 test in
+            let address =
+              typed_usize (subst (λ c. HasType c b.1) (ap (type_at 1) same) values.1.1.0) in
+            (bind_as (intrinsic_action (context_for F) with_addr)
+                  (values.0 ∙ λ i. some [ pointer.0 i, address.0 i ])
+                ∙ bind_as
+                    (λ n. gives (ptr
+                        (record { address = n; provenance = (pointer_of a.1).provenance })))
+                    (own_number (unsigned_word D.target) (number_of b.1)),
+              raw_pointer_typed moved address.1)
+    outcome_right _ _ _ = tt
+
+    assignment_right : {A : Assigned}
+        → Started F
+        → Knows A l
+        → (x : ℕ) (r : Rvalue)
+        → IfSome (assignment F A x r) λ found.
+          found.0 ≡ found.1.0
+          → IfSome found.1.1 λ v.
+            (local_type F x ≡ some found.0.1)
+            × (evaluate (context_for F) l r ≡ gives v)
+            × HasType found.0.1 v
+    assignment_right {A} begun knows x r =
+        let P = λ (found : (List Concrete × Concrete) × Outcome).
+          found.0 ≡ found.1.0
+          → IfSome found.1.1 λ v.
+            (local_type F x ≡ some found.0.1)
+            × (evaluate (context_for F) l r ≡ gives v)
+            × HasType found.0.1 v in
+        let paired = λ (c : Concrete) (found : List Typed) (outcome : Outcome).
+          present {A = (List Concrete × Concrete) × Outcome} ((types_of found, c), outcome) in
+        let sources = traverse (operand_in A) (operands_of r) in
+        if_bound P (local_type F x)
+          (λ c. bind sources λ found. bind (outcome_of F r found) (paired c found))
+          λ c is_c.
+            if_bound P sources (λ found. bind (outcome_of F r found) (paired c found))
+              λ found are. if_bound P (outcome_of F r found) (paired c found) λ outcome is same.
+                let reads =
+                  when_some (AllRead F l (operands_of r)) are
+                    (operands_read F l knows (operands_of r)) in
+                let right =
+                  when_some (Right (evaluate (context_for F) l r) (types_of found)) is
+                    (outcome_right r found reads) λ i. (same i).0 in
+                let result : c ≡ outcome.0.1 = λ i. (same i).1 in
+                if_weaker outcome.1
+                  (λ v. (evaluate (context_for F) l r ≡ gives v) × HasType outcome.0.1 v)
+                  (λ v.
+                    (local_type F x ≡ some c)
+                    × (evaluate (context_for F) l r ≡ gives v)
+                    × HasType c v)
+                  (λ v h. (is_c, h.0, subst (λ d. HasType d v) (sym result) h.1))
+                  (right (subst HasLayout result (begun.each x c is_c)))
+
+    pub assigned_value : {A : Assigned}
+        → Started F
+        → Knows A l
+        → (x : ℕ) (r : Rvalue) (types : List Concrete) (c : Concrete) (v : Value)
+        → assignment F A x r ≡ some ((types, c), ((types, c), some v))
+        → (local_type F x ≡ some c) × (evaluate (context_for F) l r ≡ gives v) × HasType c v
+    assigned_value begun knows x r types c v e =
+        when_some
+          (λ (found : (List Concrete × Concrete) × Outcome).
+            found.0 ≡ found.1.0
+            → IfSome found.1.1 λ w.
+              (local_type F x ≡ some found.0.1)
+              × (evaluate (context_for F) l r ≡ gives w)
+              × HasType found.0.1 w)
+          e (assignment_right begun knows x r) refl

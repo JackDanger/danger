@@ -1,0 +1,475 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What each place holds: a model for the rules, and a plain value for the goals.
+
+use crate::builder::{Builder, State};
+use crate::handles::{Place, Places, Step};
+use crate::ownership::ancestors::Climb;
+use crate::terms::expr::{Braces, Expr, Exprs, count};
+use crate::terms::refusals::Flaw;
+use base::SmallVec;
+use types::{Access, Head, HeadRef};
+
+/// A term of a goal.
+#[derive(Clone, Copy, PartialEq)]
+#[total]
+pub(crate) struct Typed<'a> {
+    pub(crate) term: Expr<'a>,
+    /// Under `along`, this goes from the same thing said of decoded models, to the term.
+    pub(crate) path: Expr<'a>,
+}
+
+impl<'a> Typed<'a> {
+    /// One that antt can see is the same on both sides.
+    pub(crate) fn fixed(term: Expr<'a>) -> Self {
+        Typed { term, path: term }
+    }
+
+    pub(crate) fn apply(x: &'a Exprs, function: Expr<'a>, arguments: &[Typed<'a>]) -> Self {
+        let mut result = Typed::fixed(function);
+        for argument in arguments {
+            result = Typed {
+                term: x.apply(result.term, &[argument.term]),
+                path: x.apply(result.path, &[argument.path]),
+            };
+        }
+        result
+    }
+
+    pub(crate) fn field(self, x: &'a Exprs, name: &str) -> Self {
+        Typed {
+            term: x.field(self.term, name),
+            path: x.field(self.path, name),
+        }
+    }
+
+    pub(crate) fn record(x: &'a Exprs, fields: &[(String, Typed<'a>)]) -> Self {
+        let (mut terms, mut paths) = (Vec::new(), Vec::new());
+        for (name, field) in fields {
+            terms.push((x.common(name), field.term));
+            paths.push((x.common(name), field.path));
+        }
+        Typed {
+            term: x.record(Braces::Value, &terms),
+            path: x.record(Braces::Value, &paths),
+        }
+    }
+
+    pub(crate) fn of_mut(x: &'a Exprs, now: Typed<'a>, last: Typed<'a>) -> Self {
+        Typed::record(
+            x,
+            &[(String::from("old"), now), (String::from("new"), last)],
+        )
+    }
+
+    /// A value of the logic's `TupleOf`. antt's flat product is a record whose fields are numbered.
+    pub(crate) fn tuple(x: &'a Exprs, fields: &[Typed<'a>]) -> Self {
+        match fields {
+            [] => Typed::fixed(x.unit()),
+            [only] => *only,
+            [first, second] => Typed {
+                term: x.pair(first.term, second.term),
+                path: x.pair(first.path, second.path),
+            },
+            [earlier @ .., last] if fields.len() > statements::MAX_FLAT_FIELDS => {
+                let mut pairs = *last;
+                for field in earlier.iter().rev() {
+                    pairs = Typed {
+                        term: x.pair(field.term, pairs.term),
+                        path: x.pair(field.path, pairs.path),
+                    };
+                }
+                let only = vec![(String::from("fields"), pairs)];
+                Typed::record(x, &only)
+            }
+            _ => {
+                let mut numbered = Vec::new();
+                for field in fields {
+                    let name = format!("{}", numbered.len());
+                    numbered.push((name, *field));
+                }
+                Typed::record(x, &numbered)
+            }
+        }
+    }
+
+    pub(crate) fn tuple_field(self, x: &'a Exprs, index: usize, length: usize) -> Self {
+        let (path, mut part) = (statements::tuple_path(index, length), self);
+        for field in &path {
+            part = part.field(x, field);
+        }
+        part
+    }
+
+    pub(crate) fn raised(self, x: &'a Exprs) -> Self {
+        Typed {
+            term: x.raised(self.term),
+            path: x.raised(self.path),
+        }
+    }
+
+    /// Turns a proof about decoded models into one of the term.
+    pub(crate) fn forward(self, x: &'a Exprs, proof: Expr<'a>) -> Expr<'a> {
+        if self.term == self.path {
+            proof
+        } else {
+            x.call("forward", &[x.along(self.path), proof])
+        }
+    }
+
+    pub(crate) fn backward(self, x: &'a Exprs, proof: Expr<'a>) -> Expr<'a> {
+        if self.term == self.path {
+            proof
+        } else {
+            x.call("backward", &[x.along(self.path), proof])
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Value<'a> {
+    pub(crate) model: Expr<'a>,
+    pub(crate) typed: Typed<'a>,
+}
+
+/// What a `switch` has shown of an enum.
+#[derive(Clone, Drop)]
+pub(crate) struct KnownVariant<'a> {
+    pub(crate) place: Place<'a>,
+    pub(crate) variant: u32,
+    /// That its model has this variant's number.
+    pub(crate) proof: Expr<'a>,
+    pub(crate) fields: Vec<Typed<'a>>,
+}
+
+// Models. These have to come out as the rules' lenses compute them.
+
+fn left_of<'a>(x: &'a Exprs, model: Expr<'a>) -> Expr<'a> {
+    match x.split(model, "pair") {
+        Some((left, _)) => left,
+        None => x.call("left_of", &[model]),
+    }
+}
+
+fn right_of<'a>(x: &'a Exprs, model: Expr<'a>) -> Expr<'a> {
+    match x.split(model, "pair") {
+        Some((_, right)) => right,
+        None => x.call("right_of", &[model]),
+    }
+}
+
+pub(crate) fn listed_at<'a>(x: &'a Exprs, list: Expr<'a>, index: u32) -> Expr<'a> {
+    let mut rest = list;
+    for _ in 0..index {
+        rest = right_of(x, rest);
+    }
+    left_of(x, rest)
+}
+
+fn listed_with<'a>(x: &'a Exprs, list: Expr<'a>, index: u32, new: Expr<'a>) -> Expr<'a> {
+    let (mut earlier, mut rest) = (SmallVec::new(), list);
+    for _ in 0..index {
+        earlier.push(left_of(x, rest));
+        rest = right_of(x, rest);
+    }
+    let mut changed = x.call("pair", &[new, right_of(x, rest)]);
+    for item in earlier.as_slice().iter().rev() {
+        changed = x.call("pair", &[*item, changed]);
+    }
+    changed
+}
+
+pub(crate) fn field_model<'a>(x: &'a Exprs, model: Expr<'a>, index: u32) -> Expr<'a> {
+    listed_at(x, right_of(x, model), index)
+}
+
+/// A `&mut`'s ghost name, and the model of what it points to.
+fn mut_parts<'a>(x: &'a Exprs, model: Expr<'a>) -> (Expr<'a>, Expr<'a>) {
+    x.split(model, "mut_model").unwrap_or((
+        x.call("mut_name", &[model]),
+        x.call("mut_now", &[model]),
+    ))
+}
+
+pub(crate) fn mut_value<'a>(
+    x: &'a Exprs,
+    name: Expr<'a>,
+    referent: Value<'a>,
+    last: Typed<'a>,
+) -> Value<'a> {
+    Value {
+        model: x.call("mut_model", &[name, referent.model]),
+        typed: Typed::of_mut(x, referent.typed, last),
+    }
+}
+
+/// A field's variant and index.
+pub(crate) fn field_of<'a>(step: Step<'a>) -> Option<(u32, u32)> {
+    match step {
+        Step::Field(index) => Some((0, index)),
+        Step::Payload { variant, index } => Some((variant, index)),
+        Step::Deref | Step::Element(_) => None,
+    }
+}
+
+impl<'a> State<'a> {
+    pub(crate) fn variant_at(&self, place: Place<'a>) -> Option<&KnownVariant<'a>> {
+        for known in &self.variants {
+            if self.indices.is_same(known.place, place) {
+                return Some(known);
+            }
+        }
+        None
+    }
+}
+
+/// Whether they differ only in their indices.
+fn is_like<'a>(places: Places<'a>, mut one: Place<'a>, mut other: Place<'a>) -> bool {
+    while one != other {
+        let (Some(own), Some(theirs)) = (places.split(one), places.split(other)) else {
+            return false;
+        };
+        if own.1 != theirs.1 && !matches!((own.1, theirs.1), (Step::Element(_), Step::Element(_))) {
+            return false;
+        }
+        (one, other) = (own.0, theirs.0);
+    }
+    true
+}
+
+/// It takes any two indices to be equal.
+pub(crate) fn contains<'a>(places: Places<'a>, outer: Place<'a>, inner: Place<'a>) -> bool {
+    let mut next = inner;
+    while !is_like(places, next, outer) {
+        let Some((parent, _)) = places.split(next) else {
+            return false;
+        };
+        next = parent;
+    }
+    true
+}
+
+impl<'a> Builder<'a> {
+    pub(crate) fn head_of(&self, place: Place<'a>) -> Head {
+        self.function.table().head(self.function.places().ty(place))
+    }
+
+    pub(crate) fn named_at(&self, place: Place<'a>) -> HeadRef<'a> {
+        self.function
+            .table()
+            .named(self.function.places().ty(place))
+    }
+
+    pub(crate) fn contains(&self, outer: Place<'a>, inner: Place<'a>) -> bool {
+        contains(self.function.places(), outer, inner)
+    }
+
+    pub(crate) fn is_like(&self, one: Place<'a>, other: Place<'a>) -> bool {
+        is_like(self.function.places(), one, other)
+    }
+
+    pub(crate) fn value_at(&self, place: Place<'a>) -> Value<'a> {
+        self.value_in(&self.state, place)
+    }
+
+    pub(crate) fn value_in(&self, state: &State<'a>, place: Place<'a>) -> Value<'a> {
+        let mut climb = Climb::at(self.function.places(), place);
+        let mut value = self.value_above(state, &mut climb);
+        for link in climb.links().iter().rev() {
+            value = self.part_of(state, value, link.parent, link.step);
+        }
+        value
+    }
+
+    /// Goes up to the first place that has a value of its own.
+    fn value_above(&self, state: &State<'a>, climb: &mut Climb<'a>) -> Value<'a> {
+        loop {
+            if let Some(element) = self.reached_at(climb.top()) {
+                return element.value;
+            }
+            if let Some(element) = state.matched_at(climb.top()) {
+                return element.value;
+            }
+            if climb.up().is_none() {
+                return self.value_of(state, self.function.places().root(climb.top()));
+            }
+        }
+    }
+
+    pub(crate) fn part_of(
+        &self,
+        state: &State<'a>,
+        whole: Value<'a>,
+        parent: Place<'a>,
+        step: Step<'a>,
+    ) -> Value<'a> {
+        let x = self.exprs;
+        match (field_of(step), state.variant_at(parent)) {
+            (Some((_, index)), Some(known)) => Value {
+                model: field_model(x, whole.model, index),
+                typed: self.known_field(known, index),
+            },
+            (Some((_, index)), None) => Value {
+                model: field_model(x, whole.model, index),
+                typed: self.struct_field(parent, whole.typed, index),
+            },
+            (None, _) if self.is_receiver(parent) => whole,
+            (None, _) if self.head_of(parent) == Head::Reference(Access::Shared) => Value {
+                model: whole.model,
+                typed: whole.typed.field(x, "now"),
+            },
+            (None, _) => Value {
+                model: mut_parts(x, whole.model).1,
+                typed: whole.typed.field(x, "old"),
+            },
+        }
+    }
+
+    pub(crate) fn set_value(&mut self, place: Place<'a>, value: Value<'a>) {
+        self.forget_variants(place);
+        self.put_value(place, value);
+    }
+
+    pub(crate) fn put_value(&mut self, mut place: Place<'a>, mut value: Value<'a>) {
+        let places = self.function.places();
+        if places.split(place).is_some() {
+            let since = &mut self.state.since_cut;
+            since.change_count = since.change_count.saturating_add(1);
+        }
+
+        loop {
+            for it in &mut self.walk.elements {
+                if it.place == place {
+                    it.value = value;
+                }
+            }
+            if let Some(it) = self.reached_at(place) {
+                if it.reference.is_some() {
+                    return;
+                }
+                (place, value) = (it.parent, self.with_element(it, value));
+                continue;
+            }
+
+            let Some((parent, step)) = places.split(place) else {
+                let mut it = self.binding(places.root(place));
+                it.value = value;
+                return self.rebind(&it);
+            };
+            value = self.with_part(parent, step, value);
+            place = parent;
+        }
+    }
+
+    pub(crate) fn with_part(
+        &mut self,
+        parent: Place<'a>,
+        step: Step<'a>,
+        value: Value<'a>,
+    ) -> Value<'a> {
+        if self.is_receiver(parent) {
+            return value;
+        }
+
+        let (x, whole) = (self.exprs, self.value_at(parent));
+        let Some((variant, index)) = field_of(step) else {
+            return mut_value(
+                x,
+                mut_parts(x, whole.model).0,
+                value,
+                whole.typed.field(x, "new"),
+            );
+        };
+        if matches!(step, Step::Payload { .. }) {
+            self.state.forget_retested(parent);
+        }
+        let fields = listed_with(x, right_of(x, whole.model), index, value.model);
+        let typed = self.with_field(parent, variant, index, value.typed, fields);
+        Value {
+            model: x.call("pair", &[x.call("number", &[x.number(variant)]), fields]),
+            typed,
+        }
+    }
+
+    pub(crate) fn known_field(&self, known: &KnownVariant<'a>, index: u32) -> Typed<'a> {
+        match known.fields.get(index as usize) {
+            Some(it) => *it,
+            None => Typed::fixed(self.no_term(Flaw::NoField)),
+        }
+    }
+
+    fn with_field(
+        &mut self,
+        parent: Place<'a>,
+        variant: u32,
+        index: u32,
+        new: Typed<'a>,
+        models: Expr<'a>,
+    ) -> Typed<'a> {
+        let indices = self.state.indices.clone();
+        if let Some(known) = self
+            .state
+            .variants
+            .iter_mut()
+            .find(|it| indices.is_same(it.place, parent))
+        {
+            let Some(field) = known.fields.get_mut(index as usize) else {
+                return Typed::fixed(self.no_term(Flaw::NoField));
+            };
+            *field = new;
+            known.proof = self.exprs.refl();
+            let (fields, ty) = (known.fields.clone(), self.type_of(parent));
+            return self.variant_of(&ty, variant, models, &fields);
+        }
+
+        let (whole, mut fields) = (self.value_at(parent).typed, Vec::new());
+        for other in 0..count(self.field_count(parent, variant)) {
+            fields.push(if other == index {
+                new
+            } else {
+                self.struct_field(parent, whole, other)
+            });
+        }
+        self.struct_like(parent, whole, &fields)
+    }
+
+    /// A goal sees a struct as a record, and a tuple as a flat product.
+    pub(crate) fn struct_field(&self, place: Place<'a>, whole: Typed<'a>, index: u32) -> Typed<'a> {
+        let x = self.exprs;
+        if self.head_of(place) != Head::Tuple {
+            return whole.field(x, &self.field_name(place, 0, index));
+        }
+        whole.tuple_field(x, index as usize, self.field_count(place, 0))
+    }
+
+    pub(crate) fn struct_of(&self, place: Place<'a>, fields: &[Typed<'a>]) -> Typed<'a> {
+        let (x, mut named) = (self.exprs, Vec::new());
+        if self.head_of(place) == Head::Tuple {
+            return Typed::tuple(x, fields);
+        }
+        for (index, field) in fields.iter().enumerate() {
+            named.push((self.field_name(place, 0, count(index)), *field));
+        }
+        Typed::record(x, &named)
+    }
+
+    pub(crate) fn forget_variants(&mut self, changed: Place<'a>) {
+        self.state.forget_retested(changed);
+        self.forget_tests(changed);
+    }
+
+    /// For a place that hasn't changed.
+    pub(crate) fn forget_tests(&mut self, place: Place<'a>) {
+        self.forget_matched(place);
+        self.state.forget_tags(place);
+        let indices = self.state.indices.clone();
+        self.state.variants.retain(|it| {
+            !indices.contains(place, it.place) && !indices.depends_on(it.place, place)
+        });
+    }
+
+    pub(crate) fn equation(&self, ty: Expr<'a>, left: Typed<'a>, right: Typed<'a>) -> Typed<'a> {
+        Typed::apply(self.exprs, self.exprs.call("Equal", &[ty]), &[left, right])
+    }
+}

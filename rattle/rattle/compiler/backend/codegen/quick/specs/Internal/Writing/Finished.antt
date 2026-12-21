@@ -1,0 +1,110 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code with its jumps put in.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.types use encode-Jump as Jump, encode-Point as Point, encode-Reference as Reference
+from Rattle.object.specs.Code use distance
+from Rattle.object.types use relocation-Relocation as Relocation, symbol-Symbol as Symbol
+from Rattle.parts.specs.Lay use little
+from RattleLemmas.Lists use slice
+from native.Bool use eqb
+from native.List use get_or, length
+from std.Bool use cond
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub no_jump : Jump
+no_jump = record { bytes = 0; label = 0; condition = 0; before = 0 }
+
+abbrev pub jump_in : List Jump → (index : ℕ) → Jump
+jump_in jumps index = get_or jumps index no_jump
+
+abbrev pub before_of : List Jump → (index : ℕ) → ℕ
+before_of jumps index = (jump_in jumps index).before
+
+abbrev pub point_in : List Point → (label : ℕ) → Point
+point_in labels label = get_or labels label (record { bytes = 0; jumps = 0 })
+
+-- ## Sizes
+
+-- Every distance has 31 bits, even if every jump is long.
+abbrev pub IsShort : (bytes jumps : ℕ) → Type 0
+IsShort bytes jumps = (bytes + 6 * jumps < 2 ^ 31) × (6 * jumps < 2 ^ 31)
+
+-- `there` is the size of the jumps before the target.
+pub record IsEnough (jump : Jump) (index : ℕ) (to : Point) (there size : ℕ) : Type 0 where
+  pub has_form :
+      (size ≡ 0)
+      ⊎ ((size ≡ 2)
+          ⊎ (((size ≡ 5) × ((jump.condition ≡ 16) ⊎ (jump.condition ≡ 17)))
+              ⊎ ((size ≡ 6) × (¬ (jump.condition ≡ 16) × ¬ (jump.condition ≡ 17)))))
+  pub is_long : jump.condition ≡ 17 → size ≡ 5
+  pub is_none : jump.condition ≡ 16 → (to.bytes ≡ jump.bytes) × (to.jumps ≡ suc index) → size ≡ 0
+  pub ahead :
+      (index < to.jumps) × (to.jumps < 2 ^ 31)
+      → (jump.bytes ≤ to.bytes) × (to.bytes < 2 ^ 31)
+      → let most = to.bytes - jump.bytes + 6 * (to.jumps - index - 1) in
+        (size ≡ 0 → most ≡ 0) × (size ≡ 2 → most < 128)
+  pub behind :
+      to.jumps ≤ index
+      → (to.bytes ≤ jump.bytes) × (jump.bytes < 2 ^ 31)
+      → (there ≤ jump.before) × (jump.before < 2 ^ 31)
+      → (0 < size) × (size ≡ 2 → jump.bytes - to.bytes + (jump.before - there) + 1 < 128)
+
+pub record IsSized (labels : List Point) (jumps : List Jump) (index : ℕ) : Type 0 where
+  pub size : ℕ
+  pub adds_up : before_of jumps (suc index) ≡ (before_of jumps index + size) % 2 ^ 32
+  pub is_enough :
+      let jump = jump_in jumps index in
+      let to = point_in labels jump.label in IsEnough jump index to (before_of jumps to.jumps) size
+
+pub record AreSized (labels : List Point) (old new : List Jump) (count : ℕ) : Type 0 where
+  pub same_length : length new ≡ length old
+  pub same_jumps : (index : ℕ)
+      → record (jump_in new index) { before = 0 } ≡ record (jump_in old index) { before = 0 }
+  pub same_start : before_of new 0 ≡ before_of old 0
+  pub each : (index : ℕ) → index < count → IsSized labels new index
+
+-- The sizes before the first jumps grow, and have 31 bits.
+pub record AreTotaled (jumps : List Jump) (count : ℕ) : Type 0 where
+  pub small : (index : ℕ) → index ≤ count → before_of jumps index < 2 ^ 31
+  pub grow : (index : ℕ) → index < count → before_of jumps index ≤ before_of jumps (suc index)
+
+-- ## Bytes
+
+abbrev pub jump_bytes : (size condition distance : ℕ) → List ℕ
+jump_bytes size condition distance =
+    cond (eqb size 2) [ cond (eqb condition 16) 0xEB (condition + 0x70), distance % 256 ] (
+      cond (eqb size 5) (0xE9 ∷ little 4 distance [])
+        (cond (eqb size 0) [] (0x0F ∷ (condition + 0x80) ∷ little 4 distance [])))
+
+mod _ (jumps : List Jump) where
+  abbrev pub offset_of : Point → ℕ
+  offset_of point = (point.bytes + before_of jumps point.jumps) % 2 ^ 32
+
+  abbrev pub relocation_of : Reference → Relocation Symbol
+  relocation_of it = record { offset = offset_of it.start; field = it.field; target = it.target }
+
+  -- Where the bytes after so many jumps begin.
+  abbrev pub resumes : (count : ℕ) → ℕ
+  resumes zero = 0
+  resumes (suc index) = (jump_in jumps index).bytes
+
+mod _ (jumps : List Jump) (labels : List Point) where
+  unfoldable pub spelled : (index : ℕ) → List ℕ
+  spelled index =
+      let jump = jump_in jumps index in
+      let after = before_of jumps (suc index) in
+      jump_bytes (distance jump.before after) jump.condition
+        (distance (jump.bytes + after) (offset_of jumps (point_in labels jump.label)))
+
+mod _ (bytes : List ℕ) (jumps : List Jump) (labels : List Point) where
+  -- The code before the point of so many jumps and bytes.
+  unfoldable pub woven : (count end : ℕ) → List ℕ
+  woven zero end = slice bytes 0 end
+  woven (suc index) end =
+      (woven index (jump_in jumps index).bytes ++ spelled jumps labels index)
+      ++ slice bytes (jump_in jumps index).bytes end

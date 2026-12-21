@@ -1,0 +1,174 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What shape::fits finds of a function and of the table of signatures.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌<◌, ◌≤◌
+from Rattle.block_order.specs.Shape use self_move
+from Rattle.ids.specs.Rows use rows
+from Rattle.ids.specs.Words use stack_of
+from Rattle.ids.types use At, Label, Run, Signature, Signatures
+from Rattle.low_func.specs.Named use SignatureFits, no_signature
+from Rattle.machine.types use Reg
+from Rattle.parts.specs.Spells use Encodable
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_x64_low.specs.Low use Func, LowInst
+from Rattle.x64.types use Inst as Machine
+from Rattle.x64_asm.specs.Fine use Below
+from Rattle.x64_asm.types use Code, Item
+from Rattle.x64_layout.specs.View use Shaped
+from Rattle.x64_layout_theory.specs.Agrees use Holds
+from Rattle.x64_layout_theory.specs.Laid use Each
+from Rattle.x64_machine.specs.Named use reads_of, writes_of
+from RattleLemmas.Tests use Passes
+from native.Bool use ltb
+from native.List use get_elem?, get_or
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- a word of a signature travels in a register that the processor has, other than rsp, or in a row of the stack that the tables can name
+abbrev pub AtFits : At → Type 0
+AtFits (At.Gpr n) = (n < 32) × ¬ (n ≡ 4)
+AtFits (At.Xmm n) = n < 32
+AtFits (At.Stack k) = k < 65536
+
+abbrev pub RunFits : Signatures → Run → Type 0
+RunFits s r = Each AtFits (rows s.ats r)
+
+abbrev pub NotRax : At → Type 0
+NotRax (At.Gpr n) = ¬ (n ≡ 0)
+NotRax (At.Xmm n) = Unit {0}
+NotRax (At.Stack k) = Unit {0}
+
+-- a signature that a frame can take or send
+pub record SignatureTravels (s : Signatures) (g : Signature) : Type 0 where
+  pub params : RunFits s g.params
+  pub results : RunFits s g.results
+  pub free : g.in_line ≡ false → Each NotRax (rows s.ats g.params)
+  pub none_on_stack : stack_of (rows s.ats g.results) ≡ 0
+
+abbrev pub row_at : Signatures → ℕ → Signature
+row_at s g = get_or s.of g no_signature
+
+-- one more than the highest word of the stack that the run reaches
+abbrev pub words_of : Signatures → Run → ℕ
+words_of s r = stack_of (rows s.ats r)
+
+-- a location names a place of a frame of n incoming words
+abbrev pub LocHas : Func → ℕ → Loc → Type 0
+LocHas f n (Loc.Gpr r) = r.n < f.nregs
+LocHas f n (Loc.Xmm x) = x.n < f.nxmms
+LocHas f n (Loc.In k) = k < n
+LocHas f n (Loc.Out k) = k < f.outgoing
+
+abbrev pub NotRsp : Loc → Type 0
+NotRsp (Loc.Gpr r) = ¬ (r.n ≡ 4)
+NotRsp (Loc.Xmm x) = Unit {0}
+NotRsp (Loc.In k) = Unit {0}
+NotRsp (Loc.Out k) = Unit {0}
+
+abbrev pub is_vector : Loc → Bool
+is_vector (Loc.Gpr r) = false
+is_vector (Loc.Xmm x) = true
+is_vector (Loc.In k) = false
+is_vector (Loc.Out k) = false
+
+abbrev pub is_register : Loc → Bool
+is_register (Loc.Gpr r) = ltb r.n 32
+is_register (Loc.Xmm x) = ltb x.n 32
+is_register (Loc.In k) = false
+is_register (Loc.Out k) = false
+
+-- the processor moves within one register file, and between a register and memory
+abbrev pub MoveOk : Loc → Loc → Type 0
+MoveOk d s = (is_vector d ≡ is_vector s) × (Passes (is_register d) ⊎ Passes (is_register s))
+
+-- what an instruction names has room, and it does not write rsp
+pub record Rooms (f : Func) (s : Signatures) (n : ℕ) (x : LowInst) : Type 0 where
+  pub reads : Each (LocHas f n) (reads_of s x)
+  pub writes : Each (LocHas f n) (writes_of s x)
+  pub spared : Each NotRsp (writes_of s x)
+
+-- an instruction that this frame can do
+abbrev pub InstOk : Func → Signatures → ℕ → LowInst → Type 0
+InstOk f s n Inst.Nop = Rooms f s n Inst.Nop
+InstOk f s n (Inst.Havoc d) = Rooms f s n (Inst.Havoc d)
+InstOk f s n (Inst.Address d at) = Rooms f s n (Inst.Address d at)
+InstOk f s n (Inst.Op o) = Rooms f s n (Inst.Op o)
+InstOk f s n (Inst.Move d a) = Rooms f s n (Inst.Move d a) × (Passes (self_move d a) ⊎ MoveOk d a)
+InstOk f s n (Inst.Call g) =
+    SignatureFits s g
+    × SignatureTravels s (row_at s g.id)
+    × (words_of s (row_at s g.id).params ≤ f.outgoing)
+
+pub record Fits (f : Func) (s : Signatures) : Type 0 where
+  pub shaped : Shaped f
+  pub regs : 32 ≤ f.nregs
+  pub xmms : 32 ≤ f.nxmms
+  pub signed : SignatureFits s f.id
+  pub own : SignatureTravels s (row_at s f.id.id)
+  pub own_free : Each NotRax (rows s.ats (row_at s f.id.id).params)
+  pub even : 0 < f.area → f.outgoing % 2 ≡ 0
+  pub lines : (i : ℕ)
+      → i < f.ninsts
+      → InstOk f s (words_of s (row_at s f.id.id).params) (get_or f.insts i Inst.Nop)
+
+-- every row names labels that exist
+abbrev pub ItemsNamed : Code → Type 0
+ItemsNamed c = (i : ℕ) (x : Item) → i < c.nitems → get_elem? c.items i ≡ some x → Below c.nlabels x
+
+abbrev pub Encodes : List Item → Type 0
+Encodes items =
+    ((i : ℕ) (x : Machine) → get_elem? items i ≡ some (Item.Inst x) → Encodable x)
+    × ((i : ℕ) (r : Reg) (to : ℕ) → get_elem? items i ≡ some (Item.Address r to) → r.n < 16)
+
+-- an instruction without VEX names no vector register
+abbrev pub CodedInst : Machine → Type 0
+CodedInst (Machine.Op k o) = Holds k o
+CodedInst (Machine.Jmp r) = Unit {0}
+CodedInst (Machine.Jcc k r) = Unit {0}
+CodedInst (Machine.JmpTo r) = Unit {0}
+CodedInst (Machine.Call z) = Unit {0}
+CodedInst (Machine.CallTo r) = Unit {0}
+CodedInst Machine.Ret = Unit {0}
+CodedInst (Machine.LeaRip r z) = Unit {0}
+CodedInst Machine.Ud2 = Unit {0}
+CodedInst Machine.Vzeroupper = Unit {0}
+CodedInst Machine.Pause = Unit {0}
+CodedInst (Machine.Sync o w m r) = Unit {0}
+CodedInst (Machine.Push r) = Unit {0}
+CodedInst (Machine.Pop r) = Unit {0}
+
+abbrev pub CodedItems : List Item → Type 0
+CodedItems items = (i : ℕ) (x : Machine) → get_elem? items i ≡ some (Item.Inst x) → CodedInst x
+
+abbrev pub marked : List Bool → ℕ → Bool
+marked d l = get_or d l false
+
+-- d marks the labels that stand, each at one row
+pub record Marked (c : Code) (d : List Bool) : Type 0 where
+  pub once : (l : Label) (i j : ℕ)
+      → i < c.nitems
+      → j < c.nitems
+      → get_elem? c.items i ≡ some (Item.Here l)
+      → get_elem? c.items j ≡ some (Item.Here l)
+      → i ≡ j
+  pub stands : (l : ℕ)
+      → l < c.nlabels
+      → Passes (marked d l)
+      → (j : ℕ) × (j < c.nitems) × (get_elem? c.items j ≡ some (Item.Here record { id = l }))
+
+-- what verify finds of a row
+abbrev pub ItemOk : List Bool → Bool → Item → Type 0
+ItemOk d w (Item.Inst i) = Encodable i × (Passes w → CodedInst i)
+ItemOk d w (Item.Here l) = Unit {0}
+ItemOk d w (Item.Jmp x) = Passes (marked d x.id)
+ItemOk d w (Item.Jcc k x) = Passes (marked d x.id)
+ItemOk d w (Item.Call g) = Unit {0}
+ItemOk d w (Item.CallVia g) = Unit {0}
+ItemOk d w (Item.Tail g) = Unit {0}
+ItemOk d w (Item.AddrOf r x) = Passes (marked d x.id)
+ItemOk d w (Item.Address r x) = r.n < 16
+ItemOk d w (Item.Entry t x) = Passes (marked d t.id) × Passes (marked d x.id)

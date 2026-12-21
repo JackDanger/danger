@@ -1,0 +1,788 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- `mremap` grows pages where they are, moves them, or fails and changes nothing.
+--
+-- This restates a few lines of the model's `Linux/Mm/Mremap.antt`.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.linux.specs.Lemmas.Follows.Calls use HasResult, Provides, entering
+from Rattle.linux.specs.Lemmas.Follows.Follows use Becomes, Stay, Then, Wp
+from Rattle.linux.specs.Lemmas.Follows.Frame use being_filled
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Layouts use by_cases, has_entry
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Map use
+    IsError, address_is_result, is_word, refused_has_no_place, wp_populating
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Movable use FixesFrom, lifting_fixes
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Moved use
+    MayGoTo, address_stays, after_moving, bytes_of, frames_stay, has_page, have_moved, in_bytes,
+    leaving_is_apart, loaded_is_apart, mapped_after, moved_are_movable, moved_page,
+    moving_opens_target, moving_spares_leaving, stays_exact, stays_in_place, with_moved
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Steps use
+    after_claim, allocation, changes_nothing, changes_space, gives, handed_over, has_claimed,
+    new_task, no_change, same_pages, still_reserves, wp_allocate, wp_remapping
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Updates use all_from, page_updates, rest_of
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Windows use opens_nothing
+from Rattle.linux.specs.Lemmas.Follows.Rules use
+    accounts_allocation, as_last_step, assigned_own, other_id, own_task, wp_bind, wp_demand,
+    wp_fail, wp_fail_if, wp_get, wp_if, wp_modify, wp_pure, wp_request, wp_same, wp_weaken, wp_when,
+    ◌◁◌
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    Accounts, IsScene, Knows, Local, Scene, Sees, Setup, allocator_of, host_of, processor_of
+from Rattle.linux.specs.Lemmas.Follows.Space use
+    Layout, frame_for, layout_of, layout_with, right_is_present
+from Rattle.linux.specs.Lemmas.Follows.Table use same_table
+from Rattle.linux.specs.Lemmas.Services use by_its_number, register
+from Rattle.linux.specs.Observe use is_plain_allocation
+from Rattle.x86_processor.specs.Instruction use Registers
+from Rattle.x86_processor.specs.Lemmas.User.Moving use is_still_seen, move_matches, moves_along
+from RattleBehavior.Budget use bytes_for
+from RattleIntegers.Integer use negsuc, pos
+from RattleLanguage.Bytes use Range, in_range, range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Buffers use assigned, moved_memory, moved_store, seen_by
+from RattleThreads.Kernel use Service, remaps, whole_pages
+use RattleThreads.Machine as Middle
+from RattleThreads.Machine use
+    Phase, Task, answered, by_kernel, charged, entered, in_kernel, moves_pages, other_step,
+    refuses_move
+from RattleThreads.Runs use MayRemap, ProcessSteps, is_being_filled, stays, then_steps
+use X86.Base.Bits
+from X86.Base.Bits use ofNat, toNat
+from X86.Base.Prelude use compareNat
+use X86.Base.Table
+from X86.Init use eqBits, eqNat, if◌then◌else◌, ◌#◌, ◌==◌, ◌|||◌
+from X86.State.Regs use r10, r8, rax, rdi, rdx, rsi
+from X86.State.Translation use AccessKind
+use X86.Std.BitVec
+use X86.Std.List
+use X86.Std.Option
+from X86User.Abi.Errno use EINVAL, ENOMEM
+from X86User.Abi.Flags use MREMAP_DONTUNMAP, MREMAP_FIXED, MREMAP_MAYMOVE, hasFlags
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Choose use choose
+from X86User.Linux.External.Marshal use argNat
+from X86User.Linux.Interface use AllocVerdict, KernelChoice, KernelChoice-allows
+from X86User.Linux.Mm.Allocator use AllocResult, allocateIn, failRefused
+from X86User.Linux.Mm.FileMap use MmState-stillMapsIn
+from X86User.Linux.Mm.Mremap use
+    demandMovable, movePages, mremap, mremapRange, remapErrors, resize, resizeAnonymous, tryPlace
+use X86User.Linux.Mm.PageRange
+from X86User.Linux.Mm.PageRange use anywhere, misaligned, nowhere, pagesFor
+from X86User.Linux.Mm.Pages use
+    MmState-allPages, MmState-isImmovable, MmState-mapsAny, MmState-movable, State-inSpace,
+    State-isPageRange, State-spacePages, inDoubt
+from X86User.Linux.Mm.Placement use
+    AllocRequest-fits, AllocRequest-inRoom, AllocRequest-outcome, AllocRequest-place, State-fits
+from X86User.Linux.Monad use M, fail, failAmong, getMm, negErrno, syscallArgs, when
+from X86User.Linux.State use
+    AllocRequest, MmState, PageRange, Scope-alone, State, SyscallArgs, UserPage
+from X86User.Linux.Syscalls use doSyscall
+from X86User.Machine.Interface use U64
+from X86User.Machine.KernelProg use KernelReq, pure, ◌>>◌
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use eqb, leb, ltb
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌≢◌
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, ap₂, refl, subst, sym, transport, ◌∙◌, ◌≡◌
+
+-- ## Facts about the model
+
+abbrev AreErrors : List ℕ → Type 0
+AreErrors [] = Unit
+AreErrors (first ∷ rest) = IsError first × AreErrors rest
+
+error_among :
+    (code : ℕ) (codes : List ℕ) → AreErrors codes → List.contains codes code ≡ true → IsError code
+error_among _ [] _ never = absurd (grind_qf only never)
+error_among code (first ∷ rest) each listed =
+    by_cases (eqb first code) (λ same. subst IsError {x = first} (grind_qf only same) each.0)
+      λ differs. error_among code rest each.1 (grind_qf only (listed, differs))
+
+is_remap_error : (code : ℕ) → List.contains remapErrors code ≡ true → IsError code
+unfolding x86_user-specs-Proofs-Unfold-all
+is_remap_error code listed =
+    error_among code [ 1, 11, 12, 13, 14, 22 ]
+      ((0, refl), ((10, refl), ((11, refl), ((12, refl), ((13, refl), ((21, refl), tt))))))
+      (grind_qf only listed)
+
+abbrev error_given : Option ℕ → ℕ
+error_given code = Option.getD (Option.filter (List.contains remapErrors) code) ENOMEM
+
+given_is_error : (code : Option ℕ) → IsError (error_given code)
+unfolding remapErrors
+given_is_error code = is_remap_error (error_given code) grind_qf
+
+all_between : (passes fails : ℕ → Bool) (count first : ℕ)
+    → ((page : ℕ) → first ≤ page × page < first + count → passes page && not (fails page) ≡ true)
+    → List.all (List.range' first count) passes && not (List.any (List.range' first count) fails)
+      ≡ true
+all_between _ _ zero _ _ = refl
+all_between passes fails (suc count) first each =
+    grind_qf only
+      (each first omega, all_between passes fails count (first + 1) λ page inside. each page omega)
+
+has_frame : (found : Option UserPage) (frame : ℕ) (test : ℕ → Bool)
+    → frame_for AccessKind.read found ≡ some frame
+    → test frame ≡ false
+    → Option.isSome found && not (Option.any (λ (it : UserPage). test it.frame) found) ≡ true
+unfolding frame_for
+has_frame none _ _ never _ = absurd (none-ne-some _ never)
+has_frame (some _) _ _ granted fails = grind_qf only (granted, fails)
+
+-- How high the new pages may end.
+abbrev IsRoomFor : (stay : PageRange) → Option PageRange → Type 0
+IsRoomFor stay (some room) = PageRange.stop room ≤ max (2 ^ 35 - 1) (PageRange.stop stay)
+IsRoomFor _ none = Unit
+
+abbrev room_for : (stay : PageRange) (moves is_clear : Bool) → Option PageRange
+room_for stay moves is_clear =
+    if moves
+    then some (
+        PageRange.span 1
+          (max (PageRange.stop anywhere) (if is_clear then PageRange.stop stay else 0)))
+    else none
+
+is_room : (stay : PageRange) (moves is_clear : Bool) → IsRoomFor stay (room_for stay moves is_clear)
+unfolding anywhere
+is_room _ true _ = grind_qf
+is_room _ false _ = tt
+
+mod _ (kernel : State) (source stay target : PageRange) where
+  abbrev Fits : Type 0
+  Fits =
+      State-fits kernel (if target.first == stay.first then [ source, nowhere ] else []) target
+      ≡ true
+
+  was_placed : (cause : SyscallArgs) (room : Option PageRange) (first : ℕ)
+      → IsRoomFor stay room
+      → AllocRequest-outcome kernel
+          (AllocRequest.map cause source nowhere stay room)
+          (AllocVerdict.allow first)
+        ≡ some target
+      → Fits
+        × (target.count ≡ stay.count)
+        × PageRange.stop target ≤ max (2 ^ 35 - 1) (PageRange.stop stay)
+  unfolding AllocRequest-outcome AllocRequest-place AllocRequest-fits AllocRequest-inRoom
+  was_placed _ (some _) _ is_low found =
+      (grind_qf only found, grind_qf only found, grind_qf only (found, is_low))
+  was_placed _ none _ _ found = (grind_qf only found, grind_qf only found, grind_qf only found)
+
+  is_above_zero : Fits → 0 < target.first
+  unfolding State-fits State-inSpace PageRange.valid
+  is_above_zero fitting = grind_qf only fitting
+
+  was_free :
+      Fits
+      → (page : ℕ) → has_page target page ≡ true
+      → is_some (Table.get kernel.pages page) ≡ true
+      → (target.first ≡ stay.first) × (has_page source page ≡ true)
+  unfolding State-fits PageRange.contains nowhere
+  was_free fitting page inside exists =
+      let test : ℕ → Bool = λ it.
+        List.any (if target.first == stay.first then [ source, nowhere ] else [])
+          (λ old. PageRange.contains old it)
+        || Option.isNone (Table.get kernel.pages it) in
+      grind_qf only (exists,
+        all_from test target.count target.first page (grind_qf only fitting) (grind_qf only inside)
+          (grind_qf only inside))
+
+abbrev may_move : U64
+may_move = 1 # 64
+
+record FlagFacts : Type 0 where
+  is_given : may_move == 0 # 64 ≡ false
+  is_not_fixed : hasFlags may_move (MREMAP_MAYMOVE ||| MREMAP_FIXED) MREMAP_DONTUNMAP ≡ false
+  does_not_keep : may_move == MREMAP_MAYMOVE ||| MREMAP_DONTUNMAP ≡ false
+  is_known : hasFlags may_move (0 # 64) MREMAP_MAYMOVE ≡ true
+
+flag_facts : FlagFacts
+unfolding x86_user-specs-Proofs-Unfold-all
+flag_facts = record { is_given = refl; is_not_fixed = refl; does_not_keep = refl; is_known = refl }
+
+low_bits : (word : U64) → Bits.field word 0 12 ≡ toNat word % 4096
+unfolding BitVec.◌>>>◌ Bits.field Bits.slice Bits.zext BitVec.setWidth BitVec.toNat BitVec.ofNat
+low_bits _ = omega
+
+abbrev IsPlainCause : SyscallArgs → Type 0
+IsPlainCause cause =
+    (source stay : PageRange) (room found : Option PageRange)
+    → is_plain_allocation (AllocRequest.map cause source nowhere stay room, found) ≡ true
+
+wp_else :
+    {setup : Setup} {slot : ℕ} {Returns : U64 → Stay setup → Type 0}
+    {Fails : ℕ → Stay setup → Type 0} {stay : Stay setup} {test : Bool} {skipped taken : M U64}
+    → test ≡ false
+    → Wp slot Returns Fails taken stay
+    → Wp slot Returns Fails (if test then skipped else taken) stay
+wp_else {test} {skipped} {taken} fails holds =
+    wp_if test skipped taken (λ never. absurd (false≢true (sym fails ∙ never))) λ _. holds
+
+-- ## The call
+
+mod _ (setup : Setup) (slot : ℕ) (id : ThreadId) (registers : Registers) (cause : SyscallArgs)
+    (start size new_size : U64) (is_plain : IsPlainCause cause)
+    (sizes : 0 < toNat size × toNat size ≤ toNat new_size × toNat new_size + 8192 ≤ 2 ^ 47) where
+  abbrev region : Range
+  region = range (toNat start) (toNat size)
+
+  abbrev service : Service
+  service = remaps region (toNat new_size)
+
+  abbrev source : PageRange
+  source = PageRange.of start size
+
+  abbrev stay : PageRange
+  stay = PageRange.of start new_size
+
+  in_pages :
+      (source.first ≡ toNat start / 4096)
+      × (stay.first ≡ toNat start / 4096)
+      × (source.count ≡ (toNat size + 4095) / 4096)
+      × (stay.count ≡ (toNat new_size + 4095) / 4096)
+  unfolding PageRange.of pagesFor
+  in_pages = (refl, refl, omega, omega)
+
+  has_size : size == 0 # 64 ≡ false
+  has_size = grind_qf only (sizes, BitVec.toNat_ofNat 64 0)
+
+  abbrev at_phase : Phase → Stay setup
+  at_phase phase = entering setup id (in_kernel registers service phase)
+
+  abbrev Gives : U64 → Stay setup → Type 0
+  Gives = HasResult slot registers service
+
+  abbrev Fails : (code : ℕ) → Stay setup → Type 0
+  Fails code = Gives (negErrno code)
+
+  abbrev Remaps : M U64 → Stay setup → Type 0
+  Remaps = Wp slot Gives Fails
+
+  is_refused : {now : Scene setup} (mm : MmState) (less_one : ℕ)
+      → Sees slot (at_phase entered).local now
+      → rest_of mm ≡ rest_of now.kernel.mm
+      → layout_of now.kernel ≡ layout_with now.kernel.vdsoMap mm
+      → Accounts (charged now.process.ledger service) now.events mm.allocHistory
+      → Becomes slot
+          (at_phase entered)
+          now
+          (record now.kernel { mm = mm })
+          now.events
+          (at_phase (answered (negsuc less_one))).local
+  is_refused {now} mm less_one sees same_rest same_layout counted =
+      let task = (at_phase (answered (negsuc less_one))).local.task in
+      changes_space (at_phase entered) sees mm
+        (record (no_change now) {
+          tasks = assigned now.process.tasks id task;
+          ledger = charged now.process.ledger service;
+        })
+        task none
+        (then_steps id sees.scene.is_running
+          (by_kernel (own_task sees refl) (refuses_move less_one)) stays)
+        (new_task (at_phase entered) sees task refl refl refl refl)
+        (inl (assigned_own now.process.tasks id task)) (refl, refl, refl)
+        (opens_nothing setup.loading (layout_of now.kernel) (layout_with now.kernel.vdsoMap mm)
+          (ap (λ (it : Layout). it.pages) (sym same_layout)))
+        (λ _ _ never. absurd (false≢true never)) same_rest
+        (same_pages (at_phase entered) sees same_layout
+          (after_claim (at_phase entered) sees refl refl))
+        tt counted
+
+  -- Nothing shows this refusal, so the middle machine takes its step as the thread returns.
+  fails_early : (code : ℕ) → List.contains remapErrors code ≡ true → Fails code (at_phase entered)
+  fails_early code listed =
+      let (less_one, same) = is_remap_error code listed in
+      (refl,
+        inr (refl,
+          λ now sees. (_,
+            as_last_step
+              ◁ is_refused now.kernel.mm less_one sees refl refl (record {
+                are_plain = sees.scene.ledger.are_plain;
+                bytes = omega only sees.scene.ledger.bytes;
+                unmaps = omega only sees.scene.ledger.unmaps;
+                threads = omega only sees.scene.ledger.threads;
+                refused_maps = sees.scene.ledger.refused_maps;
+                refused_threads = sees.scene.ledger.refused_threads;
+              }),
+            (λ i. in_kernel registers service (answered (sym same i)), refl))))
+
+  may_fail : {Returns : Unit {0} → Stay setup → Type 0} (test : Bool) (usual : ℕ) (others : List ℕ)
+      → ((code : ℕ)
+          → List.contains (usual ∷ others) code ≡ true
+          → List.contains remapErrors code ≡ true)
+      → Returns tt (at_phase entered)
+      → Wp slot Returns Fails (when test (failAmong usual others)) (at_phase entered)
+  unfolding failAmong choose KernelChoice-allows
+  may_fail _ usual others among next =
+      wp_when _ _
+        (λ _. wp_bind _ _ (
+          wp_request (KernelReq.choose (KernelChoice.errno usual others))
+            λ code listed. wp_fail code (fails_early code (among code listed))))
+        λ _. next
+
+  doubts : {Returns : Unit {0} → Stay setup → Type 0} (pages : State → PageRange)
+      → Returns tt (at_phase entered)
+      → Wp slot Returns Fails (inDoubt slot pages) (at_phase entered)
+  unfolding inDoubt
+  doubts _ next = wp_modify _ λ _ sees. ((at_phase entered).local,
+      changes_nothing (at_phase entered) sees _ refl refl
+        (after_claim (at_phase entered) sees refl refl) refl,
+      next)
+
+  abbrev RemapsAfter : AllocResult → Stay setup → Type 0
+  RemapsAfter (AllocResult.granted mm target) =
+      Remaps do demandMovable source mm; pure (PageRange.address target)
+  RemapsAfter (AllocResult.refused _ code) = Remaps (fail (error_given code))
+
+  mod _ (is_aligned : toNat start % 4096 ≡ 0) where
+    is_source : whole_pages region ≡ bytes_of source
+    is_source = ap₂ range (omega only (is_aligned, in_pages.0)) (omega only in_pages.2)
+
+    mod _ {now : Scene setup} (sees : Sees slot (at_phase entered).local now) where
+      abbrev mm : MmState
+      mm = now.kernel.mm
+
+      may_remap : MayRemap (host_of setup) now.process region (toNat new_size)
+      may_remap = (sees.sound id).remapping registers region _ (own_task sees refl)
+
+      claimed : now.process.has_stack ≡ true
+      claimed = has_claimed (at_phase entered) sees refl refl
+
+      is_own : (address : ℕ)
+          → has_page source (address / 4096) ≡ true
+          → now.process.mapped address && not (in_range now.process.main_stack address) ≡ true
+      is_own address inside =
+          may_remap.is_mapped address
+            (ap (λ it. in_range it address) is_source ∙ in_bytes source address ∙ inside)
+
+      is_mapped : (address : ℕ)
+          → has_page source (address / 4096) ≡ true
+          → now.process.mapped address ≡ true
+      is_mapped address inside = grind_qf only (is_own address inside)
+
+      page_is_movable : (page : ℕ)
+          → has_page source page ≡ true
+          → let found = Table.get mm.pages page in
+            Option.isSome found
+              && not (Option.any (λ (it : UserPage). MmState-isImmovable mm it.frame) found)
+            ≡ true
+      unfolding MmState-isImmovable
+      page_is_movable page inside =
+          let same : page * 4096 / 4096 ≡ page = omega in
+          let own = is_own (page * 4096) (ap (has_page source) same ∙ inside) in
+          let frame = now.reserved.frame_of (page * 4096 / 4096) in
+          has_frame (Table.get mm.pages page) frame (MmState-isImmovable mm)
+            (ap (λ it. frame_for AccessKind.read (Table.get mm.pages it)) (sym same)
+              ∙ sees.scene.layout.rights AccessKind.read (page * 4096) (grind_qf only own))
+            (ap₂ ◌||◌
+              (ap (λ it. Table.get it frame) sees.scene.plain.8 ∙ Table.get_const false frame)
+              (sees.scene.movable.each (page * 4096) (grind_qf only (own, claimed))))
+
+      is_there : (page : ℕ) → has_page source page ≡ true → is_some (Table.get mm.pages page) ≡ true
+      is_there page inside = grind_qf only (page_is_movable page inside)
+
+      in_bounds : 0 < source.first × source.first + source.count < 2 ^ 35
+      in_bounds =
+          let has_pages : 0 < source.count = omega only (sizes, in_pages.2) in
+          let last = source.first + source.count - 1 in
+          ((sees.scene.layout.is_low source.first (is_there _ (grind_qf only has_pages))).0,
+            omega only (sees.scene.layout.is_low last (is_there last (grind_qf only has_pages))).1)
+
+      in_space : State-inSpace now.kernel source ≡ true
+      unfolding State-inSpace State-spacePages PageRange.valid
+      in_space = grind_qf only in_bounds
+
+      is_movable : MmState-movable mm source ≡ true
+      unfolding MmState-movable MmState-allPages MmState-mapsAny PageRange.valid
+      is_movable = grind_qf only (in_bounds,
+          all_between (λ page. Option.isSome (Table.get mm.pages page))
+            (λ page.
+              Option.any (λ (it : UserPage). MmState-isImmovable mm it.frame)
+                (Table.get mm.pages page))
+            source.count source.first λ page inside. page_is_movable page (grind_qf only inside))
+
+      may_go : (target : PageRange)
+          → Fits now.kernel source stay target
+            × (target.count ≡ stay.count)
+            × PageRange.stop target ≤ max (2 ^ 35 - 1) (PageRange.stop stay)
+          → MayGoTo mm.pages source target
+      may_go target (fitting, same_count, in_room) =
+          let free = was_free now.kernel source stay target fitting in
+          let grows : 0 < source.count × source.count ≤ target.count =
+            omega only (sizes, in_pages, same_count) in
+          let same_first = in_pages.1 ∙ sym in_pages.0 in
+          let stays_put : 2 ^ 35 ≤ target.first + target.count → target.first ≡ source.first =
+            λ is_high.
+              (free source.first
+                (grind_qf only (is_high, in_room, same_count, same_first, in_bounds))
+                (is_there _ (grind_qf only grows))).0
+              ∙ same_first in
+          record {
+            grows = grows;
+            in_bounds = (is_above_zero now.kernel source stay target fitting,
+                elim may_remap.stays_low [
+                  | inl is_low ↦ grind_qf only (is_low, stays_put, same_count, in_pages)
+                  | inr (above, is_above, present) ↦
+                      let exists = has_entry sees.scene.layout above present in
+                      let beyond : source.first + source.count ≤ above / 4096 =
+                        omega only (is_above, in_pages) in
+                      grind_qf only (stays_put, beyond, exists, free (above / 4096),
+                        sees.scene.layout.is_low _ exists)
+                ]);
+            is_free =
+                λ page inside exists. let it = free page inside exists in (it.0 ∙ same_first, it.1);
+          }
+
+      mod _ (room : Option PageRange) where
+        abbrev wanted : AllocRequest
+        wanted = AllocRequest.map cause source nowhere stay room
+
+        abbrev settled : Option PageRange → MmState
+        settled = handed_over wanted (movePages source) mm
+
+        is_counted : (found : Option PageRange)
+            → Accounts
+                (charged now.process.ledger service)
+                now.events
+                ((wanted, found) ∷ mm.allocHistory)
+        is_counted found =
+            let whole : bytes_for (toNat new_size) ≡ stay.count * 4096 =
+              grind_qf only (sizes, in_pages.3) in
+            accounts_allocation sees.scene.ledger _ (wanted, found) refl (is_plain _ _ _ found)
+              (omega only whole, grind_qf, omega, omega, omega)
+
+        mod _ (target : PageRange) (same_count : target.count ≡ stay.count)
+            (may : MayGoTo mm.pages source target) where
+          abbrev done : Stay setup
+          done = at_phase (answered (pos (target.first * 4096)))
+
+          abbrev moved_process : (old new : Range) → Middle.Process (processor_of setup)
+          moved_process old new = record now.process {
+            tasks = assigned now.process.tasks id done.local.task;
+            ledger = charged now.process.ledger service;
+            mapped = mapped_after old new now.process.mapped;
+            stable = λ other address.
+                not (in_range old address && not (in_range new address))
+                && now.process.stable other address;
+            memory = moved_memory old new now.process.memory;
+          }
+
+          abbrev later : Scene setup
+          later = record now {
+            kernel = record now.kernel { mm = settled (some target) };
+            process = moved_process (bytes_of source) (bytes_of target);
+            reserved = with_moved now.reserved mm.nextFrame source target;
+          }
+
+          is_target : whole_pages (range (target.first * 4096) (toNat new_size)) ≡ bytes_of target
+          is_target = ap (range (target.first * 4096)) (omega only (same_count, in_pages.3))
+
+          steps : ProcessSteps (host_of setup) now.process [ other_step ] later.process
+          steps =
+              transport
+                (λ i.
+                  ProcessSteps (host_of setup) now.process [ other_step ]
+                    (moved_process (is_source i) (is_target i)))
+                (then_steps id sees.scene.is_running
+                  (by_kernel (own_task sees refl) (
+                    moves_pages (target.first * 4096) omega (omega only may.in_bounds)
+                      (omega only (may.in_bounds, same_count, in_pages.3))
+                      λ address inside.
+                        let in_target =
+                          sym (ap (λ it. in_range it address) is_target ∙ in_bytes target address)
+                          ∙ inside in
+                        let is_clear : setup.loading.is_loaded address
+                              || not (has_page source (address / 4096))
+                                && now.process.mapped address
+                              || now.process.leaving address
+                            ≡ false =
+                          grind_qf only (in_target,
+                            leaving_is_apart sees.scene.layout may is_mapped sees.scene.leaving
+                              address,
+                            stays_in_place sees.scene.layout may is_mapped address,
+                            loaded_is_apart sees.scene.layout may is_mapped address) in
+                        ap
+                          (λ it.
+                            setup.loading.is_loaded address
+                            || not it && now.process.mapped address
+                            || now.process.leaving address)
+                          (ap (λ it. in_range it address) is_source ∙ in_bytes source address)
+                        ∙ is_clear))
+                  stays)
+
+          fixes :
+              FixesFrom
+                (mm.nextFrame + target.count)
+                (layout_of now.kernel)
+                (layout_of later.kernel)
+          fixes =
+              lifting_fixes now.kernel.vdsoMap wanted (movePages source target mm)
+                (unfold movePages page_updates in (refl, omega, omega))
+                unfold movePages page_updates in refl
+
+          is_scene : IsScene later
+          is_scene =
+              let retasks = new_task (at_phase entered) sees done.local.task refl refl refl refl in
+              let new = layout_of later.kernel in
+              record {
+                plain = unfold movePages page_updates in sees.scene.plain;
+                group = sees.scene.group;
+                layout =
+                    after_moving sees.scene.layout may is_mapped new fixes
+                      (unfold movePages page_updates in refl) (moved_page source target mm)
+                      (stays_exact source target mm) claimed;
+                movable =
+                    moved_are_movable sees.scene.layout may is_mapped new fixes sees.scene.movable
+                      claimed λ address inside. grind_qf only (is_own address inside);
+                leaving =
+                    moving_spares_leaving sees.scene.layout may is_mapped new fixes
+                      (unfold movePages page_updates in refl) (moved_page source target mm)
+                      (stays_exact source target mm) sees.scene.leaving;
+                queue = unfold movePages page_updates in retasks.queue;
+                seating = retasks.seating;
+                is_running = sees.scene.is_running;
+                set_up = sees.scene.set_up;
+                ordinary = sees.scene.ordinary;
+                trace = sees.scene.trace;
+                ledger = is_counted (some target);
+              }
+
+          -- A buffer that the kernel is filling is still mapped afterward, so it hasn't moved.
+          still_knows : (other : ℕ) (theirs : Local setup)
+              → other ≢ slot
+              → Knows other theirs now
+              → Knows other theirs later
+          still_knows other theirs differ knows =
+              let same =
+                (new_task (at_phase entered) sees done.local.task refl refl refl refl).others
+                  theirs.id (other_id sees other theirs differ knows) in
+              let moved = have_moved sees.scene.layout may is_mapped in
+              record {
+                seat = knows.seat;
+                task = elim knows.task [
+                  | inl it ↦ inl (same ∙ it)
+                  | inr it ↦ inr (it.0, same ∙ it.1)
+                ];
+                mood = knows.mood;
+                reserved =
+                    still_reserves (layout_of now.kernel) (layout_of later.kernel) now.reserved
+                      later.reserved other theirs.reserved (λ _ it. it) knows.reserved;
+                drained = λ known.
+                    ap (map (moved_store (bytes_of source) (bytes_of target)))
+                      (knows.drained known);
+                seen = (knows.seen.0,
+                    λ address n found.
+                      let filled =
+                        being_filled knows address (knows.seen.0 address (ap is_some found)) in
+                      let present =
+                        right_is_present sees.scene.layout AccessKind.write address
+                          ((sees.sound theirs.id).fills address filled).is_mapped in
+                      let still =
+                        (sees.stays_sound _ _ steps sees.scene.is_running theirs.id).fills address (
+                          ap (λ (task : Task (processor_of setup)). is_being_filled task address)
+                            same
+                          ∙ filled) in
+                      ap (seen_by later.process.memory theirs.id) (
+                        address_stays sees.scene.layout may is_mapped address present
+                          still.is_mapped)
+                      ∙ is_still_seen moved address present (now.process.memory.buffers theirs.id)
+                          now.process.memory.ram later.process.memory.ram
+                          (moves_along moved 0 now.process.memory.ram address present)
+                      ∙ knows.seen.1 address n found);
+              }
+
+          moves_them : Becomes slot (at_phase entered) now later.kernel now.events done.local
+          moves_them = record {
+            process = later.process;
+            reserved = later.reserved;
+            moves = record {
+              labels = [ other_step ];
+              steps = steps;
+              is_scene = is_scene;
+              keeps_memory = record {
+                same_frames = λ address present _.
+                    frames_stay sees.scene.layout may is_mapped address present;
+                matches = λ _ _ valid _.
+                    move_matches (have_moved sees.scene.layout may is_mapped) valid.0 valid.1;
+                less_stable = λ _ _ found. grind_qf only found;
+              };
+              keeps_stable = λ _ _ is_stable found. grind_qf only (is_stable, found);
+              keeps_ending = λ ending. ending;
+              keeps_held = λ _ it. it;
+              keeps_others = still_knows;
+            };
+            knows = record {
+              seat = sees.knows.seat;
+              task = inl (assigned_own now.process.tasks id done.local.task);
+              mood = sees.knows.mood;
+              reserved = tt;
+              drained = λ never. absurd (false≢true never);
+              seen = (λ _ never. absurd (false≢true never),
+                  λ _ n never. absurd (none-ne-some n never));
+            };
+            same_count = refl;
+            table = same_table;
+            opens =
+                moving_opens_target sees.scene.layout may is_mapped (layout_of later.kernel) fixes
+                  (unfold movePages page_updates in refl) (moved_page source target mm)
+                  (stays_exact source target mm)
+                  λ address inside.
+                    ap (λ it. in_range it address) is_target ∙ in_bytes target address ∙ inside;
+            keeps_window = λ _ _ never. absurd (false≢true never);
+            guards = λ _ _ guarded. guarded;
+          }
+
+        abbrev Settles : Option PageRange → AllocResult → Type 0
+        Settles found result =
+            Then slot (at_phase entered) now (record now.kernel { mm = settled found }) now.events
+              (RemapsAfter result)
+
+        finds_no_place : (code : Option ℕ) → Settles none (AllocResult.refused mm code)
+        finds_no_place code =
+            let (less_one, same) = given_is_error code in
+            (_, is_refused (settled none) less_one sees refl refl (is_counted none),
+              wp_fail _ (gives slot id registers service false _ _ same refl))
+
+        is_settled : (verdict : AllocVerdict) (found : Option PageRange)
+            → IsRoomFor stay room
+            → AllocRequest-outcome now.kernel wanted verdict ≡ found
+            → Settles found (allocation mm verdict found)
+        unfolding demandMovable
+        is_settled (AllocVerdict.allow first) (some target) is_low same =
+            let placed = was_placed now.kernel source stay target cause room first is_low same in
+            let may = may_go target placed in
+            (_, moves_them target placed.1 may,
+              wp_bind _ _ (
+                wp_demand _ is_movable (
+                  wp_pure (
+                    gives slot id registers service false (PageRange.address target) _
+                      (address_is_result target (omega only may.in_bounds)) refl))))
+        is_settled (AllocVerdict.allow _) none _ _ = finds_no_place none
+        is_settled (AllocVerdict.refuse code) none _ _ = finds_no_place (some code)
+        is_settled (AllocVerdict.refuse code) (some target) _ same =
+            absurd (none-ne-some target (sym (refused_has_no_place now.kernel wanted code) ∙ same))
+
+    resizes : (moves is_clear : Bool)
+        → Remaps
+            (resize (allocator_of setup) cause (room_for stay moves is_clear) source stay)
+            (at_phase entered)
+    unfolding resize resizeAnonymous demandMovable allocateIn failRefused getMm
+    resizes moves is_clear =
+        let room = room_for stay moves is_clear in
+        let allocates =
+          wp_allocate {Fails = Fails} {stay = at_phase entered} {Returns = RemapsAfter} stay
+            (Option.map (λ it. PageRange.stop it) room)
+            (λ _. AllocRequest.map cause source nowhere stay room) (movePages source)
+            λ _ sees verdict. is_settled sees room verdict _ (is_room stay moves is_clear) refl in
+        wp_bind _ _ (
+          wp_bind _ _ (
+            wp_get λ now first. wp_pure (
+              wp_if (not (List.any now.kernel.files (MmState-stillMapsIn now.kernel.mm source))) _ _
+                (λ _. wp_bind _ _ (
+                  wp_bind _ _ (
+                    wp_get λ _ sees. wp_pure (
+                      wp_bind _ _ (
+                        wp_demand _ (is_movable sees) (
+                          wp_bind _ _ (
+                            wp_weaken allocates
+                              (elim [
+                                | AllocResult.granted _ _ ↦ λ _ it. it
+                                | AllocResult.refused _ _ ↦ λ _ it. it
+                              ])
+                              λ _ _ it. it)))))))
+                λ never. absurd (grind_qf only (never, first.scene.plain.2)))))
+
+    remaps_range : (place : U64)
+        → Remaps
+            (mremapRange (allocator_of setup) cause slot start size new_size may_move place)
+            (at_phase entered)
+    unfolding mremapRange State-isPageRange tryPlace choose remapErrors
+    remaps_range _ = wp_bind _ _ (
+        wp_get λ _ sees. wp_bind _ _ (
+          wp_demand _ (grind_qf only (in_space sees, has_size, is_aligned, low_bits start)) (
+            wp_else flag_facts.is_not_fixed (
+              wp_else flag_facts.does_not_keep (
+                wp_bind _ _ (
+                  wp_demand _ flag_facts.is_known (
+                    wp_bind _ _ (
+                      may_fail _ _ _ (λ _ listed. grind_qf only listed)
+                        (wp_bind _ _ (
+                          wp_bind _ _ (
+                            wp_request (KernelReq.choose (KernelChoice.verdict _ _ _))
+                              λ _ _. doubts _ (resizes _ _))))))))))))
+
+  abbrev is_pinned_down : MmState → State → Bool
+  is_pinned_down before kernel =
+      not (State-inSpace kernel source && MmState-movable before source)
+      && not (List.any before.files (MmState-stillMapsIn before source))
+
+  remaps_pages : (place : U64)
+      → Remaps
+          (mremap (allocator_of setup) cause slot start size new_size may_move place)
+          (at_phase entered)
+  unfolding mremap getMm remapErrors
+  remaps_pages place = wp_bind _ _ (
+      wp_fail_if _ _ (λ _. fails_early EINVAL grind_qf)
+        λ passes.
+          let is_aligned : toNat start % 4096 ≡ 0 = grind_qf only (passes, low_bits start) in
+          wp_bind _ _ (
+            wp_bind _ _ (
+              wp_get λ first _. wp_pure (
+                wp_bind _ _ (
+                  may_fail _ _ _ (λ _ listed. grind_qf only listed)
+                    (wp_bind _ _ (
+                      may_fail _ _ _ (λ _ listed. grind_qf only listed)
+                        (wp_bind _ _ (
+                          wp_get λ now sees. wp_bind _ _ (
+                            wp_demand _ (grind_qf only (in_space is_aligned sees)) (
+                              wp_else
+                                {test = may_move == 0 # 64
+                                  && Bits.ult size new_size
+                                  && is_pinned_down first.kernel.mm now.kernel}
+                                (grind_qf only flag_facts.is_given)
+                                (wp_else has_size (remaps_range is_aligned place)))))))))))))
+
+pub provides_mremap : (setup : Setup) → Provides setup Sysno.mremap
+unfolding doSyscall syscallArgs
+provides_mremap setup slot id registers context service is_context is_number is_service _ =
+    let value = register registers in
+    let number : value rax ≡ 25 = is_number ∙ unfold x86_user-specs-Proofs-Unfold-all in refl in
+    let (fit, same) =
+      only_if_found
+        (ltb 0 (value rsi)
+          && leb (value rsi) (value rdx)
+          && leb (value rdx + 8192) (2 ^ 47)
+          && eqb (value r10) 1)
+        (remaps (range (value rdi) (value rsi)) (value rdx))
+        (by_its_number registers 25 service number is_service) in
+    let cause : SyscallArgs = record { call = Sysno.mremap; args = syscallArgs context } in
+    let start = Table.get context.gpr rdi in
+    let size = Table.get context.gpr rsi in
+    let new_size = Table.get context.gpr rdx in
+    let is_start = ap toNat (is_context.same_gpr rdi cc cc) in
+    let is_size = ap toNat (is_context.same_gpr rsi cc cc) in
+    let is_new_size = ap toNat (is_context.same_gpr rdx cc cc) in
+    let flags = is_context.same_gpr r10 cc cc ∙ is_word _ 1 (grind_qf only fit) in
+    let is_plain : IsPlainCause cause =
+      unfold argNat BitVec.toNat BitVec.ofNat in λ _ _ _ _ i. eqb (toNat (flags i)) 1 in
+    let sizes : 0 < toNat size × toNat size ≤ toNat new_size × toNat new_size + 8192 ≤ 2 ^ 47 =
+      grind_qf only (fit, is_size, is_new_size) in
+    subst
+      (λ it.
+        Wp slot (HasResult slot registers it) (λ code. HasResult slot registers it (negErrno code))
+          (doSyscall (allocator_of setup) Scope-alone slot context Sysno.mremap)
+          (entering setup id (in_kernel registers it entered)))
+      ((λ i. remaps (range (is_start i) (is_size i)) (is_new_size i)) ∙ same)
+      (wp_remapping _ _ refl refl (
+        wp_bind _ _ (
+          doubts setup slot id registers cause start size new_size is_plain sizes _ (
+            wp_populating _ _ (
+              wp_same _
+                (λ i.
+                  mremap (allocator_of setup) cause slot start size new_size (flags i)
+                    (Table.get context.gpr r8))
+                (remaps_pages setup slot id registers cause start size new_size is_plain sizes
+                  _))))))

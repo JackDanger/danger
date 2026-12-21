@@ -1,0 +1,540 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The tables of dead::sweep as they grow.
+pub mod Queue
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.mid.specs.Graph use end_of, line_of
+from Rattle.mid.specs.Grown use Sized, no_block
+from Rattle.mid.specs.Shape use Below, end_regs
+from Rattle.mid.specs.TheConstants use INSTS, REGS
+from Rattle.mid.types use Func, Inst, Reg-Type as Reg
+from Rattle.mid_func.specs.Filled use Room, ids_of
+from Rattle.mid_func.types use regs-Regs as Regs
+from Rattle.simplify.specs.Bounds.Marks use
+    Chain, Closed, Ended, Fresh, Grew, Has, Held, Marked, Nothing, On, Rooted, Work, effect_of,
+    ends, goes, here, later, needed_at, next_at, queued_at, row_at, row_reads, trues, with_row,
+    writer_of
+from Rattle.simplify.specs.Checks.Forming use WrittenIs
+from Rattle.simplify.specs.Tags.EditWritten use the_tag as Written_tag
+from Rattle.simplify.types use
+    cleanup-dead-Tables as Tables, edit-Written as Written, link-Link as Link
+from Rattle.simplify_theory.specs.Uses use output
+from Rattle.walk_theory.specs.Walked use writes
+from RattleLemmas.Proofs.Lists.Edits use get_or-set_other
+from RattleLemmas.Proofs.Tests use eq_of_Passes-eqb
+from RattleLemmas.Tests use OneOf, Passes
+from native.Bool use eqb
+from native.Decide use dec_lt, ℕ_discrete
+from native.List use
+    get_or, get_or-set_same, length, length-map, length-set, length-take_of_le, set, take,
+    take-length, take-suc
+from std.Bool use Bool, false, not, true, true≢false
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ⊎_elim, ◌≢◌, ◌⊎◌
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- how many are true
+pub trues_most : (bs : List Bool) → trues bs ≤ length bs
+trues_most [] = omega
+trues_most (true ∷ bs) = let h = trues_most bs in omega
+trues_most (false ∷ bs) = let h = trues_most bs in omega
+
+-- one that is false leaves room
+pub trues_less :
+    (bs : List Bool) (i : ℕ) → i < length bs → get_or bs i false ≡ false → trues bs < length bs
+trues_less [] i l e = absurd omega
+trues_less (true ∷ bs) zero l e = absurd (true≢false e)
+trues_less (true ∷ bs) (suc i) l e = let h = trues_less bs i omega e in omega
+trues_less (false ∷ bs) zero l e = let h = trues_most bs in omega
+trues_less (false ∷ bs) (suc i) l e = let h = trues_less bs i omega e in omega
+
+pub trues-set : (bs : List Bool) (i : ℕ)
+    → i < length bs
+    → get_or bs i false ≡ false
+    → trues (set bs i true) ≡ suc (trues bs)
+trues-set [] i l e = absurd omega
+trues-set (true ∷ bs) zero l e = absurd (true≢false e)
+trues-set (true ∷ bs) (suc i) l e = ap suc (trues-set bs i omega e)
+trues-set (false ∷ bs) zero l e = refl
+trues-set (false ∷ bs) (suc i) l e = trues-set bs i omega e
+
+-- ---- lists of registers
+pub Marked-more : (t t' : Tables) (rs : List ℕ)
+    → ((r : ℕ) → Passes (needed_at t r) → Passes (needed_at t' r))
+    → Marked t rs
+    → Marked t' rs
+Marked-more t t' [] kept m = tt
+Marked-more t t' (r ∷ rs) kept m = (kept r m.0, Marked-more t t' rs kept m.1)
+
+pub Marked-append : (t : Tables) (xs ys : List ℕ) → Marked t xs → Marked t ys → Marked t (xs ++ ys)
+Marked-append t [] ys a b = b
+Marked-append t (x ∷ xs) ys a b = (a.0, Marked-append t xs ys a.1 b)
+
+pub Has-left : (xs ys : List ℕ) (r : ℕ) → Has xs r → Has (xs ++ ys) r
+Has-left [] ys r h = absurd h
+Has-left (x ∷ xs) ys r h = ⊎_elim (λ e. inl e) (λ k. inr (Has-left xs ys r k)) h
+
+pub Has-right : (xs ys : List ℕ) (r : ℕ) → Has ys r → Has (xs ++ ys) r
+Has-right [] ys r h = h
+Has-right (x ∷ xs) ys r h = inr (Has-right xs ys r h)
+
+-- ---- the steps of mark_needed
+pub Grew-none : (t : Tables) → Held t → Grew t t []
+Grew-none t held = record {
+  held = held;
+  writers = refl;
+  next = refl;
+  count = refl;
+  rising = omega;
+  rows = λ i l. refl;
+  kept = λ r k. k;
+  new = λ r k. inl k;
+  from = λ i u v. absurd omega;
+  marked = tt;
+}
+
+-- the next register was needed already
+pub Grew-old : (t t' : Tables) (rs : List ℕ) (r : ℕ)
+    → Grew t t' rs
+    → Passes (needed_at t' r)
+    → Grew t t' (rs ++ r ∷ [])
+Grew-old t t' rs r g k = record {
+  held = g.held;
+  writers = g.writers;
+  next = g.next;
+  count = g.count;
+  rising = g.rising;
+  rows = g.rows;
+  kept = g.kept;
+  new = g.new;
+  from = λ i u v. Has-left rs [ r ] _ (g.from i u v);
+  marked = Marked-append t' rs [ r ] g.marked (k, tt);
+}
+
+-- the next register is new: it goes on the queue
+pub Grew-new : (t t' t'' : Tables) (rs : List ℕ) (r : ℕ) (reg : Reg)
+    → Grew t t' rs
+    → r < REGS
+    → needed_at t' r ≡ false
+    → reg.id ≡ r
+    → (t''.needed ≡ set t'.needed r true)
+    → (t''.queue ≡ set t'.queue t'.nqueued reg)
+    → (t''.nqueued ≡ t'.nqueued + 1)
+    → (t''.writers ≡ t'.writers)
+    → (t''.next ≡ t'.next)
+    → (t''.regs ≡ t'.regs)
+    → Grew t t'' (rs ++ r ∷ [])
+Grew-new t t' t'' rs r reg g near off is e₁ e₂ e₃ e₄ e₅ e₆ =
+    let h = g.held in
+    let (n₁, n₂, n₃, n₄, room, fill) = h in
+    let more_true : trues t''.needed ≡ suc (trues t'.needed) =
+      rw e₁ (trues-set t'.needed r omega off) in
+    let less : trues t'.needed < length t'.needed = trues_less t'.needed r omega off in
+    let q_room : t'.nqueued < length t'.queue = omega in
+    let top : queued_at t'' t'.nqueued ≡ r =
+      rw e₂ (ap (λ (x : Reg). x.id) (get_or-set_same t'.queue t'.nqueued reg _ q_room) ∙ is) in
+    let low : (i : ℕ) → i < t'.nqueued → queued_at t'' i ≡ queued_at t' i = λ i l.
+      rw e₂ (ap (λ (x : Reg). x.id) (get_or-set_other t'.queue t'.nqueued i reg _ λ e. omega)) in
+    let on : needed_at t'' r ≡ true = rw e₁ (get_or-set_same t'.needed r true false omega) in
+    let off_others : (x : ℕ) → x ≢ r → needed_at t'' x ≡ needed_at t' x =
+      λ x other. rw e₁ (get_or-set_other t'.needed r x true false other) in
+    record {
+      held = (rw e₁ (length-set t'.needed r true ∙ n₁), rw e₄ n₂, rw e₅ n₃,
+          rw e₂ (length-set t'.queue t'.nqueued reg ∙ n₄), rw e₆ room, omega);
+      writers = e₄ ∙ g.writers;
+      next = e₅ ∙ g.next;
+      count = omega g.count;
+      rising = omega g.rising;
+      rows = λ i l. low i (omega g.rising) ∙ g.rows i l;
+      kept = λ x k. elim (ℕ_discrete x r) [
+        | yes same ↦ rw (same, on) tt
+        | no other ↦ rw (off_others x other) (g.kept x k)
+      ];
+      new = λ x k. elim (ℕ_discrete x r) [
+        | yes same ↦ inr (t'.nqueued, omega, rw same top)
+        | no other ↦
+            ⊎_elim (λ u. inl u) (λ w. inr (w.0, omega, low w.0 w.1 ∙ w.2))
+              (g.new x (rw (off_others x other) at k))
+      ];
+      from = λ i u v. elim (ℕ_discrete i t'.nqueued) [
+        | yes same ↦ rw same (Has-right rs [ r ] _ (inl (sym top)))
+        | no other ↦ rw (low i omega) (Has-left rs [ r ] _ (g.from i u omega))
+      ];
+      marked =
+          Marked-append t'' rs [ r ]
+            (Marked-more t' t'' rs
+              (λ x k. elim (ℕ_discrete x r) [
+                | yes same ↦ rw (same, on) tt
+                | no other ↦ rw (off_others x other) k
+              ])
+              g.marked)
+            (rw on tt, tt);
+    }
+
+-- ---- a list of registers as its rows
+pub below_at : (n : ℕ) (rs : List Reg) (m j : ℕ)
+    → m ≤ length rs
+    → Below n (map (λ (r : Reg). r.id) (take m rs))
+    → j < m
+    → (get_or rs j (record { id = 0 })).id < n
+below_at n rs zero j room b l = absurd omega
+below_at n [] (suc m) j room b l = absurd omega
+below_at n (r ∷ rs) (suc m) zero room b l = b.0
+below_at n (r ∷ rs) (suc m) (suc j) room b l = below_at n rs m j omega b.1 omega
+
+pub ids_at : (rs : List Reg) (m k : ℕ)
+    → k < m
+    → m ≤ length rs
+    → get_or (map (λ (r : Reg). r.id) (take m rs)) k 0 ≡ (get_or rs k (record { id = 0 })).id
+ids_at rs zero k l room = absurd omega
+ids_at [] (suc m) k l room = absurd omega
+ids_at (r ∷ rs) (suc m) zero l room = refl
+ids_at (r ∷ rs) (suc m) (suc k) l room = ids_at rs m k omega omega
+
+length_ids : (o : Regs) → Room o → length (ids_of o) ≡ o.len
+length_ids o room =
+    length-map (take o.len o.regs) (λ (x : Reg). x.id)
+    ∙ length-take_of_le o.len o.regs (omega (room.0, room.1))
+
+-- one more of the registers of a list
+pub ids_step : (o : Regs) (k : ℕ)
+    → Room o
+    → k < o.len
+    → take (k + 1) (ids_of o) ≡ take k (ids_of o) ++ (get_or o.regs k (record { id = 0 })).id ∷ []
+ids_step o k room near =
+    let e : k + 1 ≡ suc k = omega in
+    let long : k < length (ids_of o) = omega (length_ids o room) in
+    rw e (
+      take-suc (ids_of o) k 0 long
+      ∙ ap (λ (x : ℕ). take k (ids_of o) ++ x ∷ [])
+          (ids_at o.regs o.len k near (omega (room.0, room.1))))
+
+pub ids_all : (o : Regs) → Room o → take o.len (ids_of o) ≡ ids_of o
+ids_all o room =
+    ap (λ (n : ℕ). take n (ids_of o)) (sym (length_ids o room)) ∙ take-length (ids_of o)
+
+pub Bool-false : (b : Bool) → (Passes b → ⊥) → b ≡ false
+Bool-false true h = absurd (h tt)
+Bool-false false h = refl
+
+pub eqb-false : (a b : ℕ) → (a ≡ b → ⊥) → eqb a b ≡ false
+eqb-false a b other = Bool-false (eqb a b) λ t. other (eq_of_Passes-eqb a b t)
+
+pub not-true : (b : Bool) → not b ≡ true → b ≡ false
+not-true true e = absurd (true≢false (sym e))
+not-true false e = refl
+
+pub not-false : (b : Bool) → not b ≡ false → b ≡ true
+not-false true e = refl
+not-false false e = absurd (true≢false e)
+
+-- ---- chains
+on_same : (t t' : Tables) → t'.next ≡ t.next → {l : Link} {x : ℕ} → On t l x → On t' l x
+on_same t t' e (here r) = here r
+on_same t t' e (later r x h) = later r x (
+    subst (λ (l : Link). On t' l x) (ap (λ (w : List Link). get_or w r Link.End) (sym e))
+      (on_same t t' e h))
+
+pub Chain-same :
+    (t t' : Tables) → t'.next ≡ t.next → {m n : ℕ} {l : Link} → Chain t m n l → Chain t' m n l
+Chain-same t t' e (ends n) = ends n
+Chain-same t t' e {m} (goes n r l u c) = goes n r l u (
+    subst (λ (x : Link). Chain t' m (r + 1) x) (ap (λ (w : List Link). get_or w r Link.End) (sym e))
+      (Chain-same t t' e c))
+
+pub Chain-more : (t : Tables) (k : ℕ) {m n : ℕ} {l : Link} → k ≤ n → Chain t m n l → Chain t m k l
+Chain-more t k down (ends n) = ends k
+Chain-more t k down (goes n r l u c) = goes k r omega u c
+
+-- a table of links that agrees from n on: a chain from n on does not see the rest
+Chain-above : (t t' : Tables) {m n : ℕ} {l : Link}
+    → ((i : ℕ) → n ≤ i → next_at t' i ≡ next_at t i)
+    → Chain t m n l
+    → Chain t' m n l
+Chain-above t t' same (ends n) = ends n
+Chain-above t t' same (goes n r l u c) =
+    goes n r l u (rw (same r l) (Chain-above t t' (λ i v. same i omega) c))
+
+on_above : (t t' : Tables) {m n : ℕ} {l : Link} {x : ℕ}
+    → ((i : ℕ) → n ≤ i → next_at t' i ≡ next_at t i)
+    → Chain t m n l
+    → On t l x
+    → On t' l x
+on_above t t' same (goes n r l u c) (here r₂) = here r₂
+on_above t t' same (goes n r l u c) (later r₂ x h) =
+    later r₂ x (rw (same r l) (on_above t t' (λ i v. same i omega) c h))
+on_above t t' same (ends n) x11 = elim x11 [ ]
+
+pub Closed-Grew :
+    (f : Func) (t t' : Tables) (rs : List ℕ) (r : ℕ) → Grew t t' rs → Closed f t r → Closed f t' r
+Closed-Grew f t t' rs r g closed x on =
+    let back : On t (writer_of t r) x =
+      subst (λ (l : Link). On t l x) (ap (λ (w : List Link). get_or w r Link.End) g.writers)
+        (on_same t' t (sym g.next) on) in
+    Marked-more t t' (row_reads f x) g.kept (closed x back)
+
+pub Has-Below : (n : ℕ) (rs : List ℕ) (r : ℕ) → Below n rs → Has rs r → r < n
+Has-Below n [] r b h = absurd h
+Has-Below n (x ∷ xs) r b h = ⊎_elim (λ e. rw (← e) b.0) (λ k. Has-Below n xs r b.1 k) h
+
+-- the work goes on through what mark_needed did
+pub Work-Grew : (f : Func) (t t' : Tables) (n : ℕ) (C C' : ℕ → Type 0) (rs : List ℕ)
+    → Work f t n C
+    → Grew t t' rs
+    → Below f.nregs rs
+    → ((r : ℕ) → C r → C' r)
+    → Work f t' n C'
+Work-Grew f t t' n C C' rs w g b up = record {
+  held = g.held;
+  chains = λ r l.
+      subst (λ (x : Link). Chain t' f.ninsts n x)
+        (ap (λ (y : List Link). get_or y r Link.End) (sym g.writers))
+        (Chain-same t t' g.next (w.chains r l));
+  queue = λ i l. elim (dec_lt i t.nqueued) [
+    | yes early ↦ rw (g.rows i early) (w.queue i early)
+    | no late ↦ Has-Below f.nregs rs _ b (g.from i omega l)
+  ];
+  waits = λ r l k.
+      ⊎_elim
+        (λ old.
+          ⊎_elim (λ p. inl (p.0, omega (p.1, g.rising), g.rows p.0 p.1 ∙ p.2)) (λ c. inr (up r c))
+            (w.waits r l old))
+        (λ p. inl p) (g.new r k);
+}
+
+pub Rooted-Grew :
+    (f : Func) (t t' : Tables) (rs : List ℕ) (k : ℕ) → Rooted f t k → Grew t t' rs → Rooted f t' k
+Rooted-Grew f t t' rs k rooted g row u l =
+    let (on_effect, on_rest) = rooted row u l in
+    (λ e. Marked-more t t' (row_reads f row) g.kept (on_effect e),
+      λ e d out.
+        ⊎_elim
+          (λ on. inl (
+            subst (λ (x : Link). On t' x row)
+              (ap (λ (y : List Link). get_or y d Link.End) (sym g.writers))
+              (on_same t t' g.next on)))
+          (λ m. inr (Marked-more t t' (row_reads f row) g.kept m)) (on_rest e d out))
+
+pub Work-step : (f : Func) (t : Tables) (k : ℕ) (C : ℕ → Type 0) → Work f t (k + 1) C → Work f t k C
+Work-step f t k C w = record {
+  held = w.held;
+  chains = λ r l. Chain-more t k omega (w.chains r l);
+  queue = w.queue;
+  waits = w.waits;
+}
+
+-- what the next row gave
+pub Rooted-more : (f : Func) (t : Tables) (k : ℕ)
+    → Rooted f t (k + 1)
+    → (effect_of (row_at f k) ≡ true → Marked t (row_reads f k))
+      × (effect_of (row_at f k) ≡ false
+          → (d : ℕ) → output (row_at f k) ≡ some d
+          → On t (writer_of t d) k ⊎ Marked t (row_reads f k))
+    → Rooted f t k
+Rooted-more f t k rooted next row u l = elim (ℕ_discrete row k) [
+  | yes same ↦ rw same next
+  | no other ↦ rooted row omega l
+]
+
+-- the row k is listed under d
+pub Link-row : (f : Func) (t t' : Tables) (k d : ℕ)
+    → Work f t (k + 1) Nothing
+    → Rooted f t (k + 1)
+    → d < f.nregs
+    → k < f.ninsts
+    → f.ninsts ≤ INSTS
+    → f.nregs ≤ REGS
+    → ((row e : ℕ) → row < f.ninsts → output (row_at f row) ≡ some e → e < f.nregs)
+    → effect_of (row_at f k) ≡ false
+    → output (row_at f k) ≡ some d
+    → (t'.next ≡ set t.next k (writer_of t d))
+    → (t'.writers ≡ set t.writers d (Link.Row k))
+    → (t'.needed ≡ t.needed)
+    → (t'.queue ≡ t.queue)
+    → (t'.nqueued ≡ t.nqueued)
+    → (t'.regs ≡ t.regs)
+    → Work f t' k Nothing × Rooted f t' k
+Link-row f t t' k d w rooted near row_near row_room regs outs quiet out e₁ e₂ e₃ e₄ e₅ e₆ =
+    let h = w.held in
+    let (n₁, n₂, n₃, n₄, room, fill) = h in
+    let above : (i : ℕ) → k + 1 ≤ i → next_at t' i ≡ next_at t i =
+      λ i l. rw e₁ (get_or-set_other t.next k i _ Link.End λ e. omega) in
+    let at_k : next_at t' k ≡ writer_of t d = rw e₁ (get_or-set_same t.next k _ Link.End omega) in
+    let top : writer_of t' d ≡ Link.Row k = rw e₂ (get_or-set_same t.writers d _ Link.End omega) in
+    let others : (r : ℕ) → r ≢ d → writer_of t' r ≡ writer_of t r =
+      λ r o. rw e₂ (get_or-set_other t.writers d r _ Link.End o) in
+    let kept : (r : ℕ) → Passes (needed_at t r) → Passes (needed_at t' r) = λ r x. rw e₃ x in
+    (record {
+      held = (rw e₃ n₁, rw e₂ (length-set t.writers d _ ∙ n₂), rw e₁ (length-set t.next k _ ∙ n₃),
+          rw e₄ n₄, rw e₆ room, rw (e₃, e₅) fill);
+      chains = λ r l. elim (ℕ_discrete r d) [
+        | yes same ↦
+            rw (same, top)
+              (goes k k omega row_near (rw at_k (Chain-above t t' above (w.chains d near))))
+        | no other ↦
+            rw (others r other) (Chain-more t' k omega (Chain-above t t' above (w.chains r l)))
+      ];
+      queue = λ i l. rw e₄ (w.queue i (rw e₅ at l));
+      waits = λ r l x.
+          ⊎_elim (λ p. inl (p.0, rw e₅ p.1, rw e₄ p.2)) (λ no. absurd no)
+            (w.waits r l (rw e₃ at x));
+    },
+      λ row u l. elim (ℕ_discrete row k) [
+        | yes same ↦ rw same (λ e. absurd (true≢false (sym e ∙ quiet)),
+            λ e d' out'.
+              let same_d : d' ≡ d = some-injective _ _ (sym out' ∙ out) in
+              inl (rw (same_d, top) (here k)))
+        | no other ↦
+            let (on_effect, on_rest) = rooted row omega l in
+            (λ e. Marked-more t t' (row_reads f row) kept (on_effect e),
+              λ e d' out'.
+                ⊎_elim
+                  (λ (old : On t (writer_of t d') row). elim (ℕ_discrete d' d) [
+                    | yes same_d ↦ inl (
+                        rw (same_d, top)
+                          (later k row
+                            (rw at_k (on_above t t' above (w.chains d near) (rw same_d at old)))))
+                    | no other_d ↦ inl (
+                        rw (others d' other_d)
+                          (on_above t t' above (w.chains d' (outs row d' l out')) old))
+                  ])
+                  (λ m. inr (Marked-more t t' (row_reads f row) kept m)) (on_rest e d' out'))
+      ])
+
+-- ---- t' is t with another list in regs
+
+pub Rooted-regs : (f : Func) (t t' : Tables) (k : ℕ)
+    → (t'.needed ≡ t.needed)
+    → (t'.writers ≡ t.writers)
+    → (t'.next ≡ t.next)
+    → Rooted f t k
+    → Rooted f t' k
+Rooted-regs f t t' k e₁ e₂ e₃ rooted row u l =
+    let (on_effect, on_rest) = rooted row u l in
+    (λ e. Marked-more t t' (row_reads f row) (λ r x. rw e₁ x) (on_effect e),
+      λ e d out.
+        ⊎_elim
+          (λ on. inl (
+            subst (λ (x : Link). On t' x row) (ap (λ (y : List Link). get_or y d Link.End) (sym e₂))
+              (on_same t t' e₃ on)))
+          (λ m. inr (Marked-more t t' (row_reads f row) (λ r x. rw e₁ x) m)) (on_rest e d out))
+
+-- no row, no register: nothing is known yet
+pub Work-start : (f : Func) (t : Tables) → Held t → Fresh f t → Work f t f.ninsts Nothing
+Work-start f t held (none_queued, off, no_writer) = record {
+  held = held;
+  chains = λ r l. rw (no_writer r l) (ends f.ninsts);
+  queue = λ i l. absurd omega;
+  waits = λ r l x. absurd (rw (off r l) at x);
+}
+
+pub below_more : (n m : ℕ) (rs : List ℕ) → n ≤ m → Below n rs → Below m rs
+below_more n m [] l b = tt
+below_more n m (r ∷ rs) l b = (omega b.0, below_more n m rs l b.1)
+
+pub Ended-more : (f : Func) (t t' : Tables) (k : ℕ)
+    → ((r : ℕ) → Passes (needed_at t r) → Passes (needed_at t' r))
+    → Ended f t k
+    → Ended f t' k
+Ended-more f t t' k kept ended b u =
+    Marked-more t t' (end_regs (end_of f (get_or f.blocks b no_block).term)) kept (ended b u)
+
+-- a row with no effect and no output
+pub Rooted-none : (f : Func) (t : Tables) (k : ℕ)
+    → Rooted f t (k + 1)
+    → effect_of (row_at f k) ≡ false
+    → output (row_at f k) ≡ none
+    → Rooted f t k
+Rooted-none f t k rooted quiet out =
+    Rooted-more f t k rooted
+      (λ e. absurd (true≢false (sym e ∙ quiet)), λ e d o. absurd (none-ne-some d (sym out ∙ o)))
+
+none_of : (f : Func) (x : Inst) → effect_of x ≡ false → writes (line_of f x) ≡ [] → output x ≡ none
+none_of f Inst.Nop q w = refl
+none_of f (Inst.Move a b) q w = absurd let m = ap length w in omega
+none_of f (Inst.Bin a b c d e) q w = absurd let m = ap length w in omega
+none_of f (Inst.Div a b c d e) q w = absurd let m = ap length w in omega
+none_of f (Inst.Un a b c d) q w = absurd let m = ap length w in omega
+none_of f (Inst.Zext a b c) q w = absurd let m = ap length w in omega
+none_of f (Inst.Sext a b c d) q w = absurd let m = ap length w in omega
+none_of f (Inst.AssumeFits a b c) q w = absurd let m = ap length w in omega
+none_of f (Inst.AssumeIs b c a) q w = absurd let m = ap length w in omega
+none_of f (Inst.Set a b) q w = absurd let m = ap length w in omega
+none_of f (Inst.Select a b c d) q w = absurd let m = ap length w in omega
+none_of f (Inst.Lea a b) q w = absurd let m = ap length w in omega
+none_of f (Inst.Load a b c) q w = absurd let m = ap length w in omega
+none_of f (Inst.Store a b c) q w = refl
+none_of f (Inst.Copy a b c d) q w = refl
+none_of f (Inst.Bulk a b c d) q w = refl
+none_of f (Inst.FloatBin a b c d e) q w = absurd let m = ap length w in omega
+none_of f (Inst.Three a c d e b) q w = absurd let m = ap length w in omega
+none_of f (Inst.Block a hi c d e b) q w = absurd let m = ap length w in omega
+none_of f (Inst.Lanes a b c d e) q w = absurd let m = ap length w in omega
+none_of f (Inst.Address c b) q w = absurd let m = ap length w in omega
+none_of f (Inst.FloatNeg a b c) q w = absurd let m = ap length w in omega
+none_of f (Inst.IntToFloat a b c d) q w = absurd let m = ap length w in omega
+none_of f (Inst.FloatToInt a b c d) q w = absurd let m = ap length w in omega
+none_of f (Inst.FloatToFloat a b c) q w = absurd let m = ap length w in omega
+none_of f (Inst.Call a b c) q w = refl
+none_of f (Inst.Havoc a) q w = absurd let m = ap length w in omega
+
+-- what written_by says of a row with no effect
+pub quiet_one : (f : Func) (x : Inst) (d : ℕ)
+    → effect_of x ≡ false
+    → writes (line_of f x) ≡ d ∷ []
+    → output x ≡ some d
+quiet_one f Inst.Nop z q w = absurd let m = ap length w in omega
+quiet_one f (Inst.Move a b) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.Bin a b c d e) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.Div a b c d e) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.Un a b c d) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.Zext a b c) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.Sext a b c d) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.AssumeFits a b c) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.AssumeIs b c a) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.Set a b) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.Select a b c d) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.Lea a b) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.Load a b c) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.Store a b c) z q w = absurd let m = ap length w in omega
+quiet_one f (Inst.Copy a b c d) z q w = absurd let m = ap length w in omega
+quiet_one f (Inst.Bulk a b c d) z q w = absurd let m = ap length w in omega
+quiet_one f (Inst.FloatBin a b c d e) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.Three a c d e b) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.Block a hi c d e b) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.Lanes a b c d e) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.Address c b) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.FloatNeg a b c) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.IntToFloat a b c d) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.FloatToInt a b c d) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.FloatToFloat a b c) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+quiet_one f (Inst.Call a b c) z q w = absurd (true≢false q)
+quiet_one f (Inst.Havoc a) z q w = ap some (ap (λ (l : List ℕ). get_or l 0 0) w)
+
+pub Quiet-none : (f : Func) (x : Inst) (r : Written)
+    → effect_of x ≡ false
+    → OneOf [ 0, 2 ] (Written_tag r)
+    → WrittenIs f x r
+    → output x ≡ none
+Quiet-none f x (Written.One d) q k w = absurd (⊎_elim (λ e. absurd omega) (λ e. absurd omega) k)
+Quiet-none f x (Written.Many rs) q k w = absurd (true≢false (sym (rw w.1.2 refl) ∙ q))
+Quiet-none f x Written.None q k w = none_of f x q w
+
+-- a row written in place
+pub Sized-row : (g : Func) (row : ℕ) (x : Inst) → Sized g → Sized (with_row g row x)
+Sized-row g row x s = record {
+  blocks = s.blocks;
+  insts = length-set g.insts row x ∙ s.insts;
+  operands = s.operands;
+  results = s.results;
+  cases = s.cases;
+  classes = s.classes;
+  nblocks = s.nblocks;
+  ninsts = s.ninsts;
+  noperands = s.noperands;
+  nresults = s.nresults;
+  ncases = s.ncases;
+  nregs = s.nregs;
+}

@@ -1,0 +1,169 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which locals are watched, and which have values.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from Rattle.specializer_rules.specs.Decoding use
+    Assigned, Assigns, AssignsIn, AssignsInArms, after_leaf, at_the_end, is_assigned, operands_in,
+    then, via_abort, via_block, via_cond, via_exit, via_fault, via_last, via_leaf, via_loop,
+    via_next, via_return, via_storage, via_switch
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use
+    Arms, Body, Operand, Statement, abort, arm, assign, block, bulk, call, copy, exit, loop,
+    otherwise, return, skip, switch, unreachable, with_storage, ◌⨾◌
+use RattleLanguage.Value
+from RattleLists.Elements use mapped_from
+use RattleSpecializer.Meaning
+from RattleSpecializer.Meaning use AreAmong
+from native.List use get_elem?
+from std.Bool use not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use none-ne-some, some, some-injective
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- Fewer locals may be taken to have values at the end.
+pub with_more : {watched before after fewer : Assigned} {around : List Assigned} {body : Body}
+    → Assigns watched around before body after
+    → AreAmong fewer after
+    → Assigns watched around before body fewer
+with_more (at_the_end among) less = at_the_end λ x p. among x (less x p)
+with_more (then first rest) less = then first (with_more rest less)
+
+-- ## Watching fewer locals
+
+mod _ (watched : Assigned) where
+  abbrev pub within : Assigned → Assigned
+  within sure x = watched x && sure x
+
+  safe_within : (a b : Assigned) (operands : List Operand)
+      → AreAmong (within a) b
+      → all (is_assigned λ x. not true || a x) operands ≡ true
+      → all (is_assigned λ x. not (watched x) || b x) operands ≡ true
+  safe_within _ _ [] _ _ = refl
+  safe_within a b (copy x ∷ rest) among p = grind_qf only (p, among x, safe_within a b rest among)
+  safe_within a b (_ ∷ rest) among p = safe_within a b rest among p
+
+  leaf_within : (s : Statement) (a b : Assigned)
+      → AreAmong (within a) b
+      → AreAmong (within (after_leaf s a)) (after_leaf s b)
+  leaf_within (assign _ _) _ _ among x = grind_qf only (among x)
+  leaf_within (bulk _ _ _) _ _ among x = grind_qf only (among x)
+  leaf_within (Statement.vector _ _) _ _ among x = grind_qf only (among x)
+  leaf_within (call _ _ _) _ _ among x = grind_qf only (among x)
+  leaf_within _ _ _ among x = among x
+
+  mutual
+    pub only_watched : {around : List Assigned} {a after : Assigned} {body : Body} (b : Assigned)
+        → Assigns (λ _. true) around a body after
+        → AreAmong (within a) b
+        → Assigns watched (map within around) b body (within after)
+    only_watched _ (at_the_end fewer) among = at_the_end λ x. grind_qf only (fewer x, among x)
+    only_watched b (then {middle} first rest) among =
+        then (only_watched_in b first among) (only_watched (within middle) rest λ _ p. p)
+
+    only_watched_in : {around : List Assigned} {a after : Assigned} {s : Statement} (b : Assigned)
+        → AssignsIn (λ _. true) around a s after
+        → AreAmong (within a) b
+        → AssignsIn watched (map within around) b s (within after)
+    only_watched_in {a = a} {s = s} b (via_leaf plain safe fewer) among =
+        via_leaf plain (grind_qf only (safe, safe_within a b (operands_in s) among))
+          λ x. grind_qf only (fewer x, leaf_within s a b among x)
+    only_watched_in _ (via_storage {inside} body fewer) among =
+        via_storage (only_watched (within inside) body λ _ p. p)
+          λ x. grind_qf only (fewer x, among x)
+    only_watched_in b (via_cond first second) among =
+        via_cond (only_watched b first among) (only_watched b second among)
+    only_watched_in b (via_switch arms) among = via_switch (only_watched_in_arms b arms among)
+    only_watched_in b (via_block body) among = via_block (only_watched b body among)
+    only_watched_in _ (via_loop {head} body fewer) among =
+        via_loop (only_watched (within head) body λ _ p. p) λ x. grind_qf only (fewer x, among x)
+    only_watched_in {around} _ (via_exit {depth} lands) among = via_exit λ _ found x p.
+        let (own, has, same) = mapped_from within around depth found in
+        let q : within own x ≡ true = (λ i. same i x) ∙ p in
+        grind_qf only (q, lands own has x, among x)
+    only_watched_in _ via_return _ = via_return
+    only_watched_in _ via_abort _ = via_abort
+    only_watched_in _ via_fault _ = via_fault
+
+    only_watched_in_arms :
+        {around : List Assigned} {a after : Assigned} {arms : Arms} (b : Assigned)
+        → AssignsInArms (λ _. true) around a arms after
+        → AreAmong (within a) b
+        → AssignsInArms watched (map within around) b arms (within after)
+    only_watched_in_arms b (via_last body) among = via_last (only_watched b body among)
+    only_watched_in_arms b (via_next body rest) among =
+        via_next (only_watched b body among) (only_watched_in_arms b rest among)
+
+-- ## Locals that have values from the start
+
+mod _ (sure : Assigned) where
+  safe_from_start : (before : Assigned) (operands : List Operand)
+      → AreAmong sure before
+      → all (is_assigned λ x. not (sure x) || before x) operands ≡ true
+  safe_from_start _ [] _ = refl
+  safe_from_start before (copy x ∷ rest) among =
+      grind_qf only (among x, safe_from_start before rest among)
+  safe_from_start before (_ ∷ rest) among = safe_from_start before rest among
+
+  pub leaf_keeps : (s : Statement) (before : Assigned) → AreAmong before (after_leaf s before)
+  leaf_keeps (assign _ _) _ _ = grind_qf only
+  leaf_keeps (bulk _ _ _) _ _ = grind_qf only
+  leaf_keeps (Statement.vector _ _) _ _ = grind_qf only
+  leaf_keeps (call _ _ _) _ _ = grind_qf only
+  leaf_keeps _ _ _ = λ p. p
+
+  abbrev pub AreSure : List Assigned → Type 0
+  AreSure around =
+      (depth : ℕ) (there : Assigned) → get_elem? around depth ≡ some there → AreAmong there sure
+
+  one_more : (around : List Assigned) → AreSure around → AreSure (sure ∷ around)
+  one_more _ _ zero there found x h = (λ i. some-injective sure there found i x) ∙ h
+  one_more _ each (suc depth) there found x h = each depth there found x h
+
+  mutual
+    pub sure_in_body : (body : Body) (around : List Assigned) (before : Assigned)
+        → AreSure around
+        → AreAmong sure before
+        → Assigns sure around before body sure
+    sure_in_body skip _ _ _ among = at_the_end among
+    sure_in_body (s ⨾ rest) around before each among =
+        then (sure_in_statement s around before each among)
+          (sure_in_body rest around sure each λ _ p. p)
+
+    sure_in_statement : (s : Statement) (around : List Assigned) (before : Assigned)
+        → AreSure around
+        → AreAmong sure before
+        → AssignsIn sure around before s sure
+    sure_in_statement (with_storage _ _ body) around _ each among =
+        via_storage (sure_in_body body around sure each λ _ p. p) λ x. grind_qf only (among x)
+    sure_in_statement (Statement.cond _ a b) around before each among =
+        via_cond (sure_in_body a around before each among) (sure_in_body b around before each among)
+    sure_in_statement (switch _ arms) around before each among =
+        via_switch (sure_in_arms arms around before each among)
+    sure_in_statement (block body) around before each among =
+        via_block (sure_in_body body _ before (one_more around each) among)
+    sure_in_statement (loop body) around _ each among =
+        via_loop (sure_in_body body _ sure (one_more around each) λ _ p. p) among
+    sure_in_statement (exit depth) _ _ each among =
+        via_exit λ there found x h. among x (each depth there found x h)
+    sure_in_statement (return _) _ _ _ _ = via_return
+    sure_in_statement (abort _) _ _ _ _ = via_abort
+    sure_in_statement unreachable _ _ _ _ = via_fault
+    sure_in_statement s _ before _ among =
+        via_leaf refl (grind_qf only (safe_from_start before (operands_in s) among))
+          λ x h. leaf_keeps s before x (among x h)
+
+    sure_in_arms : (arms : Arms) (around : List Assigned) (before : Assigned)
+        → AreSure around
+        → AreAmong sure before
+        → AssignsInArms sure around before arms sure
+    sure_in_arms (otherwise body) around before each among =
+        via_last (sure_in_body body around before each among)
+    sure_in_arms (arm _ body rest) around before each among =
+        via_next (sure_in_body body around before each among)
+          (sure_in_arms rest around before each among)
+
+  pub stay_assigned : (body : Body) → Assigns sure [] sure body sure
+  stay_assigned body =
+      sure_in_body body [] sure (λ _ there never. absurd (none-ne-some there never)) λ _ p. p

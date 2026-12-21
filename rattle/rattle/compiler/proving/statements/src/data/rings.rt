@@ -1,0 +1,482 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A ring is the types that reach each other through their fields, or one type that reaches itself.
+//!
+//! Its values are one block of antt's data types. A `Box` is its content. Each `Vec`, array, `Option` or pair on the
+//! way to a member is a copy, which is one more data type of the block.
+
+mod copies;
+mod sizes;
+
+use crate::data::phantoms::held_arguments;
+use crate::data::values::own_types_reached;
+use crate::data::{is_among, types_held};
+use crate::names::name_of;
+use base::ItemId;
+pub(crate) use copies::{InBlock, rings};
+use std::collections::{BTreeMap, BTreeSet};
+use types::{DataRef, Field, Head, HeadRef, LangItem, ProofView, TypeRef, Variant};
+
+#[derive(Clone, Drop)]
+pub struct Ring<'a> {
+    /// The first in the order of their paths, which has the definitions that they share.
+    pub leader: DataRef<'a>,
+    pub members: Vec<Member<'a>>,
+    /// Each comes after those inside it.
+    pub copies: Vec<Copied<'a>>,
+    /// The parts of their fields that hold no member.
+    pub leaves: Vec<Mention<'a>>,
+    /// One mention of each member, by its id.
+    pub mentions: BTreeMap<ItemId, Mention<'a>>,
+}
+
+/// A type in the fields of `holder`.
+#[derive(Clone, Copy)]
+pub struct Mention<'a> {
+    pub holder: DataRef<'a>,
+    pub ty: TypeRef<'a>,
+}
+
+#[derive(Clone, Drop)]
+pub struct Member<'a> {
+    pub ty: DataRef<'a>,
+    pub constructors: Vec<Constructor<'a>>,
+    /// The position of a variant that makes a finite value, if each other member's does.
+    pub smallest: usize,
+}
+
+#[derive(Clone, Drop)]
+pub struct Constructor<'a> {
+    pub variant: &'a Variant,
+    /// The variant's, or `make` for a struct. If two members share that, it is like `Expr::Block`.
+    pub name: String,
+    /// In written order.
+    pub fields: Vec<(&'a Field, Held<'a>)>,
+    /// As the variant's maker takes them.
+    pub parameters: Vec<(&'a Field, TypeRef<'a>)>,
+}
+
+#[derive(Clone, Drop)]
+pub enum Held<'a> {
+    /// These two have their position in the ring's list.
+    Leaf(usize, TypeRef<'a>),
+    Member(usize, DataRef<'a>),
+    Copy(CopyName<'a>),
+}
+
+/// Like `Node-list`, or `Json-Object-pair` for a pair in that variant.
+#[derive(Clone, Drop)]
+pub struct CopyName<'a> {
+    pub owner: DataRef<'a>,
+    pub part: String,
+}
+
+#[derive(Clone, Drop)]
+pub struct Copied<'a> {
+    pub name: CopyName<'a>,
+    pub original: Mention<'a>,
+    pub content: Content<'a>,
+}
+
+#[derive(Clone, Drop)]
+pub enum Content<'a> {
+    List(Held<'a>),
+    Option(Held<'a>),
+    Pair(Held<'a>, Held<'a>),
+}
+
+/// A field's type is a list of these, each before its arguments.
+#[derive(Clone, Copy)]
+pub(super) enum Piece<'a> {
+    Leaf,
+    Member(usize, DataRef<'a>),
+    List,
+    Option,
+    Pair,
+}
+
+impl CopyName<'_> {
+    pub fn in_full(&self) -> String {
+        format!("{}-{}", name_of(self.owner.item().path()), self.part)
+    }
+}
+
+impl<'a> Ring<'a> {
+    /// This is `None` if the type doesn't recur. It is also if a member has a model or a ghost field, holds one
+    /// in any other way, or has no finite value, and if the ring is too large.
+    pub fn of(ty: DataRef<'a>) -> Option<Self> {
+        let types = reaching_each_other(ty);
+        let ids: Vec<ItemId> = types.iter().map(|it| it.id()).collect();
+        let mut ring = Ring {
+            leader: *types.first()?,
+            members: Vec::new(),
+            copies: Vec::new(),
+            leaves: Vec::new(),
+            mentions: BTreeMap::new(),
+        };
+
+        let smallest = smallest_variants(&types, &ids)?;
+        for &member in &types {
+            if member.get().proof_view() != ProofView::Plain {
+                return None;
+            }
+            let mut constructors = Vec::new();
+            for (variant, fields) in member.variants_with_fields() {
+                let plain = plain_name(member, variant);
+                constructors.push(Constructor {
+                    variant,
+                    name: if is_shared(&types, member, plain) {
+                        format!("{}::{plain}", name_of(member.item().path()))
+                    } else {
+                        String::from(plain)
+                    },
+                    parameters: fields.clone(),
+                    fields: ring.add_fields(&ids, member, variant, fields)?,
+                });
+            }
+            ring.members.push(Member {
+                ty: member,
+                constructors,
+                smallest: *smallest.get(&member.id())?,
+            });
+        }
+        if ring.size() > limits::MAX_RING_SIZE
+            || !ring.copies.is_empty() && holds_a_model_with_levels(ty)
+        {
+            return None;
+        }
+        Some(ring)
+    }
+
+    fn size(&self) -> usize {
+        let mut constructors = self.copies.len().saturating_mul(2);
+        for member in &self.members {
+            constructors = constructors.saturating_add(member.constructors.len());
+        }
+        constructors.saturating_mul(self.members.len().saturating_add(self.copies.len()))
+    }
+
+    pub fn ids(&self) -> Vec<ItemId> {
+        self.members.iter().map(|it| it.ty.id()).collect()
+    }
+
+    pub fn position(&self, id: ItemId) -> Option<usize> {
+        self.members.iter().position(|it| it.ty.id() == id)
+    }
+
+    pub fn member(&self, id: ItemId) -> Option<&Member<'a>> {
+        self.members.get(self.position(id)?)
+    }
+
+    fn add_fields(
+        &mut self,
+        ids: &[ItemId],
+        holder: DataRef<'a>,
+        variant: &Variant,
+        mut fields: Vec<(&'a Field, TypeRef<'a>)>,
+    ) -> Option<Vec<(&'a Field, Held<'a>)>> {
+        fields.sort_by_key(|it| it.0.position());
+
+        let (mut all, mut pairs) = (Vec::new(), 0u32);
+        for (field, whole) in fields {
+            let (mut pieces, mut done) = (pieces_of(ids, whole)?, Vec::new());
+            while let Some((piece, ty)) = pieces.pop() {
+                let original = Mention { holder, ty };
+                let held = match piece {
+                    Piece::Leaf => {
+                        let position = self.leaves.len();
+                        self.leaves.push(original);
+                        Held::Leaf(position, ty)
+                    }
+                    Piece::Member(position, member) => {
+                        self.mentions.insert(member.id(), original);
+                        Held::Member(position, member)
+                    }
+                    Piece::List => {
+                        let inner = done.pop()?;
+                        self.add_copy(around(&inner, "list")?, original, Content::List(inner))
+                    }
+                    Piece::Option => {
+                        let inner = done.pop()?;
+                        self.add_copy(around(&inner, "option")?, original, Content::Option(inner))
+                    }
+                    Piece::Pair => {
+                        pairs = pairs.saturating_add(1);
+                        let content = Content::Pair(done.pop()?, done.pop()?);
+                        self.add_copy(pair_name(holder, variant, pairs), original, content)
+                    }
+                };
+                done.push(held);
+            }
+            all.push((field, done.pop()?));
+        }
+        Some(all)
+    }
+
+    fn add_copy(
+        &mut self,
+        name: CopyName<'a>,
+        original: Mention<'a>,
+        content: Content<'a>,
+    ) -> Held<'a> {
+        if self.copy_position(&name).is_none() {
+            self.copies.push(Copied {
+                name: name.clone(),
+                original,
+                content,
+            });
+        }
+        Held::Copy(name)
+    }
+
+    fn copy_position(&self, name: &CopyName<'a>) -> Option<usize> {
+        let (owner, part) = (name.owner.id(), name.part.as_str());
+        self.copies.iter().position(|it| it.name.owner.id() == owner
+            && it.name.part.as_str() == part)
+    }
+}
+
+impl Constructor<'_> {
+    pub fn has_copy(&self) -> bool {
+        self.fields.iter().any(|it| matches!(it.1, Held::Copy(_)))
+    }
+}
+
+fn around<'a>(inner: &Held<'a>, word: &str) -> Option<CopyName<'a>> {
+    match inner {
+        Held::Leaf(..) => None,
+        Held::Member(_, member) => Some(CopyName {
+            owner: *member,
+            part: String::from(word),
+        }),
+        Held::Copy(name) => Some(CopyName {
+            owner: name.owner,
+            part: format!("{}-{word}", name.part),
+        }),
+    }
+}
+
+fn pair_name<'a>(owner: DataRef<'a>, variant: &Variant, number: u32) -> CopyName<'a> {
+    let mut part = String::from("pair");
+    if number > 1 {
+        part = format!("pair-{number}");
+    }
+    if owner.get().is_enum() {
+        part = format!("{}-{part}", variant.name());
+    }
+    CopyName { owner, part }
+}
+
+pub(super) fn plain_name<'v>(ty: DataRef<'_>, variant: &'v Variant) -> &'v str {
+    if ty.get().is_enum() {
+        variant.name()
+    } else {
+        "make"
+    }
+}
+
+/// A copy's functions take that type's values, and nothing says at which levels.
+fn holds_a_model_with_levels(ty: DataRef<'_>) -> bool {
+    for held in own_types_reached(ty) {
+        if held.get().proof_view() != ProofView::Plain
+            && !held.item().generics().levels().is_empty()
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// The constructors of a block need different names.
+fn is_shared(types: &[DataRef<'_>], own: DataRef<'_>, name: &str) -> bool {
+    for &other in types {
+        for variant in other.get().variants() {
+            if other.id() != own.id() && plain_name(other, variant) == name {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Both are empty if it is in no ring.
+pub(super) fn tied_and_between<'a>(
+    ty: DataRef<'a>,
+    has_data_types: bool,
+) -> (Vec<DataRef<'a>>, Vec<DataRef<'a>>) {
+    let (mut tied, mut between) = (Vec::new(), Vec::new());
+    if has_data_types || is_cut_by_models(ty) {
+        for member in reaching_each_other(ty) {
+            if has_data_types || member.get().proof_view() != ProofView::Plain {
+                tied.push(member);
+            } else {
+                between.push(member);
+            }
+        }
+    }
+    (tied, between)
+}
+
+/// Whether it recurs through other types, and each way round passes one with a model. Their values then don't
+/// recur, and only their readers do.
+pub(super) fn is_cut_by_models(ty: DataRef<'_>) -> bool {
+    let mut plain = reaching_each_other(ty);
+    let (count, parameters) = (plain.len(), ty.item().generics().parameters().len());
+    if plain
+        .iter()
+        .any(|it| it.item().generics().parameters().len() != parameters)
+    {
+        return false;
+    }
+    plain.retain(|it| it.get().proof_view() == ProofView::Plain);
+
+    // Each round removes those that hold none of the rest.
+    for _ in 0..count {
+        let rest = plain.clone();
+        plain.retain(|it| types_held(*it).iter().any(|held| is_among(*held, &rest)));
+        if plain.len() == rest.len() {
+            break;
+        }
+    }
+    count > 1 && plain.is_empty()
+}
+
+/// In the order of their paths. There are none if the type doesn't recur.
+pub(super) fn reaching_each_other<'a>(ty: DataRef<'a>) -> Vec<DataRef<'a>> {
+    let mut edges = Vec::new();
+    for holder in own_types_reached(ty) {
+        if holder.get().proof_view() != ProofView::Custom {
+            for held in types_held(holder) {
+                edges.push((holder, held.id()));
+            }
+        }
+    }
+
+    let (mut found, mut seen, mut pending) = (BTreeMap::new(), BTreeSet::new(), vec![ty.id()]);
+    while let Some(next) = pending.pop() {
+        for &(holder, held) in &edges {
+            if held == next && seen.insert(holder.id()) {
+                found.insert(String::from(holder.item().path().as_str()), holder);
+                pending.push(holder.id());
+            }
+        }
+    }
+    found.values().copied().collect()
+}
+
+/// Each round finds the members with a variant that needs only those of earlier rounds.
+fn smallest_variants(types: &[DataRef<'_>], ids: &[ItemId]) -> Option<BTreeMap<ItemId, usize>> {
+    let mut smallest = BTreeMap::new();
+    for _ in types {
+        for &member in types {
+            let mut position = 0usize;
+            for (_, fields) in member.variants() {
+                if !smallest.contains_key(&member.id()) && needs_only(ids, &fields, &smallest)? {
+                    smallest.insert(member.id(), position);
+                }
+                position = position.saturating_add(1);
+            }
+        }
+    }
+    Some(smallest)
+}
+
+fn needs_only(
+    ids: &[ItemId],
+    fields: &[TypeRef<'_>],
+    known: &BTreeMap<ItemId, usize>,
+) -> Option<bool> {
+    for &field in fields {
+        let (mut pieces, mut answers) = (pieces_of(ids, field)?, Vec::new());
+        while let Some((piece, _)) = pieces.pop() {
+            let answer = match piece {
+                Piece::Leaf => true,
+                Piece::Member(_, member) => known.contains_key(&member.id()),
+                Piece::List | Piece::Option => {
+                    answers.pop()?;
+                    true
+                }
+                Piece::Pair => {
+                    let (left, right) = (answers.pop()?, answers.pop()?);
+                    left && right
+                }
+            };
+            answers.push(answer);
+        }
+        if !answers.pop()? {
+            return Some(false);
+        }
+    }
+    Some(true)
+}
+
+/// Gives nothing if the field holds a member in any other way.
+pub(super) fn pieces_of<'a>(
+    ids: &[ItemId],
+    field: TypeRef<'a>,
+) -> Option<Vec<(Piece<'a>, TypeRef<'a>)>> {
+    let (mut pieces, mut pending) = (Vec::new(), vec![field]);
+    while let Some(ty) = pending.pop() {
+        if !holds_any(ty, ids) {
+            pieces.push((Piece::Leaf, ty));
+            continue;
+        }
+
+        let mut children = ty.children();
+        match ty.head_ref() {
+            HeadRef::Named(it) if ids.contains(&it.id()) && has_own_parameters(ty) => {
+                let position = ids.iter().position(|id| *id == it.id())?;
+                pieces.push((Piece::Member(position, it), ty));
+            }
+            HeadRef::Named(it) if is_of_alloc(it, "Box") => pending.push(children.next()?),
+            HeadRef::Named(it) if is_of_alloc(it, "Vec") => {
+                pieces.push((Piece::List, ty));
+                pending.push(children.next()?);
+            }
+            HeadRef::Named(it) if it.item().lang() == Some(LangItem::Option) => {
+                pieces.push((Piece::Option, ty));
+                pending.push(children.next()?);
+            }
+            HeadRef::Plain(Head::Array) => {
+                pieces.push((Piece::List, ty));
+                pending.push(children.next()?);
+            }
+            HeadRef::Plain(Head::Tuple) if children.len() == 2 => {
+                let (left, right) = (children.next()?, children.next()?);
+                pieces.push((Piece::Pair, ty));
+                pending.push(right);
+                pending.push(left);
+            }
+            _ => return None,
+        }
+    }
+    Some(pieces)
+}
+
+pub(super) fn is_of_alloc(ty: DataRef<'_>, name: &str) -> bool {
+    ty.item().krate() == "alloc" && ty.item().name() == name
+}
+
+/// Whether its arguments are all of its holder's parameters, in order.
+fn has_own_parameters(ty: TypeRef<'_>) -> bool {
+    let mut index = 0u32;
+    for argument in ty.children() {
+        if argument.head() != Head::Parameter(index) {
+            return false;
+        }
+        index = index.saturating_add(1);
+    }
+    index as usize == ty.item().generics().parameters().len()
+}
+
+fn holds_any(ty: TypeRef<'_>, ids: &[ItemId]) -> bool {
+    let mut pending = vec![ty];
+    while let Some(part) = pending.pop() {
+        if matches!(part.head(), Head::Named(id) if ids.contains(&id)) {
+            return true;
+        }
+        pending.append(&mut held_arguments(part));
+    }
+    false
+}

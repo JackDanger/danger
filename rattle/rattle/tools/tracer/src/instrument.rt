@@ -1,0 +1,98 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Adds probes to an executable. A function's first bytes become a jump to its probe.
+
+#![dialect(Rust)]
+
+mod code;
+mod elf;
+mod moving;
+mod probes;
+mod recorder;
+
+use code::{Code, JUMP_BYTES};
+use elf::{Executable, Function};
+use probes::Probes;
+use recorder::{Recorder, STATE_BYTES};
+use std::collections::{HashMap, HashSet};
+
+/// Changes `file` so that it writes a trace to `path`, and gives notes on what it left out.
+pub fn instrument(file: &mut Vec<u8>, path: &str, lists: &[String]) -> Result<Vec<String>, String> {
+    let executable = Executable::parse(file).map_err(|reason| format!("the program {reason}"))?;
+    let mut probes = Probes::new()?;
+    for list in lists {
+        probes.add_list(list)?;
+    }
+
+    let (mut actions, mut notes) = (Vec::new(), Vec::new());
+    for function in &executable.functions {
+        actions.push(probes.actions_of(function)?);
+    }
+    probes.note_unused(&mut notes);
+
+    let mut code = Code::new(executable.code_address(STATE_BYTES));
+    let recorder = Recorder::new(
+        &mut code,
+        executable.end,
+        executable.entry,
+        path,
+        &probes.header(),
+    );
+    let (mut probed, mut routines) = (HashSet::new(), HashMap::new());
+    for index in 0..actions.len() {
+        let function = &executable.functions[index];
+        if actions[index].is_empty() || !probed.insert(function.address) {
+            continue;
+        }
+
+        let original = code.routine();
+        if let Err(reason) = moving::move_start(
+            &mut code,
+            &file[function.start..function.end],
+            function.address,
+        ) {
+            notes.push(format!("{} has no probe, since {reason}", function.name));
+            continue;
+        }
+        let mut jump = Code::new(function.address);
+        jump.jump(recorder.probe(&mut code, &actions[index], original));
+        overwrite(file, function.start, jump.bytes());
+        if function.is_routine() {
+            routines.insert(function.address, original);
+        }
+    }
+
+    for function in &executable.functions {
+        if function.is_routine() {
+            bypass_probes(file, function, &routines);
+        }
+    }
+    if executable
+        .functions
+        .iter()
+        .any(|it| code.here() - it.address > i32::MAX as usize)
+    {
+        return Err(String::from("the program's statics are too large to jump over"));
+    }
+    executable.extend(file, STATE_BYTES, code.bytes(), recorder.start);
+    Ok(notes)
+}
+
+/// The runtime's routines call each other while a thread has no stack limit, which a probe needs.
+fn bypass_probes(file: &mut [u8], routine: &Function, originals: &HashMap<usize, usize>) {
+    for end in JUMP_BYTES..routine.end - routine.start + 1 {
+        let Some(target) = moving::callee(&file[routine.start..routine.end], end) else {
+            continue;
+        };
+        if let Some(original) = originals.get(&target.wrapping_add(routine.address)) {
+            let mut call = Code::new(routine.address + end - 4);
+            call.distance(*original, 0);
+            overwrite(file, routine.start + end - 4, call.bytes());
+        }
+    }
+}
+
+fn overwrite(file: &mut [u8], start: usize, bytes: &[u8]) {
+    file[start..start + bytes.len()].copy_from_slice(bytes);
+}

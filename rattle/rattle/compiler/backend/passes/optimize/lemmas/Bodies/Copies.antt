@@ -1,0 +1,487 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- From what the traversals write to the theory's `Copies`.
+
+from Prim.Native.Nat use suc, ℕ, ◌≤◌
+from Rattle.mir.specs.Meaning use operand_of, project, rvalue_of, ty_of
+from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue as WrittenRvalue
+from Rattle.mir.specs.Types.Rvalues.RvalueFunctionRef use FunctionRef as WrittenName
+from Rattle.mir.types use
+    rvalue-FunctionRef as WrittenName-variants, rvalue-Projection as Projection,
+    rvalue-Rvalue as WrittenRvalue-variants, ty-Ty as Written
+from Rattle.mir_optimizer.specs.Copies use
+    Begins, Call, CopiesCallee, IsEntered, KeepsStorage, Reaches, callee_in, context_at, context_in,
+    copying, is_return, itself, may_be_pure, measured_in
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Scoping use allowed_if_read
+from Rattle.mir_optimizer.specs.Lemmas.Bodies.Writing use writes_both, writes_nothing
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Naming use all_parts
+from Rattle.mir_optimizer.specs.Lemmas.Vectors use lane_passes_nothing, vector_itself, vector_more
+from Rattle.mir_optimizer.specs.Promote.Reading use passed_by, read_by, tables_for, tables_in
+from Rattle.mir_optimizer.specs.Traversal.Scoping use IsAllowed, ReadsOnly
+from Rattle.mir_optimizer.specs.Traversal.Walking use
+    IsLanewise, IsLeaf, MapsLeaf, Rewrites, RewritesArms, RewritesStatement, Wrote, maps_abort,
+    maps_assign, maps_bulk, maps_call, maps_exit, maps_label, maps_return, maps_store,
+    maps_unreachable, maps_vector, new_storage, rewrite_arm, rewrite_block, rewrite_cond,
+    rewrite_leaf, rewrite_loop, rewrite_next, rewrite_nothing, rewrite_otherwise, rewrite_storage,
+    rewrite_switch
+from Rattle.mir_optimizer.specs.Traversal.Writing use Writes, new_cond, text
+from Rattle.mir_optimizer.types use writer-Writer as Writer
+from RattleDenotation.Context use Context, type_layout
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Tables use if_late, late_method
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use
+    Arms, Body, FunctionRef, GenericArg, Intrinsic, Local, Operand, Place, Rvalue, Statement, Ty,
+    VectorOp, abort, address_of, align_from, align_of, assign, atomic_load, atomic_store, binary,
+    bit_cast, black_box, bulk, c_function_pointer, call, cast, choose_bits, compare_exchange,
+    const_value, constant, construct, copy, deref, element_of, exit, extract, fetch, field_of,
+    from_table, function, function_pointer, further, indirect, indirect_c, intrinsic, is_same,
+    known, label, load, method, mul_add, operand, repeat, return, rounding_cast, saturating_cast,
+    select, size_from, size_of, skip, static_pointer, store, swap, switch, table_part,
+    table_pointer, thread_local_pointer, transmute, truncating_cast, unaligned, unary, unreachable,
+    variant_at, variant_of, wide, with_storage, ◌⨾◌
+from RattleLanguage.Value use Callee
+from RattleMirOptimizer.Copying use
+    AreEarly, Copies, CopiesArms, CopiesStatement, Ends, Guest, Host, Inlining, are_empty,
+    call_directly, call_instance, copy_abort, copy_arm, copy_assign, copy_block, copy_bulk,
+    copy_call, copy_cond, copy_exit, copy_label, copy_late, copy_loop, copy_next, copy_nothing,
+    copy_otherwise, copy_return, copy_store, copy_switch, copy_unreachable, copy_vector,
+    copy_with_storage, drop_cond, drop_label, drop_switch, in_block, inline_body, is_pure, names,
+    passing, to_caller
+from RattleMirOptimizer.Matching use
+    Matching, Pairs, SameArgument, SameCallee, SameIntrinsic, SamePlace, SameRvalue, next_pair,
+    no_pairs, same_address_of, same_align_from, same_align_of, same_atomic_load, same_atomic_store,
+    same_binary, same_bit_cast, same_black_box, same_c_function_pointer, same_cast,
+    same_choose_bits, same_compare_exchange, same_const_value, same_construct, same_deref,
+    same_element, same_extract, same_fetch, same_field, same_function, same_function_pointer,
+    same_further, same_indirect, same_indirect_c, same_intrinsic, same_is_same, same_known,
+    same_load, same_method, same_mul_add, same_operand, same_part, same_repeat, same_rounding_cast,
+    same_saturating_cast, same_select, same_size_from, same_size_of, same_static_pointer, same_swap,
+    same_table, same_table_pointer, same_thread_local_pointer, same_transmute, same_truncating_cast,
+    same_unaligned, same_unary, same_variant_at, same_variant_of, same_wide, untyped
+from RattleMirOptimizer.Operands use root_type
+from RattleMirOptimizer.Promote.Reads use
+    callee_operands, place_operands, table_operands, vector_operands
+from RattleMirOptimizer.Proofs.Bodies use append-skip
+from RattleMirOptimizer.Renaming use
+    SameOperand, known_callee, matching, old_context, same_constant, same_copy
+from RattleMirOptimizer.Vectors use SameVector
+from RattlePlans.Proofs.Emission use append_assoc
+from native.List use length, length-map
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub CopiesUpTo : Call → (whole rest written : Body) → Type 0
+CopiesUpTo it whole rest written =
+    (start : Body) × (whole ≡ append start rest)
+    × Begins it.site.host (callee_in it) 0 (append start) written
+
+abbrev pub Allows : Guest → Statement → Type 0
+Allows g (return _) = g.returning ≡ to_caller
+Allows _ _ = ⊤
+
+pub allows_leaf :
+    (g : Guest) (s : Statement) → (is_return s ≡ true → g.returning ≡ to_caller) → Allows g s
+allows_leaf _ (return _) h = h refl
+allows_leaf _ _ _ = tt
+
+pub early_callee : {m : Matching} {old new : FunctionRef}
+    → SameCallee m old new
+    → is_some (if_late old) ≡ false
+    → (if_late old ≡ none) × (if_late new ≡ none)
+early_callee (same_method (same_table _) (next_pair _ _)) never = absurd (false≢true (sym never))
+early_callee (same_method (same_part _) (next_pair _ _)) never = absurd (false≢true (sym never))
+early_callee _ _ = (refl, refl)
+
+pub early_rvalue : {m : Matching} {old new : Rvalue} (x y : Local)
+    → SameRvalue m old new
+    → is_some (late_method (assign x old)) ≡ false
+    → AreEarly (assign x old) (assign y new)
+early_rvalue _ _ (same_function_pointer same) = early_callee same
+early_rvalue _ _ _ = λ _. (refl, refl)
+
+known_is_early : (c : Context) (name : FunctionRef) (callee : Callee)
+    → known_callee c name ≡ some callee
+    → if_late name ≡ none
+known_is_early _ (method (known _) _ _ _) _ _ = refl
+known_is_early _ (method _ _ _ _) callee never = absurd (none-ne-some callee never)
+known_is_early _ _ _ _ = refl
+
+mod _ (host : Host) (g : Guest) where
+  early_statement : {depth : ℕ} {s t : Statement}
+      → CopiesStatement host g depth s t
+      → is_some (late_method s) ≡ false
+      → AreEarly s t
+  early_statement (copy_assign {x} {y} _ same) = early_rvalue x y same
+  early_statement (copy_call _ same _) = early_callee same
+  early_statement (call_directly {old} {new} callee p q _ _) = λ _.
+      (known_is_early (old_context (names host g)) old callee p,
+        known_is_early (context_in host) new callee q)
+  early_statement (call_instance {old} callee p _ _ _) =
+      λ _. (known_is_early (old_context (names host g)) old callee p, refl)
+  early_statement _ = λ _. (refl, refl)
+
+  -- A statement and its copy are both late or both early.
+  pub copies_next : {depth : ℕ} {s t : Statement} {old new : Body}
+      → CopiesStatement host g depth s t
+      → Copies host g depth old new
+      → Copies host g depth (s ⨾ old) (t ⨾ new)
+  copies_next {depth} {s} {t} {old} {new} first rest = by_cases (is_some (late_method s)) refl
+    where
+      by_cases : (is_late : Bool)
+          → is_some (late_method s) ≡ is_late
+          → Copies host g depth (s ⨾ old) (t ⨾ new)
+      by_cases true p = copy_late p first rest
+      by_cases false p = copy_next (early_statement first p) first rest
+
+  pub copies_leaf : (depth : ℕ) {s : Statement} {written : Body}
+      → MapsLeaf (matching (names host g)) (λ x y. g.local x ≡ some y) s written
+      → Allows g s
+      → IsLeaf depth s
+      → Begins host g depth (λ rest. s ⨾ rest) written
+  copies_leaf _ (maps_assign p e) _ _ = λ _ _. copies_next (copy_assign p e)
+  copies_leaf _ (maps_store p a) _ _ = λ _ _. copies_next (copy_store p a)
+  copies_leaf _ (maps_vector p _ same) _ _ = λ _ _. copies_next (copy_vector p same)
+  copies_leaf _ (maps_bulk p a) _ _ = λ _ _. copies_next (copy_bulk p a)
+  copies_leaf _ (maps_call p f a) _ _ = λ _ _. copies_next (copy_call p f a)
+  copies_leaf _ (maps_return a) p _ = λ _ _. copies_next (copy_return p a)
+  copies_leaf _ maps_exit _ below = λ _ _. copies_next (copy_exit below)
+  copies_leaf _ maps_abort _ _ = λ _ _. copies_next copy_abort
+  copies_leaf _ maps_unreachable _ _ = λ _ _. copies_next copy_unreachable
+  copies_leaf _ maps_label _ _ = λ _ _. drop_label
+
+  pub copies_storage :
+      {depth : ℕ} {old new : Body} (x : Local) (ty : Ty) (before : Body) (kept : Local × Written)
+      → KeepsStorage host g x ty before kept
+      → Copies host g depth old new
+      → Begins host g depth
+          (λ rest. with_storage x ty old ⨾ rest)
+          (new_storage kept (append before new))
+  copies_storage {depth} {old} {new} x ty _ it (p, renamed, same) body =
+      subst
+        (λ before.
+          Begins host g depth (λ rest. with_storage x ty old ⨾ rest)
+            (new_storage it (append before new)))
+        (sym p) λ _ _. copies_next (copy_with_storage renamed same body)
+
+  pub copies_cond : {depth : ℕ} {a b : Operand} {old old' : Body} (new new' : Body)
+      → SameOperand (names host g) a b
+      → Copies host g depth old new
+      → Copies host g depth old' new'
+      → Begins host g depth (λ rest. Statement.cond a old old' ⨾ rest) (new_cond b new new')
+  copies_cond skip skip _ on_true on_false = λ _ _. drop_cond on_true on_false
+  copies_cond _ _ test on_true on_false = λ _ _. copies_next (copy_cond test on_true on_false)
+
+  pub copies_switch : {depth : ℕ} {a b : Operand} {old new : Arms}
+      → SameOperand (names host g) a b
+      → CopiesArms host g depth old new
+      → (is_dropped : Bool) → are_empty new ≡ is_dropped
+      → Begins host g depth
+          (λ rest. switch a old ⨾ rest)
+          (cond is_dropped skip (switch b new ⨾ skip))
+  copies_switch _ arms true p = λ _ _. drop_switch arms p
+  copies_switch test arms false _ = λ _ _. copies_next (copy_switch test arms)
+
+  mod _ (Given : Type 0) (given : Given) where
+    mutual
+      pub rewrites_copies : {depth : ℕ} {old new : Body}
+          → Rewrites (copying host g Given) depth old new
+          → Copies host g depth old new
+      rewrites_copies rewrite_nothing = copy_nothing
+      rewrites_copies (rewrite_next first rest) = statement_copies first _ _ (rewrites_copies rest)
+
+      pub statement_copies : {depth : ℕ} {s : Statement} {written : Body}
+          → RewritesStatement (copying host g Given) depth s written
+          → Begins host g depth (λ rest. s ⨾ rest) written
+      statement_copies (rewrite_leaf is_leaf h) = h given is_leaf
+      statement_copies (rewrite_block body) = λ _ _. copies_next (copy_block (rewrites_copies body))
+      statement_copies (rewrite_loop body) = λ _ _. copies_next (copy_loop (rewrites_copies body))
+      statement_copies (rewrite_storage {x} {ty} {before} {kept} h body) =
+          copies_storage x ty before kept h (rewrites_copies body)
+      statement_copies (rewrite_cond {new} {new'} test on_true on_false) =
+          copies_cond new new' test (rewrites_copies on_true) (rewrites_copies on_false)
+      statement_copies (rewrite_switch {new} test arms) =
+          copies_switch test (arms_copy arms) (are_empty new) refl
+
+      arms_copy : {depth : ℕ} {old new : Arms}
+          → RewritesArms (copying host g Given) depth old new
+          → CopiesArms host g depth old new
+      arms_copy (rewrite_arm body rest) = copy_arm (rewrites_copies body) (arms_copy rest)
+      arms_copy (rewrite_otherwise body) = copy_otherwise (rewrites_copies body)
+
+-- A leaf of the host's own body is a copy of itself, if it reads no dead local.
+mod _ (host : Host) (types : List Written) (is_dead : Local → Bool) where
+  abbrev own : Guest
+  own = itself host types is_dead
+
+  abbrev m : Matching
+  m = matching (names host own)
+
+  abbrev IsLive : Local → Type 0
+  IsLive x = is_dead x ≡ false
+
+  abbrev AreLive : List Operand → Type 0
+  AreLive = All (IsAllowed IsLive)
+
+  pub live_operand : (a : Operand) → IsAllowed IsLive a → m.Operands a a
+  live_operand (copy x) live = same_copy λ i. cond (live i) none (some x)
+  live_operand (constant _ _) _ = same_constant refl
+
+  pub own_operands : (list : List Operand) → AreLive list → Pairs m.Operands list list
+  own_operands [] _ = no_pairs
+  own_operands (a ∷ rest) h = next_pair (live_operand a h.0) (own_operands rest h.1)
+
+  own_place : (p : Place) → AreLive (place_operands p) → SamePlace m p p
+  own_place (deref a _) h = same_deref (live_operand a h.0) refl
+  own_place (field_of p _ _) h = same_field (own_place p h)
+  own_place (element_of p a) h = same_element (own_place p h.1) (live_operand a h.0)
+  own_place (further p a) h = same_further (own_place p h.1) (live_operand a h.0)
+  own_place (unaligned p) h = same_unaligned (own_place p h)
+
+  own_argument : (it : GenericArg) → AreLive (table_operands it) → SameArgument m it it
+  own_argument (known _) _ = same_known refl
+  own_argument (from_table a) h = same_table (live_operand a h.0)
+  own_argument (table_part a _) h = same_part (live_operand a h.0)
+
+  own_arguments :
+      (list : List GenericArg) → AreLive (tables_in list) → Pairs (SameArgument m) list list
+  own_arguments [] _ = no_pairs
+  own_arguments (it ∷ rest) h =
+      let (first, later) = all_parts (IsAllowed IsLive) (table_operands it) (tables_in rest) h in
+      next_pair (own_argument it first) (own_arguments rest later)
+
+  pub own_callee : (name : FunctionRef)
+      → AreLive (callee_operands name)
+      → AreLive (tables_for name)
+      → SameCallee m name name
+  own_callee (function _ more) _ passed = same_function (own_arguments more passed)
+  own_callee (method it _ _ more) h passed =
+      same_method (own_argument it h) (own_arguments more passed)
+  own_callee (indirect a) h _ = same_indirect (live_operand a h.0)
+  own_callee (indirect_c a) h _ = same_indirect_c (live_operand a h.0)
+
+  own_intrinsic : (name : Intrinsic) → SameIntrinsic m name name
+  own_intrinsic (wide _ _) = same_wide refl
+  own_intrinsic (select _) = same_select refl
+  own_intrinsic (repeat _) = same_repeat refl
+  own_intrinsic (black_box _) = same_black_box refl
+  own_intrinsic (atomic_load _ _) = same_atomic_load refl
+  own_intrinsic (atomic_store _ _) = same_atomic_store refl
+  own_intrinsic (swap _ _) = same_swap refl
+  own_intrinsic (compare_exchange _ _) = same_compare_exchange refl
+  own_intrinsic (fetch _ _ _) = same_fetch refl
+  own_intrinsic (transmute _ _) = same_transmute refl refl
+  own_intrinsic _ = untyped refl
+
+  pub own_rvalue : (x : Local) (e : Rvalue) → ReadsOnly IsLive (assign x e) → SameRvalue m e e
+  own_rvalue _ (operand a) h = same_operand (live_operand a h.0.0)
+  own_rvalue _ (unary _ _ a) h = same_unary refl (live_operand a h.0.0)
+  own_rvalue _ (binary _ _ a b) h = same_binary refl (live_operand a h.0.0) (live_operand b h.0.1.0)
+  own_rvalue _ (mul_add _ _ a b c) h =
+      same_mul_add refl (live_operand a h.0.0) (live_operand b h.0.1.0) (live_operand c h.0.1.1.0)
+  own_rvalue _ (cast _ _ a) h = same_cast refl refl (live_operand a h.0.0)
+  own_rvalue _ (truncating_cast _ _ a) h = same_truncating_cast refl refl (live_operand a h.0.0)
+  own_rvalue _ (saturating_cast _ _ a) h = same_saturating_cast refl refl (live_operand a h.0.0)
+  own_rvalue _ (bit_cast _ _ a) h = same_bit_cast refl refl (live_operand a h.0.0)
+  own_rvalue _ (rounding_cast _ _ _ a) h = same_rounding_cast refl refl (live_operand a h.0.0)
+  own_rvalue _ (choose_bits _ a) h = same_choose_bits (live_operand a h.0.0)
+  own_rvalue _ (construct _ _ list) h = same_construct refl (own_operands list h.0)
+  own_rvalue _ (extract a _ _) h = same_extract (live_operand a h.0.0)
+  own_rvalue _ (variant_of a) h = same_variant_of (live_operand a h.0.0)
+  own_rvalue _ (load p) h = same_load (own_place p h.0)
+  own_rvalue _ (address_of p) h = same_address_of (own_place p h.0)
+  own_rvalue _ (variant_at p) h = same_variant_at (own_place p h.0)
+  own_rvalue _ (size_of _) _ = same_size_of refl
+  own_rvalue _ (align_of _) _ = same_align_of refl
+  own_rvalue _ (size_from v) h = same_size_from (own_argument v h.0)
+  own_rvalue _ (align_from v) h = same_align_from (own_argument v h.0)
+  own_rvalue _ (const_value _) _ = same_const_value refl
+  own_rvalue _ (table_pointer _) _ = same_table_pointer refl
+  own_rvalue _ (is_same v w) h =
+      let (first, second) =
+        all_parts (IsAllowed IsLive) (table_operands v) (table_operands w) h.0 in
+      same_is_same (own_argument v first) (own_argument w second)
+  own_rvalue _ (function_pointer f) h = same_function_pointer (own_callee f h.0 h.1)
+  own_rvalue _ (c_function_pointer _) _ = same_c_function_pointer
+  own_rvalue _ (static_pointer _) _ = same_static_pointer
+  own_rvalue _ (thread_local_pointer _) _ = same_thread_local_pointer
+  own_rvalue _ (intrinsic name list) h = same_intrinsic (own_intrinsic name) (own_operands list h.0)
+
+  pub own_vector : (operation : VectorOp)
+      → IsLanewise operation
+      → AreLive (vector_operands operation)
+      → SameVector m.Operands (SameRvalue m) operation operation
+  own_vector operation =
+      vector_more (IsAllowed IsLive)
+        (λ a _ live same. subst (m.Operands a) same (live_operand a live))
+        (λ e _ on_lanes live same.
+          subst (SameRvalue m e) same (own_rvalue 0 e (live, lane_passes_nothing _ e on_lanes)))
+        (vector_itself operation)
+
+  pub own_statement : (depth : ℕ) (s : Statement)
+      → IsLeaf depth s
+      → ReadsOnly IsLive s
+      → CopiesStatement host own depth s s
+  own_statement _ (assign x e) _ h = copy_assign refl (own_rvalue x e h)
+  own_statement _ (store p a) _ h = copy_store (own_place p h.0.1) (live_operand a h.0.0)
+  own_statement _ (Statement.vector _ operation) works h =
+      copy_vector refl (own_vector operation works h.0)
+  own_statement _ (bulk _ _ list) _ h = copy_bulk refl (own_operands list h.0)
+  own_statement _ (call _ name list) _ h =
+      let (first, later) = all_parts (IsAllowed IsLive) (callee_operands name) list h.0 in
+      copy_call refl (own_callee name first h.1) (own_operands list later)
+  own_statement _ (exit _) below _ = copy_exit below
+  own_statement _ (return a) _ h = copy_return refl (live_operand a h.0.0)
+  own_statement _ (label _) _ _ = copy_label
+  own_statement _ (abort _) _ _ = copy_abort
+  own_statement _ unreachable _ _ = copy_unreachable
+  own_statement _ _ h _ = absurd h
+
+none_is_dead : (list : List Operand) → All (IsAllowed λ _. false ≡ false) list
+none_is_dead list = allowed_if_read (λ _. false ≡ false) list λ _ _. refl
+
+mod _ (host : Host) (types : List Written) where
+  pub own_operand : (a : Operand) → SameOperand (names host (itself host types λ _. false)) a a
+  own_operand a = live_operand host types (λ _. false) a (none_is_dead [ a ]).0
+
+  pub keeps_leaf : (depth : ℕ) (s : Statement)
+      → IsLeaf depth s
+      → Begins host (itself host types λ _. false) depth (λ rest. s ⨾ rest) (s ⨾ skip)
+  keeps_leaf depth s h _ _ = copies_next host (itself host types λ _. false) (
+      own_statement host types (λ _. false) depth s h
+        (none_is_dead (read_by s), none_is_dead (passed_by s)))
+
+pub inlines_call :
+    (it : Call) (types : List Written) (depth id : ℕ) (arguments : List Operand) (written : Body)
+    → it.site.host.program.functions id ≡ some it.site.f
+    → length types ≤ it.site.first
+    → IsEntered it.site.host it.site.f [] (context_at it.site).environment it.site.first
+    → CopiesCallee it it.site.f.body written
+    → Begins it.site.host
+        (itself it.site.host types λ _. false)
+        depth
+        (λ rest. call it.target (function id []) arguments ⨾ rest)
+        (passing it.site.first arguments (in_block it.has_block written))
+inlines_call it types depth id arguments _ is_defined is_later entered copied =
+    subst
+      (λ body.
+        Begins it.site.host g depth (λ rest. call it.target (function id []) arguments ⨾ rest)
+          (passing it.site.first arguments (in_block it.has_block body)))
+      (sym copied.parts.1)
+      λ _ new.
+        inline_body {news = arguments} {start = copied.start} {ending = copied.ending}
+          {body = copied.body} {last = copied.last} {new = new} site refl
+          (own_operands it.site.host types (λ _. false) arguments (none_is_dead arguments))
+          (entered.is_placed _) copied.parts.0 copied.copies copied.ends
+  where
+    g : Guest
+    g = itself it.site.host types λ _. false
+
+    site : Inlining it.site.host g (function id [])
+    site = record {
+      callee = record { id = id; generic_args = [] };
+      f = it.site.f;
+      terms = (context_at it.site).environment;
+      first = it.site.first;
+      has_block = it.has_block;
+      is_named = refl;
+      is_defined = is_defined;
+      starts = entered.starts;
+      is_later = (omega, λ x y declared p. omega (some-injective x y p, length-map types ty_of));
+    }
+
+mod _ (it : Call) (whole : Body) where
+  pub copied_none : (out : Writer) → Wrote out out (CopiesUpTo it whole whole)
+  copied_none out = (skip, writes_nothing (text out), (skip, refl, λ _ _ h. h))
+
+  pub copied_more : (a b c : Writer) {left rest : Body} {s : Statement}
+      → left ≡ (s ⨾ rest)
+      → Wrote a b (CopiesUpTo it whole left)
+      → Wrote b c (RewritesStatement (copying it.site.host (callee_in it) ⊤) 0 s)
+      → Wrote a c (CopiesUpTo it whole rest)
+  copied_more a _ _ {rest} {s} p (u, wrote_u, (start, parts, first)) (v, wrote_v, second) =
+      (append u v, writes_both (text a) u v wrote_u wrote_v, (append start (s ⨾ skip),
+        parts ∙ ap (append start) p ∙ sym (append_assoc start (s ⨾ skip) rest),
+        λ old new h.
+          std.Path.subst₂ (Copies it.site.host (callee_in it) 0)
+            (sym (append_assoc start (s ⨾ skip) old)) (sym (append_assoc u v new))
+            (first _ _ (statement_copies it.site.host (callee_in it) ⊤ tt second old new h))))
+
+  pub copied_all : (a b c : Writer) {left ending last : Body}
+      → left ≡ ending
+      → Ends (names it.site.host (callee_in it)) it.target ending last
+      → Wrote a b (CopiesUpTo it whole left)
+      → Writes b c last
+      → Wrote a c (CopiesCallee it whole)
+  copied_all a _ _ {ending} {last} p ends (u, wrote_u, (start, parts, first)) wrote =
+      (append u last, writes_both (text a) u last wrote_u wrote,
+        record {
+          start = start;
+          ending = ending;
+          body = u;
+          last = last;
+          parts = (parts ∙ ap (append start) p, refl);
+          copies =
+              std.Path.subst₂ (Copies it.site.host (callee_in it) 0) (append-skip start)
+                (append-skip u) (first skip skip copy_nothing);
+          ends = ends;
+        })
+
+pub root_type-project :
+    (place : Place) (path : List Projection) → root_type (project place path) ≡ root_type place
+root_type-project _ [] = refl
+root_type-project p (Projection.Further a ∷ rest) =
+    root_type-project (further p (operand_of a)) rest
+root_type-project p (Projection.Unaligned ∷ rest) = root_type-project (unaligned p) rest
+root_type-project p (Projection.Field variant index ∷ rest) =
+    root_type-project (field_of p variant index) rest
+root_type-project p (Projection.Element a ∷ rest) =
+    root_type-project (element_of p (operand_of a)) rest
+
+pub pure_if_measured : (c : Context) (e : WrittenRvalue)
+    → may_be_pure (rvalue_of e) ≡ true
+    → is_some (type_layout c (ty_of (measured_in e))) ≡ true
+    → is_pure c (rvalue_of e) ≡ true
+pure_if_measured c (WrittenRvalue-variants.Load p) _ h =
+    ap (λ ty. is_some (type_layout c ty))
+      (root_type-project (deref (operand_of p.pointer) (ty_of p.ty)) p.projections)
+    ∙ h
+pure_if_measured c (WrittenRvalue-variants.AddressOf p) _ h =
+    ap (λ ty. is_some (type_layout c ty))
+      (root_type-project (deref (operand_of p.pointer) (ty_of p.ty)) p.projections)
+    ∙ h
+pure_if_measured c (WrittenRvalue-variants.VariantAt p) _ h =
+    ap (λ ty. is_some (type_layout c ty))
+      (root_type-project (deref (operand_of p.pointer) (ty_of p.ty)) p.projections)
+    ∙ h
+pure_if_measured _ (WrittenRvalue-variants.SizeOf _) _ h = h
+pure_if_measured _ (WrittenRvalue-variants.AlignOf _) _ h = h
+pure_if_measured _ (WrittenRvalue-variants.FunctionPointer (WrittenName-variants.Function _ _)) p
+      _ =
+    p
+pure_if_measured _ _ p _ = p
+
+pub append-passing : (first : Local) (arguments : List Operand) (rest : Body)
+    → append (passing first arguments skip) rest ≡ passing first arguments rest
+append-passing _ [] _ = refl
+append-passing first (a ∷ others) rest =
+    λ i. assign first (operand a) ⨾ append-passing (suc first) others rest i
+
+pub copies_call :
+    (host : Host) (g : Guest) (depth : ℕ) (old new : FunctionRef) {x y : Local}
+    {olds news : List Operand} (callee : Callee)
+    → known_callee (old_context (names host g)) old ≡ some callee
+    → Reaches host new callee
+    → g.local x ≡ some y
+    → Pairs (SameOperand (names host g)) olds news
+    → CopiesStatement host g depth (call x old olds) (call y new news)
+copies_call _ _ _ _ _ callee p (inl q) renamed same = call_directly callee p q renamed same
+copies_call host g depth old _ {x} {y} {olds} {news} callee p (inr (_, is_named, q)) renamed same =
+    subst (λ name. CopiesStatement host g depth (call x old olds) (call y name news)) (sym is_named)
+      (call_instance callee p q renamed same)

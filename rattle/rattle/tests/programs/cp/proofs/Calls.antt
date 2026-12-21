@@ -1,0 +1,570 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What each call does to the claim.
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from Rattle.cp.specs.Claim use
+    Copying, EndsWith, Exits, HasOpened, IsBufferSize, IsCopied, IsExpected, MayGiveUp, MayRefuse, NoneOpen,
+    OpensTarget, Unlooked, all_read, all_written, closes, creates, error_of, errors, is_a, moved, opens, reads,
+    source, target, writes
+from Rattle.cp.specs.Steps use
+    AtEnd, ComesNext, Ending, Finished, FromNowOn, HasEmptied, InStep, IsAStatus, JustOpened, Refused, Wrote
+from Rattle.std.specs.System.Files use AllowsClosing, AreFiles, Kept, WithFiles, MayMake, stage_of
+from Rattle.std.specs.System.Fs.Clauses use
+    AreAll, IsOpen, IsOpenWith, IsOver, IsRead, IsWrite, Made, OpenFile, Progress, WasClosed, next, progress
+from Rattle.std.specs.System.Io use StartsWith, bytes_read, bytes_written, count_of, decode
+from Rattle.std.specs.Lemmas.Claims use at_the_last, kept_throughout
+from Rattle.std.specs.Lemmas.Files use is_whole, no_files
+from Rattle.std.specs.Lemmas.Fs use
+    AllClosed, Fails, IsSame, did_not_open, did_open, one_more, over_if_failed, same_after, still_same
+from Rattle.std.specs.System.Fs.Mapped use Checking, ChecksFirst, OpensChecked, Refuses
+from Rattle.std.specs.System.Fs.Status use IsStatus
+from RattleDenotation.Platform use Exchange, SystemRequest
+from RattleDescriptions.Io.Known use HasMade, MayBe, MayEndAs, Run, Session, after
+from RattleDescriptions.Io.Sessions use Log, history, then_call
+from RattleGenerated.Prelude use Err, Ok, Result
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use pos
+from native.Bool use eqb
+from native.Decide use dec_lt
+from native.List use drop, get_or, length, take
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], append-nil, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ---- Lists
+
+regroup : (a b c : List ℕ) → (a ++ b) ++ c ≡ a ++ (b ++ c)
+regroup [] _ _ = refl
+regroup (first ∷ a) b c = λ i. first ∷ regroup a b c i
+
+take_and_drop : (count : ℕ) (bytes : List ℕ) → take count bytes ++ drop count bytes ≡ bytes
+take_and_drop zero _ = refl
+take_and_drop (suc _) [] = refl
+take_and_drop (suc count) (first ∷ rest) = λ i. first ∷ take_and_drop count rest i
+
+pub empty_if_no_length : (bytes : List ℕ) → length bytes ≤ 0 → bytes ≡ []
+empty_if_no_length [] _ = refl
+empty_if_no_length (_ ∷ _) short = absurd (omega only short)
+
+pub named : {request : SystemRequest} (name : String) (call : Exchange)
+    → request ≡ call.request
+    → is_a name call ≡ is_named name request.name
+named name _ is i = is_named name (sym is i).name
+
+mod _ (name : String) (bytes : Exchange → List ℕ) (call : Exchange) where
+  moved_after : {b : Bool} (calls : List Exchange)
+      → is_a name call ≡ b
+      → moved name bytes (calls ++ [ call ]) ≡ moved name bytes calls ++ cond b (bytes call) []
+  moved_after [] is = append-nil _ ∙ ap (λ b. cond b (bytes call) []) is
+  moved_after (first ∷ later) is =
+      let start = cond (is_a name first) (bytes first) [] in
+      ap (λ (rest : List ℕ). start ++ rest) (moved_after later is) ∙ sym (regroup start _ _)
+
+  pub moves_nothing : (is_own : Bool) (calls : List Exchange)
+      → is_a name call ≡ false
+      → moved name bytes (cond is_own (calls ++ [ call ]) calls) ≡ moved name bytes calls
+  moves_nothing true calls is = moved_after calls is ∙ append-nil _
+  moves_nothing false _ _ = refl
+
+no_new_error : {count : ℕ} (name : String) (call : Exchange) (calls : List Exchange)
+    → is_a name call ≡ true
+    → call.result ≡ pos count
+    → errors name (calls ++ [ call ]) ≡ errors name calls
+no_new_error name call calls is answer =
+    moved_after name error_of call calls is
+    ∙ (λ i. errors name calls ++ error_of (record call { result = answer i }))
+    ∙ append-nil _
+
+pub moved_both : (name : String) (bytes : Exchange → List ℕ) (first later : List Exchange)
+    → moved name bytes (first ++ later) ≡ moved name bytes first ++ moved name bytes later
+moved_both _ _ [] _ = refl
+moved_both name bytes (call ∷ rest) later =
+    let start = cond (is_a name call) (bytes call) [] in
+    ap (λ (more : List ℕ). start ++ more) (moved_both name bytes rest later) ∙ sym (regroup start _ _)
+
+read_both :
+    (first later : List Exchange) → all_read (first ++ later) ≡ all_read first ++ all_read later
+read_both [] _ = refl
+read_both (call ∷ rest) later =
+    let start = cond (is_a "read" call) (bytes_read call) [] in
+    ap (λ (more : List ℕ). start ++ more) (read_both rest later) ∙ sym (regroup start _ _)
+
+-- ---- Each call is allowed
+
+pub quietly : (now : Log) (file : ℕ) (call : Exchange)
+    → is_a "read" call ≡ false
+    → is_a "write" call ≡ false
+    → IsExpected now call file
+    → Copying now
+    → Copying (then_call now file call)
+quietly now file call no_read no_write expected (earlier, waiting, behind) = ((earlier, expected),
+    waiting,
+    ap (λ (written : List ℕ). written ++ waiting)
+        (moves_nothing "write" bytes_written call (eqb 2 file) (history 2 now) no_write)
+      ∙ behind
+      ∙ sym (moves_nothing "read" bytes_read call (eqb 1 file) (history 1 now) no_read))
+
+pub may_close : AllowsClosing Copying
+may_close now file _ call kept _ is =
+    quietly now file call (named "read" call (sym is)) (named "write" call (sym is))
+      (closes file (named "close" call (sym is))) kept.1
+
+pub may_open : (file : Session)
+    → file.id ≡ 1
+    → (call : Exchange) → IsOpen source call
+    → MayMake Copying file call
+may_open file id call is now _ kept _ =
+    quietly now file.id call (named "read" call is) (named "write" call is)
+      (subst (IsExpected now call) (sym id) (opens is)) kept.1
+
+was_opened :
+    {flags mode : ℕ} {path : List ℕ} (dir : Progress) (first : Exchange) (file : Session)
+    → HasMade (after (next dir) first)
+    → IsOpenWith flags mode path first
+    → ((descriptor : ℕ) × (first.result ≡ pos descriptor))
+    → IsSame (next dir) file
+    → FromNowOn file.run λ now. HasOpened (history file.id now)
+was_opened _ first _ made is_open succeeded same now is_now =
+    let (_, starts) = made now (subst (λ run. MayBe run now) same.0 is_now) in
+    subst HasOpened (starts ∙ ap (λ id. history id now) (sym same.1))
+      (succeeded.0, succeeded.1, named "openat" first is_open)
+
+pub may_create : (dir : Progress) (first : Exchange)
+    → dir.opened ≡ 0
+    → HasMade (after (next dir) first)
+    → IsOpen source first
+    → ((descriptor : ℕ) × (first.result ≡ pos descriptor))
+    → (call : Exchange) → OpensTarget call
+    → MayMake Copying (next (one_more dir)) call
+may_create dir first is_first made is_open succeeded call is now is_now kept _ =
+    let has_source =
+      subst (λ index. HasOpened (history (suc index) now)) is_first
+        (was_opened dir first (next dir) made is_open succeeded (refl, refl) now is_now) in
+    quietly now (suc (suc dir.opened)) call (named "read" call is) (named "write" call is)
+      (subst (λ index. IsExpected now call (suc (suc index))) (sym is_first)
+        (creates is has_source))
+      kept.1
+
+pub may_read : {descriptor size : ℕ} (file : Session)
+    → file.id ≡ 1
+    → IsBufferSize size
+    → (call : Exchange) → IsRead descriptor size call
+    → MayMake Copying file call
+may_read _ id sized call is now _ (_, (earlier, waiting, behind)) _ =
+    let is_read = named "read" call is.request in
+    subst (λ file. Copying (then_call now file call)) (sym id) ((earlier,
+          reads is_read (
+            subst (λ (own : SystemRequest). IsBufferSize (get_or own.arguments 1 0)) is.request
+              sized)),
+        waiting ++ bytes_read call,
+        sym (regroup _ waiting _)
+          ∙ ap (λ (all : List ℕ). all ++ bytes_read call) behind
+          ∙ sym (moved_after "read" bytes_read call (history 1 now) is_read))
+
+wrote_more : {descriptor : ℕ} {bytes : List ℕ} (calls : List Exchange) (call : Exchange)
+    → IsWrite descriptor bytes call
+    → all_written (calls ++ [ call ]) ++ drop (count_of call) bytes ≡ all_written calls ++ bytes
+wrote_more {bytes} calls call is =
+    let count = count_of call in
+    let sent : bytes_written call ≡ take count bytes =
+      λ i. take count (get_or (sym is.request i).sent 0 []) in
+    ap (λ (all : List ℕ). all ++ drop count bytes)
+      (moved_after "write" bytes_written call calls (named "write" call is.request))
+    ∙ regroup (all_written calls) (bytes_written call) (drop count bytes)
+    ∙ ap (λ (rest : List ℕ). all_written calls ++ rest)
+        (ap (λ (start : List ℕ). start ++ drop count bytes) sent ∙ take_and_drop count bytes)
+
+pub may_write : {descriptor : ℕ} (old : Session) (all : List ℕ) (file : Session) (bytes : List ℕ)
+    → ComesNext old all
+    → IsSame old file × Wrote old all file bytes
+    → (call : Exchange) → IsWrite descriptor bytes call
+    → MayMake Copying file call
+may_write _ _ _ bytes comes (same, wrote) call is now is_now kept so_far =
+    let id = same.1 ∙ comes.0 in
+    let in_run = subst (λ run. MayBe run now) same.0 is_now in
+    let (more, was_read) = comes.2 now in_run in
+    let before = ap (λ own. history own now) (sym id) ∙ so_far in
+    let rest = drop (count_of call) bytes in
+    subst (λ own. Copying (then_call now own call)) (sym id) (((kept.1).0,
+          writes (named "write" call is.request) (comes.1 now in_run)),
+        rest ++ more,
+        sym (regroup _ rest more)
+          ∙ ap (λ (start : List ℕ). start ++ more)
+              (wrote_more (history 2 now) call is
+                ∙ ap (λ calls. all_written calls ++ bytes) before
+                ∙ wrote.0)
+          ∙ was_read)
+
+-- ---- What each call shows
+
+pub looked_after : {descriptor : ℕ} {old : Session} {all bytes : List ℕ} (file : Session) (status : Exchange)
+    → IsStatus descriptor status
+    → IsSame old file × Wrote old all file bytes
+    → IsSame old (after file status) × Wrote old all (after file status) bytes
+looked_after {bytes} file status is (same, wrote) =
+    (same,
+      (ap (λ (written : List ℕ). written ++ bytes)
+          (moves_nothing "write" bytes_written status true file.calls (named "write" status is))
+        ∙ wrote.0,
+        moves_nothing "write" error_of status true file.calls (named "write" status is) ∙ wrote.1))
+
+pub checking_same : {old checked : OpenFile} → Checking old checked → IsSame old.session checked.session
+checking_same {old} checking = elim checking [
+  | inl same ↦ (ap (λ (it : OpenFile). it.session.run) same, ap (λ (it : OpenFile). it.session.id) same)
+  | inr (status, _, made) ↦ same_after old.session status (after_one made)
+]
+
+pub checked_same : {A : Type 0} {old new : OpenFile} {Does : OpenFile → Type 0} {result : Result A ℕ}
+    → ((checked : OpenFile) → Does checked → IsSame checked.session new.session)
+    → ChecksFirst old new Does result
+    → IsSame old.session new.session
+checked_same {old} {new} does (checked, checking, done) =
+    let last : IsSame checked.session new.session =
+      elim done [
+        | inl it ↦ does checked it
+        | inr (_, _, _, _, is_new, _) ↦
+            (ap (λ (it : OpenFile). it.session.run) is_new, ap (λ (it : OpenFile). it.session.id) is_new)
+      ] in
+    still_same old.session checked.session new.session (checking_same checking) last
+
+pub kept_checking : {old checked : OpenFile} {first : Session} {all bytes : List ℕ}
+    → Checking old checked
+    → IsSame first old.session × Wrote first all old.session bytes
+    → IsSame first checked.session × Wrote first all checked.session bytes
+kept_checking {old} {_} {first} {all} {bytes} checking kept = elim checking [
+  | inl same ↦
+      subst (λ (it : OpenFile). IsSame first it.session × Wrote first all it.session bytes) (sym same) kept
+  | inr (status, looks, made) ↦
+      subst (λ (it : OpenFile). IsSame first it.session × Wrote first all it.session bytes) made.is
+        (looked_after old.session status looks kept)
+]
+
+pub wrote_ok : {old new : OpenFile} {bytes : List ℕ} {result : Result ℕ ℕ} {count : ℕ}
+    → ChecksFirst old new
+        (λ checked.
+          (call : Exchange) × IsWrite old.descriptor bytes call × Made checked call new
+          × (result ≡ decode Ok Err call.result))
+        result
+    → result ≡ Ok count
+    → (checked : OpenFile) × Checking old checked × (call : Exchange) × IsWrite old.descriptor bytes call
+      × Made checked call new × (result ≡ decode Ok Err call.result)
+wrote_ok (checked, checking, done) is = elim done [
+  | inl (call, write, made, gives) ↦ (checked, checking, call, write, made, gives)
+  | inr (_, _, _, _, _, refused) ↦ absurd (cc only (refused, is))
+]
+
+pub refused_at : {A : Type 0} {old checked new : OpenFile} {result : Result A ℕ}
+    → Refuses old checked new result
+    → new.session.id ≡ 2
+    → EndsWith old.session.calls (λ _ previous. is_a "fstat" previous ≡ true) ⊎ HasEmptied new.session.run
+    → Refused new.session
+refused_at {_} {old} (status, looks, made, (code, succeeded), is_new, _) id why =
+    let path = after_one made ∙ ap (λ (it : OpenFile). it.session) (sym is_new) in
+    record {
+      before = old.session.calls;
+      look = status;
+      looked = (named "fstat" status looks, code, succeeded);
+      is_last = ap (λ (file : Session). file.calls) path;
+      is_made = subst HasMade path made.is_logged;
+      is_target = id;
+      why = why;
+    }
+
+pub has_failed : {run : Run} (file : Session) (call : Exchange)
+    → file.run ≡ run
+    → HasMade (after file call)
+    → Fails call
+    → FromNowOn run MayGiveUp
+has_failed file call is made fails now is_now =
+    let (later, starts) = made now (subst (λ run. MayBe run now) (sym is) is_now) in
+    inl (file.id, (file.calls, call, fails, later, starts))
+
+pub after_one : {old new : OpenFile} {call : Exchange}
+    → Made old call new
+    → after old.session call ≡ new.session
+after_one made i = (made.is i).session
+
+pub after_write :
+    {file new : OpenFile} {descriptor : ℕ} {bytes : List ℕ} {count : ℕ} (old : Session) (all : List ℕ)
+    (call : Exchange)
+    → Wrote old all file.session bytes
+    → IsWrite descriptor bytes call
+    → Made file call new
+    → call.result ≡ pos count
+    → Wrote old all new.session (drop count bytes)
+after_write {file} {bytes} _ _ call wrote is made answer =
+    (sym (λ i.
+          all_written (after_one made i).calls
+          ++ drop (count_of (record call { result = answer i })) bytes)
+        ∙ wrote_more file.session.calls call is
+        ∙ wrote.0,
+      sym (λ i. errors "write" (after_one made i).calls)
+        ∙ no_new_error "write" call file.session.calls (named "write" call is.request) answer
+        ∙ wrote.1)
+
+mod _ {from new : OpenFile} {size count : ℕ} (to : Session) (buffer : List ℕ) (call : Exchange)
+    (step : InStep from.session to) (is : IsRead from.descriptor size call)
+    (made : Made from call new) (starts : StartsWith buffer call)
+    (answer : call.result ≡ pos count) where
+  has_read : all_written to.calls ++ take count buffer ≡ all_read (from.session.calls ++ [ call ])
+  has_read =
+      let got = sym (λ i. take (count_of (record call { result = answer i })) buffer) ∙ starts in
+      (λ i. step.is_level i ++ got i)
+      ∙ sym (moved_after "read" bytes_read call from.session.calls (named "read" call is.request))
+
+  pub comes_next : ComesNext to (take count buffer)
+  comes_next = (step.is_target,
+      λ now is_now. step.has_emptied now (subst (λ run. MayBe run now) step.one_run is_now),
+      λ now is_now.
+        let (later, all) = made.is_logged now (subst (λ run. MayBe run now) step.one_run is_now) in
+        (all_read later,
+          ap (λ (start : List ℕ). start ++ all_read later) has_read
+            ∙ sym (read_both (from.session.calls ++ [ call ]) later)
+            ∙ ap all_read (all ∙ ap (λ own. history own now) step.is_source)))
+
+  pub in_step_again : (later : Session)
+      → IsSame to later
+      → Wrote to (take count buffer) later []
+      → InStep new.session later
+  in_step_again later same wrote =
+      subst (λ own. InStep own later) (after_one made)
+        (record {
+          one_run = same.0 ∙ step.one_run;
+          is_source = step.is_source;
+          is_target = same.1 ∙ step.is_target;
+          is_logged = made.is_logged;
+          has_emptied = step.has_emptied;
+          is_level = sym (append-nil _) ∙ wrote.0 ∙ has_read;
+          none_failed =
+              (no_new_error "read" call from.session.calls (named "read" call is.request) answer
+                  ∙ step.none_failed.0,
+                wrote.1 ∙ step.none_failed.1);
+        })
+
+  pub at_end : count ≡ 0 → AtEnd new.session to
+  at_end is_zero =
+      (in_step_again to (refl, refl)
+          (sym λ i. all_written to.calls ++ take (is_zero i) buffer, refl),
+        (from.session.calls, call, (named "read" call is.request, answer ∙ ap pos is_zero),
+        λ i. (after_one made i).calls))
+
+pub just_opened : {from to : Session} (dir : Progress) (first second : Exchange) (looks : List Exchange)
+    → dir.opened ≡ 0
+    → IsOpen source first
+    → OpensTarget second
+    → AreAll IsAStatus looks
+    → after (next dir) first ≡ from
+    → record (next (one_more dir)) { calls = second ∷ looks } ≡ to
+    → JustOpened from to
+just_opened {to} dir first second looks is_first opened created looked is_from is_to =
+    subst (λ own. JustOpened own to) is_from
+      (subst (JustOpened (after (next dir) first)) is_to (record {
+        first = first;
+        second = second;
+        opens_source = opened;
+        opens_target = created;
+        is_source = λ i. record { run = dir.run; id = suc (sym is_first i); calls = [ first ] };
+        looks = looks;
+        looked = looked;
+        is_target =
+            λ i. record { run = dir.run; id = suc (suc (sym is_first i)); calls = second ∷ looks };
+      }))
+
+-- ---- A checked open of the target
+
+no_cuts : (cuts : List Exchange) → length cuts ≤ 0 → cuts ≡ []
+no_cuts [] _ = refl
+no_cuts (_ ∷ _) long = absurd (omega only long)
+
+mod _ {E : Type 0} {result : Result OpenFile E} (error : ℕ → E) (run : Run) (old new : List Exchange)
+    (opened : OpensChecked error run old new 0x80141 0x1b6 target result) where
+  pub opened_target : {file : OpenFile}
+      → result ≡ Ok file
+      → (second : Exchange) × OpensTarget second × (looks : List Exchange) × AreAll IsAStatus looks
+        × (record (next (progress run old)) { calls = second ∷ looks } ≡ file.session)
+  opened_target {file} is = elim opened [
+    | inl opens ↦ (opens.0.0, opens.0.1, [], tt, did_open error (progress run old) _ opens.0 is)
+    | inr (inl (_, _, never)) ↦ absurd (never file is)
+    | inr (inr (_, checked)) ↦ elim checked.outcome [
+      | inl (_, gave) ↦
+          let same : file ≡ record {
+              descriptor = checked.descriptor;
+              session = record (next (progress run old)) { calls = checked.open ∷ checked.last };
+            } = cc only (is, gave) in
+          let only_status : checked.last ≡ [ checked.status ] =
+            checked.calls ∙ ap (λ cuts. checked.status ∷ cuts) (no_cuts checked.cuts checked.cut.0) in
+          (checked.open, checked.is_open, checked.last,
+            subst (AreAll IsAStatus) (sym only_status) ((checked.descriptor, checked.is_status), tt),
+            λ i. (sym same i).session)
+      | inr (_, _, _, _, failed, _) ↦ absurd (cc only (is, failed))
+    ]
+  ]
+
+  pub one_call : (call : Exchange) × (old ++ [ call ] ≡ new)
+  one_call = elim opened [
+    | inl opens ↦ (opens.0.0, opens.1)
+    | inr (inl (_, opens, _)) ↦ (opens.0.0, opens.1)
+    | inr (inr (_, checked)) ↦ (checked.open, checked.is)
+  ]
+
+  pub opened_same : {file : OpenFile} → result ≡ Ok file → IsSame (next (progress run old)) file.session
+  opened_same is =
+      let (_, _, _, _, path) = opened_target is in
+      (λ i. (sym path i).run, λ i. (sym path i).id)
+
+  pub not_opened {𝓁} : {e : E}
+      → suc (length old) ≡ 2
+      → FromNowOn run (λ now. AreFiles now → Unlooked (history 1 now))
+      → result ≡ Err e
+      → (file : Session) × IsSame (next (progress run old)) file × IsOver file
+        × FromNowOn run (λ now. AreFiles now → MayGiveUp now)
+  not_opened is_two source is = elim opened [
+    | inl opens ↦
+        let dir = progress run old in
+        let fails = did_not_open error dir _ opens.0 is in
+        (after (next dir) opens.0.0, (refl, refl),
+          (opens.0.2, over_if_failed opens.0.0 opens.0.1 fails),
+          λ now is_now _. has_failed (next dir) opens.0.0 refl opens.0.2 fails now is_now)
+    | inr (inl (_, opens, _)) ↦
+        let dir = progress run old in
+        let fails = did_not_open error dir _ opens.0 is in
+        (after (next dir) opens.0.0, (refl, refl),
+          (opens.0.2, over_if_failed opens.0.0 opens.0.1 fails),
+          λ now is_now _. has_failed (next dir) opens.0.0 refl opens.0.2 fails now is_now)
+    | inr (inr (_, checked)) ↦ elim checked.outcome [
+      | inl (_, gave) ↦ absurd (cc only (is, gave))
+      | inr (close, is_close, over, _, _, why) ↦
+          let opening = record (next (progress run old)) { calls = checked.open ∷ checked.last } in
+          let file = after opening close in
+          (file, (refl, refl), over,
+            λ now is_now tidy.
+              let (later, all) = over.0 now is_now in
+              elim why [
+                | inl failed ↦
+                    inl (file.id, ([ checked.open ], checked.status, failed, (checked.cuts ++ [ close ]) ++ later,
+                      (λ i. ((checked.open ∷ sym checked.calls i) ++ [ close ]) ++ later) ∙ all))
+                | inr (inl (cut, one_cut, failed)) ↦
+                    let cut_last : checked.last ≡ [ checked.status, cut ] =
+                      checked.calls ∙ ap (λ cuts. checked.status ∷ cuts) one_cut in
+                    inl (file.id, ([ checked.open, checked.status ], cut, failed, [ close ] ++ later,
+                      (λ i. ((checked.open ∷ sym cut_last i) ++ [ close ]) ++ later) ∙ all))
+                | inr (inr (answer, gave, none_cut)) ↦
+                    let status_last : checked.last ≡ [ checked.status ] =
+                      checked.calls ∙ ap (λ cuts. checked.status ∷ cuts) none_cut in
+                    let whole =
+                      (λ i. (checked.open ∷ sym status_last i) ++ [ close ])
+                      ∙ sym (is_whole {𝓁} file now over.0 over.1 is_now tidy)
+                      ∙ ap (λ id. history id now) is_two in
+                    inr (inr ([ checked.open, checked.status ], close,
+                      (named "close" close is_close,
+                        ([ checked.open ], checked.status,
+                          ((named "fstat" checked.status checked.is_status, answer, gave),
+                            inr (inr (refl, source now is_now tidy))),
+                          refl)),
+                      whole))
+              ])
+    ]
+  ]
+
+-- ---- The end
+
+pub was_refused {𝓁} : {run : Run} (to : OpenFile) (closed : WasClosed to)
+    → to.session.run ≡ run
+    → Refused to.session
+    → FromNowOn run λ now. AreFiles now → MayGiveUp now
+was_refused to (close, is_close, (made, is_over)) in_run refused now is_now tidy =
+    let in_to : MayBe to.session.run now = subst (λ r. MayBe r now) (sym in_run) is_now in
+    let whole : to.session.calls ++ [ close ] ≡ history 2 now =
+      sym (is_whole {𝓁} (after to.session close) now made is_over in_to tidy)
+      ∙ ap (λ id. history id now) refused.is_target in
+    let why : MayRefuse now refused.before =
+      elim refused.why [
+        | inl looked_before ↦ inl looked_before
+        | inr emptied ↦ inr (inl (emptied now in_to))
+      ] in
+    inr (inr (to.session.calls, close,
+      (named "close" close is_close,
+        (refused.before, refused.look, (refused.looked, why), refused.is_last)),
+      whole))
+
+pub is_copied {𝓁} :
+    {run : Run} {code : ℕ} (from to : OpenFile) (closed : WasClosed from) (last : WasClosed to)
+    → from.session.run ≡ run
+    → AtEnd from.session to.session
+    → (last.0).result ≡ pos code
+    → FromNowOn run λ now. AreFiles now → IsCopied now
+is_copied {code} from to (first, is_first, (made_first, first_over))
+      (second, is_second, (made_second, second_over)) is (step, ended) answer now is_now tidy =
+    let in_run = subst (λ run. MayBe run now) (sym is) is_now in
+    let reading =
+      ap (λ own. history own now) (sym step.is_source)
+      ∙ is_whole {𝓁} (after from.session first) now made_first first_over in_run tidy in
+    let writing =
+      ap (λ own. history own now) (sym step.is_target)
+      ∙ is_whole {𝓁} (after to.session second) now made_second second_over
+          (subst (λ run. MayBe run now) (sym step.one_run) in_run) tidy in
+    ((from.session.calls, first, ended, sym reading),
+      ap all_written writing
+        ∙ moves_nothing "write" bytes_written second true to.session.calls
+            (named "write" second is_second)
+        ∙ step.is_level
+        ∙ sym (
+            ap all_read reading
+            ∙ moves_nothing "read" bytes_read first true from.session.calls
+                (named "read" first is_first)),
+      step.has_emptied now in_run,
+      (to.session.calls, second, (named "close" second is_second, code, answer), sym writing),
+      (ap (errors "read") reading
+        ∙ moves_nothing "read" error_of first true from.session.calls (named "read" first is_first)
+        ∙ step.none_failed.0,
+      ap (errors "write") writing
+        ∙ moves_nothing "write" error_of second true to.session.calls
+            (named "write" second is_second)
+        ∙ step.none_failed.1))
+
+none_open {𝓁} : (dir : Progress) (log : Log)
+    → MayBe dir.run log
+    → AreFiles log
+    → ((id : ℕ) → dir.opened < id → history id log ≡ [])
+    → AllClosed dir
+    → NoneOpen log
+none_open dir log is_now tidy no_others closed index = elim (dec_lt index dir.opened) [
+  | yes below ↦
+      let (calls, (made, is_over)) = closed index below in
+      inl (
+        ap stage_of (
+          is_whole {𝓁} (record { run = dir.run; id = suc index; calls = calls }) log made is_over is_now
+            tidy)
+        ∙ is_over)
+  | no late ↦ inr (no_others (suc index) (omega only late))
+]
+
+abbrev pub status_of : {A E : Type 0} → Result A E → ℕ
+status_of (Ok _) = 0
+status_of (Err _) = 1
+
+as_it_ended : {A E : Type 0} (dir : Progress) (log : Log) (result : Result A E)
+    → MayBe dir.run log
+    → AreFiles log
+    → Finished result dir
+    → ((status_of result ≡ 0) × IsCopied log) ⊎ ((status_of result ≡ 1) × MayGiveUp log)
+as_it_ended _ log (Ok _) is_now tidy it = inl (refl, it.1 log is_now tidy)
+as_it_ended _ log (Err _) is_now tidy it = inr (refl, it.1 log is_now tidy)
+
+pub exits {𝓁} : {A E : Type 0} {run : Run} {own : List Exchange} {log : Log} (result : Result A E)
+    → MayEndAs (Kept Copying) run own log
+    → Finished result (progress run own)
+    → Exits (status_of result) log
+exits {run} {own} {log} result last it =
+    let dir = progress run own in
+    let so_far = at_the_last (WithFiles Copying) log (kept_throughout Copying log last.is_kept) in
+    let kept : WithFiles Copying log = elim so_far [
+      | inl empty ↦ subst (WithFiles Copying) empty (no_files {𝓁}, (tt, [], refl))
+      | inr holds ↦ holds
+    ] in
+    (kept.1, none_open {𝓁} dir log last.may_be kept.0 last.no_others it.0,
+      as_it_ended dir log result last.may_be kept.0 it)

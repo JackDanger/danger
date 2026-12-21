@@ -1,0 +1,113 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the lookup reads: the auxiliary vector, and the vDSO's first page.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Lemmas.Bytes use load-lt
+from Rattle.assembler.specs.Machine use byte_count, load, wrap
+from Rattle.assembler.types use Bits16, Bits32, Bits64, Bits8, instruction-Width as Width
+from Rattle.runtime_theory.specs.Lemmas.Bounds use Bounds
+from Rattle.runtime_theory.specs.Lemmas.Environment use HasPairs, HasStrings, after_lists
+from Rattle.runtime_theory.specs.Lemmas.Vdso.Search use clock_name
+from RattleLanguage.Bytes use range
+use X86.Base.Bits
+from X86.Base.Bits use Bits, toNat
+from X86.Init use ◌∈◌
+use X86.Std.BitVec
+from X86.Std.List use foldr
+from X86User.Abi.Elf use File, File-bytes, File-get, File-uint, findSymbol
+from std.Bool use Bool
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, ◌∙◌, ◌≡◌
+
+abbrev pub digits : (count word : ℕ) → List ℕ
+digits zero _ = []
+digits (suc count) word = word % 256 ∷ digits count (word / 256)
+
+fits_word : (w : Width) (address : ℕ) (ram : ℕ → ℕ) → load (byte_count w) address ram < 2 ^ 64
+fits_word Bits8 address ram = omega only (load-lt 1 address ram)
+fits_word Bits16 address ram = omega only (load-lt 2 address ram)
+fits_word Bits32 address ram = omega only (load-lt 4 address ram)
+fits_word Bits64 address ram = omega only (load-lt 8 address ram)
+
+-- `IsClock` is what the lookup has to ensure of its result.
+mod _ (fixed : ℕ → Bool) (ram : ℕ → ℕ) (IsClock : (address : ℕ) → Type 0) where
+  pub record HasLibrary (base : ℕ) : Type 0 where
+    pub file : File
+    pub has_page : 4096 ≤ file.size
+    pub may_read : AllPass fixed (range base 4096)
+    pub has_bytes : (i : ℕ) → i < 4096 → ram (base + i) ≡ toNat (File-get file i)
+    pub if_found :
+        (offset : ℕ) → findSymbol file clock_name ≡ some offset → IsClock (wrap (base + offset))
+
+  pub record CanLookUp (rsp : ℕ) : Type 0 where
+    pub bounds : Bounds
+    pub end : ℕ
+    pub strings : HasStrings fixed ram rsp bounds end
+    pub pairs : List (Bits 64 × Bits 64)
+    pub has_pairs : HasPairs fixed ram (after_lists rsp strings.arguments strings.variables) pairs
+    pub has_library :
+        (it : Bits 64 × Bits 64) → it ∈ pairs → toNat it.0 ≡ 33 → HasLibrary (toNat it.1)
+    pub if_missing : IsClock 0
+
+mod _ {fixed : ℕ → Bool} {ram : ℕ → ℕ} {IsClock : ℕ → Type 0} {base : ℕ}
+    (it : HasLibrary fixed ram IsClock base) where
+  pub part_passes :
+      (offset size : ℕ) → offset + size ≤ 4096 → AllPass fixed (range (base + offset) size)
+  part_passes _ _ fits = record {
+    each = λ address above below. it.may_read.each address omega omega;
+    is_low = omega only (fits, it.may_read.is_low);
+  }
+
+  sums_bytes : (size offset : ℕ)
+      → offset + size ≤ 4096
+      → foldr (λ x v. toNat x + 256 * v) 0 (File-bytes it.file offset size)
+        ≡ load size (base + offset) ram
+  unfolding File-bytes load
+  sums_bytes zero _ _ = refl
+  sums_bytes (suc size) offset fits =
+      let next : base + suc offset ≡ base + offset + 1 = omega only in
+      omega only (rw next at (sums_bytes size (suc offset) (omega only fits)),
+        it.has_bytes offset (omega only fits), BitVec.toNat_lt (File-get it.file offset))
+
+  pub has_field : (w : Width) (offset : ℕ)
+      → offset + byte_count w ≤ 4096
+      → load (byte_count w) (base + offset) ram ≡ File-uint it.file offset (byte_count w)
+  unfolding File-uint Bits.ofBytes Bits.ofList
+  has_field w offset fits =
+      rw (sums_bytes (byte_count w) offset fits, BitVec.toNat_ofNat)
+        (omega only (fits_word w (base + offset) ram))
+
+  has_digits : (size offset more : ℕ)
+      → offset + size ≤ 4096
+      → map toNat (File-bytes it.file offset (size + more))
+        ≡ digits size (load size (base + offset) ram)
+          ++ map toNat (File-bytes it.file (offset + size) more)
+  unfolding File-bytes load
+  has_digits zero _ _ _ =
+      ap₂ (λ start size. map toNat (File-bytes it.file start size)) (omega only) (omega only)
+  has_digits (suc size) offset more fits =
+      let word = load (suc size) (base + offset) ram in
+      let next : base + suc offset ≡ base + offset + 1 = omega only in
+      let longer : suc size + more ≡ suc (size + more) = omega only in
+      let low : toNat (File-get it.file offset) ≡ word % 256 =
+        omega only
+          (it.has_bytes offset (omega only fits), BitVec.toNat_lt (File-get it.file offset)) in
+      let high : load size (base + suc offset) ram ≡ word / 256 = rw next (omega only) in
+      let end : suc offset + size ≡ offset + suc size = omega only in
+      ap (λ count. map toNat (File-bytes it.file offset count)) longer
+      ∙ ap₂ (λ (first : ℕ) (rest : List ℕ). first ∷ rest) low
+          (has_digits size (suc offset) more (omega only fits) ∙ λ i.
+            digits size (high i) ++ map toNat (File-bytes it.file (end i) more))
+
+  pub spells : (w : Width) (offset more : ℕ) {word : ℕ} {rest : List ℕ}
+      → offset + byte_count w ≤ 4096
+      → File-uint it.file offset (byte_count w) ≡ word
+      → map toNat (File-bytes it.file (offset + byte_count w) more) ≡ rest
+      → map toNat (File-bytes it.file offset (byte_count w + more))
+        ≡ digits (byte_count w) word ++ rest
+  spells w offset more fits is_word has_rest = has_digits (byte_count w) offset more fits ∙ λ i.
+      digits (byte_count w) ((has_field w offset fits ∙ is_word) i) ++ has_rest i

@@ -1,0 +1,447 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Intel's platform MSRs, under the names of SDM 4 Tables 2-2 and 2-20.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌}
+use X86.Config.Config.{CpuModel, CpuModel-asReported, CpuModel-has}
+use X86.Config.Feature.{
+  CpuidResult, Feature, bhiCtrl, ddpdU, hybrid, hypervisor, ibrs, ipredCtrl, monitor, psfd,
+  rrsbaCtrl, sgxPresent, smx, speedStep, ssbd, stibp, thermalMonitor, turbo, vmx, xtpr,
+}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, eqNat, min, mulNat, true, !◌, if◌then◌else◌, ~~~◌, ◌#◌, ◌&&&◌, ◌&&◌,
+  ◌*◌, ◌++◌, ◌+◌, ◌<<<◌, ◌==◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Msr.Masks.{CpuModel-bitsFor, bitsAt, bitsBelow, everyBit, high32}
+use X86.Msr.MsrRule.{
+  MsrRange, MsrRange-each, MsrRange-one, MsrRule, MsrTable, command, constant, control, enables,
+  eventSelect, gauge, inert, inertUnless, partlyKnown, predCmd, specCtrl, status,
+}
+use X86.Msr.MsrRule.MsrAccess.{clearable, guarded, lockable}
+use X86.Sem.BusLock.{memoryControl, splitLockDisable}
+use X86.State.Regs.{Regs}
+use X86.Std.List
+
+-- The version, and the number and width of the general and fixed counters.
+unfoldable pub CpuModel-counterLeaf : (c : CpuModel) → CpuidResult
+CpuModel-counterLeaf c = c.cpuid 0xA 0
+
+unfoldable pub CpuModel-counterVersion : (c : CpuModel) → Nat
+CpuModel-counterVersion c = Bits.field (CpuModel-counterLeaf c).eax 0 8
+
+-- Kind 0 is the general counters and kind 4000H the fixed ones. SDM 2 RDPMC.
+unfoldable pub CpuModel-listsIntelCounter : (c : CpuModel) (kind i : Nat) → Bool
+CpuModel-listsIntelCounter c kind i =
+    let leaf = CpuModel-counterLeaf c in
+    let more = c.cpuid 0x23 1 in
+    if kind == 0
+    then i <ᵇ Bits.field leaf.eax 8 8 || Bits.bit more.eax i
+    else kind == 0x4000 && (i <ᵇ Bits.field leaf.edx 0 5 || Bits.bit (leaf.ecx ||| more.ebx) i)
+
+-- A hypervisor may hide counters, and a chip with two kinds of core may list only those that both
+-- have. SDM 3B 22.2.9.2.
+unfoldable pub CpuModel-hidesCounters : (c : CpuModel) → Bool
+CpuModel-hidesCounters c = CpuModel-has c hypervisor || CpuModel-has c hybrid
+
+unfoldable pub platformId : Nat
+platformId = 0x17
+
+unfoldable pub barrier : Nat
+barrier = 0x2F
+
+unfoldable pub biosUpdateTrigger : Nat
+biosUpdateTrigger = 0x79
+
+unfoldable pub biosSignId : Nat
+biosSignId = 0x8B
+
+unfoldable pub smmMonitorCtl : Nat
+smmMonitorCtl = 0x9B
+
+unfoldable pub smbase : Nat
+smbase = 0x9E
+
+unfoldable pub xapicDisableStatus : Nat
+xapicDisableStatus = 0xBD
+
+unfoldable pub platformInfo : Nat
+platformInfo = 0xCE
+
+unfoldable pub coreCapabilities : Nat
+coreCapabilities = 0xCF
+
+unfoldable pub archCapabilities : Nat
+archCapabilities = 0x10A
+
+unfoldable pub perfCapabilities : Nat
+perfCapabilities = 0x345
+
+-- CPUID reloads the microcode revision in BIOS_SIGN_ID.
+unfoldable pub capabilities : MsrTable
+capabilities = [
+  (constant, [ MsrRange-one platformId, MsrRange-one barrier, MsrRange-one smmMonitorCtl,
+        MsrRange-one xapicDisableStatus, MsrRange-one platformInfo, MsrRange-one coreCapabilities,
+        MsrRange-one archCapabilities, MsrRange-one perfCapabilities ]),
+  (gauge high32, [ MsrRange-one biosSignId ]),
+]
+
+unfoldable pub featureControl : Nat
+featureControl = 0x3A
+
+unfoldable pub ppinCtl : Nat
+ppinCtl = 0x4E
+
+unfoldable pub miscFeatureEnables : Nat
+miscFeatureEnables = 0x140
+
+unfoldable pub miscEnable : Nat
+miscEnable = 0x1A0
+
+unfoldable pub bndcfgs : Nat
+bndcfgs = 0xD90
+
+unfoldable pub hresetEnable : Nat
+hresetEnable = 0x17DA
+
+unfoldable pub featureControlRule : (c : CpuModel) → MsrRule
+featureControlRule c =
+    let defined = bitsAt [ 0, 1, 2, 8, 9, 10, 11, 12, 13, 14, 15, 17, 18, 20 ] in
+    let offered =
+      Bits.setBit (CpuModel-bitsFor c [ (2, vmx), (18, sgxPresent) ]) 1
+        (CpuModel-has c vmx && CpuModel-has c smx) in
+    record (control (1 # 64 ||| offered) defined) { access = lockable }
+
+-- Firmware enabled enclaves (bit 18) and locked the choice (bit 0). SDM 3D 37.7.1.
+unfoldable pub enablesEnclaves : (v : Bits 64) → Bool
+enablesEnclaves v = Bits.bit v 0 && Bits.bit v 18
+
+-- Any processor of the package may change the `shared` bits. Bit 34 turns no-execute off.
+unfoldable pub miscEnableRule : (c : CpuModel) (r : Regs) → MsrRule
+miscEnableRule c r =
+    let shared =
+      CpuModel-bitsFor c [ (3, thermalMonitor), (16, speedStep), (23, xtpr), (38, turbo) ] in
+    let optional = Bits.setBit (bitsAt [ 7, 11, 12, 18, 22, 23 ]) 34 (! r.efer.nxe) in
+    record (partlyKnown (1 # 64 ||| shared ||| CpuModel-bitsFor c [ (18, monitor) ]) optional) {
+      volatile = shared;
+    }
+
+unfoldable pub switches : (c : CpuModel) (r : Regs) → MsrTable
+switches c r = [
+  (record (partlyKnown (0 # 64) (bitsAt [ splitLockDisable ])) { access = clearable },
+      [ MsrRange-one (Bits.toNat memoryControl) ]),
+  (featureControlRule c, [ MsrRange-one featureControl ]),
+  (inert, [ MsrRange-one ppinCtl ]),
+  (partlyKnown (0 # 64) (1 # 64), [ MsrRange-one miscFeatureEnables ]),
+  (miscEnableRule c r, [ MsrRange-one miscEnable ]),
+  (inertUnless (1 # 64), [ MsrRange-one bndcfgs ]),
+  (control (Bits.zext 64 (c.cpuid 0x20 0).ebx) (bitsBelow 32), [ MsrRange-one hresetEnable ]),
+]
+
+unfoldable pub tsxForceAbort : Nat
+tsxForceAbort = 0x10F
+
+unfoldable pub tsxCtrl : Nat
+tsxCtrl = 0x122
+
+unfoldable pub mcuOptCtrl : Nat
+mcuOptCtrl = 0x123
+
+unfoldable pub miscFeatureControl : Nat
+miscFeatureControl = 0x1A4
+
+unfoldable pub uarchMiscCtl : Nat
+uarchMiscCtl = 0x1B01
+
+unfoldable pub specCtrlBits : List (Nat × Feature)
+specCtrlBits = [
+  (0, ibrs),
+  (1, stibp),
+  (2, ssbd),
+  (3, ipredCtrl),
+  (4, ipredCtrl),
+  (5, rrsbaCtrl),
+  (6, rrsbaCtrl),
+  (7, psfd),
+  (8, ddpdU),
+  (10, bhiCtrl),
+]
+
+-- The bits that override forced aborts of transactions are not modelled.
+unfoldable pub speculation : (c : CpuModel) → MsrTable
+speculation c = [
+  (control (CpuModel-bitsFor c specCtrlBits) (bitsAt (List.map (λ x. x.0) specCtrlBits)),
+      [ MsrRange-one specCtrl ]),
+  (command (1 # 64) (1 # 64), [ MsrRange-one predCmd ]),
+  (record (control (0 # 64) (bitsBelow 3)) { unmodelled = bitsAt [ 2 ] },
+      [ MsrRange-one tsxForceAbort ]),
+  (control (bitsBelow 2) (bitsBelow 2), [ MsrRange-one tsxCtrl ]),
+  (record (control (0 # 64) (bitsBelow 8)) { volatile = bitsAt [ 4 ]; unmodelled = bitsAt [ 1 ] },
+      [ MsrRange-one mcuOptCtrl ]),
+  (inert, [ MsrRange-one miscFeatureControl ]),
+  (control (1 # 64) (1 # 64), [ MsrRange-one uarchMiscCtl ]),
+]
+
+unfoldable pub umwaitControl : Nat
+umwaitControl = 0xE1
+
+unfoldable pub pkgCstConfigControl : Nat
+pkgCstConfigControl = 0xE2
+
+unfoldable pub perfStatus : Nat
+perfStatus = 0x198
+
+unfoldable pub perfCtl : Nat
+perfCtl = 0x199
+
+unfoldable pub energyPerfBias : Nat
+energyPerfBias = 0x1B0
+
+unfoldable pub powerCtl : Nat
+powerCtl = 0x1FC
+
+unfoldable pub pkgPowerLimit : Nat
+pkgPowerLimit = 0x610
+
+unfoldable pub dramPowerLimit : Nat
+dramPowerLimit = 0x618
+
+unfoldable pub uncoreRatioLimit : Nat
+uncoreRatioLimit = 0x620
+
+unfoldable pub pp0PowerLimit : Nat
+pp0PowerLimit = 0x638
+
+unfoldable pub pp1PowerLimit : Nat
+pp1PowerLimit = 0x640
+
+unfoldable pub hwp : MsrRange
+hwp = record { first = 0x770; last = 0x777 }
+
+unfoldable pub pmCtl1 : Nat
+pmCtl1 = 0xDB1
+
+unfoldable pub hwFeedback : MsrRange
+hwFeedback = record { first = 0x17D0; last = 0x17D4 }
+
+-- The bits that turn some port reads into MWAIT, or give it a timer, are not modelled.
+unfoldable pub power : MsrTable
+power =
+    let harmless = ~~~ bitsAt [ 10, 31 ] in
+    [
+      (control (bitsBelow 32 &&& ~~~ bitsAt [ 1 ]) everyBit, [ MsrRange-one umwaitControl ]),
+      (record (partlyKnown (0 # 64) harmless) { access = guarded; volatile = harmless },
+          [ MsrRange-one pkgCstConfigControl ]),
+      (status, [ MsrRange-one perfStatus, MsrRange-one powerCtl ]),
+      (gauge (bitsBelow 16), [ MsrRange-one perfCtl ]),
+      (control (bitsBelow 4) (bitsBelow 4), [ MsrRange-one energyPerfBias ]),
+      (inert, [ MsrRange-one pkgPowerLimit, MsrRange-one dramPowerLimit,
+            MsrRange-one uncoreRatioLimit, MsrRange-one pp0PowerLimit, MsrRange-one pp1PowerLimit,
+            hwp, MsrRange-one pmCtl1, hwFeedback ]),
+    ]
+
+unfoldable pub clockModulation : Nat
+clockModulation = 0x19A
+
+unfoldable pub thermInterrupt : Nat
+thermInterrupt = 0x19B
+
+unfoldable pub thermStatus : Nat
+thermStatus = 0x19C
+
+unfoldable pub temperatureTarget : Nat
+temperatureTarget = 0x1A2
+
+unfoldable pub packageThermStatus : Nat
+packageThermStatus = 0x1B1
+
+unfoldable pub packageThermInterrupt : Nat
+packageThermInterrupt = 0x1B2
+
+unfoldable pub thermal : MsrTable
+thermal =
+    let thresholds = bitsBelow 16 <<< 8 in
+    [
+      (record (control (bitsAt [ 4 ]) everyBit) { volatile = bitsAt [ 4 ] },
+          [ MsrRange-one clockModulation ]),
+      (control (thresholds ||| bitsAt [ 0, 1, 2, 4 ]) everyBit,
+          [ MsrRange-one thermInterrupt, MsrRange-one packageThermInterrupt ]),
+      (gauge (0 # 64), [ MsrRange-one thermStatus, MsrRange-one packageThermStatus ]),
+      (status, [ MsrRange-one temperatureTarget ]),
+    ]
+
+unfoldable pub pmc : MsrRange
+pmc = record { first = 0xC1; last = 0xCA }
+
+unfoldable pub perfEvtSel : MsrRange
+perfEvtSel = record { first = 0x186; last = 0x18F }
+
+unfoldable pub offcoreRsp : MsrRange
+offcoreRsp = record { first = 0x1A6; last = 0x1A7 }
+
+unfoldable pub fixedCtr : MsrRange
+fixedCtr = record { first = 0x309; last = 0x30F }
+
+unfoldable pub perfMetrics : Nat
+perfMetrics = 0x329
+
+unfoldable pub fixedCtrCtrl : Nat
+fixedCtrCtrl = 0x38D
+
+unfoldable pub perfGlobalStatus : Nat
+perfGlobalStatus = 0x38E
+
+unfoldable pub perfGlobalCtrl : Nat
+perfGlobalCtrl = 0x38F
+
+unfoldable pub perfGlobalStatusReset : Nat
+perfGlobalStatusReset = 0x390
+
+unfoldable pub perfGlobalStatusSet : Nat
+perfGlobalStatusSet = 0x391
+
+unfoldable pub aPmc : MsrRange
+aPmc = record { first = 0x4C1; last = 0x4CA }
+
+unfoldable pub pmcGpFx : MsrRange
+pmcGpFx = record { first = 0x1900; last = 0x19FF }
+
+-- One bit for each listed counter, with the fixed ones from bit 32.
+unfoldable pub counterBits : (c : CpuModel) → Bits 64
+counterBits c =
+    let listed : Nat → Nat → Bits 64 =
+      λ kind count. bitsAt (List.filter (CpuModel-listsIntelCounter c kind) (List.range count)) in
+    listed 0 32 ||| listed 0x4000 16 <<< 32
+
+-- Bits above the width are reserved, unless counters may be hidden. SDM 2 RDPMC, 3B 22.2.8.
+unfoldable pub counterRule : (c : CpuModel) (kind : Nat) → MsrRule
+counterRule c kind =
+    let width =
+      if kind == 0
+      then Bits.field (CpuModel-counterLeaf c).eax 16 8
+      else Bits.field (CpuModel-counterLeaf c).edx 5 8 in
+    record (gauge (bitsBelow width)) {
+      reserved = if CpuModel-hidesCounters c then 0 # 64 else ~~~ bitsBelow width;
+    }
+
+-- Before version 4 a freeze clears the global control.
+-- Bit 63 of a counter's fourth register (CFG_C) stores samples in memory. Status bits 55 and 62
+-- report full buffers of traces and samples.
+unfoldable pub counters : (c : CpuModel) → MsrTable
+counters c =
+    let fixed = Bits.field (CpuModel-counterLeaf c).edx 0 5 in
+    let fixedFields =
+      List.flatMap (λ i. [ 4 * i, 4 * i + 1, 4 * i + 3 ]) (List.range (min fixed 4)) in
+    let freezes = 3 <ᵇ CpuModel-counterVersion c in
+    let causes = counterBits c ||| Bits.ofFlags 64 [ (58, freezes), (59, freezes), (62, true) ] in
+    let bufferless : MsrRule → MsrRule = λ rule. record rule { unmodelled = bitsAt [ 55, 62 ] } in
+    [
+      (gauge everyBit, [ pmc ]),
+      (counterRule c 0, [ aPmc ]),
+      (counterRule c 0x4000, [ fixedCtr ]),
+      (eventSelect, [ perfEvtSel ]),
+      (enables (bitsAt fixedFields), [ MsrRange-one fixedCtrCtrl ]),
+      (bufferless status, [ MsrRange-one perfGlobalStatus ]),
+      ((if freezes then enables else gauge) (counterBits c), [ MsrRange-one perfGlobalCtrl ]),
+      (gauge (Bits.setBit causes 63 true), [ MsrRange-one perfGlobalStatusReset ]),
+      (bufferless (if freezes then gauge causes else inert), [ MsrRange-one perfGlobalStatusSet ]),
+      (inertUnless (bitsAt [ 63 ]), MsrRange-each pmcGpFx 4 3),
+      (inert, [ pmcGpFx, offcoreRsp, MsrRange-one perfMetrics ]),
+    ]
+
+unfoldable pub lbrSelect : Nat
+lbrSelect = 0x1C8
+
+unfoldable pub lastBranchTos : Nat
+lastBranchTos = 0x1C9
+
+unfoldable pub lerInfo : Nat
+lerInfo = 0x1E0
+
+unfoldable pub lastBranchFromIp : MsrRange
+lastBranchFromIp = record { first = 0x680; last = 0x69F }
+
+unfoldable pub lastBranchToIp : MsrRange
+lastBranchToIp = record { first = 0x6C0; last = 0x6DF }
+
+unfoldable pub lastBranchInfo : MsrRange
+lastBranchInfo = record { first = 0xDC0; last = 0xDDF }
+
+unfoldable pub lbrInfo : MsrRange
+lbrInfo = record { first = 0x1200; last = 0x121F }
+
+unfoldable pub lbrCtl : Nat
+lbrCtl = 0x14CE
+
+unfoldable pub lbrDepth : Nat
+lbrDepth = 0x14CF
+
+unfoldable pub lbrFromIp : MsrRange
+lbrFromIp = record { first = 0x1500; last = 0x151F }
+
+unfoldable pub lbrToIp : MsrRange
+lbrToIp = record { first = 0x1600; last = 0x161F }
+
+-- The model-specific stack and the architectural one.
+unfoldable pub branchRecords : MsrTable
+branchRecords = [
+  (inert, [ MsrRange-one lbrSelect, MsrRange-one lastBranchTos, MsrRange-one lerInfo,
+        lastBranchFromIp, lastBranchToIp, lastBranchInfo, lbrInfo, MsrRange-one lbrCtl,
+        MsrRange-one lbrDepth, lbrFromIp, lbrToIp ]),
+]
+
+unfoldable pub pebsEnable : Nat
+pebsEnable = 0x3F1
+
+unfoldable pub pebsSettings : MsrRange
+pebsSettings = record { first = 0x3F2; last = 0x3F7 }
+
+unfoldable pub rtitOutput : MsrRange
+rtitOutput = record { first = 0x560; last = 0x561 }
+
+unfoldable pub rtitCtl : Nat
+rtitCtl = 0x570
+
+unfoldable pub rtitStatus : Nat
+rtitStatus = 0x571
+
+unfoldable pub rtitCr3Match : Nat
+rtitCr3Match = 0x572
+
+unfoldable pub rtitAddr : MsrRange
+rtitAddr = record { first = 0x580; last = 0x587 }
+
+unfoldable pub dsArea : Nat
+dsArea = 0x600
+
+-- Storing samples or traces in memory is not modelled.
+unfoldable pub tracing : MsrTable
+tracing = [
+  (inertUnless everyBit, [ MsrRange-one pebsEnable ]),
+  (inertUnless (1 # 64), [ MsrRange-one rtitCtl ]),
+  (inert, [ pebsSettings, rtitOutput, MsrRange-one rtitStatus, MsrRange-one rtitCr3Match, rtitAddr,
+        MsrRange-one dsArea ]),
+]
+
+unfoldable pub mcCtl2 : MsrRange
+mcCtl2 = record { first = 0x280; last = 0x29F }
+
+unfoldable pub mcgExtCtl : Nat
+mcgExtCtl = 0x4D0
+
+unfoldable pub errorLogs : MsrTable
+errorLogs = [ (inert, [ mcCtl2, MsrRange-one mcgExtCtl ]) ]
+
+-- Counters may be hidden by a hypervisor that CPUID does not report.
+unfoldable pub table : (c : CpuModel) (r : Regs) → MsrTable
+table c r =
+    capabilities
+    ++ switches (CpuModel-asReported c) r
+    ++ speculation (CpuModel-asReported c)
+    ++ power
+    ++ thermal
+    ++ counters c
+    ++ branchRecords
+    ++ tracing
+    ++ errorLogs

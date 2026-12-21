@@ -1,0 +1,424 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading and copying operands.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from RattleDenotation.Context use Context, concrete
+use RattleDenotation.Expressions as Mir
+from RattleDenotation.Expressions use Locals
+from RattleFunction.Proofs.Blocks use by_equality, by_test
+from RattleFunction.Proofs.Frame use grows_reflexive
+from RattleIeee.Float use Format
+from RattleIntegers.Integer use modulo, ℤ
+from RattleLanguage.Options use any, bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use IntTy, Local, Operand, Ty, constant, copy
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Provenance, Value, maybe_nan, ptr
+from RattleMemory.Memory use Memory
+from RattleMini.Frames use Home
+from RattleMini.Item use Item
+from RattleMini.Numbers use Number
+from RattleMini.Objects use Object, as_integer, get, move, set, size
+from RattleMini.Operands use
+    Reader, is_local, item_address, local, read, read_word, reader, source, type_of, unless_among,
+    write
+from RattleMini.Words use Command, Word, address_of, skip
+from RattleMiniProof.Activation.Assigning use
+    Poised, View, can_write_home, home_is, object_of, scene_at, scene_in, view_of, without
+from RattleMiniProof.Activation.Changes use
+    home_address, home_facts, homes_are_apart, is_ordered, scene_of, still_has_value, value_is_of
+from RattleMiniProof.Host use IsAt
+from RattleMiniProof.Invariant use
+    Activation, Described, HasValue, Heap, PublicIn, Scope, encoding_in, rights_in, the_frame
+from RattleMiniProof.Machine.Meaning use
+    AllIn, CanCompute, CanRun, address_for, after, value as value_of
+from RattleMiniProof.Machine.Scene use Denotes, Is, Scene
+from RattleMiniProof.Objects.Building use move_writes
+from RattleMiniProof.Objects.Claims use Always, CanWrite, Changes, IsOf, Writes
+from RattleMiniProof.Objects.Scalars use
+    HasPublicProvenance, IsUsable, get_denotes, gives_of_denotes, held_is_usable, low_is, number_of,
+    scalar_has_size, set_writes
+from RattleMiniProof.Objects.Typing use size_of_value
+from RattleMiniProof.Operands.Constants use
+    constant_is_blank, constant_is_of, constant_is_read, is_numeric
+from RattleMiniProof.Scalars use scalar_size
+from native.Bool use eqb
+from std.Bool use cond, false, not
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+pub among_found :
+    {A : Type 0} (target : Local) (operands : List Operand) (result : Option A) {a : A}
+    → unless_among target operands result ≡ some a
+    → (any (is_local target) operands ≡ false) × (result ≡ some a)
+unfolding unless_among
+among_found target operands result found =
+    let (_, passes, same) = bind_found _ (λ _. result) found in
+    let test = (only_if_found (not (any (is_local target) operands)) tt passes).0 in
+    (grind_qf only test, same)
+
+pub reads_without : (context : Context) (locals : Locals) (target : Local) (it : Operand)
+    → is_local target it ≡ false
+    → Mir.read context (without target locals) it ≡ Mir.read context locals it
+reads_without _ locals _ (copy index) differs = ap (λ test. cond test none (locals index)) differs
+reads_without _ _ _ (constant _ _) _ = refl
+
+-- The reader finds the operands that MIR does.
+pub record Reads (context : Context) (locals : Locals) (Public : Provenance → Type 0)
+    (scene : Scene) (it : Reader) : Type 0 where
+  pub type : (operand : Operand) (ty : Concrete) (value : Value)
+      → it.type operand ≡ some ty
+      → Mir.read context locals operand ≡ some value
+      → IsOf context.declarations value ty
+  pub has_number : (operand : Operand) (found : Number) (value : Value)
+      → it.number operand ≡ some found
+      → Mir.read context locals operand ≡ some value
+      → ((n : ℤ) × (number_of value ≡ some n))
+        ⊎ ((format : Format) × (value ≡ maybe_nan format none))
+  pub number : (operand : Operand) (found : Number) (value : Value) (n : ℤ)
+      → it.number operand ≡ some found
+      → Mir.read context locals operand ≡ some value
+      → number_of value ≡ some n
+      → Denotes scene found n × IsUsable Public value
+
+mod _ {linked : Linked} {this : Activation linked} where
+  pub local_found : (index : Local) (it : Object)
+      → local this.context this.plan this.host.places index ≡ some it
+      → (home : Home) × (this.plan.home index ≡ some home) × (it ≡ object_of home)
+  unfolding local
+  local_found index it found =
+      let (home, is_home, same) = bind_found (this.plan.home index) _ found in
+      (home, is_home, sym (some-injective _ _ same))
+
+  pub is_for_x86 : this.context.declarations.target ≡ x86_64
+  is_for_x86 = ap (λ (it : Declarations). it.target) this.same_declarations ∙ this.host.is_for_x86
+
+  pub item_found : (item : Item) (word : Word)
+      → item_address this.context this.plan this.host.places item ≡ some word
+      → (address : ℕ) × IsAt linked.start this.host.places item address
+        × (word ≡ address_of item)
+        × ((scene : Scene) → scene.frame ≡ the_frame this → Is scene word address)
+  unfolding item_address CanCompute value_of
+  item_found item word found =
+      let (offset, has_place, same) = bind_found (this.host.places item) _ found in
+      let is_word : word ≡ address_of item = sym (some-injective _ _ same) in
+      (linked.start + offset, (offset, has_place, refl), is_word,
+        λ scene is_frame. rw is_word (record {
+          can_compute = tt;
+          has_value = ap (λ it. address_for it item) is_frame ∙ rw has_place;
+        }))
+
+  -- The place is the operand's home, or is apart from it.
+  abbrev pub IsBeside : Operand → (address room : ℕ) → Type 0
+  IsBeside operand address room =
+      (index : Local) (home : Home)
+      → operand ≡ copy index
+      → this.plan.home index ≡ some home
+      → (address ≡ home_address this home)
+        ⊎ (address + room ≤ home_address this home)
+        ⊎ (home_address this home + home.size ≤ address)
+
+  pub home_is_beside : (operand : Operand) (target : Local) (home : Home)
+      → this.plan.home target ≡ some home
+      → IsBeside operand (home_address this home) home.size
+  home_is_beside _ target home is_home index other _ is_other =
+      by_equality target index
+        (λ same. inl (
+          ap (home_address this)
+            (some-injective _ _ (sym is_home ∙ ap this.plan.home same ∙ is_other))))
+        λ differs.
+          inr (omega only (homes_are_apart this target index home other differs is_home is_other))
+
+  mod _ (view : View this) where
+    pub source_found : (operand : Operand) (it : Object) (value : Value)
+        → source this.context this.plan this.host.places operand ≡ some it
+        → Mir.read this.context view.locals operand ≡ some value
+        → (index : Local) × (operand ≡ copy index)
+          × (has : HasValue this view.h.memory view.bytes index value) × (it ≡ object_of has.home)
+    unfolding source
+    source_found (copy index) it value found is_set =
+        let has = view.has_values index value is_set in
+        let (home, is_home, same) = local_found index it found in
+        (index, refl, has, same ∙ ap object_of (some-injective _ _ (sym is_home ∙ has.is_home)))
+    source_found (constant _ _) _ _ never _ = absurd (cc only never)
+
+    has_local : (index : Local) (it : Object) (value : Value)
+        → local this.context this.plan this.host.places index ≡ some it
+        → view.locals index ≡ some value
+        → (has : HasValue this view.h.memory view.bytes index value) × (it ≡ object_of has.home)
+    has_local index it value found is_set =
+        let again = view.has_values index value is_set in
+        let (home, is_home, is_object) = local_found index it found in
+        (again, is_object ∙ ap object_of (some-injective _ _ (sym is_home ∙ again.is_home)))
+
+    has_own_type : (operand : Operand) (ty : Concrete) (value : Value)
+        → type_of this.context this.plan this.host.places operand ≡ some ty
+        → Mir.read this.context view.locals operand ≡ some value
+        → IsOf this.context.declarations value ty
+    unfolding type_of
+    has_own_type (copy index) ty value found is_set =
+        let (it, is_it, same) =
+          bind_found (local this.context this.plan this.host.places index) _ found in
+        let (has, is_object) = has_local index it value is_it is_set in
+        subst (IsOf this.context.declarations value)
+          (ap (λ (o : Object). o.type) (sym is_object) ∙ some-injective _ _ same)
+          (value_is_of this has)
+    has_own_type (constant own bits) ty value found is_set =
+        constant_is_of this.context own bits ty value found is_set
+
+    has_a_number : (operand : Operand) (found : Number) (value : Value)
+        → read this.context this.plan this.host.places operand ≡ some found
+        → Mir.read this.context view.locals operand ≡ some value
+        → ((n : ℤ) × (number_of value ≡ some n))
+          ⊎ ((format : Format) × (value ≡ maybe_nan format none))
+    unfolding read get
+    has_a_number (copy index) _ value found is_set =
+        let (it, is_it, got) =
+          bind_found (local this.context this.plan this.host.places index) get found in
+        let (has, is_object) = has_local index it value is_it is_set in
+        let (kind, is_kind, _) = bind_found (as_integer it.type) _ got in
+        is_numeric this.context.declarations value it.type kind
+          (rw is_object (value_is_of this has)) is_kind
+    has_a_number (constant ty bits) it value found is_set =
+        let (own, is_own, has) = bind_found (concrete this.context ty) _ found in
+        let (n, is_n, _, _) =
+          constant_is_read this.context is_for_x86 (Described this) view.h.memory ty bits value
+            is_set (scene_in view) own it is_own has in
+        inl (n, is_n)
+
+    is_read : (operand : Operand) (found : Number) (value : Value) (n : ℤ)
+        → read this.context this.plan this.host.places operand ≡ some found
+        → Mir.read this.context view.locals operand ≡ some value
+        → number_of value ≡ some n
+        → Denotes (scene_in view) found n × IsUsable (PublicIn this view.h.memory) value
+    unfolding read
+    is_read (copy index) number value n found is_set is_number =
+        let (it, is_it, got) =
+          bind_found (local this.context this.plan this.host.places index) get found in
+        let (has, is_object) = has_local index it value is_it is_set in
+        let facts = home_facts this index has.home has.is_home in
+        let declarations = this.context.declarations in
+        let sized : has.home.size ≡ scalar_size value = some-injective _ _ (
+          sym facts.has_size
+          ∙ scalar_has_size declarations is_for_x86 (Described this) view.h.memory value
+              has.home.type n is_number (value_is_of this has)) in
+        (get_denotes declarations is_for_x86 (Described this) view.h.memory (scene_in view)
+            (object_of has.home) number (home_address this has.home) value n
+            (ap get (sym is_object) ∙ got) (value_is_of this has) is_number
+            (home_is this view.h view.bytes view.are_bytes has.home facts)
+            (subst (AllIn (rights_in this view.h).may_read (home_address this has.home)) sized
+              (view.can_read has.home facts))
+            (omega only (is_ordered this).is_low) has.holds,
+          held_is_usable declarations is_for_x86 (Described this) view.h.memory value _ has.holds)
+    is_read (constant ty bits) it value n found is_set is_number =
+        let (own, is_own, has) = bind_found (concrete this.context ty) _ found in
+        let (m, is_m, denotes, usable) =
+          constant_is_read this.context is_for_x86 (Described this) view.h.memory ty bits value
+            is_set (scene_in view) own it is_own has in
+        (subst (Denotes (scene_in view) it) (some-injective _ _ (sym is_m ∙ is_number)) denotes,
+          usable)
+
+    pub reads :
+        Reads this.context view.locals
+          (PublicIn this view.h.memory)
+          (scene_in view)
+          (reader this.context this.plan this.host.places)
+    reads = record { type = has_own_type; has_number = has_a_number; number = is_read }
+
+    pub read_word_is : (operand : Operand) (word : Word) (value : Value) (n : ℤ)
+        → read_word this.context this.plan this.host.places operand ≡ some word
+        → Mir.read this.context view.locals operand ≡ some value
+        → number_of value ≡ some n
+        → Is (scene_in view) word (modulo n (2 ^ 64)) × IsUsable (PublicIn this view.h.memory) value
+    unfolding read_word
+    read_word_is operand word value n found is_set is_number =
+        let (it, is_it, same) =
+          bind_found (read this.context this.plan this.host.places operand) _ found in
+        let (denotes, usable) = is_read operand it value n is_it is_set is_number in
+        (subst (λ w. Is (scene_in view) w (modulo n (2 ^ 64))) (some-injective _ _ same)
+            (low_is (scene_in view) it n denotes),
+          usable)
+
+    is_public : (value : Value)
+        → IsUsable (PublicIn this view.h.memory) value
+        → HasPublicProvenance (PublicIn this view.h.memory) value
+    is_public (ptr _) usable = usable.0
+    is_public _ _ = tt
+
+    skips : (address room : ℕ) → Changes (scene_in view) skip address room
+    unfolding CanRun after
+    skips _ _ = record { can_run = tt; only = λ _ _. refl; are_bytes = view.are_bytes }
+
+    writes_constant :
+        (ty : Ty) (bits : ℕ) (to : Object) (command : Command) (address room : ℕ) (value : Value)
+        (kind : Option IntTy)
+        → as_integer to.type ≡ kind
+        → (elim kind as (λ _. Option Command) [
+          | some _ ↦ bind (read this.context this.plan this.host.places (constant ty bits)) (set to)
+          | none ↦ some skip
+        ])
+          ≡ some command
+        → Mir.read this.context view.locals (constant ty bits) ≡ some value
+        → IsOf this.context.declarations value to.type
+        → size this.context.declarations to.type ≡ some room
+        → Is (scene_in view) to.address address
+        → AllIn (rights_in this view.h).may_write address room
+        → Writes this.context.declarations
+            (encoding_in this view.h.memory)
+            (scene_in view)
+            command address room value
+    unfolding read
+    writes_constant ty bits to command address room value none missing found is_set is_of _ _ _ =
+        subst
+          (λ it.
+            Writes this.context.declarations (encoding_in this view.h.memory) (scene_in view) it
+              address room value)
+          (some-injective _ _ found)
+          (record {
+            changes = skips address room;
+            holds =
+                constant_is_blank this.context is_for_x86 (Described this) view.h.memory ty bits
+                  value is_set to.type _ is_of missing;
+          })
+    writes_constant ty bits to command address room value (some _) _ found is_set is_of has_room
+          is_at may_write =
+        let (it, is_it, sets) =
+          bind_found (read this.context this.plan this.host.places (constant ty bits)) (set to)
+            found in
+        let (own, is_own, has) = bind_found (concrete this.context ty) _ is_it in
+        let (n, is_n, denotes, usable) =
+          constant_is_read this.context is_for_x86 (Described this) view.h.memory ty bits value
+            is_set (scene_in view) own it is_own has in
+        let declarations = this.context.declarations in
+        let sized : room ≡ scalar_size value = some-injective _ _ (
+          sym has_room
+          ∙ scalar_has_size declarations is_for_x86 (Described this) view.h.memory value to.type n
+              is_n is_of) in
+        subst⁻¹
+          (λ count.
+            Writes declarations (encoding_in this view.h.memory) (scene_in view) command address
+              count value)
+          sized
+          (set_writes declarations is_for_x86 (Described this) view.h.memory (scene_in view) to it
+            command address value n sets is_of is_n (is_public value usable) is_at
+            (subst (AllIn (rights_in this view.h).may_write address) sized may_write)
+            (gives_of_denotes (scene_in view) it value n is_n denotes))
+
+    pub write_writes :
+        (operand : Operand) (to : Object) (command : Command) (address room : ℕ) (value : Value)
+        → write this.context this.plan this.host.places operand to ≡ some command
+        → Mir.read this.context view.locals operand ≡ some value
+        → IsOf this.context.declarations value to.type
+        → size this.context.declarations to.type ≡ some room
+        → Is (scene_in view) to.address address
+        → AllIn (rights_in this view.h).may_write address room
+        → IsBeside operand address room
+        → Writes this.context.declarations
+            (encoding_in this view.h.memory)
+            (scene_in view)
+            command address room value
+    unfolding write
+    write_writes (copy index) to command address room value found is_set is_of has_room is_at
+          may_write beside =
+        let declarations = this.context.declarations in
+        let (it, is_it, moves) =
+          bind_found (local this.context this.plan this.host.places index) (move declarations to)
+            found in
+        let (has, is_object) = has_local index it value is_it is_set in
+        let facts = home_facts this index has.home has.is_home in
+        let sized : has.home.size ≡ room =
+          sym (
+            size_of_value declarations value has.home.type has.home.size (value_is_of this has)
+              facts.has_size)
+          ∙ size_of_value declarations value to.type room is_of has_room in
+        move_writes declarations (encoding_in this view.h.memory) (scene_in view) to
+          (object_of has.home) command address (home_address this has.home) room value
+          (ap (move declarations to) (sym is_object) ∙ moves) has_room is_of is_at
+          (home_is this view.h view.bytes view.are_bytes has.home facts) may_write
+          (subst (AllIn (rights_in this view.h).may_read (home_address this has.home)) sized
+            (view.can_read has.home facts))
+          (omega only (beside index has.home refl has.is_home, sized)) has.holds
+    write_writes (constant ty bits) to command address room value found is_set is_of has_room is_at
+          may_write _ =
+        writes_constant ty bits to command address room value (as_integer to.type) refl found is_set
+          is_of has_room is_at may_write
+
+  mod _ {scope : Scope this} {locals : Locals} {h : Heap} {s : Core}
+      (now : Poised this scope locals h s) (target : Local) (home : Home)
+      (is_home : this.plan.home target ≡ some home) where
+    -- The other locals stay as they are while this one is written.
+    pub sees_others :
+        Always this.context.declarations
+          (encoding_in this h.memory)
+          (scene_at now)
+          (home_address this home)
+          home.size
+          λ scene.
+            (view : View this) × (view.h ≡ h)
+            × (view.locals ≡ without target locals)
+            × (scene_in view ≡ scene)
+    sees_others bytes are_bytes same =
+        (record {
+          h = h;
+          bytes = bytes;
+          are_bytes = are_bytes;
+          locals = without target locals;
+          has_values = λ index value is_set.
+              by_test (eqb index target)
+                (λ is_it.
+                  absurd (cc only (sym (ap (λ b. cond b none (locals index)) is_it) ∙ is_set)))
+                λ is_not.
+                  let has =
+                    now.frame.has_values index value
+                      (sym (ap (λ b. cond b none (locals index)) is_not) ∙ is_set) in
+                  let apart =
+                    homes_are_apart this index target has.home home (grind_qf only is_not)
+                      has.is_home is_home in
+                  still_has_value this bytes has grows_reflexive
+                    λ address low high. same address (omega only (apart, low, high));
+          can_read = (view_of now).can_read;
+        },
+          refl, refl, refl)
+
+    pub can_write : (operand : Operand) (value : Value)
+        → is_local target operand ≡ false
+        → Mir.read this.context locals operand ≡ some value
+        → CanWrite this.context.declarations
+            (encoding_in this h.memory)
+            (scene_at now)
+            (home_address this home)
+            home.size
+            (write this.context this.plan this.host.places operand)
+            value
+    can_write operand value is_other is_set bytes are_bytes same to address room command found is_of
+          has_room is_at inside =
+        let (view, same_heap, same_locals, same_scene) = sees_others bytes are_bytes same in
+        let facts = home_facts this target home is_home in
+        let Goal = λ (memory : Memory) (scene : Scene).
+          Writes this.context.declarations (encoding_in this memory) scene command address room
+            value in
+        subst (λ (it : Heap). Goal it.memory (scene_of this h bytes are_bytes)) same_heap
+          (subst (Goal view.h.memory) same_scene (
+            write_writes view operand to command address room value found
+              (ap (λ it. Mir.read this.context it operand) same_locals
+                ∙ reads_without this.context locals target operand is_other
+                ∙ is_set)
+              is_of has_room (subst⁻¹ (λ scene. Is scene to.address address) same_scene is_at)
+              (subst⁻¹ (λ (it : Heap). AllIn (rights_in this it).may_write address room) same_heap
+                λ a low high.
+                  can_write_home now home facts a (omega only (low, inside))
+                    (omega only (high, inside)))
+              λ index other is_copy is_there.
+                let differs : eqb index target ≡ false =
+                  ap (is_local target) (sym is_copy) ∙ is_other in
+                inr (
+                  omega only (inside,
+                    homes_are_apart this index target other home (grind_qf only differs) is_there
+                      is_home))))

@@ -1,0 +1,314 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Generic code, witnesses, `dyn` and statics. The library knows nothing of the application.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Program use Program, no_foreign_code
+from RattleLanguage.Syntax use
+    Body, Function, FunctionRef, GenericArg, Impl, Static, TraitId, TypeDefinition, abort, add,
+    addr, address_of, aggregate_constant, arm, binary, call, constant, construct, copy,
+    default_repr, extract, field_of, from_table, function, function_constant, generic,
+    heap_overflow, impl_term, indirect, int, intrinsic, known, load, map_pages, method, mul, named,
+    named_term, next_constant, no_constants, non_null, otherwise, part_term, raw_pointer, return,
+    scalar_constant, size_from, size_of, skip, static_constant, static_pointer, store, strict, sub,
+    switch, table_constant, table_part, table_pointer, type_overflow, type_term, u16, unit,
+    unmap_pages, unreachable, usize, with_witness, ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use int, unit
+from RattleLanguageTests.Layouts use struct
+from RattleMachine.Machine use aborted, faulted, returned
+from RattleMachineTests.Build use
+    Ends, at, fn, generic_fn, long, number, over, runs, usual_limits, word, ◌≔◌
+from RattleMachineTests.Linux use linux
+from RattleMachineTests.Run use first_memory
+from RattleMachineTests.Script use no_scripts
+from RattleMemory.Result use undefined
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use none
+from std.Path use refl, ◌≡◌
+
+-- The library:
+--
+-- trait Shape { fn area(&self) -> u64; }            // its witness's part 0 is Self
+-- struct DynBox { data: *mut (), table: &Table }    // type 0
+abbrev dyn_box : TypeDefinition
+dyn_box = struct [ non_null, non_null ]
+
+-- fn erase<T: Shape>(value: T) -> Box<dyn Shape>
+abbrev erase : Function
+erase =
+    generic_fn (over 2 []) [ generic 0 ] (named 0) [ usize, raw_pointer, usize, non_null, named 0 ]
+      λ value size contents address table boxed.
+        size ≔ size_of (generic 0)
+        ⨾ contents ≔ intrinsic map_pages [ copy size ]
+        ⨾ address ≔ intrinsic addr [ copy contents ]
+        ⨾ switch (copy address) (arm [ 0 ] (abort heap_overflow ⨾ skip) (otherwise skip))
+        ⨾ store (at contents (generic 0)) (copy value)
+        ⨾ table ≔ table_pointer 1
+        ⨾ boxed ≔ construct (named 0) 0 [ copy contents, copy table ]
+        ⨾ return (copy boxed)
+        ⨾ skip
+
+-- fn consume(boxed: Box<dyn Shape>) -> u64 { boxed.area() }
+abbrev consume : Function
+consume =
+    fn [ named 0 ] long [ non_null, non_null, long, usize, unit ]
+      λ boxed contents table area size freed.
+        contents ≔ extract (copy boxed) 0 0
+        ⨾ table ≔ extract (copy boxed) 0 1
+        ⨾ call area (method (from_table (copy table)) 0 0 []) [ copy contents ]
+        ⨾ size ≔ size_from (table_part (copy table) 0)
+        ⨾ call freed (function 3 []) [ copy contents, copy size ]
+        ⨾ return (copy area)
+        ⨾ skip
+
+abbrev release : Function
+release = fn [ non_null, usize ] unit [ unit ] λ contents size freed.
+    freed ≔ intrinsic unmap_pages [ copy contents, copy size ] ⨾ return (copy freed) ⨾ skip
+
+-- The application:
+--
+-- struct Pair<T>(T, T);                    // type 1
+-- impl Shape for u64 { .. }                // impl 0, a square with that side
+-- impl<T: Shape> Shape for Pair<T> { .. }  // impl 1
+abbrev pair : TypeDefinition
+pair = record {
+  generics = over 1 [];
+  variants = [ [ generic 0, generic 0 ] ];
+  repr = default_repr;
+  hides_niche = false;
+}
+
+abbrev impls : List Impl
+impls = [
+  record {
+    trait = 0;
+    generics = over 0 [ type_term long ];
+    parts = [ 0 ];
+    constants = [];
+    methods = [ (4, []) ];
+  },
+  record {
+    trait = 0;
+    generics = over 2 [ named_term 1 [ 0 ] ];
+    parts = [ 2 ];
+    constants = [];
+    methods = [ (5, [ 0, 1 ]), (7, [ 0, 1 ]) ];
+  },
+]
+
+abbrev square_area : Function
+square_area = fn [ non_null ] long [ long ] λ shape side.
+    side ≔ load (at shape long)
+    ⨾ side ≔ binary (mul strict) long (copy side) (copy side)
+    ⨾ return (copy side)
+    ⨾ skip
+
+abbrev pair_area : Function
+pair_area =
+    generic_fn (over 2 [ named_term 1 [ 0 ] ]) [ non_null ] long [ non_null, long, long ]
+      λ shape half a b.
+        half ≔ address_of (field_of (at shape (generic 2)) 0 0)
+        ⨾ call a (method (known 1) 0 0 []) [ copy half ]
+        ⨾ half ≔ address_of (field_of (at shape (generic 2)) 0 1)
+        ⨾ call b (method (known 1) 0 0 []) [ copy half ]
+        ⨾ a ≔ binary (add strict) long (copy a) (copy b)
+        ⨾ return (copy a)
+        ⨾ skip
+
+-- A generic method of the same impl: fn measure<U>() -> usize { size_of::<U>() }
+abbrev pair_measure : Function
+pair_measure =
+    generic_fn (over 3 []) [] usize [ usize ]
+      λ size. size ≔ size_of (generic 2) ⨾ return (copy size) ⨾ skip
+
+-- Polymorphic recursion, which has a meaning but endlessly many instances:
+--
+-- fn grow<T: Shape>(value: T, n: u64) -> Box<dyn Shape> {
+--     if n == 0 { erase(value) } else { grow(Pair(value, value), n - 1) }
+-- }
+abbrev grow : Function
+grow =
+    generic_fn (over 2 [ named_term 1 [ 0 ], impl_term 1 [ 0, 1 ] ]) [ generic 0, long ] (named 0)
+      [ generic 2, named 0 ]
+      λ value n doubled boxed.
+        switch (copy n) (
+          arm [ 0 ] (call boxed (function 1 [ known 0, known 1 ]) [ copy value ] ⨾ skip) (
+            otherwise (
+              doubled ≔ construct (generic 2) 0 [ copy value, copy value ]
+              ⨾ n ≔ binary (sub strict) long (copy n) (constant long 1)
+              ⨾ call boxed (function 6 [ known 2, known 3 ]) [ copy doubled, copy n ]
+              ⨾ skip)))
+        ⨾ return (copy boxed)
+        ⨾ skip
+
+abbrev linked : (main : Function) → List Static → Program
+linked main statics = record {
+  declarations = record {
+    target = x86_64;
+    limits = usual_limits;
+    types = get_elem? [ dyn_box, pair ];
+    impls = get_elem? impls;
+    any_trait = 0;
+    thread_locals = λ _. none;
+  };
+  functions =
+      get_elem? [ main, erase, consume, release, square_area, pair_area, grow, pair_measure ];
+  statics = statics;
+  system_calls = linux;
+  foreign = no_foreign_code;
+}
+
+-- fn main(n: u64) -> u64 { consume(grow(3u64, n)) }
+abbrev grow_and_consume : Function
+grow_and_consume =
+    generic_fn (over 0 [ type_term long, impl_term 0 [] ]) [ long ] long [ named 0 ] λ n boxed.
+      call boxed (function 6 [ known 0, known 1 ]) [ constant long 3, copy n ]
+      ⨾ call n (function 2 []) [ copy boxed ]
+      ⨾ return (copy n)
+      ⨾ skip
+
+polymorphic_recursion : Ends (linked grow_and_consume []) [ number 2 ] (returned (number 36))
+polymorphic_recursion = runs refl
+
+-- fn main() -> usize { <Pair<u64> as Trait>::measure::<u16>() }
+abbrev call_measure : TraitId → Function
+call_measure trait =
+    generic_fn
+      (over 0 [ type_term long, impl_term 0 [], impl_term 1 [ 0, 1 ], type_term (int u16) ]) []
+      usize [ usize ]
+      λ size. call size (method (known 2) trait 1 [ known 3 ]) [] ⨾ return (copy size) ⨾ skip
+
+generic_method : Ends (linked (call_measure 0) []) [] (returned (number 2))
+generic_method = runs refl
+
+wrong_trait_faults : Ends (linked (call_measure 1) []) [] faulted
+wrong_trait_faults = runs refl
+
+-- Makes `Pair<u64>`'s table, and calls something with it.
+abbrev with_a_table : (target : GenericArg → FunctionRef) → Program
+with_a_table target =
+    linked
+      (generic_fn
+        (over 0 [ type_term long, impl_term 0 [], impl_term 1 [ 0, 1 ], type_term (int u16) ]) []
+        usize [ non_null, usize ]
+        λ table size.
+          table ≔ table_pointer 2
+          ⨾ call size (target (from_table (copy table))) []
+          ⨾ return (copy size)
+          ⨾ skip)
+      []
+
+a_generic_method_of_a_dyn :
+    Ends (with_a_table λ table. method table 0 1 [ known 3 ]) [] (returned (number 2))
+a_generic_method_of_a_dyn = runs refl
+
+passing_a_witness :
+    Ends (with_a_table λ _. function 7 [ known 0, known 2, known 3 ]) [] (returned (number 2))
+passing_a_witness = runs refl
+
+passing_a_table_faults :
+    Ends (with_a_table λ table. function 7 [ known 0, table, known 3 ]) [] faulted
+passing_a_table_faults = runs refl
+
+-- static SIDE: u64 = 5;
+-- static SHAPE: &dyn Shape = &SIDE;
+-- static ERASE: fn(u64) -> Box<dyn Shape> = erase::<u64>;
+abbrev statics : (side_is_writable : Bool) → List Static
+statics writable = [
+  record { id = 0; terms = []; type = long; initial = scalar_constant long 5; writable = writable },
+  record {
+    id = 1;
+    terms = [ impl_term 0 [] ];
+    type = named 0;
+    writable = false;
+    initial =
+        aggregate_constant (named 0) 0
+          (next_constant (static_constant 0 0) (next_constant (table_constant 0) no_constants));
+  },
+  record {
+    id = 2;
+    terms = [ type_term long, impl_term 0 [] ];
+    type = non_null;
+    initial = function_constant 1 [ 0, 1 ];
+    writable = false;
+  },
+]
+
+-- fn main() -> u64 { SIDE += 1; SHAPE.area() }
+abbrev bump_side : Function
+bump_side = fn [] long [ non_null, non_null, non_null, long ] λ p contents table n.
+    p ≔ static_pointer 0
+    ⨾ n ≔ load (at p long)
+    ⨾ n ≔ binary (add strict) long (copy n) (constant long 1)
+    ⨾ store (at p long) (copy n)
+    ⨾ p ≔ static_pointer 1
+    ⨾ contents ≔ load (field_of (at p (named 0)) 0 0)
+    ⨾ table ≔ load (field_of (at p (named 0)) 0 1)
+    ⨾ call n (method (from_table (copy table)) 0 0 []) [ copy contents ]
+    ⨾ return (copy n)
+    ⨾ skip
+
+constant_dyn : Ends (linked bump_side (statics true)) [] (returned (number 36))
+constant_dyn = runs refl
+
+writing_read_only_faults : Ends (linked bump_side (statics false)) [] faulted
+writing_read_only_faults = runs refl
+
+-- fn main() -> u64 { consume(ERASE(4)) }
+abbrev call_static : Function
+call_static = fn [] long [ non_null, named 0, long ] λ f boxed n.
+    f ≔ static_pointer 2
+    ⨾ f ≔ load (at f non_null)
+    ⨾ call boxed (indirect (copy f)) [ constant long 4 ]
+    ⨾ call n (function 2 []) [ copy boxed ]
+    ⨾ return (copy n)
+    ⨾ skip
+
+generic_function_in_one_word : Ends (linked call_static (statics false)) [] (returned (number 16))
+generic_function_in_one_word = runs refl
+
+missing_term_runs_out :
+    Ends
+      (linked
+        (generic_fn (over 0 [ impl_term 0 [], part_term 0 1 ]) [] unit [] (unreachable ⨾ skip))
+        [])
+      []
+      (aborted type_overflow)
+missing_term_runs_out = runs refl
+
+duplicate_statics_fault :
+    let twice = linked bump_side (statics true ++ statics true) in
+    first_memory twice (no_scripts twice) ≡ undefined
+duplicate_statics_fault = refl
+
+-- Opens `u64`'s table as a `trait`, loads a `Pair<Self>`, calls its method and takes its size.
+-- Terms 1 to 4 are the witness, `Self`, `Pair<Self>` and its witness, and local 4 is such a pair.
+abbrev opening : (trait : ℕ) (afterwards : Body) → Program
+opening trait afterwards =
+    linked
+      (generic_fn (over 0 [ impl_term 0 [] ]) [] usize [ non_null, raw_pointer, long, usize ]
+        λ table page area size.
+          table ≔ table_pointer 0
+          ⨾ page ≔ intrinsic map_pages [ word 16 ]
+          ⨾ with_witness (copy table) trait
+              [ part_term 1 0, named_term 1 [ 2 ], impl_term 1 [ 2, 1 ] ] [ generic 3 ]
+              (4 ≔ load (at page (generic 3))
+                ⨾ call area (method (known 4) 0 0 []) [ copy page ]
+                ⨾ size ≔ size_of (generic 3)
+                ⨾ skip)
+          ⨾ afterwards)
+      []
+
+an_opened_dyn_has_a_type : Ends (opening 0 (return (copy 3) ⨾ skip)) [] (returned (number 16))
+an_opened_dyn_has_a_type = runs refl
+
+opening_as_another_trait_faults : Ends (opening 1 (return (copy 3) ⨾ skip)) [] faulted
+opening_as_another_trait_faults = runs refl
+
+its_variables_end_with_it :
+    Ends (opening 0 (3 ≔ extract (copy 4) 0 0 ⨾ return (copy 3) ⨾ skip)) [] faulted
+its_variables_end_with_it = runs refl

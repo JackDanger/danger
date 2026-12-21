@@ -1,0 +1,335 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Editing one piece of a crate's text.
+
+use crate::fixture::{accepted, app, core, id, resolve_source};
+use base::{ItemId, Span};
+use pool::Pool;
+use resolve::{Changes, Definitions, Interface, Location, Source};
+
+const BEFORE: &str = "
+    use inner::imported;
+    mod inner { pub fn imported() {} // inner
+    }
+
+    #[derive(Clone)] struct Leaf(u8);
+    struct Tree(Leaf);
+    impl Tree { fn size(&self) {} // method
+    }
+    impl Tree { fn depth(&self) {} }
+    struct Tally { count: u8 }
+    trait Show {}
+    trait Scale<T> {}
+    trait Pick { type Out; }
+    impl<T: Clone + Send> Pick for (T,) { type Out = bool; }
+
+    fn grow(tree: Tree) {}
+    fn show<T: Show>(value: T) {}
+    fn other(x: u8) {}
+    // item
+";
+
+fn source<'s>(file: &'s std::sync::Arc<syntax::ParsedFile>) -> Source<'s> {
+    Source::new(id("app"), file)
+}
+
+pub(crate) fn spans(locations: &[Location<'_>]) -> Vec<(ItemId, Span)> {
+    let mut spans = Vec::new();
+    for location in locations {
+        spans.push((location.id, location.item.span()));
+    }
+    spans.sort_by_key(|(id, _)| id.to_bits());
+    spans
+}
+
+fn assert_same_items(a: &Definitions, b: &Definitions) {
+    assert_eq!(a.items().all().len(), b.items().all().len());
+    for item in a.items().all() {
+        assert!(b.items().find(item.id()) == Some(item));
+        assert!(!Changes::between(a, b).touches(&[item.id()]));
+    }
+}
+
+/// Checks that an update gives what a clean build does, or else changes nothing.
+fn update(from: &str, to: &str) -> Option<Changes> {
+    let text = BEFORE.replace(from, to);
+    let (old_file, new_file) = (
+        crate::fixture::parsed(BEFORE),
+        crate::fixture::parsed(&text),
+    );
+    assert!(text.as_str() != BEFORE && new_file.file().errors().is_empty());
+
+    let mut resolved = resolve_source("app", source(&old_file), &[core()]);
+    let Some((changes, locations)) = resolved.definitions.update_functions(
+        source(&old_file),
+        &spans(&resolved.locations),
+        source(&new_file),
+    )
+    else {
+        assert_same_items(&resolved.definitions, &app(BEFORE));
+        return None;
+    };
+
+    let clean = resolve_source("app", source(&new_file), &[core()]);
+    assert!(clean.errors.is_empty());
+    assert_same_items(&resolved.definitions, &clean.definitions);
+    assert!(spans(&locations) == spans(&clean.locations));
+    Some(changes)
+}
+
+/// The same for resolving the whole file again. It says whether that was enough.
+fn updates_file(from: &str, to: &str) -> bool {
+    let text = BEFORE.replace(from, to);
+    let (old_file, new_file) = (
+        crate::fixture::parsed(BEFORE),
+        crate::fixture::parsed(&text),
+    );
+
+    let mut resolved = resolve_source("app", source(&old_file), &[core()]);
+    let is_updated = resolved
+        .definitions
+        .update_file(
+            source(&old_file),
+            &spans(&resolved.locations),
+            source(&new_file),
+            &Pool::new(1),
+        )
+        .is_some();
+    assert_same_items(
+        &resolved.definitions,
+        &app(if is_updated { text.as_str() } else { BEFORE }),
+    );
+    is_updated
+}
+
+/// The same for a crate that depends on the edited one. It says whether its own interface may change.
+fn update_dependency(from: &str, to: &str) -> Option<bool> {
+    let (library, user) = (
+        "pub struct Shown; pub struct Hidden; // item",
+        "pub fn f(x: a::Shown) {}",
+    );
+    let old = vec![
+        core(),
+        Interface::new(&accepted("a", library, &[core()]), &pool::Pool::new(1)),
+    ];
+    let new = vec![
+        core(),
+        Interface::new(
+            &accepted("a", &library.replace(from, to), &[core()]),
+            &pool::Pool::new(1)
+        ),
+    ];
+
+    let mut definitions = accepted("b", user, &old);
+    let interface = Interface::new(&definitions, &pool::Pool::new(1));
+    let changes = definitions.update_dependencies(&old, &new)?;
+    assert_same_items(&definitions, &accepted("b", user, &new));
+    Some(interface.may_show(&changes))
+}
+
+/// Which of the three functions an edit touches.
+fn touched(changes: &Changes) -> [bool; 3] {
+    [
+        changes.touches(&[id("app::grow")]),
+        changes.touches(&[id("app::show")]),
+        changes.touches(&[id("app::other")]),
+    ]
+}
+
+fn touched_by(from: &str, to: &str) -> [bool; 3] {
+    touched(&Changes::between(&app(BEFORE), &app(&BEFORE.replace(from, to))))
+}
+
+fn assert_updates(from: &str, to: &str, changed: &str) {
+    let changes = update(from, to).expect("only plain functions changed");
+    assert!(changes.touches(&[id(changed)]));
+    assert!(!changes.touches(&[id("app::grow"), id("app::Tree")]));
+}
+
+#[test]
+fn plain_functions_are_updated_in_place() {
+    assert_updates("// item", "fn added() {}", "app::added");
+    assert_updates("// inner", "fn added() {}", "app::inner::added");
+    assert_updates("// method", "fn added(self) {}", "app::impl-Tree::added");
+    assert_updates("x: u8", "x: &&Leaf", "app::other");
+    assert_updates("fn other(x: u8) {}", "", "app::other");
+}
+
+#[test]
+fn an_update_and_a_clean_build_see_the_same_derived_impls() {
+    assert_updates("x: u8", "x: <(Leaf,) as Pick>::Out", "app::other");
+    assert!(update("x: u8", "x: <(Tree,) as Pick>::Out").is_none());
+}
+
+#[test]
+fn other_edits_are_not() {
+    assert!(update("// method", "fn depth(self) {}").is_none());
+    assert!(update("Leaf(u8)", "Leaf(u16)").is_none());
+    assert!(update("#[derive(Clone)]", "#[derive(Drop)]").is_none());
+    assert!(update("pub fn imported", "fn imported").is_none());
+    assert!(update("pub fn imported", "pub fn renamed").is_none());
+    assert!(update("// item", "fn other() {}").is_none());
+    assert!(update("// item", "fn imported() {}").is_none());
+    assert!(update("fn other", "async fn other").is_none());
+    assert!(update("x: u8", "x: Missing").is_none());
+}
+
+#[test]
+fn a_file_resolves_alone_unless_other_headers_could_tell() {
+    assert!(updates_file("// item", "struct New; impl Show for New {}"));
+    assert!(updates_file("// item", "use inner::imported as again;"));
+    assert!(updates_file("count: u8", "count: u64, leaf: Leaf"));
+
+    assert!(!updates_file("count: u8", "count: *const u8"));
+    assert!(!updates_file("count: u8", "count: Tally"));
+    assert!(!updates_file("// item", "impl Show for Tree {}"));
+}
+
+#[test]
+fn a_dependency_is_updated_in_place_on_the_same_terms() {
+    assert_eq!(
+        update_dependency("// item", "pub fn added() {}"),
+        Some(false)
+    );
+    assert_eq!(
+        update_dependency("// item", "impl Hidden { pub fn added() {} }"),
+        Some(false)
+    );
+    assert_eq!(
+        update_dependency("// item", "impl Shown { pub fn added() {} }"),
+        Some(true)
+    );
+    assert_eq!(
+        update_dependency("// item", "impl !Send for Hidden {}"),
+        None
+    );
+}
+
+#[test]
+fn a_change_spreads_to_what_mentions_it() {
+    assert_eq!(touched_by("Leaf(u8)", "Leaf(u16)"), [true, false, false]);
+    assert_eq!(touched_by("#[derive(Clone)]", ""), [true, false, false]);
+    assert_eq!(
+        touched_by("// item", "impl Show for u8 {}"),
+        [false, true, false]
+    );
+    assert_eq!(
+        touched_by("// item", "struct New; impl Show for New {}"),
+        [false; 3]
+    );
+}
+
+#[test]
+fn an_impl_touches_what_reads_both_its_trait_and_its_types() {
+    let new = app(&BEFORE.replace("// item", "impl Scale<&Leaf> for Tally {}"));
+    let changes = Changes::between(&app(BEFORE), &new);
+    assert!(touched(&changes) == [false; 3]);
+    assert!(!changes.touches(&[id("app::Scale")]));
+    assert!(changes.touches(&[id("app::Scale"), id("app::grow")]));
+
+    // A built-in type may be anywhere.
+    let new = app(&BEFORE.replace("// item", "impl Scale<&Leaf> for f64 {}"));
+    let changes = Changes::between(&app(BEFORE), &new);
+    assert!(touched(&changes) == [false; 3]);
+    assert!(changes.touches(&[id("app::Scale")]));
+}
+
+#[test]
+fn a_dialect_touches_bodies_whose_headers_stay_the_same() {
+    assert!(update("// inner", "#![dialect(Rust)]").is_none());
+
+    let (old, new) = (
+        app(BEFORE),
+        app(&BEFORE.replace("// inner", "#![dialect(Rust)]")),
+    );
+    assert!(Changes::between(&old, &new).touches(&[id("app::inner::imported")]));
+}
+
+#[test]
+fn a_clause_on_main_needs_the_whole_crate() {
+    assert!(update("// item", "fn not_main() ensures { true } {}").is_some());
+    assert!(update("// item", "fn main() {}").is_none());
+    assert!(update("// item", "fn main() ensures { true } {}").is_none());
+    assert!(!updates_file("// item", "fn main() ensures { true } {}"));
+    assert!(update("// item", "#[unconfined] fn main() {}").is_none());
+
+    assert!(app("#![dialect(Rust)] fn main() {}").is_unconfined());
+    assert!(!app("#![dialect(Rust)] fn main() ensures { true } {}").is_unconfined());
+    assert!(!app("mod m { #![dialect(Rust)] } fn main() {}").is_unconfined());
+}
+
+#[test]
+fn importing_a_named_impl_touches_the_whole_module() {
+    let named = "mod loud { pub impl super::Show for u8 as Loud {} }";
+    assert!(touched_by("// item", named) == [false, true, false]);
+    assert!(touched_by("// item", &format!("{named} use loud::Loud;")) == [true; 3]);
+    assert!(!updates_file("// item", "impl Show for u8 as Loud {}"));
+}
+
+#[test]
+fn another_files_alias_may_name_a_type_that_is_not_back_yet() {
+    let root =
+        "mod edited; trait Pick { type Out; } struct Needs<T: Pick>(T::Out); type Alias = edited::Late;";
+    let before =
+        "pub struct Late; impl crate::Pick for Late { type Out = u8; } type Uses = crate::Needs<crate::Alias>;";
+    let after = format!("{before} struct New;");
+    let (root_file, old_file, new_file) = (
+        crate::fixture::parsed(root),
+        crate::fixture::parsed(before),
+        crate::fixture::parsed(&after),
+    );
+    assert!(updates_second(
+        source(&root_file),
+        edited(&old_file),
+        edited(&new_file)
+    ));
+}
+
+fn edited<'s>(file: &'s std::sync::Arc<syntax::ParsedFile>) -> Source<'s> {
+    Source::new(id("app::edited"), file)
+}
+
+fn updates_second<'s>(root: Source<'s>, old: Source<'s>, new: Source<'_>) -> bool {
+    let (pool, mut sources) = (Pool::new(1), Vec::new());
+    sources.push(root);
+    sources.push(old);
+    let mut resolved = resolve::resolve_crate(&pool, "app", &sources, &[]);
+    assert!(resolved.errors.is_empty());
+
+    let mut located = Vec::new();
+    for location in &resolved.locations {
+        if location.file == 1 {
+            located.push((location.id, location.item.span()));
+        }
+    }
+    resolved
+        .definitions
+        .update_file(old, &located, new, &pool)
+        .is_some()
+}
+
+#[test]
+fn a_new_function_can_not_take_the_id_of_an_import_or_a_module() {
+    assert!(update("// inner", "fn z1ora0sDiPX7mz() {}").is_none());
+    assert!(update("// inner", "fn zbyq0P6a0Ps0Y_() {}").is_none());
+    assert!(!updates_file("// inner", "fn zbyq0P6a0Ps0Y_() {}"));
+}
+
+#[test]
+fn another_file_may_implement_a_trait_that_is_not_back_yet() {
+    let root =
+        "mod edited; struct S; impl edited::Pick for S { type Out = u8; } fn f<T: edited::Pick>() {}";
+    let before = "type Picked = <crate::S as Pick>::Out; pub trait Pick { type Out; }";
+    let after = format!("{before} struct New;");
+    let (root_file, old_file, new_file) = (
+        crate::fixture::parsed(root),
+        crate::fixture::parsed(before),
+        crate::fixture::parsed(&after),
+    );
+    assert!(updates_second(
+        source(&root_file),
+        edited(&old_file),
+        edited(&new_file)
+    ));
+}

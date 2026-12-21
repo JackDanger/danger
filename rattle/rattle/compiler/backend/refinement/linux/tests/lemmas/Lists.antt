@@ -1,0 +1,177 @@
+-- What MIR's table says of the calls with a list of buffers, and how they show in the trace.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌/◌, ◌^◌
+from Rattle.linux.specs.Observe use add_event, request_of
+from Rattle.linux_tests.specs.Lemmas.Files use Separates
+from RattleDenotation.Platform use Event, replied
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, digits
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use u32, u64
+from RattleLanguage.Value use int, no_provenance, ptr, uninit
+from RattleLinux.Proofs use by_attribute, by_header, call_table, indirect_call
+from RattleLinux.Vectored use at_cursor, vectored
+from X86.Base.Bits use Byte, ofNat
+from X86User.Abi.Sysno use Sysno
+from X86User.Linux.Interface use Arg, syscall
+from X86User.Machine.Interface use reply
+from X86User.Proofs.Unfold use all as x86_user-specs-Proofs-Unfold-all
+from native.Bool use ltb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use none
+from std.Path use refl, ◌≡◌
+
+-- The list is at 4096. It has these words, and then zeros.
+abbrev is_defined : (fills : Bool) (count : ℕ) (words : List ℕ) → Bool
+is_defined fills count words = is_some (
+    (vectored fills at_cursor).footprint (λ _. uninit)
+      (λ i. digits (get_or words (i / 8) 0) no_provenance (i % 8)) [ int u32 (pos 3),
+        ptr (record { address = 4096; provenance = no_provenance }), int u64 (pos count) ])
+
+a_list_may_be_empty : Separates (λ fills. is_defined fills 0 []) [ false, true ] []
+a_list_may_be_empty = (refl, refl)
+
+an_empty_buffer_is_at_0_or_1 :
+    Separates (λ address. is_defined false 1 [ address, 0 ]) [ 0, 1 ] [ 2, 2 ^ 47 ]
+an_empty_buffer_is_at_0_or_1 = (refl, refl)
+
+buffers_may_overlap : Separates (λ fills. is_defined fills 2 [ 64, 8, 68, 8 ]) [ false, true ] []
+buffers_may_overlap = (refl, refl)
+
+the_list_is_not_filled :
+    Separates (λ address. is_defined true 1 [ address, 2 ]) [ 4094, 4112 ] [ 4095, 4111 ]
+the_list_is_not_filled = (refl, refl)
+
+the_list_may_be_sent : is_defined false 1 [ 4096, 16 ] ≡ true
+the_list_may_be_sent = refl
+
+abbrev may_write : (count : ℕ) → Bool
+may_write count = (vectored false at_cursor).allows [] (record {
+  request = record {
+    name = "writev";
+    arguments = [ 3, 3, 1, 0, 2 ];
+    sent = [ [ 7 ], [], [ 8, 9 ] ];
+  };
+  received = [];
+  result = pos count;
+})
+
+a_write_may_end_anywhere : Separates may_write [ 0, 1, 2, 3 ] [ 4 ]
+a_write_may_end_anywhere = (refl, refl)
+
+abbrev may_read_two : (received : List (List ℕ)) → Bool
+may_read_two received = (vectored true at_cursor).allows [] (record {
+  request = record { name = "readv"; arguments = [ 3, 3, 1, 0, 2 ]; sent = [] };
+  received = received;
+  result = pos 2;
+})
+
+a_read_fills_in_order :
+    Separates may_read_two [ [ [ 7 ], [], [ 8 ] ] ] [ [ [ 7 ] ], [ [], [], [ 7, 8 ] ] ]
+a_read_fills_in_order = (refl, refl)
+
+-- ## Messages
+
+abbrev as_bytes : (words : List ℕ) → Bytes
+as_bytes words i =
+    cond (ltb (i / 8) (length words)) (digits (get_or words (i / 8) 0) no_provenance (i % 8)) uninit
+
+-- The header is at 8192, and has these words.
+abbrev is_message : (fills : Bool) (flags : ℕ) (header list : List ℕ) → Bool
+is_message fills flags header list = is_some (
+    (indirect_call (by_header fills)).footprint (as_bytes header) (as_bytes list) [ int u32 (pos 3),
+      ptr (record { address = 8192; provenance = no_provenance }), int u32 (pos flags) ])
+
+an_address_is_optional :
+    Separates
+      (λ address. is_message true 0 (address ++ [ 4096, 1, 0, 0 ]) [ 64, 8 ])
+      [ [ 0, 0 ], [ 0, 16 ], [ 128, 16 ] ]
+      [ [ 128, 0 ] ]
+an_address_is_optional = (refl, refl)
+
+control_data_is_refused :
+    Separates
+      (λ control. is_message true 0 ([ 0, 0, 4096, 1 ] ++ control) [ 64, 8 ])
+      [ [ 0, 0 ] ]
+      [ [ 128, 24 ], [ 128, 0 ], [ 0, 24 ], [] ]
+control_data_is_refused = (refl, refl)
+
+the_header_is_not_filled :
+    Separates
+      (λ start. is_message true 0 [ 0, 0, 4096, 1, 0, 0 ] [ start, 2 ])
+      [ 8190, 8248 ]
+      [ 8191, 8247, 4096 ]
+the_header_is_not_filled = (refl, refl)
+
+-- MSG_NOSIGNAL and MSG_PEEK are allowed, but not MSG_ZEROCOPY, MSG_FASTOPEN or MSG_TRUNC.
+some_flags_are_refused :
+    Separates
+      (λ (it : Bool × ℕ). is_message it.0 it.1 [ 0, 0, 4096, 1, 0, 0 ] [ 64, 8 ])
+      [ (false, 0x4000), (true, 2) ]
+      [ (false, 0x400_0000), (false, 0x2000_0000), (true, 0x20) ]
+some_flags_are_refused = (refl, refl)
+
+-- ## Attributes
+
+abbrev is_attribute : (fills : Bool) (size : ℕ) (header : List ℕ) → Bool
+is_attribute fills size header =
+    let pointer = λ (address : ℕ). ptr (record { address = address; provenance = no_provenance }) in
+    is_some (
+      (indirect_call (by_attribute fills)).footprint (as_bytes header) (as_bytes [])
+        [ int u32 (pos 3), pointer 8, int u32 (pos 0), pointer 16, pointer 8192, int u64 (pos size),
+          int u64 (pos 2), int u64 (pos 2) ])
+
+a_header_has_sixteen_bytes : Separates (λ size. is_attribute true size [ 64, 8 ]) [ 16 ] [ 15, 24 ]
+a_header_has_sixteen_bytes = (refl, refl)
+
+only_setting_takes_flags :
+    Separates (λ fills. is_attribute fills 16 [ 64, 0x1_0000_0008 ]) [ false ] [ true ]
+only_setting_takes_flags = (refl, refl)
+
+a_value_to_get_has_bytes : Separates (is_attribute true 16) [ [ 64, 1 ] ] [ [ 64, 0 ], [ 64 ] ]
+a_value_to_get_has_bytes = (refl, refl)
+
+-- ## The trace
+
+abbrev bytes : List ℕ → List Byte
+bytes = map (ofNat 8)
+
+abbrev with_sizes : (list : Arg) → List Arg
+with_sizes list = [ Arg.value (ofNat 64 3), list,
+    Arg.input (bytes [ 1, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0, 0, 0, 0, 0 ]) ]
+
+a_write_shows_each_buffer :
+    request_of Sysno.writev (with_sizes (Arg.input (bytes [ 7, 8, 9 ])))
+    ≡ record { name = "writev"; arguments = [ 3, 2, 1, 2 ]; sent = [ [ 7 ], [ 8, 9 ] ] }
+unfolding x86_user-specs-Proofs-Unfold-all call_table
+a_write_shows_each_buffer = refl
+
+an_offset_comes_before_the_sizes :
+    (request_of Sysno.preadv (with_sizes (Arg.output 3) ++ [ Arg.value (ofNat 64 9) ])).arguments
+    ≡ [ 3, 2, 9, 1, 2 ]
+unfolding x86_user-specs-Proofs-Unfold-all call_table
+an_offset_comes_before_the_sizes = refl
+
+abbrev received_in : Event → List (List ℕ)
+received_in (replied _ it) = it.received
+received_in _ = []
+
+a_read_shows_each_buffer :
+    map received_in (
+      add_event [] (
+        reply 0
+          (syscall Sysno.readv (with_sizes (Arg.output 3)) false)
+          (record { result = ofNat 64 2; outputs = [ bytes [ 7, 8 ] ]; signal = none })))
+    ≡ [ [], [ [ 7 ], [ 8 ] ] ]
+unfolding x86_user-specs-Proofs-Unfold-all call_table
+a_read_shows_each_buffer = refl
+
+-- MIR makes no such request, so compiled code can't use one to fake a failure.
+too_long_a_list_shows_no_sizes :
+    (request_of Sysno.readv
+      [ Arg.value (ofNat 64 3), Arg.output 0, Arg.value (ofNat 64 4096) ]).arguments
+    ≡ [ 3, 4096 ]
+unfolding x86_user-specs-Proofs-Unfold-all call_table
+too_long_a_list_shows_no_sizes = refl

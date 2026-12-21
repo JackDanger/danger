@@ -1,0 +1,396 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A value keeps its type when its pointers move, whatever bits its NaNs get.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from RattleIeee.Float use Format
+from RattleLanguage.Bytes use Bytes, number_bytes, overwrite
+from RattleLanguage.Floats use is_pattern, some_nan
+from RattleLanguage.Layout use
+    can_restrict, composite_layout, if_small, is_vector, layout_of, layout_within, shape_by
+from RattleLanguage.Layout.Scalars use
+    Layout, bool_layout, float_layout, int_layout, maybe_nan_layout, maybe_uninit_layout, no_niche,
+    pattern_bytes, pointer_layout, restricted, scalar_layout, unit_layout
+from RattleLanguage.Layout.Shapes use
+    Field, Shape, aggregate_layout, array_shape, elements, encode_fields, encode_variant,
+    field_range, is_number, tag_of_variant, with_tag
+from RattleLanguage.Options use bind, is_some, only_if, pair_up, traverse
+from RattleLanguage.Proofs.EveryLayout use Arranged, arranged
+from RattleLanguage.Proofs.Options use All, all_at, bind_found, only_if_found, traverse_found
+from RattleLanguage.Syntax use IntTy, Ty, TypeDefinition
+from RattleLanguage.Target use Target, address_space
+from RattleLanguage.Types use
+    Concrete, Declarations, GenericArgs, array_of, instance_of, maybe_uninit_of, same_type, scalar,
+    simd_of
+from RattleLanguage.Value use
+    Pointer, Value, Values, aggregate, eqb_Format, next_value, no_provenance, no_values, ptr
+from native.Bool use leb, ltb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev pub IsAddress : Target → ℕ → Type 0
+IsAddress target address = (0 < address) × (address < address_space target)
+
+mod _ (target : Target) where
+  mutual
+    pub data Moves : Value → Value → Type 0 where
+      unmoved : (value : Value) → Moves value value
+      moved : (old new : Pointer) → IsAddress target new.address → Moves (ptr old) (ptr new)
+      inside : (ty : Concrete) (variant : ℕ) (old new : Values)
+          → AllMove old new
+          → Moves (aggregate ty variant old) (aggregate ty variant new)
+
+    pub data AllMove : Values → Values → Type 0 where
+      no_moves : AllMove no_values no_values
+      next_move : {a b : Value} {old new : Values}
+          → Moves a b
+          → AllMove old new
+          → AllMove (next_value a old) (next_value b new)
+
+-- If the first has bytes then so does the second. A range of valid numbers needs them to be the same.
+abbrev Follows : (is_exact : Bool) → Option Bytes → Option Bytes → Type 0
+Follows _ none _ = Unit
+Follows _ (some _) none = ⊥
+Follows is_exact (some old) (some new) = is_exact ≡ true → old ≡ new
+
+mod _ (is_exact : Bool) where
+  itself : (found : Option Bytes) → Follows is_exact found found
+  itself none = tt
+  itself (some _) = λ _. refl
+
+  follows_bind : (old new : Option Bytes) (f g : Bytes → Option Bytes)
+      → Follows is_exact old new
+      → ((a b : Bytes) → (is_exact ≡ true → a ≡ b) → Follows is_exact (f a) (g b))
+      → Follows is_exact (bind old f) (bind new g)
+  follows_bind none _ _ _ _ _ = tt
+  follows_bind (some _) none _ _ never _ = absurd never
+  follows_bind (some a) (some b) _ _ same next = next a b same
+
+  follows_cond : (test : Bool) (old new : Option Bytes)
+      → Follows is_exact old new
+      → Follows is_exact (cond test old none) (cond test new none)
+  follows_cond true _ _ follows = follows
+  follows_cond false _ _ _ = tt
+
+after_exact : (old new : Option Bytes) (f : Bytes → Option Bytes)
+    → Follows true old new
+    → Follows false (bind old f) (bind new f)
+after_exact none _ _ _ = tt
+after_exact (some _) none _ never = absurd never
+after_exact (some a) (some _) f same =
+    subst (λ it. Follows false (f a) (f it)) (same refl) (itself false (f a))
+
+when_allowed : (old : Option Bytes) (test : Bool) (bytes : Bytes)
+    → test ≡ true
+    → Follows false old (only_if test bytes)
+when_allowed none _ _ _ = tt
+when_allowed (some _) true _ _ = λ never. absurd (false≢true never)
+when_allowed (some _) false _ never = false≢true never
+
+nan_is_pattern : (format : Format) (choice : ℕ) → is_pattern format (some_nan format choice) ≡ true
+nan_is_pattern _ _ = grind_qf
+
+mod _ (target : Target) (is_exact : Bool) where
+  abbrev Keeps : Layout → Type 0
+  Keeps layout =
+      (m n : ℕ) (old new : Value)
+      → Moves target old new
+      → Follows is_exact (layout.encode m old) (layout.encode n new)
+
+  abbrev AllKeep : List Field → Type 0
+  AllKeep = All λ (field : Field). Keeps field.layout
+
+  without_pointers : (encode : Value → Option Bytes)
+      → ((it : Pointer) → none ≡ encode (ptr it))
+      → ((ty : Concrete) (variant : ℕ) (fields : Values)
+          → none ≡ encode (aggregate ty variant fields))
+      → (old new : Value) → Moves target old new
+      → Follows is_exact (encode old) (encode new)
+  without_pointers encode _ _ _ _ (unmoved value) = itself is_exact (encode value)
+  without_pointers encode refuses _ _ _ (moved old new _) =
+      subst (λ it. Follows is_exact it (encode (ptr new))) (refuses old) tt
+  without_pointers encode _ refuses _ _ (inside ty variant old new _) =
+      subst (λ it. Follows is_exact it (encode (aggregate ty variant new))) (refuses ty variant old)
+        tt
+
+  none_move : (values : Values) → AllMove target values values
+  none_move no_values = no_moves
+  none_move (next_value first rest) = next_move (unmoved first) (none_move rest)
+
+  fields_follow : (m n : ℕ) (fields : List Field) (old new : Values)
+      → AllKeep fields
+      → AllMove target old new
+      → Follows is_exact (encode_fields m fields old) (encode_fields n fields new)
+  fields_follow _ _ [] _ _ _ no_moves = λ _. refl
+  fields_follow _ _ [] _ _ _ (next_move _ _) = tt
+  fields_follow _ _ (_ ∷ _) _ _ _ no_moves = tt
+  fields_follow m n (field ∷ rest) _ _ keep (next_move {a} {b} {old} {new} one others) =
+      follows_bind is_exact (field.layout.encode (m / 256 ^ field.offset) a)
+        (field.layout.encode (n / 256 ^ field.offset) b) _ _ (keep.0 _ _ a b one)
+        λ _ _ first.
+          follows_bind is_exact (encode_fields m rest old) (encode_fields n rest new) _ _
+            (fields_follow m n rest old new keep.1 others)
+            λ _ _ second exact i. overwrite (field_range field) (first exact i) (second exact i)
+
+  tag_follows : (ty : Concrete) (shape : Shape) (variant : ℕ) (tag : Option ℕ) (a b : Bytes)
+      → (is_exact ≡ true → a ≡ b)
+      → Follows is_exact
+          (with_tag target ty shape variant a tag)
+          (with_tag target ty shape variant b tag)
+  tag_follows _ shape _ (some n) _ _ same = λ exact.
+      ap (overwrite shape.tag (number_bytes target.endianness shape.tag.size n no_provenance))
+        (same exact)
+  tag_follows _ shape variant none a b same =
+      follows_cond is_exact (is_number variant shape.untagged) (some a) (some b) same
+
+  mod _ (ty : Concrete) (shape : Shape) (keep : All AllKeep shape.variants) where
+    abbrev encoded : (nans variant : ℕ) → Values → List Field → Option Bytes
+    encoded nans variant values fields =
+        bind (encode_fields nans fields values)
+          λ bytes. with_tag target ty shape variant bytes (tag_of_variant shape variant)
+
+    variant_follows : (m n variant : ℕ) (old new : Values)
+        → AllMove target old new
+        → Follows is_exact
+            (encode_variant target ty shape m variant old)
+            (encode_variant target ty shape n variant new)
+    variant_follows m n variant old new moves = by_fields _ refl
+      where
+        by_fields : (found : Option (List Field))
+            → get_elem? shape.variants variant ≡ found
+            → Follows is_exact
+                (bind found (encoded m variant old))
+                (bind found (encoded n variant new))
+        by_fields none _ = tt
+        by_fields (some fields) found =
+            follows_bind is_exact (encode_fields m fields old) (encode_fields n fields new) _ _
+              (fields_follow m n fields old new
+                (all_at AllKeep shape.variants variant fields keep found) moves)
+              (tag_follows ty shape variant (tag_of_variant shape variant))
+
+    aggregate_keeps : Keeps (aggregate_layout target ty shape)
+    aggregate_keeps m n _ _ (inside own variant old new moves) =
+        follows_cond is_exact (same_type own ty) _ _ (variant_follows m n variant old new moves)
+    aggregate_keeps m n _ _ (unmoved (aggregate own variant fields)) =
+        follows_cond is_exact (same_type own ty) _ _
+          (variant_follows m n variant fields fields (none_move fields))
+    aggregate_keeps _ _ _ _ (unmoved _) = tt
+    aggregate_keeps _ _ _ _ (moved _ _ _) = tt
+
+  elements_keep :
+      (layout : Layout) (count start : ℕ) → Keeps layout → AllKeep (elements layout start count)
+  elements_keep _ zero _ _ = tt
+  elements_keep layout (suc count) _ keeps = (keeps, elements_keep layout count _ keeps)
+
+  abbrev placed : (offsets : List ℕ) → List Layout → List Field
+  placed = pair_up λ offset layout. record { offset = offset; layout = layout }
+
+  placed_keep : (offsets : List ℕ) (layouts : List Layout)
+      → All Keeps layouts
+      → AllKeep (placed offsets layouts)
+  placed_keep (_ ∷ offsets) (_ ∷ rest) keep = (keep.0, placed_keep offsets rest keep.1)
+  placed_keep _ _ _ = tt
+
+  variants_keep : (offsets : List (List ℕ)) (variants : List (List Layout))
+      → All (All Keeps) variants
+      → All AllKeep (pair_up placed offsets variants)
+  variants_keep (own ∷ offsets) (first ∷ rest) keep =
+      (placed_keep own first keep.0, variants_keep offsets rest keep.1)
+  variants_keep _ _ _ = tt
+
+  int_keeps : (ty : IntTy) → Keeps (int_layout target ty)
+  int_keeps ty m _ = without_pointers ((int_layout target ty).encode m) (λ _. refl) λ _ _ _. refl
+
+mod _ (target : Target) where
+  pointer_keeps : (lowest : ℕ) → lowest ≤ 1 → Keeps target false (pointer_layout target lowest)
+  pointer_keeps lowest _ m _ _ _ (unmoved value) =
+      itself false ((pointer_layout target lowest).encode m value)
+  pointer_keeps lowest is_low m _ _ _ (moved old new is_address) =
+      when_allowed ((pointer_layout target lowest).encode m (ptr old))
+        (leb lowest new.address && ltb new.address (address_space target)) _
+        (grind_qf only (is_low, is_address.0, is_address.1))
+  pointer_keeps _ _ _ _ _ _ (inside _ _ _ _ _) = tt
+
+  nan_keeps : (format : Format) → Keeps target false (maybe_nan_layout target format)
+  nan_keeps format m n _ _ (unmoved (Value.maybe_nan own none)) =
+      follows_cond false (eqb_Format own format) _ _ (
+        when_allowed (pattern_bytes target format (some_nan format m)) _ _
+          (nan_is_pattern format n))
+  nan_keeps format m _ _ _ (unmoved (Value.maybe_nan own (some bits))) =
+      itself false ((maybe_nan_layout target format).encode m (Value.maybe_nan own (some bits)))
+  nan_keeps _ _ _ _ _ (unmoved _) = tt
+  nan_keeps _ _ _ _ _ (moved _ _ _) = tt
+  nan_keeps _ _ _ _ _ (inside _ _ _ _ _) = tt
+
+mod _ (declarations : Declarations) where
+  abbrev Holds : Layout → Type 0
+  Holds = Keeps declarations.target false
+
+  abbrev IfAny : {A : Type 0} → (A → Type 0) → Option A → Type 0
+  IfAny P (some a) = P a
+  IfAny _ none = Unit
+
+  after : {A B : Type 0} (P : B → Type 0) (first : Option A) (next : A → Option B)
+      → ((a : A) → first ≡ some a → IfAny P (next a))
+      → IfAny P (bind first next)
+  after _ (some a) _ holds = holds a refl
+  after _ none _ _ = tt
+
+  plain_keeps : (encode : Value → Option Bytes)
+      → ((it : Pointer) → none ≡ encode (ptr it))
+      → ((ty : Concrete) (variant : ℕ) (fields : Values)
+          → none ≡ encode (aggregate ty variant fields))
+      → (m n : ℕ) (old new : Value) → Moves declarations.target old new
+      → Follows false (encode old) (encode new)
+  plain_keeps encode no_pointer no_aggregate _ _ =
+      without_pointers declarations.target false encode no_pointer no_aggregate
+
+  scalar_keeps : (ty : Ty) → IfAny Holds (scalar_layout declarations.target ty)
+  scalar_keeps Ty.unit = plain_keeps (unit_layout.encode 0) (λ _. refl) λ _ _ _. refl
+  scalar_keeps Ty.bool =
+      plain_keeps ((bool_layout declarations.target).encode 0) (λ _. refl) λ _ _ _. refl
+  scalar_keeps (Ty.float format) =
+      plain_keeps ((float_layout declarations.target format).encode 0) (λ _. refl) λ _ _ _. refl
+  scalar_keeps (Ty.int ty) = int_keeps declarations.target false ty
+  scalar_keeps (Ty.maybe_nan format) = nan_keeps declarations.target format
+  scalar_keeps Ty.raw_pointer = pointer_keeps declarations.target 0 omega
+  scalar_keeps Ty.non_null = pointer_keeps declarations.target 1 omega
+  scalar_keeps _ = tt
+
+  -- Only a struct of one integer can have a range of valid numbers.
+  restricted_is_exact : (depth size : ℕ) (bounds : ℕ × ℕ) (types : List (List Concrete))
+      → can_restrict types size (some bounds) ≡ true
+      → IfAny
+          (All (All (Keeps declarations.target true)))
+          (traverse (traverse (layout_within declarations depth)) types)
+  restricted_is_exact (suc _) _ _ [ [ scalar (Ty.int ty) ] ] _ =
+      ((int_keeps declarations.target true ty, tt), tt)
+  restricted_is_exact zero _ _ [ [ scalar (Ty.int _) ] ] _ = tt
+  restricted_is_exact _ _ _ _ never = absurd (false≢true never)
+
+  mod _ (depth : ℕ)
+      (each : (field : Concrete) → IfAny Holds (layout_within declarations depth field)) where
+    abbrev inner : Concrete → Option Layout
+    inner = layout_within declarations depth
+
+    abbrev ShapeKeeps : (is_exact : Bool) → Shape → Type 0
+    ShapeKeeps is_exact shape = All (AllKeep declarations.target is_exact) shape.variants
+
+    composite_keeps : (is_exact : Bool) (ty : Concrete)
+        → IfAny (ShapeKeeps is_exact) (shape_by declarations inner ty)
+        → IfAny (Keeps declarations.target is_exact) (composite_layout declarations inner ty)
+    composite_keeps is_exact ty keep =
+        after (Keeps declarations.target is_exact)
+          (bind (shape_by declarations inner ty) (if_small declarations))
+          (λ it. some (aggregate_layout declarations.target ty it))
+          λ shape found.
+            let (own, has, is_small) =
+              bind_found (shape_by declarations inner ty) (if_small declarations) found in
+            aggregate_keeps declarations.target is_exact ty shape (
+              subst (ShapeKeeps is_exact) (only_if_found _ own is_small).1
+                (subst (IfAny (ShapeKeeps is_exact)) has keep))
+
+    mod _ (id : ℕ) (arguments : GenericArgs) where
+      abbrev instance : Concrete
+      instance = instance_of id arguments
+
+      instance_keeps : (is_exact : Bool)
+          → ((shape : Shape) (it : Arranged declarations depth id shape)
+              → All (All (Keeps declarations.target is_exact)) it.variants)
+          → IfAny
+              (Keeps declarations.target is_exact)
+              (composite_layout declarations inner instance)
+      instance_keeps is_exact keep = composite_keeps is_exact instance (by_shape _ refl)
+        where
+          by_shape : (found : Option Shape)
+              → shape_by declarations inner instance ≡ found
+              → IfAny (ShapeKeeps is_exact) found
+          by_shape none _ = tt
+          by_shape (some shape) found =
+              let it = arranged declarations depth id arguments shape found in
+              subst (ShapeKeeps is_exact) it.is_shape
+                (variants_keep declarations.target is_exact _ it.variants (keep shape it))
+
+      restricted_keeps : (definition : TypeDefinition) (valid : Option (ℕ × ℕ)) (plain : Layout)
+          → declarations.types id ≡ some definition
+          → definition.repr.valid ≡ valid
+          → composite_layout declarations inner instance ≡ some plain
+          → Holds (restricted declarations.target valid plain)
+      restricted_keeps _ none _ _ _ found = subst (IfAny Holds) found (
+          instance_keeps false λ _ it.
+            traverse_found (All Holds) (traverse inner)
+              (traverse_found Holds inner λ field _ has. subst (IfAny Holds) has (each field))
+              it.types it.variants it.laid_out)
+      restricted_keeps _ (some bounds) plain is_declared is_valid found =
+          let Exact = Keeps declarations.target true in
+          let exact = subst (IfAny Exact) found (
+            instance_keeps true λ shape it.
+              let valid : some bounds ≡ it.repr.valid =
+                grind_qf only (it.has_repr, is_declared, is_valid) in
+              let allowed : can_restrict it.types shape.size it.repr.valid ≡ true =
+                grind_qf only it.supported in
+              subst (IfAny (All (All Exact))) it.laid_out (
+                restricted_is_exact depth shape.size bounds it.types
+                  (ap (can_restrict it.types shape.size) valid ∙ allowed))) in
+          λ m n old new moves.
+            after_exact (plain.encode m old) (plain.encode n new) _ (exact m n old new moves)
+
+  keeps_within : (depth : ℕ) (ty : Concrete) → IfAny Holds (layout_within declarations depth ty)
+  keeps_within zero _ = tt
+  keeps_within (suc _) (scalar ty) = scalar_keeps ty
+  keeps_within (suc depth) (maybe_uninit_of ty) =
+      after Holds (layout_within declarations depth ty) (λ it. some (maybe_uninit_layout ty it))
+        λ it _. plain_keeps ((maybe_uninit_layout ty it).encode 0) (λ _. refl) λ _ _ _. refl
+  keeps_within (suc depth) (array_of element count) =
+      let each = λ (field : Concrete). keeps_within depth field in
+      composite_keeps depth each false (array_of element count) (
+        after (ShapeKeeps depth each false) (layout_within declarations depth element)
+          (λ it. some (array_shape it count))
+          λ it found.
+            (elements_keep declarations.target false it count 0
+                (subst (IfAny Holds) found (each element)),
+              tt))
+  keeps_within (suc depth) (simd_of lane count) =
+      let each = λ (field : Concrete). keeps_within depth field in
+      let checked = only_if (is_vector lane count) lane in
+      composite_keeps depth each false (simd_of lane count) (
+        after (ShapeKeeps depth each false) (bind checked (layout_within declarations depth))
+          (λ it. some (record (array_shape it count) { align = count * it.size }))
+          λ it found.
+            (elements_keep declarations.target false it count 0 (
+                subst (IfAny Holds) found
+                  (after Holds checked (layout_within declarations depth) λ own _. each own)),
+              tt))
+  keeps_within (suc depth) (instance_of id arguments) =
+      after Holds (declarations.types id) _ λ definition is_declared.
+        let whole =
+          composite_layout declarations (layout_within declarations depth)
+            (instance_of id arguments) in
+        let narrow = λ (plain : Layout).
+          Option.some (restricted declarations.target definition.repr.valid plain) in
+        after Holds (bind whole narrow)
+          (λ it. some (record it { niche = cond definition.hides_niche no_niche it.niche }))
+          λ _ found. subst (IfAny Holds) found (
+            after Holds whole narrow λ plain.
+              restricted_keeps depth (λ field. keeps_within depth field) id arguments definition _
+                plain is_declared refl)
+  keeps_within _ _ = tt
+
+  pub still_encodes : (ty : Concrete) (layout : Layout) (m n : ℕ) (old new : Value)
+      → layout_of declarations ty ≡ some layout
+      → Moves declarations.target old new
+      → is_some (layout.encode m old) ≡ true
+      → is_some (layout.encode n new) ≡ true
+  still_encodes ty layout m n old new found moves =
+      by_bytes (layout.encode m old) (layout.encode n new) (
+        subst (IfAny Holds) found (keeps_within (suc declarations.limits.max_type_depth) ty) m n old
+          new moves)
+    where
+      by_bytes : (a b : Option Bytes) → Follows false a b → is_some a ≡ true → is_some b ≡ true
+      by_bytes _ (some _) _ _ = refl
+      by_bytes none none _ never = never
+      by_bytes (some _) none never _ = absurd never

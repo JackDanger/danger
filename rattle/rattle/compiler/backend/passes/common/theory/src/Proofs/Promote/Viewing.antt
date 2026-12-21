@@ -1,0 +1,344 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reads inside a part that is kept whole take its value apart.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Action, gives
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use Flow, normally, run_body, run_statement
+from RattleDenotation.Expressions use Locals, evaluate, update, with_field, with_place
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use
+    Body, Local, Place, Rvalue, assign, copy, extract, load, operand, skip, u32, variant_at,
+    variant_of, ◌⨾◌
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Pointer, Value, aggregate, int, uninit
+from RattleMemory.Memory use pointer_into
+from RattleMirOptimizer.Promote use
+    IsLaidOut, Known, Promotion, Sees, Steps, Tags, after_test, is_kept, is_prefix, its_field,
+    of_part, of_seen, the_whole
+from RattleMirOptimizer.Promote.Parts use
+    HasType, Part, blank_value, field_type, field_types, is_enum, split, variant_count, variant_in,
+    whole
+from RattleMirOptimizer.Proofs.Hiding.Relation use Hides, Relation, Secrets
+from RattleMirOptimizer.Proofs.Promote.Accesses use load_by, tested, variant_by
+from RattleMirOptimizer.Proofs.Promote.Assignments use
+    IsPlain, accepts, both_hold, update-other, update-same
+from RattleMirOptimizer.Proofs.Promote.Code use
+    Below, Runs, accepted, extracted, one_typed, runs_assign, runs_both, runs_skip
+from RattleMirOptimizer.Proofs.Promote.Fields use
+    IsLaid, enum_facts, enum_is_named, field_facts, field_is_found, is_typed, offset_in, some_found,
+    split_is_named, tag_at, tag_is_local, taken_apart, value_at, value_is_local
+from RattleMirOptimizer.Proofs.Promote.Holding use
+    Inside, IsFresh, Site, at_top, in_field, lies_inside, moment, same_steps, test_holds,
+    tested_inside, value_in, variant_held
+from RattleMirOptimizer.Proofs.Promote.Matching use
+    Focus, Located, Matching, focus, located, matching_changed
+from RattleMirOptimizer.Proofs.Refinement.Relation use Setting
+from std.Bool use true, ◌&&◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ {it : Promotion} (plan : IsLaidOut it) {pointers : List Local} {facts : Known} {own : Secrets}
+    {new old : Locals} {pointer : Local} (matching : Matching it pointers facts own new old) where
+  abbrev declarations : Declarations
+  declarations = it.frame.context.declarations
+
+  abbrev site_of : Concrete → Steps → (address : ℕ) → Site
+  site_of ty steps address = record { type = ty; steps = steps; address = address }
+
+  abbrev Assigns : (target : Local) → Body → Value → Type 0
+  Assigns target code value =
+      accepts it.frame.context it.frame.types target value ≡ true
+      → (after : Locals) × Runs it.frame code new (update after target value)
+        × Below it.frame.scratch new after
+
+  record Seen (place : Place) (steps : Steps) (ty : Concrete) (target : Local) (code : Body)
+      : Type 0 where
+    top_place : Place
+    top_steps : Steps
+    top_type : Concrete
+    local : Local
+    outer : Focus it pointers facts own new old pointer top_place top_steps (whole local) top_type
+    address : ℕ
+    inside : Inside it.frame (site_of top_type top_steps outer.address) (site_of ty steps address)
+    finds : (next : Pointer → Concrete → Option Action)
+        → with_place it.frame.context old place next ≡ next (pointer_into outer.root.id address) ty
+    opens :
+        is_some (value_at declarations top_type outer.address outer.root.contents) ≡ true
+        → (value : Value) × (value_at declarations ty address outer.root.contents ≡ some value)
+          × (is_typed declarations ty value ≡ true)
+          × Assigns target code value
+
+  seen : {place : Place} {steps : Steps} {ty : Concrete} {target : Local} {code : Body}
+      → Sees it pointers facts pointer place steps ty target code
+      → Seen place steps ty target code
+  seen (the_whole {place} {steps} {ty} local target names) =
+      let outer = focus plan matching names in
+      record {
+        top_place = place;
+        top_steps = steps;
+        top_type = ty;
+        local = local;
+        outer = outer;
+        address = outer.address;
+        inside = at_top _ refl;
+        finds = outer.finds;
+        opens = λ valid.
+            let (value, found) =
+              some_found (value_at declarations ty outer.address outer.root.contents) valid in
+            let (holds, typed) = outer.holds.0 value found in
+            (value, found, typed,
+              λ fits. (new,
+                runs_assign {frame = it.frame} target (operand (copy local)) new value (refl, refl)
+                  (ap (λ o. bind o gives) holds) fits,
+                λ _ _. refl));
+      }
+  seen
+        (its_field {steps} {ty} variant index inner value target sees late has_type splits active
+          found) =
+      let above = seen sees in
+      let contents = above.outer.root.contents in
+      let named =
+        split_is_named declarations ty splits
+          (lies_inside it.frame above.outer.laid above.inside).0 in
+      record {
+        top_place = above.top_place;
+        top_steps = above.top_steps;
+        top_type = above.top_type;
+        local = above.local;
+        outer = above.outer;
+        address = above.address + offset_in declarations ty variant index;
+        inside =
+            in_field _ (site_of ty steps above.address) variant index inner above.inside splits
+              found refl;
+        finds = λ next.
+            above.finds (with_field it.frame.context old variant index next)
+            ∙ field_is_found declarations named it.frame.context.environment old variant index
+                above.outer.root.id above.address inner next found;
+        opens = λ valid.
+            let (all, decodes, typed, assigns) = above.opens valid in
+            let (actual, values, is, reads, exists, each, by_fields) =
+              taken_apart declarations named above.address contents all decodes in
+            let same : variant ≡ actual = elim active [
+              | inl one ↦
+                  omega only
+                    (one, exists, (field_facts declarations named variant index inner found).1)
+              | inr known ↦
+                  let both = both_hold (is_enum declarations ty) _ known in
+                  some-injective variant actual
+                    (sym (above.outer.holds.3 _ variant above.inside both.0 both.1) ∙ reads)
+            ] in
+            let (field, is_field, field_decodes, field_typed) =
+              one_typed it.frame
+                (λ i own.
+                  value_at declarations own (above.address + offset_in declarations ty actual i)
+                    contents)
+                (field_types declarations ty actual) values index inner each
+                (sym (by_fields splits) ∙ ap (is_typed declarations ty) is ∙ typed)
+                (subst (λ n. field_type declarations ty n index ≡ some inner) same found) in
+            let (after, runs, below) = assigns (accepted it.frame value ty all has_type typed) in
+            let later = update after value all in
+            (field,
+              subst⁻¹
+                (λ n.
+                  value_at declarations inner (above.address + offset_in declarations ty n index)
+                    contents
+                  ≡ some field)
+                same field_decodes,
+              field_typed,
+              λ fits. (later,
+                runs_both runs (
+                  runs_assign {frame = it.frame} target (extract (copy value) variant index) later
+                    field (refl, refl)
+                    (extracted it.frame later (copy value) ty variant index values field
+                      (update-same after value value all refl
+                        ∙ ap some (sym is ∙ ap (λ n. aggregate ty n values) (sym same)))
+                      is_field)
+                    fits),
+                λ x early.
+                  update-other after value x all (λ e. omega only (e, early, late))
+                  ∙ below x early));
+      }
+
+  mod _ {place : Place} {steps : Steps} {ty : Concrete} {target : Local} {code : Body}
+      (it_is : Seen place steps ty target code) where
+    abbrev contents : Bytes
+    contents = it_is.outer.root.contents
+
+    abbrev top : Site
+    top = site_of it_is.top_type it_is.top_steps it_is.outer.address
+
+    laid : IsLaid declarations ty
+    laid = (lies_inside it.frame it_is.outer.laid it_is.inside).0
+
+    abbrev where_seen : Located it facts own new old pointer place ty
+    where_seen = record {
+      root = it_is.outer.root;
+      address = it_is.address;
+      laid = laid;
+      finds = it_is.finds;
+    }
+
+    -- Something inside the part can be read, so the part has been stored.
+    is_stored :
+        (IsFresh it.frame (site_of ty steps it_is.address) contents → ⊥)
+        → is_some (value_in it.frame top contents) ≡ true
+    is_stored written = elim it_is.outer.holds.2 [
+      | inl fresh ↦ absurd (
+          written
+            λ i within. fresh i ((lies_inside it.frame it_is.outer.laid it_is.inside).2 i within))
+      | inr valid ↦ valid
+    ]
+
+    loaded : (value : Value)
+        → blank_value declarations ty ≡ none
+        → value_at declarations ty it_is.address contents ≡ some value
+        → Assigns target code value
+    loaded value faults found =
+        let (other, decodes, _, assigns) = it_is.opens (
+          is_stored λ fresh. none-ne-some value (
+            sym faults
+            ∙ sym (value_is_local declarations ty it_is.address (λ _. uninit) contents fresh)
+            ∙ found)) in
+        subst (Assigns target code) (some-injective other value (sym decodes ∙ found)) assigns
+
+    tested_within : (variant : ℕ)
+        → tag_at declarations ty it_is.address contents ≡ some variant
+        → Matching it pointers (after_test pointer steps variant facts) own new old
+    tested_within variant reads =
+        let here = it_is.outer in
+        let more = after_test pointer steps variant facts in
+        let under = (lies_inside it.frame here.laid it_is.inside).1 in
+        matching_changed plan matching here.position pointer here.root contents here.root.theirs
+          own.own new more here.in_scope here.root.has_block here.root.shares (λ _ _. refl)
+          (λ _ _ _. refl) (λ _ _ _ differs known. grind_qf only (differs, known))
+          here.root.are_bytes here.root.is_known
+          (here.put_back (moment contents new (more pointer))
+            (record {
+              bytes = λ _ _. refl;
+              locals = λ _ _ _. refl;
+              facts = λ path n outside known. elim (learned variant path n known) [
+                | inl before ↦ before
+                | inr (same, _) ↦ absurd (outside (rw same under))
+              ];
+              are_bytes = here.root.are_bytes;
+              stays_valid = λ valid. valid;
+            })
+            (tested_inside it.frame it_is.local top (site_of ty steps it_is.address)
+              (moment contents new (facts pointer)) (more pointer) variant here.laid it_is.inside
+              reads (λ other n _. learned variant other.steps n) here.holds))
+      where
+        learned : (found : ℕ) (path : Steps) (n : ℕ)
+            → after_test pointer steps found facts pointer path n ≡ true
+            → (facts pointer path n ≡ true) ⊎ ((path ≡ steps) × (found ≡ n))
+        learned found path n known =
+            let either : (facts pointer path n ≡ true)
+                ⊎ ((is_prefix path steps ≡ true) × (is_prefix steps path ≡ true) × (found ≡ n)) =
+              grind_qf only known in
+            elim either [
+              | inl before ↦ inl before
+              | inr (p, q, is) ↦ inr (same_steps path steps p q, is)
+            ]
+
+    variant_seen : (variant : ℕ)
+        → it.frame.scratch ≤ target
+        → HasType it.frame target ty
+        → is_enum declarations ty ≡ true
+        → tag_at declarations ty it_is.address contents ≡ some variant
+        → (variant < variant_count declarations ty)
+          × (after : Locals) × Runs it.frame code new after
+          × Below it.frame.scratch new after
+          × (evaluate it.frame.context after (variant_of (copy target))
+              ≡ gives (int u32 (pos variant)))
+    variant_seen variant late has_type enum reads =
+        let named = enum_is_named declarations ty enum laid in
+        let (value, decodes, typed, assigns) = it_is.opens (
+          is_stored λ fresh. none-ne-some variant (
+            sym ((enum_facts declarations ty enum).2 it_is.address)
+            ∙ sym (tag_is_local declarations named it_is.address (λ _. uninit) contents fresh)
+            ∙ reads)) in
+        let (actual, values, is, has_tag, exists, _, _) =
+          taken_apart declarations named it_is.address contents value decodes in
+        let same = some-injective actual variant (sym has_tag ∙ reads) in
+        let (after, runs, below) = assigns (accepted it.frame target ty value has_type typed) in
+        let holds : update after target value target ≡ some (aggregate ty variant values) =
+          update-same after target target value refl
+          ∙ ap some (sym is ∙ ap (λ n. aggregate ty n values) same) in
+        (omega only (same, exists), update after target value, runs,
+          λ x early.
+            update-other after target x value (λ e. omega only (e, early, late)) ∙ below x early,
+          rw holds)
+
+  pub view_hides :
+      {setting : Setting} {Q : Relation Flow Flow} {place : Place} {steps : Steps} {ty : Concrete}
+      (x : Local) (code : Body)
+      → is_kept it x ≡ true
+      → Sees it pointers facts pointer place steps ty x code
+      → blank_value it.frame.context.declarations ty ≡ none
+      → ((newer older : Locals)
+          → Matching it pointers facts own newer older
+          → Q own (normally newer) (normally older))
+      → Hides setting Q own
+          (run_body it.frame.context it.frame.types code new)
+          (run_statement it.frame.context it.old_types (assign x (load place)) old)
+  view_hides x code kept sees faults =
+      load_by plan matching (where_seen (seen sees)) x code kept
+        λ value. loaded (seen sees) value faults
+
+  is_plain : (part : Part) → IsPlain it.frame.context it.frame.types (variant_in part)
+  is_plain (split none _) = (refl, refl)
+  is_plain _ = (refl, refl)
+
+  -- An earlier test found `found`, if it is said to have.
+  pub variant_hides :
+      {setting : Setting} {Q : Relation Flow Flow} {place : Place} {steps : Steps} {ty : Concrete}
+      {first : Body} {tag : Rvalue} (x : Local) (later rest : Body)
+      → is_kept it x && is_enum it.frame.context.declarations ty ≡ true
+      → Tags it pointers facts pointer place steps ty first tag
+      → ((variant : ℕ) (newer : Locals)
+          → variant < variant_count it.frame.context.declarations ty
+          → ((found : ℕ) → facts pointer steps found ≡ true → found ≡ variant)
+          → let value : Value = int u32 (pos variant) in
+            Matching it pointers
+              (after_test pointer steps variant facts)
+              own
+              (update newer x value)
+              (update old x value)
+            → Hides setting Q own
+                (run_body it.frame.context it.frame.types later (update newer x value))
+                (run_body it.frame.context it.old_types rest (update old x value)))
+      → Hides setting Q own
+          (run_body it.frame.context it.frame.types (append first (assign x tag ⨾ later)) new)
+          (run_body it.frame.context it.old_types (assign x (variant_at place) ⨾ rest) old)
+  variant_hides {steps} {ty} x later rest tests (of_part {part} names) next =
+      let here = focus plan matching names in
+      let enum = (both_hold (is_kept it x) (is_enum declarations ty) tests).1 in
+      let site = site_of ty steps here.address in
+      let now = moment here.root.contents new (facts pointer) in
+      variant_by plan matching (located here) steps x skip (variant_in part) later rest tests
+        (is_plain part)
+        (λ variant reads.
+          let (gives_it, exists) =
+            variant_held it.frame part site now variant here.fits here.laid enum here.holds reads in
+          (exists, tested plan matching here variant reads, new, runs_skip, λ _ _. refl, gives_it))
+        λ variant newer exists reads. next variant newer exists λ found known.
+          some-injective found variant
+            (sym (test_holds it.frame part site now found here.fits enum here.holds known) ∙ reads)
+  variant_hides {steps} {ty} {first} x later rest tests (of_seen value sees late has_type) next =
+      let it_is = seen sees in
+      let enum = (both_hold (is_kept it x) (is_enum declarations ty) tests).1 in
+      variant_by plan matching (where_seen it_is) steps x first (variant_of (copy value)) later rest
+        tests (refl, refl)
+        (λ variant reads.
+          let (exists, after, runs, below, gives_it) =
+            variant_seen it_is variant late has_type enum reads in
+          (exists, tested_within it_is variant reads, after, runs, below, gives_it))
+        λ variant newer exists reads. next variant newer exists λ found known.
+          some-injective found variant
+            (sym (it_is.outer.holds.3 _ found it_is.inside enum known) ∙ reads)

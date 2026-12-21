@@ -1,0 +1,698 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Written bounds.
+
+mod canonical;
+mod dyn_type;
+mod inner;
+pub(crate) mod nested;
+pub(crate) mod sharing;
+
+ghost { from Rattle.resolve.specs.Scopes use Continues, Declares, IsReady, Stays, items_of };
+ghost { from Rattle.resolve.specs.Steps.Written use AreBindings, IsNext, IsOpen };
+ghost { from Rattle.resolve.specs.Terms use Adds, HasSubject, HasTrait, IsBound, IsOneOf };
+ghost { from Rattle.types.specs.Ranges use HasAll, HasBoth };
+ghost { from Rattle.types.specs.Table use Has };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Results use IfOk };
+
+use super::lifetime::ArrowOf;
+use super::object::HIDDEN;
+use super::written::{Frame, Next, Task, call, done};
+use crate::definitions::supertraits::Supertraits;
+use crate::error::{Outcome, at};
+use crate::names::{Namespace, Target};
+use crate::resolver::Shape;
+use crate::scope::family::are_rivals;
+use crate::scope::path::{Owner, default_argument, last_segment};
+use crate::scope::sizes::is_sized;
+use crate::scope::{Omitted, Scope};
+use crate::terms::{Arguments, Rebinding, TraitBound, after_first, under_binder};
+use crate::{Error, Feature};
+use base::{ItemId, SmallVec};
+pub(crate) use canonical::with_bindings_sorted;
+pub(super) use dyn_type::Object;
+use expansion::Projection;
+use syntax::{Bound, GenericArgument, Ident, List, Path, Segment, SegmentArguments, Type};
+use types::proved::Inference;
+use types::{Head, Item, ItemKind, LangItem, Lifetime, Outlives, Part, Ty};
+
+/// What a bound is on.
+#[derive(Clone, Copy)]
+pub(crate) enum Subject<'s> {
+    Known(Ty),
+    /// As in `where for<'a> &'a T: ..`, which is resolved inside each bound's binder.
+    Written(List<'s, Ident<'s>>, Type<'s>),
+}
+
+/// A bound whose arguments are being resolved.
+#[derive(Clone, Copy)]
+pub(crate) struct OpenBound<'a> {
+    pub(super) item: &'a Item,
+    /// Whether the first argument picked `item`.
+    is_form: bool,
+    path: Path<'a>,
+    binder: u32,
+    pub(super) is_in_dyn: bool,
+    /// Whether the caller reads its `Name: Bound`s.
+    has_inner_bounds: bool,
+}
+
+/// The `Name = Type`s among a bound's arguments.
+#[derive(Drop)]
+pub(crate) struct Bindings<'a> {
+    pub(super) bound: OpenBound<'a>,
+    /// All but the bindings.
+    arguments: Arguments,
+    written: List<'a, GenericArgument<'a>>,
+    position: usize,
+    fixed: SmallVec<Ty>,
+}
+
+impl<'a> Scope<'a> {
+    pub(crate) fn assume_bound(
+        &mut self,
+        types: &mut Inference,
+        subject: Subject<'a>,
+        written: Bound<'a>,
+    ) -> Outcome<()>
+        requires ready { IsReady self.old types.old }
+        requires subject { HasSubject types.old.table subject }
+        ensures { Declares self.old self.new types.old types.new }
+    {
+        if self.take_size_bound(types, subject, written)? {
+            return Ok(());
+        }
+        match written {
+            Bound::Lifetime(name) => {
+                let (ty, shorter) = self.lifetime_bound(types, subject, name)?;
+                self.cover(types);
+                self.outlives.push(Outlives::Type(ty, shorter));
+            }
+            Bound::Use { span, .. } => return Err((span, Error::MisplacedBound)),
+            Bound::Trait {
+                is_optional: true,
+                path,
+                ..
+            } => return Err((path.span(), Error::OptionalBound)),
+            Bound::Trait {
+                lifetimes,
+                path,
+                ..
+            } => {
+                let bound = self.trait_bound(types, subject, path, Some(lifetimes))?;
+                if self.is_repeated_family(types, bound) {
+                    return Ok(());
+                }
+
+                let bound = at(path.span(), self.share_witnesses(types, bound))?;
+                let bound = at(path.span(), self.share_under_binder(types, bound))?;
+                let shared = at(path.span(), self.share_associated_types(types, bound))?;
+                self.assume(types, shared);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn trait_named(&mut self, path: Path<'a>) -> Outcome<&'a Item>
+        ensures keeps { Stays self.old self.new }
+        ensures has { IfOk result (λ it. IsOneOf (items_of self.old) it.now) }
+        ensures is_trait { IfOk result (λ it. HasTrait (items_of self.old) it.now.path.id) }
+    {
+        Ok(self.trait_in_form(path)?.0)
+    }
+
+    fn trait_in_form(&mut self, path: Path<'a>) -> Outcome<(&'a Item, Option<Shape>)>
+        ensures keeps { Stays self.old self.new }
+        ensures has { IfOk result (λ it. IsOneOf (items_of self.old) it.0.now) }
+        ensures is_trait { IfOk result (λ it. HasTrait (items_of self.old) it.0.now.path.id) }
+    {
+        let is_shadowed = self
+            .parameter_named(path.segments().element(0).name().as_str())
+            .is_some();
+        if !is_shadowed
+            && let Target::Item(id) = self.whole_path(path, Namespace::Types)?
+        {
+            let written = at(path.span(), self.item(id))?;
+            let (item, shape) = self.in_form(written, last_segment(path))?;
+            if matches!(item.kind(), ItemKind::Trait(_)) {
+                return Ok((item, shape));
+            }
+        }
+        Err((path.span(), Error::ExpectedTrait))
+    }
+
+    /// A bound under a `for<..>` is asked and assumed at `'static`, which is the hardest to outlive.
+    fn lifetime_bound(
+        &mut self,
+        types: &mut Inference,
+        subject: Subject<'a>,
+        name: Ident<'a>,
+    ) -> Outcome<(Ty, Lifetime)>
+        requires ready { IsReady self.old types.old }
+        requires subject { HasSubject types.old.table subject }
+        ensures keeps { Declares self.old self.new types.old types.new }
+        ensures has { IfOk result (λ it. Has types.new.table it.0) }
+    {
+        let binder = self.open_binder(name.span(), None)?;
+        let (ty, shorter) = (self.subject_inside(types, subject)?, self.lifetime(name)?);
+        let statics = vec![Lifetime::Static; self.close_binder(binder) as usize];
+        let remove = Rebinding::Remove(&statics);
+        Ok((
+            remove.apply(types, ty, 0),
+            remove.apply_to_lifetime(shorter, 0),
+        ))
+    }
+
+    pub(crate) fn trait_bound(
+        &mut self,
+        types: &mut Inference,
+        subject: Subject<'a>,
+        path: Path<'a>,
+        lifetimes: Option<List<'a, Ident<'a>>>,
+    ) -> Outcome<TraitBound>
+        requires ready { IsReady self.old types.old }
+        requires subject { HasSubject types.old.table subject }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (IsBound (items_of self.old) types.new.table) }
+    {
+        let bound = self.open_bound(path, lifetimes, false)?;
+        let inside = self.subject_inside(types, subject)?;
+        Ok(TraitBound {
+            trait_id: bound.item.id(),
+            ty: self.resolve(types, Task::Bound(bound, inside))?,
+        })
+    }
+
+    /// The same, but it passes over any `Name: Bound` among the arguments.
+    pub(super) fn outer_bound(
+        &mut self,
+        types: &mut Inference,
+        subject: Subject<'a>,
+        path: Path<'a>,
+        lifetimes: List<'a, Ident<'a>>,
+    ) -> Outcome<TraitBound>
+        requires ready { IsReady self.old types.old }
+        requires subject { HasSubject types.old.table subject }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (IsBound (items_of self.old) types.new.table) }
+    {
+        let mut bound = self.open_bound(path, Some(lifetimes), false)?;
+        bound.has_inner_bounds = true;
+        let inside = self.subject_inside(types, subject)?;
+        Ok(TraitBound {
+            trait_id: bound.item.id(),
+            ty: self.resolve(types, Task::Bound(bound, inside))?,
+        })
+    }
+
+    fn subject_inside(&mut self, types: &mut Inference, subject: Subject<'a>) -> Outcome<Ty>
+        requires ready { IsReady self.old types.old }
+        requires subject { HasSubject types.old.table subject }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        match subject {
+            Subject::Known(ty) => Ok(under_binder(types, ty)),
+            Subject::Written(names, ty) => {
+                self.bind_lifetimes(names)?;
+                self.ty(types, ty)
+            }
+        }
+    }
+
+    pub(super) fn open_bound(
+        &mut self,
+        path: Path<'a>,
+        lifetimes: Option<List<'a, Ident<'a>>>,
+        is_in_dyn: bool,
+    ) -> Outcome<OpenBound<'a>>
+        ensures keeps { Stays self.old self.new }
+        ensures bound { IfOk result (IsOpen (items_of self.old)) }
+    {
+        let (item, shape) = self.trait_in_form(path)?;
+        if is_sized(item) {
+            return Err((path.span(), Error::SizeBound));
+        }
+        let binder = self.open_binder(path.span(), lifetimes)?;
+        Ok(OpenBound {
+            item,
+            is_form: shape.is_some(),
+            path,
+            binder,
+            is_in_dyn,
+            has_inner_bounds: false,
+        })
+    }
+
+    pub(super) fn start_bound(
+        &mut self,
+        types: &mut Inference,
+        bound: OpenBound<'a>,
+        subject: Ty,
+    ) -> Next<'a>
+        requires ready { IsReady self.old types.old }
+        requires bound { IsOpen (items_of self.old) bound }
+        requires has { Has types.old.table subject }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        let segment = last_segment(bound.path);
+        if let SegmentArguments::Fn { inputs, output }
+        | SegmentArguments::LevelFn { inputs, output, .. } = segment.arguments()
+            && matches!(
+                bound.item.lang(),
+                Some(LangItem::Fn | LangItem::FnMut | LangItem::FnOnce)
+            )
+        {
+            let of = ArrowOf::Trait(bound, subject);
+            return self.start_arrow(types, bound.binder, inputs, output, of);
+        }
+
+        let shape = self.shape_of_bound(bound);
+        self.start_arguments(
+            types,
+            Owner::Trait(bound),
+            segment,
+            Omitted::Defaults,
+            Some(subject),
+            shape,
+        )
+    }
+
+    #[inline]
+    fn shape_of_bound(&mut self, bound: OpenBound<'a>) -> Option<Shape>
+        ensures { Stays self.old self.new }
+    {
+        if !bound.is_form {
+            return None;
+        }
+        self.shape_of_arguments(bound.item, last_segment(bound.path))
+    }
+
+    /// `subject: Fn(inputs) -> output`
+    pub(super) fn callable_bound(
+        &mut self,
+        types: &mut Inference,
+        bound: OpenBound<'a>,
+        subject: Ty,
+        inputs: &[Ty],
+        output: Ty,
+    ) -> Outcome<Ty>
+        requires ready { IsReady self.old types.old }
+        requires bound { IsOpen (items_of self.old) bound }
+        requires has { HasBoth types.old.table subject output }
+        requires inputs { HasAll types.old.table inputs.now }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let taken = types.tuple(inputs);
+        let returned = at(
+            last_segment(bound.path).name().span(),
+            self.fix(types, bound.item.id(), "Output", output),
+        )?;
+        let mut arguments = Arguments::new();
+        self.set_levels(types, bound.item, last_segment(bound.path), &mut arguments)?;
+        arguments.extend(&[subject, taken, returned]);
+        self.close_bound(types, bound, &arguments)
+    }
+
+    pub(super) fn start_bindings(
+        &mut self,
+        types: &mut Inference,
+        bound: OpenBound<'a>,
+        arguments: &mut Arguments,
+    ) -> Next<'a>
+        requires ready { IsReady self.old types.old }
+        requires bound { IsOpen (items_of self.old) bound }
+        requires arguments { HasAll types.old.table arguments.old.terms }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        let SegmentArguments::Angle(written) = last_segment(bound.path).arguments() else {
+            return done(self.close_bound(types, bound, arguments)?);
+        };
+        let bindings = Bindings {
+            bound,
+            arguments: std::mem::replace(arguments, Arguments::new()),
+            written,
+            position: 0,
+            fixed: SmallVec::new(),
+        };
+        self.next_binding(types, bindings)
+    }
+
+    fn next_binding(&mut self, types: &mut Inference, mut bindings: Bindings<'a>) -> Next<'a>
+        requires ready { IsReady self.old types.old }
+        requires bindings { AreBindings (items_of self.old) types.old.table bindings }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        if let Some((left, ty)) = take_binding(
+            bindings.written,
+            bindings.bound.has_inner_bounds,
+            &mut bindings.position,
+        )? {
+            return call(Task::Type(ty), Frame::Binding(Box::new(bindings), left));
+        }
+        let sorted = with_bindings_sorted(types, bindings.fixed.as_slice());
+        bindings.arguments.extend(sorted.as_slice());
+        done(self.close_bound(types, bindings.bound, &bindings.arguments)?)
+    }
+
+    /// `own` has the type after the `=`, and then any arguments of `name`.
+    pub(super) fn add_binding(
+        &mut self,
+        types: &mut Inference,
+        mut bindings: Bindings<'a>,
+        name: Ident<'a>,
+        own: &Arguments,
+    ) -> Next<'a>
+        requires ready { IsReady self.old types.old }
+        requires bindings { AreBindings (items_of self.old) types.old.table bindings }
+        requires own { HasAll types.old.table own.now.terms }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures next { IsNext (items_of self.old) types.new.table result }
+    {
+        let trait_id = bindings.bound.item.id();
+        let binding = at(
+            name.span(),
+            self.fix_at(types, trait_id, name.as_str(), own),
+        )?;
+        at(
+            name.span(),
+            push_unless_rival(types, &mut bindings.fixed, binding),
+        )?;
+        self.next_binding(types, bindings)
+    }
+
+    fn close_bound(
+        &mut self,
+        types: &mut Inference,
+        bound: OpenBound<'a>,
+        arguments: &Arguments,
+    ) -> Outcome<Ty>
+        requires ready { IsReady self.old types.old }
+        requires bound { IsOpen (items_of self.old) bound }
+        requires arguments { HasAll types.old.table arguments.now.terms }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let head = Head::Bound {
+            trait_id: bound.item.id(),
+            binds: self.close_binder(bound.binder),
+            has_self: true,
+        };
+        let whole = arguments.make_counted(self.items(), types, head);
+        at(bound.path.span(), self.check_binder(types, whole))?;
+        if !bound.is_in_dyn {
+            return Ok(whole);
+        }
+
+        // A default may have mentioned `Self`.
+        let rest = after_first(types, arguments.terms.as_slice());
+        let listed = self
+            .items()
+            .counted(types, head.with_self(false), rest.len());
+        let without_self = types.make_with_levels(
+            listed,
+            arguments.lifetimes.as_slice(),
+            arguments.levels.as_slice(),
+            rest.as_slice(),
+        );
+        types.find_plain(without_self);
+        if !types.is_plain(without_self) && types.contains(without_self, HIDDEN) {
+            Err((bound.path.span(), Error::WrongArguments))
+        } else {
+            Ok(without_self)
+        }
+    }
+
+    /// `ty: Trait`, with the trait's defaults.
+    pub(crate) fn plain_bound(
+        &self,
+        types: &mut Inference,
+        ty: Ty,
+        trait_id: ItemId,
+    ) -> Result<TraitBound, Error>
+        requires ready { IsReady self.now types.old }
+        requires has { Has types.old.table ty }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IfOk result (IsBound (items_of self.now) types.new.table) }
+    {
+        let item = self.item(trait_id)?;
+        if !matches!(item.kind(), ItemKind::Trait(_)) {
+            return Err(Error::ExpectedTrait);
+        }
+
+        let mut arguments = Arguments::new();
+        arguments.push(ty);
+        while arguments.terms.len() < item.generics().parameters().len().saturating_sub(1) {
+            let default = default_argument(types, item, &arguments).ok_or(Error::WrongArguments)?;
+            arguments.push(default);
+        }
+        Ok(TraitBound::new(self.items(), types, trait_id, arguments.terms.as_slice()))
+    }
+
+    /// The same under a projection's `for<..>`. It is `None` if that has none, or a bound fixes it.
+    pub(crate) fn bound_for_all(
+        &mut self,
+        types: &mut Inference,
+        projection: &Projection<'a>,
+        trait_id: ItemId,
+    ) -> Outcome<Option<TraitBound>>
+        requires ready { IsReady self.old types.old }
+        ensures keeps { Continues self.old self.new types.old types.new }
+        ensures has { IfOk result (λ it. IfSome it (IsBound (items_of self.old) types.new.table)) }
+    {
+        if projection.lifetimes.is_empty() {
+            return Ok(None);
+        }
+        let span = projection.ty.span();
+        let binder = self.open_binder(span, None)?;
+        self.bind_each(&projection.lifetimes)?;
+        let subject = self.ty(types, projection.ty)?;
+        let head = Head::Bound {
+            trait_id,
+            binds: self.close_binder(binder),
+            has_self: true,
+        };
+        if !matches!(types.head(subject), Head::Part(_)) {
+            return Ok(None);
+        }
+
+        let plain = at(span, self.plain_bound(types, subject, trait_id))?;
+        let arguments = Arguments::of(types, plain.ty);
+        Ok(Some(plain.like(arguments.make_counted(self.items(), types, head))))
+    }
+
+    /// `name = value`, for an associated type of the trait or of a supertrait.
+    pub(crate) fn fix(
+        &self,
+        types: &mut Inference,
+        trait_id: ItemId,
+        name: &str,
+        value: Ty,
+    ) -> Result<Ty, Error>
+        requires ready { IsReady self.now types.old }
+        requires is_trait { HasTrait (items_of self.now) trait_id }
+        requires has { Has types.old.table value }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let mut own = Arguments::new();
+        own.push(value);
+        self.fix_at(types, trait_id, name, &own)
+    }
+
+    /// The same, with the value and then any arguments.
+    fn fix_at(
+        &self,
+        types: &mut Inference,
+        trait_id: ItemId,
+        name: &str,
+        own: &Arguments,
+    ) -> Result<Ty, Error>
+        requires ready { IsReady self.now types.old }
+        requires is_trait { HasTrait (items_of self.now) trait_id }
+        requires own { HasAll types.old.table own.now.terms }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        match self.fix_in_finished(types, trait_id, name, own) {
+            Err(Error::Unavailable) if self.is_open(trait_id) => self.fix_in_open(
+                types, trait_id, name, own,
+            ),
+            outcome => outcome,
+        }
+    }
+
+    /// For the trait whose bounds are being read, by the supertraits that it has so far.
+    fn fix_in_open(
+        &self,
+        types: &mut Inference,
+        trait_id: ItemId,
+        name: &str,
+        own: &Arguments,
+    ) -> Result<Ty, Error>
+        requires ready { IsReady self.now types.old }
+        requires is_trait { HasTrait (items_of self.now) trait_id }
+        requires own { HasAll types.old.table own.now.terms }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        if self.has_open_namesakes(types, name) {
+            return Err(Error::AmbiguousName);
+        }
+
+        let mut index = self.definitions.part_count(trait_id);
+        for &bound in &self.open_bounds {
+            if matches!(types.head(bound.ty), Head::Bound { binds: 0, .. })
+                && types.head(types.child(bound.ty, 0)) == Head::Parameter(0)
+                && let Ok(binding) = self.fix_in_finished(types, bound.trait_id, name, own)
+            {
+                return Ok(types.make(Head::Binding(index), &[], &[binding]));
+            }
+            index = index.saturating_add(1);
+        }
+        Err(Error::UnknownAssociatedType)
+    }
+
+    /// Whether two of those supertraits, at any distance, have a part of this name.
+    fn has_open_namesakes(&self, types: &Inference, name: &str) -> bool
+        requires { IsReady self.now types.now }
+    {
+        let mut owner = None;
+        for &bound in &self.open_bounds {
+            if types.head(types.child(bound.ty, 0)) != Head::Parameter(0) {
+                continue;
+            }
+            let mut walk = Supertraits::new(self.definitions, bound.trait_id);
+            while let Some(implied) = walk.next() {
+                if self.definitions.part_named(implied, name).is_some() {
+                    if owner.is_some() && owner != Some(implied) {
+                        return true;
+                    }
+                    owner = Some(implied);
+                }
+            }
+        }
+        false
+    }
+
+    fn is_open(&self, trait_id: ItemId) -> bool {
+        matches!(&self.open_trait, Some(open) if open.id == trait_id)
+    }
+
+    fn fix_in_finished(
+        &self,
+        types: &mut Inference,
+        trait_id: ItemId,
+        name: &str,
+        own: &Arguments,
+    ) -> Result<Ty, Error>
+        requires ready { IsReady self.now types.old }
+        requires is_trait { HasTrait (items_of self.now) trait_id }
+        requires own { HasAll types.old.table own.now.terms }
+        ensures keeps { Adds (items_of self.now) types.old types.new }
+        ensures has { IfOk result (Has types.new.table) }
+    {
+        let mut walk = Supertraits::new(self.definitions, trait_id);
+        while let Some(implied) = walk.next() {
+            if let Some(index) = self.definitions.part_named(implied, name) {
+                if implied != trait_id && self.inherits_namesake(trait_id, implied, name) {
+                    return Err(Error::AmbiguousName);
+                }
+                let mut binding = own.make(types, Head::Binding(index));
+                while let Some(outer) = walk.leave() {
+                    binding = types.make(Head::Binding(outer), &[], &[binding]);
+                }
+                if !self.may_bind(types, trait_id, binding) {
+                    return Err(Error::Unsupported(Feature::BindingUnderSupertrait));
+                }
+                return Ok(binding);
+            }
+
+            // An unfinished supertrait is skipped, but the trait itself has to be finished.
+            if let Err(error) = self.definitions.check_finished(implied)
+                && walk.leave().is_none()
+            {
+                return Err(error);
+            }
+        }
+        Err(Error::UnknownAssociatedType)
+    }
+
+    /// Whether another supertrait than `found` has an associated type of this name.
+    fn inherits_namesake(&self, trait_id: ItemId, found: ItemId, name: &str) -> bool
+        requires { HasTrait (items_of self.now) trait_id }
+    {
+        let mut walk = Supertraits::new(self.definitions, trait_id);
+        while let Some(other) = walk.next() {
+            if other != found && self.definitions.part_named(other, name).is_some() {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// An impl gives each of its trait's associated types and families, which are the parts after `Self`.
+    pub(crate) fn check_all_given(&self, trait_id: ItemId, count: usize) -> Result<(), Error>
+        requires { HasTrait (items_of self.now) trait_id }
+    {
+        let parts = self.items().present_trait(trait_id).parts();
+        match parts.get(count.saturating_add(1)) {
+            // A method gives its own result.
+            Some(&Part::Family(id)) if self.item(id)?.name().ends_with(crate::headers::RESULT) =>
+                Ok(()),
+            Some(Part::Type(_) | Part::Family(_)) => Err(Error::MissingAssociatedType),
+            _ => Ok(()),
+        }
+    }
+}
+
+fn push_unless_rival(types: &Inference, fixed: &mut SmallVec<Ty>, binding: Ty) -> Result<(), Error>
+    requires fixed { HasAll types.now.table fixed.old }
+    requires has { Has types.now.table binding }
+    ensures { HasAll types.now.table fixed.new }
+{
+    if has_rival(types, fixed.as_slice(), binding) {
+        return Err(Error::DuplicateName);
+    }
+    fixed.push(binding);
+    Ok(())
+}
+
+fn take_binding<'a>(
+    written: List<'a, GenericArgument<'a>>,
+    has_inner_bounds: bool,
+    position: &mut usize,
+) -> Outcome<Option<(Segment<'a>, Type<'a>)>> {
+    while *position < written.len() {
+        let argument = written.element(*position);
+        *position += 1;
+        if let Some(binding) = argument.as_binding() {
+            return Ok(Some(binding));
+        } else if let GenericArgument::GenericAssociatedType { left, .. } = argument {
+            return Err((left.span(), Error::WrongArguments));
+        } else if !has_inner_bounds
+            && let GenericArgument::AssociatedBound { left, .. } = argument
+        {
+            return Err((left.span(), nested::UNSUPPORTED));
+        }
+    }
+    Ok(None)
+}
+
+fn has_rival(types: &Inference, list: &[Ty], binding: Ty) -> bool
+    requires list { HasAll types.now.table list.now }
+    requires has { Has types.now.table binding }
+{
+    for &other in list {
+        if are_rivals(types, other, binding) {
+            return true;
+        }
+    }
+    false
+}

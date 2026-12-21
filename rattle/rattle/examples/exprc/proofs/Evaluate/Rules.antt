@@ -1,0 +1,147 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Triples for single instructions and for operands.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌≤◌
+use Rattle.exprc.crate.proofs.Machine.Rules
+from Rattle.exprc.crate.proofs.Machine.Rules use Chains, Runs, chain, later, triple
+use Rattle.exprc.specs.Assembler as x86
+from Rattle.exprc.specs.Assembler use AluOp, Encodes, Gpr
+from Rattle.exprc.specs.Machine use
+    Code, Computes, Process, SetsRax, Setting, State, U64, pointer, rax, rcx, slot
+from X86.Arith.Scalar use AluOp-apply
+use X86.Base.Table
+from X86.Init use ~~~◌
+from X86.State.Control use Flags
+from X86.State.Regs use eqGpr
+use X86.Std.BitVec
+from native.List use length, length-append
+from std.List use List, append_assoc, ◌++◌, ◌∷◌
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev Sets : (result : State → U64) (before after : State) → Type 0
+Sets result before after =
+    (rax after ≡ result before) × (after.stack ≡ before.stack) × (after.trace ≡ before.trace)
+
+mod _ (code : Code) (depth : ℕ) (result : State → U64) where
+  from : SetsRax code depth result → Chains (λ _. Unit {0}) code depth (Sets result)
+  from = chain _ code depth (Sets result)
+
+  to : Chains (λ _. Unit {0}) code depth (Sets result) → SetsRax code depth result
+  to = triple _ code depth (Sets result)
+
+mod _ where
+  unfolding Table.get Table.set
+
+  sets_rax : (code : Code) (depth : ℕ) (result : State → U64)
+      → ((p : Setting) (Goal : Process → Type 0) (rest : Code) (s : State) (f : Flags)
+          → ((f' : Flags)
+              → Runs p Goal rest (Table.set s.registers Gpr.rax (result s)) f' s.stack s.trace)
+          → Runs p Goal (code ++ rest) s.registers f s.stack s.trace)
+      → SetsRax code depth result
+  sets_rax code depth result rule = to code depth result λ p Goal rest s _ _ k here f.
+      rule p Goal rest s f (
+        k (record s { registers = Table.set s.registers Gpr.rax (result s); at_top = s.at_top })
+          (refl, refl, refl) (later p code rest here))
+
+  pub loads :
+      (code : Code) (bits : ℕ) → Encodes code (x86.mov_imm Gpr.rax bits) → Computes code (slot bits)
+  loads code bits is = sets_rax code (length code) _ λ _ _ _ _ _. Rules.mov_imm _ _ is
+
+  pub negates :
+      (code : Code) → Encodes code (x86.neg Gpr.rax) → SetsRax code 0 λ s. BitVec.neg (rax s)
+  negates code is = sets_rax code 0 _ λ _ _ _ _ _. Rules.neg _ is
+
+  pub inverts : (code : Code) → Encodes code (x86.not Gpr.rax) → SetsRax code 0 λ s. ~~~ rax s
+  inverts code is = sets_rax code 0 _ λ _ _ _ _ _. Rules.not _ is
+
+  pub combines : (op : AluOp) (code : Code)
+      → Encodes code (x86.alu op Gpr.rax Gpr.rcx)
+      → SetsRax code 0 λ s. AluOp-apply (rax s) (rcx s) op
+  combines op code is = sets_rax code 0 _ λ _ _ _ _ _. Rules.alu _ _ _ is
+
+  pub multiplies : (code : Code)
+      → Encodes code (x86.imul Gpr.rax Gpr.rcx)
+      → SetsRax code 0 λ s. BitVec.mul (rax s) (rcx s)
+  multiplies code is = sets_rax code 0 _ λ _ _ _ _ _. Rules.imul _ _ is
+
+  saves : (code : Code)
+      → Encodes code (x86.push Gpr.rax)
+      → Chains
+          (λ _. Unit {0})
+          code 1
+          λ before after. (after.stack ≡ rax before ∷ before.stack) × (after.trace ≡ before.trace)
+  saves code is p Goal rest s _ room k here f = Rules.push _ is s.at_top omega (
+      k
+        (record s {
+          registers = Table.set s.registers Gpr.rsp (pointer (rax s ∷ s.stack));
+          stack = rax s ∷ s.stack;
+          at_top = refl;
+        })
+        (refl, refl) (later p code rest here) f)
+
+  restores : (code : Code) (top : U64) (below : List U64)
+      → Encodes code (x86.pop Gpr.rcx)
+      → Chains
+          (λ before. before.stack ≡ top ∷ below)
+          code 0
+          λ before after.
+            (rax after ≡ rax before)
+            × (rcx after ≡ top)
+            × (after.stack ≡ below)
+            × (after.trace ≡ before.trace)
+  restores code top below is p Goal rest s held _ k here f =
+      subst (λ stack. Runs p Goal (code ++ rest) s.registers f stack s.trace) (sym held)
+        (Rules.pop _ top is (s.at_top ∙ ap pointer held) (
+          k
+            (record s {
+              registers = Table.set (Table.set s.registers Gpr.rsp (pointer below)) Gpr.rcx top;
+              stack = below;
+              at_top = refl;
+            })
+            (refl, refl, refl, refl) (later p code rest here) f))
+
+-- ---- Operands
+
+pub then_apply : (operand apply : Code) (x : U64) (op : U64 → U64)
+    → Computes operand x
+    → SetsRax apply 0 (λ s. op (rax s))
+    → Computes (operand ++ apply) (op x)
+then_apply operand apply x op first second =
+    to (operand ++ apply) (length (operand ++ apply)) (λ _. op x)
+      λ p Goal rest s _ room k. rw append_assoc (
+        from operand _ (λ _. x) first p Goal (apply ++ rest) s tt
+          (omega (length-append operand apply))
+          λ s₁ (got, kept, quiet).
+            from apply 0 (λ s. op (rax s)) second p Goal rest s₁ tt (omega (ap length kept))
+              λ s₂ (got', kept', quiet'). k s₂ (got' ∙ ap op got, kept' ∙ kept, quiet' ∙ quiet))
+
+pub then_combine : (right push left pop apply : Code) (x y : U64) (op : U64 → U64 → U64)
+    → Computes right y
+    → Encodes push (x86.push Gpr.rax)
+    → Computes left x
+    → Encodes pop (x86.pop Gpr.rcx)
+    → SetsRax apply 0 (λ s. op (rax s) (rcx s))
+    → Computes (right ++ push ++ left ++ pop ++ apply) (op x y)
+then_combine right push left pop apply x y op second pushes first pops applies =
+    let code = right ++ push ++ left ++ pop ++ apply in
+    to code (length code) (λ _. op x y)
+      λ p Goal rest s _ all k.
+        let room : length s.stack + length left + length right + 1 ≤ length p.file =
+          omega only (simp length-append at all, pushes.size) in
+        simp append_assoc (
+          from right _ (λ _. y) second p Goal _ s tt omega
+            λ s₁ (got₁, kept₁, quiet₁).
+              saves push pushes p Goal _ s₁ tt (omega (ap length kept₁)) λ s₂ (kept₂, quiet₂).
+                let held : s₂.stack ≡ y ∷ s.stack = kept₂ ∙ λ i. got₁ i ∷ kept₁ i in
+                from left _ (λ _. x) first p Goal _ s₂ tt (omega (ap length held))
+                  λ s₃ (got₃, kept₃, quiet₃).
+                    restores pop y s.stack pops p Goal _ s₃ (kept₃ ∙ held)
+                      (omega (ap length (kept₃ ∙ held)))
+                      λ s₄ (got₄, other, kept₄, quiet₄).
+                        from apply 0 (λ s. op (rax s) (rcx s)) applies p Goal rest s₄ tt
+                          (omega (ap length kept₄))
+                          λ s₅ (got₅, kept₅, quiet₅).
+                            k s₅ (got₅ ∙ λ i. op ((got₄ ∙ got₃) i) (other i), kept₅ ∙ kept₄,
+                              quiet₅ ∙ quiet₄ ∙ quiet₃ ∙ quiet₂ ∙ quiet₁))

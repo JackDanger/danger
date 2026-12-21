@@ -1,0 +1,642 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a crate describes a system call that it makes. The link checks this against the platform's table.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from RattleDenotation.Platform use Buffer, Event, Exchange, Footprint, SystemCall
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Bytes use Bytes, Range, end_of, from_offset, range, read_number
+from RattleLanguage.Layout.Scalars use pointer_layout
+from RattleLanguage.Options use all, any
+from RattleLanguage.Syntax use u32, u8
+from RattleLanguage.Target use Target, is_report, unsigned_word, word_bytes
+from RattleLanguage.Value use Pointer, Value, int, no_provenance, ptr
+from native.Bool use eqb, ltb
+from native.List use drop as drop_first, get_or, length
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], drop, map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub data Size : Type 0 where
+  fixed_size : (bytes : ℕ) → Size
+  -- The number of items is the operand after the pointer, or the one before it.
+  next_u32 next_usize previous_u32 : (item_size : ℕ) → Size
+
+abbrev pub bytes_for : Size → (items : ℕ) → ℕ
+bytes_for (fixed_size bytes) _ = bytes
+bytes_for (next_u32 item_size) items = items * item_size
+bytes_for (next_usize item_size) items = items * item_size
+bytes_for (previous_u32 item_size) items = items * item_size
+
+pub data Parameter : Type 0 where
+  takes_u8 takes_u32 takes_usize : Parameter
+  -- A buffer is two operands, a pointer and then its size.
+  sends_bytes fills_bytes : Parameter
+  -- A buffer that ends at its first zero, such as a path. Its size comes after all the other operands.
+  sends_string : Parameter
+  -- A buffer of a fixed size, which is just a pointer.
+  fills_struct : (size : ℕ) → Parameter
+  -- Any other buffer. If it is counted, a success says how much was filled. If not, it may be null.
+  sends_items : Size → Parameter
+  fills_items : Size → (is_counted : Bool) → Parameter
+  -- These are both sent and filled: a struct that may be null, `poll`'s entries before their
+  -- number, and the `u32` that has another buffer's size.
+  updates_struct : (size : ℕ) → Parameter
+  updates_entries : Parameter
+  updates_size : (room : ℕ) → Parameter
+  -- So is this, which has 128 bytes.
+  updates_room : Parameter
+  -- A queue's message is 8 bytes of type and then its text. The operands are its start, the text's size,
+  -- the type wanted if it is filled, flags, and the text's start.
+  sends_queued fills_queued : Parameter
+  -- This is no operand, but a test of the buffers that are sent. It comes first.
+  starts_as : (may_start : (sent : List (List ℕ)) → Bool) → Parameter
+
+-- A call with a list of buffers may also take an offset in the file, and then flags.
+pub data Position : Type 0 where
+  at_cursor at_offset with_flags : Position
+
+pub data CallSignature : Type 0 where
+  -- It answers a count, which is below the limit if there is one, or a negated error number. It is
+  -- undefined unless its request's arguments pass the test.
+  returns_number :
+      List Parameter → (may_pass : (argument : ℕ → ℕ) → Bool) (limit : Option ℕ) → CallSignature
+  -- It has the same test, but nothing is known of its answer. A negative one needn't be an error.
+  returns_word : List Parameter → (may_pass : (argument : ℕ → ℕ) → Bool) → CallSignature
+  -- It takes a descriptor and a list of buffers, and fills or sends those in order. It answers a count
+  -- or a negated error number.
+  takes_buffers : (fills : Bool) → Position → CallSignature
+  -- It takes a descriptor, a header that has such a list, and flags. The test sees the descriptor, the
+  -- list's length and the flags.
+  takes_header : (fills : Bool) (may_pass : (argument : ℕ → ℕ) → Bool) → CallSignature
+  -- It takes a directory, a path, options, a name, and a header with the value that it fills or sends.
+  takes_attribute : (fills : Bool) → CallSignature
+  -- It takes a status and stops the program.
+  stops_program : CallSignature
+
+abbrev pub returns_count : List Parameter → CallSignature
+returns_count parameters = returns_number parameters (λ _. true) none
+
+pub data Argument : Type 0 where
+  with_u8 with_u32 with_usize : ℕ → Argument
+  sending filling sending_string filling_struct : Pointer → (size : ℕ) → Argument
+  sending_items : Size → Pointer → (items : ℕ) → Argument
+  filling_items : Size → (is_counted : Bool) → Pointer → (items : ℕ) → Argument
+  sending_none filling_none : Size → Argument
+  updating_struct : Pointer → (size : ℕ) → Argument
+  updating_none : (size : ℕ) → Argument
+  updating_entries : Pointer → (items : ℕ) → Argument
+  updating_size : Pointer → (room : ℕ) → Argument
+  updating_room : Pointer → Argument
+  sending_queued : Pointer → (size flags : ℕ) → Argument
+  filling_queued : Pointer → (size wanted flags : ℕ) → Argument
+  starting_as : (may_start : (sent : List (List ℕ)) → Bool) → Argument
+
+abbrev pub parameter_of : Argument → Parameter
+parameter_of (with_u8 _) = takes_u8
+parameter_of (with_u32 _) = takes_u32
+parameter_of (with_usize _) = takes_usize
+parameter_of (sending _ _) = sends_bytes
+parameter_of (filling _ _) = fills_bytes
+parameter_of (sending_string _ _) = sends_string
+parameter_of (filling_struct _ size) = fills_struct size
+parameter_of (sending_items size _ _) = sends_items size
+parameter_of (filling_items size is_counted _ _) = fills_items size is_counted
+parameter_of (sending_none size) = sends_items size
+parameter_of (filling_none size) = fills_items size false
+parameter_of (updating_struct _ size) = updates_struct size
+parameter_of (updating_none size) = updates_struct size
+parameter_of (updating_entries _ _) = updates_entries
+parameter_of (updating_size _ room) = updates_size room
+parameter_of (updating_room _) = updates_room
+parameter_of (sending_queued _ _ _) = sends_queued
+parameter_of (filling_queued _ _ _ _) = fills_queued
+parameter_of (starting_as may_start) = starts_as may_start
+
+abbrev pub parameters_of : CallSignature → List Parameter
+parameters_of (returns_number parameters _ _) = parameters
+parameters_of (returns_word parameters _) = parameters
+parameters_of (takes_buffers _ _) = []
+parameters_of (takes_header _ _) = []
+parameters_of (takes_attribute _) = [ sends_string, sends_string ]  -- only for `HasForms`
+parameters_of stops_program = [ takes_u8 ]
+
+-- A platform may check even an empty buffer's address, so that has to be 1. Only `sending` and
+-- `filling` may be empty. One that may be null is passed as `sending_none`, `filling_none` or
+-- `updating_none` if it is.
+abbrev pub MayLend : List Argument → Type 0
+MayLend [] = Unit {0}
+MayLend (sending p size ∷ rest) = (0 < size ⊎ (p.address ≡ 1)) × MayLend rest
+MayLend (filling p size ∷ rest) = (0 < size ⊎ (p.address ≡ 1)) × MayLend rest
+MayLend (sending_string _ size ∷ rest) = 0 < size × MayLend rest
+MayLend (filling_struct _ size ∷ rest) = 0 < size × MayLend rest
+MayLend (sending_items size p items ∷ rest) =
+    (0 < bytes_for size items × 0 < p.address) × MayLend rest
+MayLend (filling_items size false p items ∷ rest) =
+    (0 < bytes_for size items × 0 < p.address) × MayLend rest
+MayLend (filling_items size _ _ items ∷ rest) = 0 < bytes_for size items × MayLend rest
+MayLend (updating_struct p size ∷ rest) = (0 < size × 0 < p.address) × MayLend rest
+MayLend (updating_entries _ items ∷ rest) = 0 < items × MayLend rest
+MayLend (sending_queued p size _ ∷ rest) = (0 < size × 0 < p.address) × MayLend rest
+MayLend (filling_queued p size _ _ ∷ rest) = (0 < size × 0 < p.address) × MayLend rest
+MayLend (_ ∷ rest) = MayLend rest
+
+abbrev pub no_buffer : Pointer
+no_buffer = record { address = 0; provenance = no_provenance }
+
+abbrev pub text_start : (message : Pointer) → Pointer
+text_start p = record p { address = p.address + 8 }
+
+abbrev pub type_and_text : (message : Pointer) (size : ℕ) → List Buffer
+type_and_text p size =
+    [ record { start = p; size = 8 }, record { start = text_start p; size = size } ]
+
+mod _ (target : Target) where
+  abbrev pub size_operand : ℕ → Value
+  size_operand n = int (unsigned_word target) (pos n)
+
+  abbrev pub with_size : Size → Pointer → (items : ℕ) → List Value
+  with_size (fixed_size _) p _ = [ ptr p ]
+  with_size (next_u32 _) p items = [ ptr p, int u32 (pos items) ]
+  with_size (next_usize _) p items = [ ptr p, size_operand items ]
+  with_size (previous_u32 _) p items = [ int u32 (pos items), ptr p ]
+
+  abbrev pub first_operands : List Argument → List Value
+  first_operands [] = []
+  first_operands (with_u8 n ∷ rest) = int u8 (pos n) ∷ first_operands rest
+  first_operands (with_u32 n ∷ rest) = int u32 (pos n) ∷ first_operands rest
+  first_operands (with_usize n ∷ rest) = size_operand n ∷ first_operands rest
+  first_operands (sending p size ∷ rest) = ptr p ∷ size_operand size ∷ first_operands rest
+  first_operands (filling p size ∷ rest) = ptr p ∷ size_operand size ∷ first_operands rest
+  first_operands (sending_string p _ ∷ rest) = ptr p ∷ first_operands rest
+  first_operands (filling_struct p _ ∷ rest) = ptr p ∷ first_operands rest
+  first_operands (sending_items size p items ∷ rest) = with_size size p items ++ first_operands rest
+  first_operands (filling_items size _ p items ∷ rest) =
+      with_size size p items ++ first_operands rest
+  first_operands (sending_none size ∷ rest) = with_size size no_buffer 0 ++ first_operands rest
+  first_operands (filling_none size ∷ rest) = with_size size no_buffer 0 ++ first_operands rest
+  first_operands (updating_struct p _ ∷ rest) = ptr p ∷ first_operands rest
+  first_operands (updating_none _ ∷ rest) = ptr no_buffer ∷ first_operands rest
+  first_operands (updating_entries p items ∷ rest) =
+      ptr p ∷ int u32 (pos items) ∷ first_operands rest
+  first_operands (updating_size p _ ∷ rest) = ptr p ∷ first_operands rest
+  first_operands (updating_room p ∷ rest) = ptr p ∷ first_operands rest
+  first_operands (sending_queued p size flags ∷ rest) =
+      [ ptr p, size_operand size, int u32 (pos flags), ptr (text_start p) ] ++ first_operands rest
+  first_operands (filling_queued p size wanted flags ∷ rest) =
+      [ ptr p, size_operand size, size_operand wanted, int u32 (pos flags), ptr (text_start p) ]
+      ++ first_operands rest
+  first_operands (starting_as _ ∷ rest) = first_operands rest
+
+  abbrev pub last_operands : List Argument → List Value
+  last_operands [] = []
+  last_operands (sending_string _ size ∷ rest) = size_operand size ∷ last_operands rest
+  last_operands (_ ∷ rest) = last_operands rest
+
+  abbrev pub operands_of : List Argument → List Value
+  operands_of arguments = first_operands arguments ++ last_operands arguments
+
+abbrev pub add_items : Size → (items : ℕ) (arguments : List ℕ) → List ℕ
+add_items (fixed_size _) _ arguments = arguments
+add_items _ items arguments = arguments ++ [ items ]
+
+-- A pointer that may be null shows in its place, as 0 if it is and 1 if not.
+abbrev pub add_nullable : Size → (pointer items : ℕ) (arguments : List ℕ) → List ℕ
+add_nullable (previous_u32 _) pointer items arguments = (arguments ++ [ items ]) ++ [ pointer ]
+add_nullable size pointer items arguments = add_items size items (arguments ++ [ pointer ])
+
+abbrev pub add_updated : Pointer → (size : ℕ) (arguments : List ℕ) → Footprint → Footprint
+add_updated p size arguments it = record {
+  arguments = arguments;
+  sent = it.sent ++ [ record { start = p; size = size } ];
+  filled = it.filled ++ [ record { start = p; size = size } ];
+}
+
+abbrev pub add_argument : Argument → Footprint → Footprint
+add_argument (with_u8 n) it = record it { arguments = it.arguments ++ [ n ] }
+add_argument (with_u32 n) it = record it { arguments = it.arguments ++ [ n ] }
+add_argument (with_usize n) it = record it { arguments = it.arguments ++ [ n ] }
+add_argument (sending p size) it = record it {
+  arguments = it.arguments ++ [ size ];
+  sent = it.sent ++ [ record { start = p; size = size } ];
+}
+add_argument (filling p size) it = record it {
+  arguments = it.arguments ++ [ size ];
+  filled = it.filled ++ [ record { start = p; size = size } ];
+}
+add_argument (sending_string p size) it = record it {
+  sent = it.sent ++ [ record { start = p; size = size } ];
+}
+add_argument (filling_struct p size) it = record it {
+  filled = it.filled ++ [ record { start = p; size = size } ];
+}
+add_argument (sending_items size p items) it = record it {
+  arguments = add_nullable size 1 items it.arguments;
+  sent = it.sent ++ [ record { start = p; size = bytes_for size items } ];
+}
+add_argument (filling_items size is_counted p items) it = record it {
+  arguments =
+      cond is_counted (add_items size items it.arguments) (add_nullable size 1 items it.arguments);
+  filled = it.filled ++ [ record { start = p; size = bytes_for size items } ];
+}
+add_argument (sending_none size) it = record it { arguments = add_nullable size 0 0 it.arguments }
+add_argument (filling_none size) it = record it { arguments = add_nullable size 0 0 it.arguments }
+add_argument (updating_struct p size) it = add_updated p size (it.arguments ++ [ 1 ]) it
+add_argument (updating_none _) it = record it { arguments = it.arguments ++ [ 0 ] }
+add_argument (updating_entries p items) it =
+    add_updated p (items * 8) (it.arguments ++ [ items ]) it
+add_argument (updating_size p _) it = add_updated p 4 it.arguments it
+add_argument (updating_room p) it = add_updated p 128 it.arguments it
+add_argument (sending_queued p size flags) it = record it {
+  arguments = it.arguments ++ [ 1, size, flags, 1 ];
+  sent = it.sent ++ type_and_text p size;
+}
+add_argument (filling_queued p size wanted flags) it = record it {
+  arguments = it.arguments ++ [ size, wanted, flags ];
+  filled = it.filled ++ type_and_text p size;
+}
+add_argument (starting_as _) it = it
+
+abbrev pub add_arguments : List Argument → Footprint → Footprint
+add_arguments [] it = it
+add_arguments (first ∷ rest) it = add_arguments rest (add_argument first it)
+
+abbrev pub footprint_of : List Argument → Footprint
+footprint_of arguments = add_arguments arguments (record { arguments = []; sent = []; filled = [] })
+
+abbrev pub passes : CallSignature → (arguments : List ℕ) → Bool
+passes (returns_number _ may_pass _) arguments = may_pass λ index. get_or arguments index 0
+passes (returns_word _ may_pass) arguments = may_pass λ index. get_or arguments index 0
+passes (takes_buffers _ _) _ = false  -- `LoadsList` gives its footprint instead
+passes (takes_header _ _) _ = false
+passes (takes_attribute _) _ = false
+passes stops_program _ = true
+
+abbrev pub is_a_size : Parameter → Bool
+is_a_size (updates_size _) = true
+is_a_size _ = false
+
+abbrev pub bounds_answer : Parameter → Bool
+bounds_answer sends_bytes = true
+bounds_answer fills_bytes = true
+bounds_answer fills_queued = true
+bounds_answer (fills_items (fixed_size _) _) = false
+bounds_answer (fills_items _ is_counted) = is_counted
+bounds_answer _ = false
+
+abbrev pub is_polled : Parameter → Bool
+is_polled updates_entries = true
+is_polled (updates_struct size) = eqb size 128  -- a set of descriptors
+is_polled _ = false
+
+abbrev pub ranges_of : List Buffer → List Range
+ranges_of = map λ (it : Buffer). range it.start.address it.size
+
+abbrev pub any_overlap : List Range → Bool
+any_overlap [] = false
+any_overlap (first ∷ rest) =
+    any (λ (other : Range). ltb other.start (end_of first) && ltb first.start (end_of other)) rest
+    || any_overlap rest
+
+-- A call like `recvfrom`, `ppoll` or `select` needs the buffers that it fills apart.
+abbrev pub keeps_apart : List Parameter → (filled : List Buffer) → Bool
+keeps_apart parameters filled =
+    let reads_late =
+      any is_polled parameters || (any is_a_size parameters && any bounds_answer parameters) in
+    not (reads_late && any_overlap (ranges_of filled))
+
+abbrev pub is_defined : CallSignature → Footprint → Bool
+is_defined signature it =
+    keeps_apart (parameters_of signature) it.filled && passes signature it.arguments
+
+-- ---- A list of buffers
+
+mod _ (target : Target) where
+  abbrev pub list_operands : (descriptor : ℕ) (start : Pointer) (count : ℕ) → List Value
+  list_operands descriptor start count =
+      [ int u32 (pos descriptor), ptr start, size_operand target count ]
+
+  -- The zero is the offset's upper word.
+  abbrev pub option_operands : Position → (offset flags : ℕ) → List Value
+  option_operands at_cursor _ _ = []
+  option_operands at_offset offset _ = [ size_operand target offset ]
+  option_operands with_flags offset flags =
+      [ size_operand target offset, size_operand target 0, int u32 (pos flags) ]
+
+  abbrev pub list_at : Pointer → (count : ℕ) → Buffer
+  list_at start count = record { start = start; size = 2 * word_bytes target * count }
+
+  -- Each item is a raw pointer and then a `usize`. An empty buffer's address is 0.
+  abbrev pub IsList : List Buffer → Bytes → Type 0
+  IsList [] _ = Unit {0}
+  IsList (it ∷ rest) bytes =
+      ((pointer_layout target 0).decode bytes ≡ some (ptr it.start))
+      × (read_number target.endianness (word_bytes target) (from_offset (word_bytes target) bytes)
+          ≡ some it.size)
+      × (0 < it.size ⊎ (it.start.address ≡ 0))
+      × IsList rest (from_offset (2 * word_bytes target) bytes)
+
+abbrev pub IsBefore : Buffer → Buffer → Type 0
+IsBefore a b = a.start.address + a.size ≤ b.start.address
+
+abbrev pub AreApart : (list : Buffer) → List Buffer → Type 0
+AreApart _ [] = Unit {0}
+AreApart list (it ∷ rest) = (IsBefore list it ⊎ IsBefore it list) × AreApart list rest
+
+abbrev pub options_of : Position → (offset flags : ℕ) → List ℕ
+options_of at_cursor _ _ = []
+options_of at_offset offset _ = [ offset ]
+options_of with_flags offset flags = [ offset, 0, flags ]
+
+abbrev pub footprint_with :
+    (fills : Bool) (descriptor : ℕ) (options : List ℕ) → List Buffer → Footprint
+footprint_with fills descriptor options buffers = record {
+  arguments = descriptor ∷ length buffers ∷ options ++ map (λ (it : Buffer). it.size) buffers;
+  sent = cond fills [] buffers;
+  filled = cond fills buffers [];
+}
+
+-- The buffers' sizes come last, and the second argument is how many there are.
+abbrev pub sizes_in : (arguments : List ℕ) → List ℕ
+sizes_in arguments = drop_first (length arguments - get_or arguments 1 0) arguments
+
+-- ---- A message's header
+
+pub record Message : Type 0 where
+  pub address : Option Buffer
+  pub list : Pointer
+  pub buffers : List Buffer
+
+abbrev pub address_of : Message → List Buffer
+address_of it = elim it.address [ some address ↦ [ address ] | none ↦ [] ]
+
+-- What a request shows of the header, with 1 for a pointer that isn't null.
+abbrev pub header_options : (fills : Bool) (address : Option Buffer) → List ℕ
+header_options false none = [ 0, 0, 0, 0 ]
+header_options false (some address) = [ 1, address.size, 0, 0 ]
+header_options true none = [ 0, 0, 0, 0, 1, 1 ]
+header_options true (some _) = [ 1, 1, 0, 0, 1, 1 ]
+
+abbrev pub header_operands : (descriptor : ℕ) (start : Pointer) (flags : ℕ) → List Value
+header_operands descriptor start flags =
+    [ int u32 (pos descriptor), ptr start, int u32 (pos flags) ]
+
+abbrev pub field_of : (start : Pointer) → Range → Buffer
+field_of start it = record {
+  start = record start { address = start.address + it.start };
+  size = it.size;
+}
+
+mod _ (target : Target) where
+  abbrev pub header_at : Pointer → Buffer
+  header_at start = record { start = start; size = 7 * word_bytes target }
+
+  abbrev pub word_in : Bytes → (index : ℕ) → Option ℕ
+  word_in bytes index =
+      read_number target.endianness (word_bytes target)
+        (from_offset (index * word_bytes target) bytes)
+
+  abbrev pub pointer_in : Bytes → (index : ℕ) → Option Value
+  pointer_in bytes index =
+      (pointer_layout target 0).decode (from_offset (index * word_bytes target) bytes)
+
+  abbrev pub HasAddress : Bytes → Option Buffer → Type 0
+  HasAddress bytes none = (word_in bytes 0 ≡ some 0) × (word_in bytes 1 ≡ some 0)
+  HasAddress bytes (some it) =
+      (pointer_in bytes 0 ≡ some (ptr it.start))
+      × (word_in bytes 1 ≡ some it.size)
+      × 0 < it.start.address
+      × 0 < it.size
+      × it.size < 0x1_0000_0000
+
+  -- It has no control data. Its last word may be anything.
+  pub record IsHeader (it : Message) (bytes : Bytes) : Type 0 where
+    pub address : HasAddress bytes it.address
+    pub list : pointer_in bytes 2 ≡ some (ptr it.list)
+    pub count : word_in bytes 3 ≡ some (length it.buffers)
+    pub control : word_in bytes 4 ≡ some 0
+    pub control_size : word_in bytes 5 ≡ some 0
+
+  -- A call that receives reads the address's size, if there is an address.
+  abbrev pub fields_read : Message → List Range
+  fields_read it = map (λ (_ : Buffer). range (word_bytes target) 4) (address_of it)
+
+  -- It writes that back, with the control data's size and the message's flags.
+  abbrev pub fields_written : Message → List Range
+  fields_written it =
+      let word = word_bytes target in
+      fields_read it ++ [ range (5 * word) word, range (6 * word) 4 ]
+
+  abbrev pub message_footprint :
+      (fills : Bool) (descriptor : ℕ) (start : Pointer) (flags : ℕ) → Message → Footprint
+  message_footprint fills descriptor start flags it =
+      record (footprint_with fills descriptor (flags ∷ header_options fills it.address)
+        it.buffers) {
+          sent = cond fills (map (field_of start) (fields_read it)) (it.buffers ++ address_of it);
+          filled =
+              cond fills (it.buffers ++ (address_of it ++ map (field_of start) (fields_written it)))
+                [];
+        }
+
+-- ---- An extended attribute
+
+pub record Attribute : Type 0 where
+  pub directory : ℕ
+  pub path : Buffer
+  pub options : ℕ
+  pub name : Buffer
+  pub value : Buffer
+  pub flags : ℕ
+
+abbrev pub attribute_operands : Target → Attribute → (header : Pointer) → List Value
+attribute_operands target it header = [ int u32 (pos it.directory), ptr it.path.start,
+    int u32 (pos it.options), ptr it.name.start, ptr header, size_operand target 16,
+    size_operand target it.path.size, size_operand target it.name.size ]
+
+abbrev pub u32_in : Target → Bytes → (offset : ℕ) → Option ℕ
+u32_in target bytes offset = read_number target.endianness 4 (from_offset offset bytes)
+
+-- The header has a raw pointer and then two `u32`s.
+pub record HoldsAttribute (target : Target) (it : Attribute) (header : Bytes) : Type 0 where
+  pub start : pointer_in target header 0 ≡ some (ptr it.value.start)
+  pub size : u32_in target header (word_bytes target) ≡ some it.value.size
+  pub flags : u32_in target header (word_bytes target + 4) ≡ some it.flags
+
+pub record IsAttribute (fills : Bool) (it : Attribute) : Type 0 where
+  pub have_bytes : 0 < it.path.size × 0 < it.name.size × 0 < it.value.size
+  pub not_null : 0 < it.value.start.address
+  pub size : it.value.size < 0x1_0000_0000
+  pub flags : it.flags < cond fills 1 0x1_0000_0000
+
+abbrev pub attribute_footprint : (fills : Bool) → Attribute → Footprint
+attribute_footprint fills it = record {
+  arguments = it.directory ∷ it.options ∷ cond fills [] [ 1 ] ++ [ it.value.size, it.flags ];
+  sent = it.path ∷ it.name ∷ cond fills [] [ it.value ];
+  filled = cond fills [ it.value ] [];
+}
+
+-- ---- What a call loads
+
+-- Only the `RWF_` flags that Linux 6.18 has. A write at an offset of -1 needs some flag.
+abbrev pub AreOptions : (fills : Bool) → Position → (offset flags : ℕ) → Type 0
+AreOptions false with_flags offset flags =
+    flags < 0x200 × (offset < 0xffff_ffff_ffff_ffff ⊎ 0 < flags)
+AreOptions _ _ _ flags = flags < 0x200
+
+-- A list has at most 1024 buffers, and none may fill the list or its header. Other calls load nothing.
+abbrev pub LoadsList : Target → SystemCall → CallSignature → Type 0
+LoadsList target row (takes_buffers fills position) =
+    (descriptor : ℕ) (start : Pointer) (buffers : List Buffer) (offset flags : ℕ)
+    → AreOptions fills position offset flags
+    → let operands =
+        list_operands target descriptor start (length buffers)
+        ++ option_operands target position offset flags in
+      let list = list_at target start (length buffers) in
+      ((row.header operands).size ≡ 0)
+      × ((header : Bytes)
+          → (row.list header operands ≡ list)
+            × ((bytes : Bytes)
+                → IsList target buffers bytes
+                → length buffers ≤ 1024
+                → (fills ≡ true → AreApart list buffers)
+                → row.footprint header bytes operands
+                  ≡ some
+                      (footprint_with fills descriptor (options_of position offset flags) buffers)))
+LoadsList target row (takes_header fills may_pass) =
+    (descriptor : ℕ) (start : Pointer) (flags : ℕ) (it : Message)
+    → let operands = header_operands descriptor start flags in
+      let list = list_at target it.list (length it.buffers) in
+      (row.header operands ≡ header_at target start)
+      × ((header : Bytes)
+          → IsHeader target it header
+          → (row.list header operands ≡ list)
+            × ((bytes : Bytes)
+                → IsList target it.buffers bytes
+                → length it.buffers ≤ 1024
+                → may_pass (λ index. get_or [ descriptor, length it.buffers, flags ] index 0) ≡ true
+                → (fills ≡ true
+                    → AreApart list it.buffers × AreApart (header_at target start) it.buffers)
+                → row.footprint header bytes operands
+                  ≡ some (message_footprint target fills descriptor start flags it)))
+LoadsList target row (takes_attribute fills) =
+    (it : Attribute) (start : Pointer) (header : Bytes)
+    → IsAttribute fills it
+    → HoldsAttribute target it header
+    → let operands = attribute_operands target it start in
+      (row.header operands ≡ record { start = start; size = word_bytes target + 8 })
+      × ((row.list header operands).size ≡ 0)
+      × ((list : Bytes) → row.footprint header list operands ≡ some (attribute_footprint fills it))
+LoadsList _ row _ =
+    (header : Bytes) (operands : List Value)
+    → ((row.header operands).size ≡ 0) × ((row.list header operands).size ≡ 0)
+
+-- The count covers all of each buffer before any of the next.
+abbrev pub HasUsed : (count : ℕ) (sizes : List ℕ) (contents : List (List ℕ)) → Type 0
+HasUsed count [] _ = count ≡ 0
+HasUsed count (size ∷ sizes) contents =
+    min count size ≤ length (get_or contents 0 []) × HasUsed (count - size) sizes (drop 1 contents)
+
+-- ---- What is sent, and the answer
+
+-- The last two bytes of each of `poll`'s entries are zero.
+pub data AreUnanswered : (entries : List ℕ) → Type 0 where
+  no_entries : AreUnanswered []
+  next_entry : {a b c d e f : ℕ} {rest : List ℕ}
+      → AreUnanswered rest
+      → AreUnanswered (a ∷ b ∷ c ∷ d ∷ e ∷ f ∷ 0 ∷ 0 ∷ rest)
+
+pub record IsString (bytes : List ℕ) : Type 0 where
+  pub text : List ℕ
+  pub ends : text ++ [ 0 ] ≡ bytes
+  pub no_zero : all (ltb 0) text ≡ true
+  pub is_short : length text < 4096
+
+-- Nothing that this checks may follow a sent buffer that can be null.
+abbrev pub HasForms : List Parameter → (sent : List (List ℕ)) → Type 0
+HasForms [] _ = Unit {0}
+HasForms (sends_string ∷ rest) sent = IsString (get_or sent 0 []) × HasForms rest (drop 1 sent)
+HasForms (sends_bytes ∷ rest) sent = HasForms rest (drop 1 sent)
+HasForms (sends_items _ ∷ rest) sent = HasForms rest (drop 1 sent)
+HasForms (updates_struct _ ∷ rest) sent = HasForms rest (drop 1 sent)
+HasForms (updates_entries ∷ rest) sent =
+    AreUnanswered (get_or sent 0 []) × HasForms rest (drop 1 sent)
+HasForms (updates_size room ∷ rest) sent =
+    (get_or sent 0 [] ≡ [ room % 256, room / 256, 0, 0 ]) × HasForms rest (drop 1 sent)
+HasForms (updates_room ∷ rest) sent = HasForms rest (drop 1 sent)
+HasForms (sends_queued ∷ rest) sent = HasForms rest (drop 1 (drop 1 sent))
+HasForms (starts_as may_start ∷ rest) sent = (may_start sent ≡ true) × HasForms rest sent
+HasForms (_ ∷ rest) sent = HasForms rest sent
+
+abbrev pub past_first : Exchange → Exchange
+past_first call = record call { received = drop 1 call.received }
+
+-- A call counts no more bytes than its buffer had, and one that succeeds fills a whole struct.
+abbrev pub FitsBuffers : Exchange → (count : ℕ) → List Parameter → Type 0
+FitsBuffers _ _ [] = Unit {0}
+FitsBuffers call count (sends_bytes ∷ rest) =
+    count ≤ length (get_or call.request.sent 0 []) × FitsBuffers call count rest
+FitsBuffers call count (fills_bytes ∷ rest) =
+    count ≤ length (get_or call.received 0 []) × FitsBuffers (past_first call) count rest
+FitsBuffers call count (fills_struct size ∷ rest) =
+    size ≤ length (get_or call.received 0 []) × FitsBuffers (past_first call) count rest
+FitsBuffers call count (fills_items size true ∷ rest) =
+    bytes_for size count ≤ length (get_or call.received 0 [])
+    × FitsBuffers (past_first call) count rest
+FitsBuffers call count (fills_items _ false ∷ rest) = FitsBuffers (past_first call) count rest
+FitsBuffers call count (updates_struct _ ∷ rest) = FitsBuffers (past_first call) count rest
+FitsBuffers call count (updates_entries ∷ rest) = FitsBuffers (past_first call) count rest
+FitsBuffers call count (updates_size _ ∷ rest) = FitsBuffers (past_first call) count rest
+FitsBuffers call count (updates_room ∷ rest) = FitsBuffers (past_first call) count rest
+FitsBuffers call count (fills_queued ∷ rest) =
+    8 ≤ length (get_or call.received 0 [])
+    × count ≤ length (get_or (past_first call).received 0 [])
+    × FitsBuffers (past_first (past_first call)) count rest
+FitsBuffers call count (_ ∷ rest) = FitsBuffers call count rest
+
+abbrev pub IsAnswer : CallSignature → Exchange → (result : ℤ) → Type 0
+IsAnswer (returns_number parameters _ none) call (pos count) = FitsBuffers call count parameters
+IsAnswer (returns_number parameters _ (some limit)) call (pos count) =
+    count < limit × FitsBuffers call count parameters
+IsAnswer (returns_number _ _ _) _ (negsuc error) = error < 4095
+IsAnswer (returns_word _ _) _ _ = Unit {0}
+IsAnswer (takes_buffers fills _) call (pos count) =
+    HasUsed count (sizes_in call.request.arguments) (cond fills call.received call.request.sent)
+IsAnswer (takes_buffers _ _) _ (negsuc error) = error < 4095
+IsAnswer (takes_header fills _) call (pos count) =
+    HasUsed count (sizes_in call.request.arguments) (cond fills call.received call.request.sent)
+IsAnswer (takes_header _ _) _ (negsuc error) = error < 4095
+IsAnswer (takes_attribute fills) call (pos count) =
+    count ≤ cond fills (length (get_or call.received 0 [])) 0
+IsAnswer (takes_attribute _) _ (negsuc error) = error < 4095
+IsAnswer stops_program _ _ = Unit {0}
+
+abbrev pub is_an_exit : CallSignature → Bool
+is_an_exit (returns_number _ _ _) = false
+is_an_exit (returns_word _ _) = false
+is_an_exit (takes_buffers _ _) = false
+is_an_exit (takes_header _ _) = false
+is_an_exit (takes_attribute _) = false
+is_an_exit stops_program = true
+
+pub record HasCallAs (reports : Bool) (target : Target) (table : String → Option SystemCall)
+    (name : String) (signature : CallSignature) : Type 0 where
+  pub row : SystemCall
+  pub listed : table name ≡ some row
+  pub kind : is_report name ≡ reports
+  pub loads : LoadsList target row signature
+  pub has_footprint : (arguments : List Argument)
+      → map parameter_of arguments ≡ parameters_of signature
+      → MayLend arguments
+      → is_defined signature (footprint_of arguments) ≡ true
+      → (header list : Bytes)
+      → row.footprint header list (operands_of target arguments) ≡ some (footprint_of arguments)
+  pub accepts :
+      (sent : List (List ℕ)) → HasForms (parameters_of signature) sent → row.accepts sent ≡ true
+  pub stops : row.exits ≡ is_an_exit signature
+  pub answers : (earlier : List Event) (call : Exchange)
+      → row.allows earlier call ≡ true
+      → IsAnswer signature call call.result

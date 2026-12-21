@@ -1,0 +1,167 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Compiles a program whose storage is aligned to 32 by the flat backend, into the folder that the
+//! argument names. It aborts if it finds storage elsewhere, at any depth of the stack.
+
+use base::ItemId;
+use layout::Layouts;
+use mir::Operand::{Constant, Copy};
+use mir::{
+    AbortKind, BinaryOp, BodyBuf, Declaration, Entry, Form, Function, FunctionRef, Generics, IntTy,
+    Intrinsic, List, Mode, Operand, PackedDeclaration, PackedFunction, Repr, Rvalue, Statement,
+    Term, TermBuf, Ty, TypeDefinition, VariantBuf,
+};
+use test_programs::{Backend, Fixed, Program, executable, save};
+use x64_backend::{Compiled, Signatures};
+
+const WORD: Ty = Ty::Int(IntTy::U64);
+
+const STATUS: Ty = Ty::Int(IntTy::U8);
+
+/// Structs of this many words.
+const STRUCTS: [(&str, usize); 3] = [("Empty", 0), ("Small", 4), ("Large", 20)];
+
+#[derive(Drop)]
+struct Flat {
+    backend: flat::Backend,
+    declined: u64,
+}
+
+impl Backend for Flat {
+    fn compile<'a>(
+        &mut self,
+        id: ItemId,
+        function: &'a Function<'a>,
+        layouts: &'a Layouts<'a>,
+        signatures: &'a Signatures<'a>,
+    ) -> Option<Compiled> {
+        let compiled = self.backend.compile(id, function, layouts, signatures);
+        self.declined += compiled.is_none() as u64;
+        compiled
+    }
+}
+
+fn declaration(words: usize) -> PackedDeclaration {
+    let mut variants = VariantBuf::new();
+    variants.push(&List::new(&vec![WORD; words]));
+    PackedDeclaration::new(&Declaration::Type(TypeDefinition {
+        generics: Generics {
+            parameter_count: 0,
+            terms: List::empty(),
+        },
+        variants: variants.as_list(),
+        repr: Repr {
+            orders: List::empty(),
+            discriminants: List::new(&[0]),
+            tag: None,
+            align: 32,
+            valid: None,
+            pack: None,
+            form: Form::Rust,
+        },
+        hides_niche: false,
+    }))
+}
+
+/// Its terms are the structs.
+fn function(parameters: &[Ty], variables: &[Ty], body: &mut BodyBuf) -> PackedFunction {
+    let mut terms = TermBuf::new();
+    for (name, _) in STRUCTS {
+        terms.push(&Term::Named(ItemId::root(name), List::empty()));
+    }
+    body.push(&Statement::Return(Constant(STATUS, 0)));
+    PackedFunction::new(&Function {
+        generics: Generics {
+            parameter_count: 0,
+            terms: terms.as_list(),
+        },
+        parameters: List::new(parameters),
+        result: STATUS,
+        variables: List::new(variables),
+        entry: Entry::Start,
+        body: body.as_body(),
+    })
+}
+
+fn call(body: &mut BodyBuf, result: u32, name: &str, argument: Operand) {
+    let callee = FunctionRef::Function(ItemId::root(name), List::empty());
+    body.push(&Statement::Call(result, callee, List::new(&[argument])));
+}
+
+fn check() -> PackedFunction {
+    let (mut body, mut aborts) = (BodyBuf::new(), BodyBuf::new());
+    let address = Rvalue::Intrinsic(Intrinsic::ExposeProvenance, List::new(&[Copy(0)]));
+    body.push(&Statement::Assign(1, address));
+    let low = Rvalue::Binary(BinaryOp::BitAnd, WORD, Copy(1), Constant(WORD, 31));
+    body.push(&Statement::Assign(1, low));
+    let is_aligned = Rvalue::Binary(BinaryOp::Eq, WORD, Copy(1), Constant(WORD, 0));
+    body.push(&Statement::Assign(2, is_aligned));
+    aborts.push(&Statement::Abort(AbortKind::UserAbort));
+    body.push_cond(Copy(2), &mut BodyBuf::new(), &mut aborts);
+    function(&[Ty::RawPointer], &[WORD, Ty::Bool], &mut body)
+}
+
+/// Checks each struct in a scope of its own, then two that are nested, and goes on by `next`.
+fn descends(next: &str) -> PackedFunction {
+    let mut body = BodyBuf::new();
+    for term in 0..STRUCTS.len() as u32 {
+        let mut inner = BodyBuf::new();
+        call(&mut inner, 1, "check", Copy(4 + term));
+        body.push_storage(4 + term, Ty::Term(term), &mut inner);
+    }
+    let (mut outer, mut inner) = (BodyBuf::new(), BodyBuf::new());
+    call(&mut inner, 1, "check", Copy(7));
+    call(&mut inner, 1, "check", Copy(8));
+    outer.push_storage(8, Ty::Term(0), &mut inner);
+    body.push_storage(7, Ty::Term(1), &mut outer);
+
+    let is_last = Rvalue::Binary(BinaryOp::Eq, WORD, Copy(0), Constant(WORD, 0));
+    body.push(&Statement::Assign(2, is_last));
+    let (mut deeper, less) = (BodyBuf::new(), BinaryOp::Sub(Mode::Wrapping));
+    let depth = Rvalue::Binary(less, WORD, Copy(0), Constant(WORD, 1));
+    deeper.push(&Statement::Assign(3, depth));
+    call(&mut deeper, 1, next, Copy(3));
+    body.push_cond(Copy(2), &mut BodyBuf::new(), &mut deeper);
+
+    let mut variables = vec![STATUS, Ty::Bool, WORD];
+    variables.extend_from_slice(&[Ty::RawPointer; 5]);
+    function(&[WORD], &variables, &mut body)
+}
+
+/// Its frame and the return address take 16 bytes.
+fn passes_on() -> PackedFunction {
+    let mut body = BodyBuf::new();
+    call(&mut body, 1, "descends", Copy(0));
+    function(&[WORD], &[STATUS], &mut body)
+}
+
+fn program() -> Program {
+    let mut body = BodyBuf::new();
+    call(&mut body, 0, "descends", Constant(WORD, 3));
+    call(&mut body, 0, "passes_on", Constant(WORD, 3));
+    let functions = vec![
+        (Fixed::Main.id(), function(&[], &[STATUS], &mut body)),
+        (ItemId::root("check"), check()),
+        (ItemId::root("descends"), descends("passes_on")),
+        (ItemId::root("passes_on"), passes_on()),
+    ];
+    let mut declarations = Vec::new();
+    for (name, words) in STRUCTS {
+        declarations.push((ItemId::root(name), declaration(words)));
+    }
+    Program {
+        functions,
+        declarations,
+    }
+}
+
+fn main() {
+    let mut flat = Flat {
+        backend: flat::Backend::new(),
+        declined: 0,
+    };
+    save("padded", executable(&program(), true, &mut flat));
+    println!("declined: {}", flat.declined);
+}

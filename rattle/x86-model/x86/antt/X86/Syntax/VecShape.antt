@@ -1,0 +1,347 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The common form of vector operands. A vector is a row of lanes; an EVEX mask register selects
+-- the active lanes.
+use X86.Base.Size.{Size, bits as Size-bits}
+use X86.Base.Size.Size.{b64}
+use X86.Init.{Bool, List, Nat, Option, divNat, eqBits, false, id, ◌#◌, ◌/◌, ◌==◌}
+use X86.State.Regs.{KReg, VReg}
+use X86.Std.List
+use X86.Std.Option
+use X86.Syntax.Operand.{
+  Encoding, FloatScalar, FloatSource, Half, Length, MaskOperands, Masking, Merged, MmxMem, OrMmx,
+  Packed, Rounding, Scalar, ScalarForm, ScalarSource, Unary, Unmasked, VecDest, VecForm, VecMem,
+  VecSource, VexLength, Writemask,
+}
+use X86.Syntax.Operand.Encoding.{evex, legacy, vex}
+use X86.Syntax.Operand.FloatScalar.{mem, reg}
+use X86.Syntax.Operand.FloatSource.{broadcast, mem, reg}
+use X86.Syntax.Operand.Length.{v128, v256, v512}
+use X86.Syntax.Operand.Merged.{evex, legacy, vex}
+use X86.Syntax.Operand.OrMmx.{mmx, vec}
+use X86.Syntax.Operand.Packed.{evex, legacy, vex}
+use X86.Syntax.Operand.Rounding.{mxcsr}
+use X86.Syntax.Operand.Scalar.{evex, legacy, vex}
+use X86.Syntax.Operand.ScalarForm.{evex, legacy, vex}
+use X86.Syntax.Operand.ScalarSource.{evex, legacy, vex}
+use X86.Syntax.Operand.Unary.{evex, legacy, vex}
+use X86.Syntax.Operand.Unmasked.{evex, legacy, vex}
+use X86.Syntax.Operand.VecDest.{mem, reg}
+use X86.Syntax.Operand.VecForm.{evex, legacy, vex}
+use X86.Syntax.Operand.VecMem.{mem, reg}
+use X86.Syntax.Operand.VecSource.{broadcast, mem, reg}
+use X86.Syntax.Operand.Writemask.{k1, k2, k3, k4, k5, k6, k7}
+use X86.Syntax.Simd.{Shifted, SignBlend}
+use X86.Syntax.Simd.Shifted.{evex, legacy, mmx, vex}
+use X86.Syntax.Simd.SignBlend.{legacy, vex}
+
+abbrev pub Length-bits : Length → Nat
+Length-bits v128 = 128
+Length-bits v256 = 256
+Length-bits v512 = 512
+
+unfoldable pub VexLength-length : VexLength → Length
+VexLength-length VexLength.v128 = v128
+VexLength-length VexLength.v256 = v256
+
+unfoldable pub Half-index : Half → Nat
+Half-index Half.low = 0
+Half-index Half.high = 1
+
+unfoldable pub xmm0 : VReg
+xmm0 = 0 # 5
+
+unfoldable pub Writemask-reg : Writemask → KReg
+Writemask-reg k1 = record { number = 1 # 3 }
+Writemask-reg k2 = record { number = 2 # 3 }
+Writemask-reg k3 = record { number = 3 # 3 }
+Writemask-reg k4 = record { number = 4 # 3 }
+Writemask-reg k5 = record { number = 5 # 3 }
+Writemask-reg k6 = record { number = 6 # 3 }
+Writemask-reg k7 = record { number = 7 # 3 }
+
+-- What every vector operation needs to know about its operands.
+pub record Shape : Type 0 where
+  pub encoding : Encoding
+  pub length : Length
+  pub lane : Size
+  pub masking : Masking
+
+abbrev pub Shape-bits : (s : Shape) → Nat
+Shape-bits s = Length-bits s.length
+
+unfoldable pub Shape-bytes : (s : Shape) → Nat
+Shape-bytes s = Shape-bits s / 8
+
+unfoldable pub Shape-lanes : (s : Shape) → List Nat
+Shape-lanes s = List.range (Shape-bits s / Size-bits s.lane)
+
+-- A shape without a mask.
+abbrev pub Shape-whole : (encoding : Encoding) (length : Length) (lane : Size) → Shape
+Shape-whole encoding length lane = record {
+  encoding = encoding;
+  length = length;
+  lane = lane;
+  masking = Masking.none;
+}
+
+unfoldable pub VecForm-shape :
+    {Mask : Type 0} (masking : Mask → Masking) (lane : Size) → VecForm Mask → Shape
+VecForm-shape masking lane legacy = Shape-whole legacy v128 lane
+VecForm-shape masking lane (vex length) = Shape-whole vex (VexLength-length length) lane
+VecForm-shape masking lane (evex length mask) = record {
+  encoding = evex;
+  length = length;
+  lane = lane;
+  masking = masking mask;
+}
+
+unfoldable pub merging : (k : Option Writemask) → Masking
+merging k = Option.getD (Option.map Masking.merge k) Masking.none
+
+unfoldable pub VecMem-source : VecMem → VecSource
+VecMem-source (reg v) = reg v
+VecMem-source (mem a) = mem a
+
+unfoldable pub FloatSource-source : FloatSource → VecSource
+FloatSource-source (reg _ v) = reg v
+FloatSource-source (mem a) = mem a
+FloatSource-source (broadcast a) = broadcast a
+
+unfoldable pub FloatScalar-source : FloatScalar → VecSource
+FloatScalar-source (reg _ v) = reg v
+FloatScalar-source (mem a) = mem a
+
+unfoldable pub VecSource-names : (v : VReg) → VecSource → Bool
+VecSource-names v (reg u) = u == v
+VecSource-names v _ = false
+
+-- The common form of `Unary`, `Packed`, `Unmasked` and `Scalar`.
+pub record Operands : Type 0 where
+  pub shape : Shape
+  pub dst : VReg
+  pub left : VReg
+  pub right : VecSource
+
+unfoldable pub Unary-operands :
+    {Last : Type 0} (source : Last → VecSource) (lane : Size) → Unary Last → Operands
+Unary-operands source lane (legacy dst src) = record {
+  shape = Shape-whole legacy v128 lane;
+  dst = dst;
+  left = dst;
+  right = VecMem-source src;
+}
+Unary-operands source lane (vex length dst src) = record {
+  shape = Shape-whole vex (VexLength-length length) lane;
+  dst = dst;
+  left = dst;
+  right = VecMem-source src;
+}
+Unary-operands source lane (evex length masking dst src) = record {
+  shape = record { encoding = evex; length = length; lane = lane; masking = masking };
+  dst = dst;
+  left = dst;
+  right = source src;
+}
+
+unfoldable pub Packed-operands :
+    {Last : Type 0} (source : Last → VecSource) (lane : Size) → Packed Last → Operands
+Packed-operands source lane (legacy dst right) = record {
+  shape = Shape-whole legacy v128 lane;
+  dst = dst;
+  left = dst;
+  right = VecMem-source right;
+}
+Packed-operands source lane (vex length dst left right) = record {
+  shape = Shape-whole vex (VexLength-length length) lane;
+  dst = dst;
+  left = left;
+  right = VecMem-source right;
+}
+Packed-operands source lane (evex length masking dst left right) = record {
+  shape = record { encoding = evex; length = length; lane = lane; masking = masking };
+  dst = dst;
+  left = left;
+  right = source right;
+}
+
+unfoldable pub Unmasked-operands : Unmasked → Operands
+Unmasked-operands (legacy dst right) = record {
+  shape = Shape-whole legacy v128 b64;
+  dst = dst;
+  left = dst;
+  right = VecMem-source right;
+}
+Unmasked-operands (vex length dst left right) = record {
+  shape = Shape-whole vex (VexLength-length length) b64;
+  dst = dst;
+  left = left;
+  right = VecMem-source right;
+}
+Unmasked-operands (evex length dst left right) = record {
+  shape = Shape-whole evex length b64;
+  dst = dst;
+  left = left;
+  right = VecMem-source right;
+}
+
+unfoldable pub Scalar-operands :
+    {Last : Type 0} (source : Last → VecSource) (lane : Size) → Scalar Last → Operands
+Scalar-operands source lane (legacy dst right) = record {
+  shape = Shape-whole legacy v128 lane;
+  dst = dst;
+  left = dst;
+  right = VecMem-source right;
+}
+Scalar-operands source lane (vex dst left right) = record {
+  shape = Shape-whole vex v128 lane;
+  dst = dst;
+  left = left;
+  right = VecMem-source right;
+}
+Scalar-operands source lane (evex masking dst left right) = record {
+  shape = record { encoding = evex; length = v128; lane = lane; masking = masking };
+  dst = dst;
+  left = left;
+  right = source right;
+}
+
+unfoldable pub ScalarSource-shape : (lane : Size) → ScalarSource → Shape
+ScalarSource-shape lane (legacy _) = Shape-whole legacy v128 lane
+ScalarSource-shape lane (vex _) = Shape-whole vex v128 lane
+ScalarSource-shape lane (evex _) = Shape-whole evex v128 lane
+
+unfoldable pub ScalarSource-source : ScalarSource → VecSource
+ScalarSource-source (legacy src) = VecMem-source src
+ScalarSource-source (vex src) = VecMem-source src
+ScalarSource-source (evex src) = FloatScalar-source src
+
+unfoldable pub ScalarForm-shape :
+    {Mask : Type 0} (masking : Mask → Masking) (lane : Size) → ScalarForm Mask → Shape
+ScalarForm-shape masking lane legacy = Shape-whole legacy v128 lane
+ScalarForm-shape masking lane vex = Shape-whole vex v128 lane
+ScalarForm-shape masking lane (evex mask) = record {
+  encoding = evex;
+  length = v128;
+  lane = lane;
+  masking = masking mask;
+}
+
+unfoldable pub Merged-form : {Mask Source : Type 0} → Merged Mask Source → ScalarForm Mask
+Merged-form (legacy _ _) = legacy
+Merged-form (vex _ _ _) = vex
+Merged-form (evex mask _ _ _) = evex mask
+
+unfoldable pub Merged-dst : {Mask Source : Type 0} → Merged Mask Source → VReg
+Merged-dst (legacy dst _) = dst
+Merged-dst (vex dst _ _) = dst
+Merged-dst (evex _ dst _ _) = dst
+
+-- The register whose other lanes are kept: in the legacy form, the destination.
+unfoldable pub Merged-left : {Mask Source : Type 0} → Merged Mask Source → VReg
+Merged-left (legacy left _) = left
+Merged-left (vex _ left _) = left
+Merged-left (evex _ _ left _) = left
+
+unfoldable pub Merged-src : {Mask Source : Type 0} → Merged Mask Source → Source
+Merged-src (legacy _ src) = src
+Merged-src (vex _ _ src) = src
+Merged-src (evex _ _ _ src) = src
+
+unfoldable pub VecDest-shape : (lane : Size) → VecDest → Shape
+VecDest-shape lane (reg form _ _) = VecForm-shape id lane form
+VecDest-shape lane (mem form _ _) = VecForm-shape merging lane form
+
+unfoldable pub VecDest-src : VecDest → VReg
+VecDest-src (reg _ _ src) = src
+VecDest-src (mem _ _ src) = src
+
+unfoldable pub MaskOperands-shape : {Last : Type 0} (lane : Size) (t : MaskOperands Last) → Shape
+MaskOperands-shape lane t = record {
+  encoding = evex;
+  length = t.length;
+  lane = lane;
+  masking = merging t.mask;
+}
+
+unfoldable pub Shifted-embed : Shifted → OrMmx (Unary VecSource)
+Shifted-embed (mmx dst) = mmx dst (MmxMem.reg dst)
+Shifted-embed (legacy dst) = vec (legacy dst (reg dst))
+Shifted-embed (vex length dst src) = vec (vex length dst (reg src))
+Shifted-embed (evex length masking dst src) = vec (evex length masking dst src)
+
+unfoldable pub SignBlend-sources : SignBlend → Unmasked
+SignBlend-sources (legacy dst right) = legacy dst right
+SignBlend-sources (vex length dst left right _) = vex length dst left right
+
+unfoldable pub SignBlend-selector : SignBlend → VReg
+SignBlend-selector (legacy _ _) = xmm0
+SignBlend-selector (vex _ _ _ _ selector) = selector
+
+-- ## Encodings
+
+unfoldable pub VecForm-encoding : {Mask : Type 0} → VecForm Mask → Encoding
+VecForm-encoding legacy = legacy
+VecForm-encoding (vex _) = vex
+VecForm-encoding (evex _ _) = evex
+
+unfoldable pub Unary-encoding : {Last : Type 0} → Unary Last → Encoding
+Unary-encoding (legacy _ _) = legacy
+Unary-encoding (vex _ _ _) = vex
+Unary-encoding (evex _ _ _ _) = evex
+
+unfoldable pub Packed-encoding : {Last : Type 0} → Packed Last → Encoding
+Packed-encoding (legacy _ _) = legacy
+Packed-encoding (vex _ _ _ _) = vex
+Packed-encoding (evex _ _ _ _ _) = evex
+
+unfoldable pub Unmasked-encoding : Unmasked → Encoding
+Unmasked-encoding (legacy _ _) = legacy
+Unmasked-encoding (vex _ _ _ _) = vex
+Unmasked-encoding (evex _ _ _ _) = evex
+
+unfoldable pub Scalar-encoding : {Last : Type 0} → Scalar Last → Encoding
+Scalar-encoding (legacy _ _) = legacy
+Scalar-encoding (vex _ _ _) = vex
+Scalar-encoding (evex _ _ _ _) = evex
+
+unfoldable pub ScalarSource-encoding : ScalarSource → Encoding
+ScalarSource-encoding (legacy _) = legacy
+ScalarSource-encoding (vex _) = vex
+ScalarSource-encoding (evex _) = evex
+
+unfoldable pub Merged-encoding : {Last Mask : Type 0} → Merged Mask Last → Encoding
+Merged-encoding (legacy _ _) = legacy
+Merged-encoding (vex _ _ _) = vex
+Merged-encoding (evex _ _ _ _) = evex
+
+unfoldable pub VecDest-encoding : VecDest → Encoding
+VecDest-encoding (reg form _ _) = VecForm-encoding form
+VecDest-encoding (mem form _ _) = VecForm-encoding form
+
+-- Only the last source of an EVEX form sets rounding.
+
+unfoldable pub FloatSource-rounding : FloatSource → Rounding
+FloatSource-rounding (reg rounding _) = rounding
+FloatSource-rounding _ = mxcsr
+
+unfoldable pub FloatScalar-rounding : FloatScalar → Rounding
+FloatScalar-rounding (reg rounding _) = rounding
+FloatScalar-rounding (mem _) = mxcsr
+
+unfoldable pub Unary-rounding : {Last : Type 0} (rounding : Last → Rounding) → Unary Last → Rounding
+Unary-rounding rounding (evex _ _ _ src) = rounding src
+Unary-rounding rounding _ = mxcsr
+
+unfoldable pub Packed-rounding : Packed FloatSource → Rounding
+Packed-rounding (evex _ _ _ _ right) = FloatSource-rounding right
+Packed-rounding _ = mxcsr
+
+unfoldable pub Scalar-rounding : Scalar FloatScalar → Rounding
+Scalar-rounding (evex _ _ _ right) = FloatScalar-rounding right
+Scalar-rounding _ = mxcsr
+
+unfoldable pub ScalarSource-rounding : ScalarSource → Rounding
+ScalarSource-rounding (evex src) = FloatScalar-rounding src
+ScalarSource-rounding _ = mxcsr

@@ -1,0 +1,346 @@
+-- Copyright (c) 2016 Intel Corporation
+-- Copyright (c) 2019 Intel Corporation
+-- Copyright (c) 2020 Intel Corporation
+-- Copyright (c) 2021 Intel Corporation
+-- Copyright (c) 2022 Intel Corporation
+-- Copyright (c) 2023 Intel Corporation
+-- Copyright (c) 2024 Intel Corporation
+--
+--   Licensed under the Apache License, Version 2.0 (the "License");
+--   you may not use this file except in compliance with the License.
+--   You may obtain a copy of the License at
+--
+--       http://www.apache.org/licenses/LICENSE-2.0
+--
+--   Unless required by applicable law or agreed to in writing, software
+--   distributed under the License is distributed on an "AS IS" BASIS,
+--   WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+--   See the License for the specific language governing permissions and
+--   limitations under the License.
+-- Modified by Anthropic, 2026-12-13
+-- Mirrors the Lean file of the same name.
+-- Forms of conversions between number formats.
+--
+-- Modified from the data files of Intel XED, Copyright (c) 2016-2024 Intel Corporation (NOTICE).
+use X86.Base.Size.{Size16Up, Size32Up}
+use X86.Base.Size.Size16Up.{b16, b32, b64}
+use X86.Base.Size.Size32Up.{b32, b64}
+use X86.Config.Feature
+use X86.Config.Feature.{Feature, avx10, avx512bf16, avx512dq, avx512fp16, avxNeConvert, f16c, sse2}
+use X86.Decode.DecodeM.{TupleType}
+use X86.Decode.DecodeM.TupleType.{bytes, full, half, halfMem, quarter}
+use X86.Decode.Head.{MandatoryPrefix}
+use X86.Decode.Head.MandatoryPrefix.{np, p66, pF2, pF3}
+use X86.Decode.Line.{
+  Encodings, WBit, evex, evex16, evex32, evex64, evexScalar, evexScalar16, evexScalar32,
+  evexScalar64, evexWhen, sse, vex, vexAvx,
+}
+use X86.Decode.Line.WBit.{size32, size64, w0, w1, wig}
+use X86.Decode.Line.When.{avx10Aux, avx10v2}
+use X86.Encode.Field.{
+  encoding, er, floatScalar, floatSource, gprMem, ignoredEr, imm8, length, masking, mem, mergeInto,
+  mmxMem, mmxReg, modeByte, noEr, opSize32or64, packed, regGpr, sae, scalar, scalarSource, unary,
+  vecDest, vecMem, vecReg, vecRm, vecSource, vectorGpr, vexLength, vvvvVec,
+}
+use X86.Encode.Form.{Form, vector, vectorIf}
+use X86.Encode.Operands.{Operands}
+use X86.Encode.SimdField.{bf16Sae, fromGprRounding}
+use X86.Init.{List, Nat, [], ◌∷◌}
+use X86.Syntax.General.{Sign}
+use X86.Syntax.General.Sign.{signed, unsigned}
+use X86.Syntax.Operand.{Encoding, FloatSource, Length, Rounding, Unary}
+use X86.Syntax.Simd.{
+  Conversion, Elements, Format16, Format8, Fraction, IeeePrecision, Precision, SimdConvert,
+  SsePrecision, TooLarge,
+}
+use X86.Syntax.Simd.Elements.{broadcast, even, odd}
+use X86.Syntax.Simd.Format16.{bfloat16, half}
+use X86.Syntax.Simd.Format8.{bf8, hf8}
+use X86.Syntax.Simd.Fraction.{rounded, truncated}
+use X86.Syntax.Simd.IeeePrecision.{double, half, single}
+use X86.Syntax.Simd.Precision.{bfloat16, half, single}
+use X86.Syntax.Simd.SsePrecision.{double, single}
+use X86.Syntax.Simd.TooLarge.{largest, notFinite}
+
+unfoldable pub floatRoundingTo : IeeePrecision → IeeePrecision → Rounding → Operands
+floatRoundingTo half _ = sae
+floatRoundingTo single double = sae
+floatRoundingTo _ _ = er
+
+unfoldable pub intRounding : Size16Up → IeeePrecision → Rounding → Operands
+intRounding b32 double = ignoredEr
+intRounding _ _ = er
+
+unfoldable pub fractionRounding : Fraction → Rounding → Operands
+fractionRounding rounded = er
+fractionRounding truncated = sae
+
+unfoldable pub byteRounding : Fraction → Precision → Rounding → Operands
+byteRounding rounded bfloat16 = noEr
+byteRounding truncated bfloat16 = bf16Sae
+byteRounding fraction _ = fractionRounding fraction
+
+unfoldable pub floatToFloat : (x : List Operands) → IeeePrecision → IeeePrecision → List Form
+floatToFloat x half single = vector p66 0x0613 [ evex [ avx512fp16 ] w0 (half 2) ] x  -- VCVTPH2PSX
+floatToFloat x half double = vector np 0x055A [ evex [ avx512fp16 ] w0 (quarter 2) ] x  -- VCVTPH2PD
+floatToFloat x single half = vector p66 0x051D [ evex [ avx512fp16 ] w0 (full 4) ] x  -- VCVTPS2PHX
+floatToFloat x single double =  -- CVTPS2PD
+    vector np 0x0F5A [ sse [ sse2 ], vexAvx, evex [] w0 (half 4) ] x
+floatToFloat x double half = vector p66 0x055A [ evex [ avx512fp16 ] w1 (full 8) ] x  -- VCVTPD2PH
+floatToFloat x double single = vector p66 0x0F5A [ sse [ sse2 ], vexAvx, evex64 ] x  -- CVTPD2PS
+floatToFloat x _ _ = []
+
+unfoldable pub intToFloat : (x : List Operands) → Sign → Size16Up → IeeePrecision → List Form
+intToFloat x unsigned b16 half = vector pF2 0x057D [ evex16 ] x  -- VCVTUW2PH
+intToFloat x unsigned b32 half =  -- VCVTUDQ2PH
+    vector pF2 0x057A [ evex [ avx512fp16 ] w0 (full 4) ] x
+intToFloat x unsigned b32 single = vector pF2 0x0F7A [ evex32 ] x  -- VCVTUDQ2PS
+intToFloat x unsigned b32 double = vector pF3 0x0F7A [ evex [] w0 (half 4) ] x  -- VCVTUDQ2PD
+intToFloat x unsigned b64 half =  -- VCVTUQQ2PH
+    vector pF2 0x057A [ evex [ avx512fp16 ] w1 (full 8) ] x
+intToFloat x unsigned b64 single =  -- VCVTUQQ2PS
+    vector pF2 0x0F7A [ evex [ avx512dq ] w1 (full 8) ] x
+intToFloat x unsigned b64 double =  -- VCVTUQQ2PD
+    vector pF3 0x0F7A [ evex [ avx512dq ] w1 (full 8) ] x
+intToFloat x signed b16 half = vector pF3 0x057D [ evex16 ] x  -- VCVTW2PH
+intToFloat x signed b32 half = vector np 0x055B [ evex [ avx512fp16 ] w0 (full 4) ] x  -- VCVTDQ2PH
+intToFloat x signed b32 single = vector np 0x0F5B [ sse [ sse2 ], vexAvx, evex32 ] x  -- CVTDQ2PS
+intToFloat x signed b32 double =  -- CVTDQ2PD
+    vector pF3 0x0FE6 [ sse [ sse2 ], vexAvx, evex [] w0 (half 4) ] x
+intToFloat x signed b64 half = vector np 0x055B [ evex [ avx512fp16 ] w1 (full 8) ] x  -- VCVTQQ2PH
+intToFloat x signed b64 single = vector np 0x0F5B [ evex [ avx512dq ] w1 (full 8) ] x  -- VCVTQQ2PS
+intToFloat x signed b64 double = vector pF3 0x0FE6 [ evex [ avx512dq ] w1 (full 8) ] x  -- VCVTQQ2PD
+intToFloat x _ _ _ = []
+
+unfoldable pub roundedToInt : (x : List Operands) → IeeePrecision → Sign → Size16Up → List Form
+roundedToInt x half unsigned b16 = vector np 0x057D [ evex16 ] x  -- VCVTPH2UW
+roundedToInt x half unsigned b32 =  -- VCVTPH2UDQ
+    vector np 0x0579 [ evex [ avx512fp16 ] w0 (half 2) ] x
+roundedToInt x half unsigned b64 =  -- VCVTPH2UQQ
+    vector p66 0x0579 [ evex [ avx512fp16 ] w0 (quarter 2) ] x
+roundedToInt x half signed b16 = vector p66 0x057D [ evex16 ] x  -- VCVTPH2W
+roundedToInt x half signed b32 =  -- VCVTPH2DQ
+    vector p66 0x055B [ evex [ avx512fp16 ] w0 (half 2) ] x
+roundedToInt x half signed b64 =  -- VCVTPH2QQ
+    vector p66 0x057B [ evex [ avx512fp16 ] w0 (quarter 2) ] x
+roundedToInt x single unsigned b32 = vector np 0x0F79 [ evex32 ] x  -- VCVTPS2UDQ
+roundedToInt x single unsigned b64 =  -- VCVTPS2UQQ
+    vector p66 0x0F79 [ evex [ avx512dq ] w0 (half 4) ] x
+roundedToInt x single signed b32 = vector p66 0x0F5B [ sse [ sse2 ], vexAvx, evex32 ] x  -- CVTPS2DQ
+roundedToInt x single signed b64 =  -- VCVTPS2QQ
+    vector p66 0x0F7B [ evex [ avx512dq ] w0 (half 4) ] x
+roundedToInt x double unsigned b32 = vector np 0x0F79 [ evex64 ] x  -- VCVTPD2UDQ
+roundedToInt x double unsigned b64 =  -- VCVTPD2UQQ
+    vector p66 0x0F79 [ evex [ avx512dq ] w1 (full 8) ] x
+roundedToInt x double signed b32 = vector pF2 0x0FE6 [ sse [ sse2 ], vexAvx, evex64 ] x  -- CVTPD2DQ
+roundedToInt x double signed b64 =  -- VCVTPD2QQ
+    vector p66 0x0F7B [ evex [ avx512dq ] w1 (full 8) ] x
+roundedToInt x _ _ _ = []
+
+unfoldable pub truncatedToInt : (x : List Operands) → IeeePrecision → Sign → Size16Up → List Form
+truncatedToInt x half unsigned b16 = vector np 0x057C [ evex16 ] x  -- VCVTTPH2UW
+truncatedToInt x half unsigned b32 =  -- VCVTTPH2UDQ
+    vector np 0x0578 [ evex [ avx512fp16 ] w0 (half 2) ] x
+truncatedToInt x half unsigned b64 =  -- VCVTTPH2UQQ
+    vector p66 0x0578 [ evex [ avx512fp16 ] w0 (quarter 2) ] x
+truncatedToInt x half signed b16 = vector p66 0x057C [ evex16 ] x  -- VCVTTPH2W
+truncatedToInt x half signed b32 =  -- VCVTTPH2DQ
+    vector pF3 0x055B [ evex [ avx512fp16 ] w0 (half 2) ] x
+truncatedToInt x half signed b64 =  -- VCVTTPH2QQ
+    vector p66 0x057A [ evex [ avx512fp16 ] w0 (quarter 2) ] x
+truncatedToInt x single unsigned b32 = vector np 0x0F78 [ evex32 ] x  -- VCVTTPS2UDQ
+truncatedToInt x single unsigned b64 =  -- VCVTTPS2UQQ
+    vector p66 0x0F78 [ evex [ avx512dq ] w0 (half 4) ] x
+truncatedToInt x single signed b32 =  -- CVTTPS2DQ
+    vector pF3 0x0F5B [ sse [ sse2 ], vexAvx, evex32 ] x
+truncatedToInt x single signed b64 =  -- VCVTTPS2QQ
+    vector p66 0x0F7A [ evex [ avx512dq ] w0 (half 4) ] x
+truncatedToInt x double unsigned b32 = vector np 0x0F78 [ evex64 ] x  -- VCVTTPD2UDQ
+truncatedToInt x double unsigned b64 =  -- VCVTTPD2UQQ
+    vector p66 0x0F78 [ evex [ avx512dq ] w1 (full 8) ] x
+truncatedToInt x double signed b32 =  -- CVTTPD2DQ
+    vector p66 0x0FE6 [ sse [ sse2 ], vexAvx, evex64 ] x
+truncatedToInt x double signed b64 =  -- VCVTTPD2QQ
+    vector p66 0x0F7A [ evex [ avx512dq ] w1 (full 8) ] x
+truncatedToInt x _ _ _ = []
+
+unfoldable pub avx10v2Op :
+    (p : MandatoryPrefix) (code : Nat) (w : WBit) (t : TupleType) → List Operands → List Form
+avx10v2Op p code w t = vectorIf [ avx10v2 ] p code [ evex [ avx10 ] w t ]
+
+unfoldable pub toSaturated : (x : List Operands) → SsePrecision → Sign → Size32Up → List Form
+toSaturated x single unsigned b32 = avx10v2Op np 0x056C w0 (full 4) x  -- VCVTTPS2UDQS
+toSaturated x single unsigned b64 = avx10v2Op p66 0x056C w0 (half 4) x  -- VCVTTPS2UQQS
+toSaturated x single signed b32 = avx10v2Op np 0x056D w0 (full 4) x  -- VCVTTPS2DQS
+toSaturated x single signed b64 = avx10v2Op p66 0x056D w0 (half 4) x  -- VCVTTPS2QQS
+toSaturated x double unsigned b32 = avx10v2Op np 0x056C w1 (full 8) x  -- VCVTTPD2UDQS
+toSaturated x double unsigned b64 = avx10v2Op p66 0x056C w1 (full 8) x  -- VCVTTPD2UQQS
+toSaturated x double signed b32 = avx10v2Op np 0x056D w1 (full 8) x  -- VCVTTPD2DQS
+toSaturated x double signed b64 = avx10v2Op p66 0x056D w1 (full 8) x  -- VCVTTPD2QQS
+
+unfoldable pub toByte : (x : List Operands) → Fraction → Precision → Sign → List Form
+toByte x rounded half unsigned = avx10v2Op np 0x056B w0 (full 2) x  -- VCVTPH2IUBS
+toByte x rounded half signed = avx10v2Op np 0x0569 w0 (full 2) x  -- VCVTPH2IBS
+toByte x rounded single unsigned = avx10v2Op p66 0x056B w0 (full 4) x  -- VCVTPS2IUBS
+toByte x rounded single signed = avx10v2Op p66 0x0569 w0 (full 4) x  -- VCVTPS2IBS
+toByte x rounded bfloat16 unsigned = avx10v2Op pF2 0x056B w0 (full 2) x  -- VCVTBF162IUBS
+toByte x rounded bfloat16 signed = avx10v2Op pF2 0x0569 w0 (full 2) x  -- VCVTBF162IBS
+toByte x truncated half unsigned = avx10v2Op np 0x056A w0 (full 2) x  -- VCVTTPH2IUBS
+toByte x truncated half signed = avx10v2Op np 0x0568 w0 (full 2) x  -- VCVTTPH2IBS
+toByte x truncated single unsigned = avx10v2Op p66 0x056A w0 (full 4) x  -- VCVTTPS2IUBS
+toByte x truncated single signed = avx10v2Op p66 0x0568 w0 (full 4) x  -- VCVTTPS2IBS
+toByte x truncated bfloat16 unsigned = avx10v2Op pF2 0x056A w0 (full 2) x  -- VCVTTBF162IUBS
+toByte x truncated bfloat16 signed = avx10v2Op pF2 0x0568 w0 (full 2) x  -- VCVTTBF162IBS
+toByte x _ _ _ = []
+
+unfoldable pub conversion : (x : Unary FloatSource) → Conversion → List Form
+conversion x (Conversion.float src dst) =
+    floatToFloat [ unary (floatSource (floatRoundingTo src dst)) x ] src dst
+conversion x (Conversion.fromInt sign src dst) =
+    intToFloat [ unary (floatSource (intRounding src dst)) x ] sign src dst
+conversion x (Conversion.toInt rounded src sign dst) =
+    roundedToInt [ unary (floatSource er) x ] src sign dst
+conversion x (Conversion.toInt truncated src sign dst) =
+    truncatedToInt [ unary (floatSource sae) x ] src sign dst
+conversion x (Conversion.toSaturated src sign dst) =
+    toSaturated [ unary (floatSource sae) x ] src sign dst
+conversion x (Conversion.toByte fraction src sign) =
+    toByte [ unary (floatSource (byteRounding fraction src)) x ] fraction src sign
+
+unfoldable pub scalarToScalar : (x : List Operands) → IeeePrecision → IeeePrecision → List Form
+scalarToScalar x half single = vector np 0x0613 [ evexScalar16 ] x  -- VCVTSH2SS
+scalarToScalar x half double = vector pF3 0x055A [ evexScalar16 ] x  -- VCVTSH2SD
+scalarToScalar x single half =  -- VCVTSS2SH
+    vector np 0x051D [ evexScalar [ avx512fp16 ] w0 (bytes 4) ] x
+scalarToScalar x single double =  -- CVTSS2SD
+    vector pF3 0x0F5A [ sse [ sse2 ], vexAvx, evexScalar32 ] x
+scalarToScalar x double half =  -- VCVTSD2SH
+    vector pF2 0x055A [ evexScalar [ avx512fp16 ] w1 (bytes 8) ] x
+scalarToScalar x double single =  -- CVTSD2SS
+    vector pF2 0x0F5A [ sse [ sse2 ], vexAvx, evexScalar64 ] x
+scalarToScalar x _ _ = []
+
+unfoldable pub evexInt32 : (needs : List Feature) → Encodings
+evexInt32 needs = evexScalar needs size32 (bytes 4)
+
+unfoldable pub evexInt64 : (needs : List Feature) → Encodings
+evexInt64 needs = evexScalar needs size64 (bytes 8)
+
+unfoldable pub fromGpr : (x : List Operands) → Sign → IeeePrecision → List Form
+fromGpr x unsigned half =  -- VCVTUSI2SH
+    vector pF3 0x057B [ evexInt32 [ avx512fp16 ], evexInt64 [ avx512fp16 ] ] x
+fromGpr x unsigned single = vector pF3 0x0F7B [ evexInt32 [], evexInt64 [] ] x  -- VCVTUSI2SS
+fromGpr x unsigned double = vector pF2 0x0F7B [ evexInt32 [], evexInt64 [] ] x  -- VCVTUSI2SD
+fromGpr x signed half =  -- VCVTSI2SH
+    vector pF3 0x052A [ evexInt32 [ avx512fp16 ], evexInt64 [ avx512fp16 ] ] x
+fromGpr x signed single =  -- CVTSI2SS
+    vector pF3 0x0F2A [ sse [ Feature.sse ], vexAvx, evexInt32 [], evexInt64 [] ] x
+fromGpr x signed double =  -- CVTSI2SD
+    vector pF2 0x0F2A [ sse [ sse2 ], vexAvx, evexInt32 [], evexInt64 [] ] x
+
+unfoldable pub toGpr : (x : List Operands) → Fraction → IeeePrecision → Sign → List Form
+toGpr x rounded half unsigned =  -- VCVTSH2USI
+    vector pF3 0x0579 [ evexScalar [ avx512fp16 ] wig (bytes 2) ] x
+toGpr x rounded half signed =  -- VCVTSH2SI
+    vector pF3 0x052D [ evexScalar [ avx512fp16 ] wig (bytes 2) ] x
+toGpr x rounded single unsigned = vector pF3 0x0F79 [ evexScalar [] wig (bytes 4) ] x  -- VCVTSS2USI
+toGpr x rounded single signed =  -- CVTSS2SI
+    vector pF3 0x0F2D [ sse [ Feature.sse ], vexAvx, evexScalar [] wig (bytes 4) ] x
+toGpr x rounded double unsigned = vector pF2 0x0F79 [ evexScalar [] wig (bytes 8) ] x  -- VCVTSD2USI
+toGpr x rounded double signed =  -- CVTSD2SI
+    vector pF2 0x0F2D [ sse [ sse2 ], vexAvx, evexScalar [] wig (bytes 8) ] x
+toGpr x truncated half unsigned =  -- VCVTTSH2USI
+    vector pF3 0x0578 [ evexScalar [ avx512fp16 ] wig (bytes 2) ] x
+toGpr x truncated half signed =  -- VCVTTSH2SI
+    vector pF3 0x052C [ evexScalar [ avx512fp16 ] wig (bytes 2) ] x
+toGpr x truncated single unsigned =  -- VCVTTSS2USI
+    vector pF3 0x0F78 [ evexScalar [] wig (bytes 4) ] x
+toGpr x truncated single signed =  -- CVTTSS2SI
+    vector pF3 0x0F2C [ sse [ Feature.sse ], vexAvx, evexScalar [] wig (bytes 4) ] x
+toGpr x truncated double unsigned =  -- VCVTTSD2USI
+    vector pF2 0x0F78 [ evexScalar [] wig (bytes 8) ] x
+toGpr x truncated double signed =  -- CVTTSD2SI
+    vector pF2 0x0F2C [ sse [ sse2 ], vexAvx, evexScalar [] wig (bytes 8) ] x
+
+unfoldable pub toGprSaturated : (x : List Operands) → SsePrecision → Sign → List Form
+toGprSaturated x single unsigned =  -- VCVTTSS2USIS
+    vector pF3 0x056C [ evexWhen avx10v2 wig (bytes 4) ] x
+toGprSaturated x single signed =  -- VCVTTSS2SIS
+    vector pF3 0x056D [ evexWhen avx10v2 wig (bytes 4) ] x
+toGprSaturated x double unsigned =  -- VCVTTSD2USIS
+    vector pF2 0x056C [ evexWhen avx10v2 wig (bytes 8) ] x
+toGprSaturated x double signed =  -- VCVTTSD2SIS
+    vector pF2 0x056D [ evexWhen avx10v2 wig (bytes 8) ] x
+
+unfoldable pub loadSingles : (x : List Operands) → Format16 → Elements → List Form
+loadSingles x half even = vector p66 0x0F38B0 [ vex [ avxNeConvert ] w0 ] x  -- VCVTNEEPH2PS
+loadSingles x half odd = vector np 0x0F38B0 [ vex [ avxNeConvert ] w0 ] x  -- VCVTNEOPH2PS
+loadSingles x half broadcast = vector p66 0x0F38B1 [ vex [ avxNeConvert ] w0 ] x  -- VBCSTNESH2PS
+loadSingles x bfloat16 even = vector pF3 0x0F38B0 [ vex [ avxNeConvert ] w0 ] x  -- VCVTNEEBF162PS
+loadSingles x bfloat16 odd = vector pF2 0x0F38B0 [ vex [ avxNeConvert ] w0 ] x  -- VCVTNEOBF162PS
+loadSingles x bfloat16 broadcast =  -- VBCSTNEBF162PS
+    vector pF3 0x0F38B1 [ vex [ avxNeConvert ] w0 ] x
+
+unfoldable pub fp8Code : Format8 → TooLarge → Nat
+fp8Code bf8 notFinite = 0x0F3874  -- VCVTPH2BF8 VCVT2PH2BF8 VCVTBIASPH2BF8
+fp8Code bf8 largest = 0x0574  -- VCVTPH2BF8S VCVT2PH2BF8S VCVTBIASPH2BF8S
+fp8Code hf8 notFinite = 0x0518  -- VCVTPH2HF8 VCVT2PH2HF8 VCVTBIASPH2HF8
+fp8Code hf8 largest = 0x051B  -- VCVTPH2HF8S VCVT2PH2HF8S VCVTBIASPH2HF8S
+
+unfoldable pub toFp8 :
+    (p : MandatoryPrefix) (format : Format8) (tooLarge : TooLarge) → List Operands → List Form
+toFp8 p format tooLarge = vector p (fp8Code format tooLarge) [ evexWhen avx10Aux w0 (full 2) ]
+
+unfoldable pub toHalves : (x : List Operands) → List Form
+toHalves x = vector p66 0x0F3A1D [ vex [ f16c ] w0, evex [] w0 halfMem ] x
+
+unfoldable pub simdConvertForms : SimdConvert → List Form
+simdConvertForms (SimdConvert.packed k x) = conversion x k
+simdConvertForms (SimdConvert.scalar src dst x) =
+    scalarToScalar [ scalar (floatScalar (floatRoundingTo src dst)) x ] src dst
+simdConvertForms (SimdConvert.fromGpr sign sz p x) =
+    fromGpr [ opSize32or64 sz, mergeInto gprMem x ] sign p
+simdConvertForms (SimdConvert.fromGprStatic sign sz p mode dst left src) =
+    fromGpr [ opSize32or64 sz, fromGprRounding sz p (Rounding.static mode), vecReg dst,
+        vvvvVec left, vectorGpr src ]
+      sign p
+simdConvertForms (SimdConvert.toGpr fraction p sign sz dst src) =
+    toGpr [ opSize32or64 sz, regGpr dst, scalarSource (fractionRounding fraction) src ] fraction p
+      sign
+simdConvertForms (SimdConvert.toGprSaturated p sign sz dst src) =
+    toGprSaturated [ opSize32or64 sz, regGpr dst, floatScalar sae src ] p sign
+simdConvertForms (SimdConvert.fromMmx single dst src) =  -- CVTPI2PS
+    vector np 0x0F2A [ sse [ Feature.sse ] ] [ vecReg dst, mmxMem src ]
+simdConvertForms (SimdConvert.fromMmx double dst src) =  -- CVTPI2PD
+    vector p66 0x0F2A [ sse [ sse2 ] ] [ vecReg dst, mmxMem src ]
+simdConvertForms (SimdConvert.toMmx rounded single dst src) =  -- CVTPS2PI
+    vector np 0x0F2D [ sse [ Feature.sse ] ] [ mmxReg dst, vecMem src ]
+simdConvertForms (SimdConvert.toMmx rounded double dst src) =  -- CVTPD2PI
+    vector p66 0x0F2D [ sse [ sse2 ] ] [ mmxReg dst, vecMem src ]
+simdConvertForms (SimdConvert.toMmx truncated single dst src) =  -- CVTTPS2PI
+    vector np 0x0F2C [ sse [ Feature.sse ] ] [ mmxReg dst, vecMem src ]
+simdConvertForms (SimdConvert.toMmx truncated double dst src) =  -- CVTTPD2PI
+    vector p66 0x0F2C [ sse [ sse2 ] ] [ mmxReg dst, vecMem src ]
+simdConvertForms (SimdConvert.vcvtph2ps x) =
+    vector p66 0x0F3813 [ vex [ f16c ] w0, evex [] w0 halfMem ] [ unary (floatScalar sae) x ]
+simdConvertForms (SimdConvert.vcvtps2ph x mode) = toHalves [ vecDest x, imm8 (modeByte mode) ]
+simdConvertForms (SimdConvert.vcvtps2phSae k dst src mode) = toHalves [ sae Rounding.sae,
+    encoding Encoding.evex, length Length.v512, masking k, vecRm dst, vecReg src,
+    imm8 (modeByte mode) ]
+simdConvertForms (SimdConvert.vcvtneps2bf16 x) =
+    vector pF3 0x0F3872 [ vex [ avxNeConvert ] w0, evex [ avx512bf16 ] w0 (full 4) ]
+      [ unary vecSource x ]
+simdConvertForms (SimdConvert.vcvtne2ps2bf16 x) =
+    vector pF2 0x0F3872 [ evex [ avx512bf16 ] w0 (full 4) ] [ packed vecSource x ]
+simdConvertForms (SimdConvert.vcvt2ps2phx x) =
+    vector p66 0x0F3867 [ evexWhen avx10Aux w0 (full 4) ] [ packed (floatSource er) x ]
+simdConvertForms (SimdConvert.halfToFp8 format tooLarge x) =
+    toFp8 pF3 format tooLarge [ unary vecSource x ]
+simdConvertForms (SimdConvert.halfPairToFp8 format tooLarge x) =
+    toFp8 pF2 format tooLarge [ packed vecSource x ]
+simdConvertForms (SimdConvert.biasedToFp8 format tooLarge x) =
+    toFp8 np format tooLarge [ packed vecSource x ]
+simdConvertForms (SimdConvert.vcvthf82ph x) =
+    vector pF2 0x051E [ evexWhen avx10Aux w0 halfMem ] [ unary vecMem x ]
+simdConvertForms (SimdConvert.loadSingles format elements l dst src) =
+    loadSingles [ vexLength l, vecReg dst, mem src ] format elements

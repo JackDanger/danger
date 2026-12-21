@@ -1,0 +1,838 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The walk's statements that compute, store or drop a value.
+
+mod calls;
+
+ghost { use Rattle.body.specs.Ranges as body };
+ghost { from Rattle.body.specs.Ranges use AwaitIn, HasType, HasVariable, OperandIn, RvalueIn };
+ghost { from Rattle.body.specs.Typing use HasField, IsWide, OfPlace };
+ghost { from Rattle.borrowck.specs.Ids.Body use body_of, variables_for };
+ghost { from Rattle.borrowck.specs.Ids.Facts use HasPlace };
+ghost { from Rattle.borrowck.specs.Ids.Tables use Grows, HasEvidence, HasOrigin, IsShape };
+ghost { from Rattle.borrowck.specs.Ids.Walk use GoesOn, IsWalk, IsWalkOf };
+ghost { from Rattle.borrowck.specs.Internal.Known.Scopes use Serves };
+ghost { from Rattle.borrowck.specs.Internal.Known.Typed use IsPlainWitness, Sets, seen_in };
+ghost { from RattleLemmas.Options use IfSome, OnNone };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::closures::require_closure_bounds;
+use crate::context::Context;
+use crate::facts::graph::{Action, Control};
+use crate::facts::places::Projection;
+use crate::ids::{EvidenceId, FlowId, OriginId, PlaceId};
+use crate::loans::Loan;
+use crate::origins::Holder;
+use crate::range::IdRange;
+use crate::regions::shapes::{
+    Shape, relate_types, require_droppable, require_well_formed, subtype,
+};
+use crate::regions::{Regions, Relations};
+use crate::rules::coercions::{cast, shorten_dyn, to_pointer, to_table};
+use crate::rules::{
+    new_value, or_any_value, project, require_ascribed_bounds, require_declared_bounds,
+    static_value, thread_local,
+};
+use crate::signature::promised::real_result;
+use crate::walk::Walk;
+use crate::witnesses::unconditional::ties_nothing;
+use crate::{Error, LoanKind};
+use body::{Await, Operand, Rvalue, Variable};
+use types::{Access, Head, Ty, Variance};
+
+impl Walk {
+    // Statements
+
+    #[inline]
+    pub fn assign(&mut self, context: &Context<'_>, variable: Variable, value: Rvalue)
+        requires ready { IsWalkOf context.now self.old }
+        requires variable { HasVariable (body_of context.now) variable }
+        requires value { RvalueIn (body_of context.now) value }
+        requires typed { Sets context.now variable value }
+        ensures { GoesOn self.old self.new }
+    {
+        let regions = self.rvalue(context, variable, value);
+        self.set(context, variable, regions);
+    }
+
+    #[inline]
+    fn set(&mut self, context: &Context<'_>, variable: Variable, regions: Regions)
+        requires ready { IsWalkOf context.now self.old }
+        requires variable { HasVariable (body_of context.now) variable }
+        requires regions { regions.end ≤ self.old.relations.tables.regions }
+        ensures { GoesOn self.old self.new }
+    {
+        if !regions.is_empty()
+            && let Some(local) = self.facts.local_of(variable)
+        {
+            let root = self.facts.local(local).root;
+            self.flow_into(context, regions, root);
+        }
+        self.define(variable);
+    }
+
+    #[inline]
+    fn flow_into(&mut self, context: &Context<'_>, regions: Regions, id: PlaceId)
+        requires ready { IsWalkOf context.now self.old }
+        requires regions { regions.end ≤ self.old.relations.tables.regions }
+        requires id { HasPlace self.old.facts id }
+        ensures { GoesOn self.old self.new }
+    {
+        let (source, target) = (self.facts.place(id).source, self.facts.place(id).regions);
+        if !target.is_empty() {
+            let shape = self
+                .relations
+                .shape(&context.scope, context.type_of(source));
+            subtype(&mut self.relations, shape, regions, target);
+        }
+    }
+
+    /// With a witness, this first drops the old value.
+    pub fn write(
+        &mut self,
+        context: &Context<'_>,
+        source: body::Place,
+        value: Operand,
+        witness: Option<Ty>,
+    )
+        requires ready { IsWalkOf context.now self.old }
+        requires source { body.HasPlace (body_of context.now) source }
+        requires value { OperandIn (body_of context.now) value }
+        requires witness { IfSome witness (IsPlainWitness context.now) }
+        ensures { GoesOn self.old self.new }
+    {
+        let regions = self.operand(value);
+        let Some(id) = self.place(context, source) else {
+            return self.step(Control::Next);
+        };
+
+        if let Some(witness) = witness {
+            self.drop_old_value(context, source, id, witness);
+        }
+        self.flow_into(context, regions, id);
+        self.end_write(id);
+    }
+
+    fn drop_old_value(
+        &mut self,
+        context: &Context<'_>,
+        source: body::Place,
+        id: PlaceId,
+        witness: Ty,
+    )
+        requires ready { IsWalkOf context.now self.old }
+        requires source { body.HasPlace (body_of context.now) source }
+        requires id { HasPlace self.old.facts id }
+        requires witness { IsPlainWitness context.now witness }
+        ensures { GoesOn self.old self.new }
+    {
+        self.require_bound(context, source, self.facts.place(id).regions, witness);
+        self.pass_to_drop(context, source, id);
+        self.facts.add_access(Action::DropOldValue, id);
+    }
+
+    #[inline]
+    fn pass_to_drop(&mut self, context: &Context<'_>, source: body::Place, id: PlaceId)
+        requires ready { IsWalkOf context.now self.old }
+        requires source { body.HasPlace (body_of context.now) source }
+        requires id { HasPlace self.old.facts id }
+        ensures { GoesOn self.old self.new }
+    {
+        let given = self.facts.place(id).regions;
+        if !given.is_empty() {
+            let shape = self
+                .relations
+                .shape(&context.scope, context.type_of(source));
+            require_droppable(&mut self.relations, shape, given);
+        }
+    }
+
+    #[inline]
+    fn end_write(&mut self, id: PlaceId)
+        requires ready { IsWalk self.old }
+        requires id { HasPlace self.old.facts id }
+        ensures { GoesOn self.old self.new }
+    {
+        self.facts.add_access(Action::Write, id);
+        let place = self.facts.place(id);
+        if place.projection == Projection::Root {
+            return self.step(Control::Define(place.local));
+        } else if !place.is_mutable {
+            self.relations.report(Error::WritesImmutable {
+                variable: self.facts.declared_at(id),
+            });
+        }
+        self.step(Control::Next);
+    }
+
+    pub fn drop_place(
+        &mut self,
+        context: &Context<'_>,
+        source: body::Place,
+        witness: Ty,
+        may_run: bool,
+    )
+        requires ready { IsWalkOf context.now self.old }
+        requires source { body.HasPlace (body_of context.now) source }
+        requires witness { IsPlainWitness context.now witness }
+        ensures { GoesOn self.old self.new }
+    {
+        let Some(place) = self.stored_place(context, source) else {
+            return self.step(Control::Next);
+        };
+        let first_flow = self.relations.tables.next_flow();
+        self.require_bound(context, source, self.facts.place(place).regions, witness);
+        if may_run {
+            // The drop may ignore a loan, which has then ended, but its impl may be only for `'static`.
+            if self.relations.tables.reaches_static(first_flow) {
+                self.relations.tables.hold_everywhere(first_flow);
+            }
+            self.pass_to_drop(context, source, place);
+            self.facts.add_access(Action::Drop, place);
+        }
+        self.step(Control::Next);
+    }
+
+    /// The last poll of an `await`, which finishes the future and gives its output.
+    pub fn poll(&mut self, context: &Context<'_>, it: Await)
+        requires ready { IsWalkOf context.now self.old }
+        requires it { AwaitIn (body_of context.now) it }
+        requires witness { IsPlainWitness context.now it.witness }
+        ensures { GoesOn self.old self.new }
+    {
+        let source = context.function.places().of(it.future);
+        let Some(future) = self.stored_place(context, source) else {
+            return self.define(it.destination);
+        };
+        self.facts.add_access(Action::MoveInPlace, future);
+        let shown = self.meet_for(
+            context,
+            source,
+            self.facts.place(future).regions,
+            it.witness,
+        );
+        let output = self.relations.associated_type(&context.scope, shown, 1);
+        self.set(context, it.destination, output);
+    }
+
+    pub fn give_back(&mut self, context: &Context<'_>, value: Operand)
+        requires ready { IsWalkOf context.now self.old }
+        requires value { OperandIn (body_of context.now) value }
+        ensures { GoesOn self.old self.new }
+    {
+        if context.hides_result {
+            return self.give_back_real(context, value);
+        }
+        let (given, wanted) = (self.operand(value), self.result);
+        let shape = self
+            .relations
+            .shape(&context.scope, context.function.result());
+        subtype(&mut self.relations, shape, given, wanted);
+        self.step(Control::Next);
+    }
+
+    #[cold]
+    fn give_back_real(&mut self, context: &Context<'_>, value: Operand)
+        requires ready { IsWalkOf context.now self.old }
+        requires value { OperandIn (body_of context.now) value }
+        ensures { GoesOn self.old self.new }
+    {
+        let given = self.operand(value);
+        if !given.is_empty() {
+            let shape = self
+                .relations
+                .shape(&context.scope, context.function.operand_type(value));
+            // The caller drops it, and can't see its type.
+            require_droppable(&mut self.relations, shape, given);
+            let wanted = real_result(&mut self.relations, context, self.result);
+            subtype(&mut self.relations, shape, given, wanted);
+        }
+        self.step(Control::Next);
+    }
+
+    // Notes
+
+    pub fn ascribe(
+        &mut self,
+        context: &Context<'_>,
+        source: body::Place,
+        variance: Variance,
+        ty: Ty,
+    )
+        requires ready { IsWalkOf context.now self.old }
+        requires source { body.HasPlace (body_of context.now) source }
+        requires ty { HasType (body_of context.now) ty }
+        ensures { GoesOn self.old self.new }
+    {
+        if self.summary.is_closed(ty) {
+            return;
+        }
+        let (own, first_flow) = (
+            self.relations.tables.own(),
+            self.relations.tables.next_flow(),
+        );
+
+        let shape = self.relations.shape(&context.scope, ty);
+        let written = self
+            .relations
+            .regions_of(&context.scope, context.scope.home(), ty, &own);
+        require_well_formed(&mut self.relations, shape, written);
+        require_ascribed_bounds(&mut self.relations, &context.scope, ty, written);
+
+        if shape.has_lifetimes {
+            self.ascribe_place(context, source, variance, shape, written, first_flow);
+        }
+        self.step(Control::Next);
+    }
+
+    fn ascribe_place(
+        &mut self,
+        context: &Context<'_>,
+        source: body::Place,
+        variance: Variance,
+        shape: Shape,
+        written: Regions,
+        first_flow: FlowId,
+    )
+        requires ready { IsWalkOf context.now self.old }
+        requires source { body.HasPlace (body_of context.now) source }
+        requires shape { IsShape self.old.relations.tables shape }
+        requires written { written.end ≤ self.old.relations.tables.regions }
+        ensures { GoesOn self.old self.new }
+    {
+        let Some(place) = self.borrowed_place(context, source) else {
+            return;
+        };
+        let regions = self.facts.place(place).regions;
+        relate_types(&mut self.relations, shape, regions, written, variance);
+
+        // A field's annotation holds only here.
+        if self.facts.is_in_field(place) {
+            self.facts.add_access(Action::Mention, place);
+        } else {
+            self.relations.tables.hold_everywhere(first_flow);
+        }
+    }
+
+    pub fn require(&mut self, context: &Context<'_>, source: body::Place, witness: Ty)
+        requires ready { IsWalkOf context.now self.old }
+        requires source { body.HasPlace (body_of context.now) source }
+        requires witness { IsPlainWitness context.now witness }
+        ensures { GoesOn self.old self.new }
+    {
+        let regions = match self.place(context, source) {
+            Some(place) => self.facts.place(place).regions,
+            None => IdRange::empty(),
+        };
+        self.require_bound(context, source, regions, witness);
+        self.step(Control::Next);
+    }
+
+    #[inline]
+    fn require_bound(
+        &mut self,
+        context: &Context<'_>,
+        source: body::Place,
+        regions: Regions,
+        witness: Ty,
+    )
+        requires ready { IsWalkOf context.now self.old }
+        requires source { body.HasPlace (body_of context.now) source }
+        requires witness { IsPlainWitness context.now witness }
+        requires regions { regions.end ≤ self.old.relations.tables.regions }
+        ensures { GoesOn self.old self.new }
+    {
+        if (!regions.is_empty() || !self.summary.are_plain(&[witness]))
+            && !ties_nothing(&mut self.relations, &context.scope, regions, witness)
+        {
+            self.meet_for(context, source, regions, witness);
+        }
+    }
+
+    fn meet_for(
+        &mut self,
+        context: &Context<'_>,
+        source: body::Place,
+        given: Regions,
+        witness: Ty,
+    ) -> EvidenceId
+        requires ready { IsWalkOf context.now self.old }
+        requires source { body.HasPlace (body_of context.now) source }
+        requires witness { IsPlainWitness context.now witness }
+        requires given { given.end ≤ self.old.relations.tables.regions }
+        ensures grows { GoesOn self.old self.new }
+        ensures valid { HasEvidence self.new.relations.tables result }
+    {
+        let regions = or_any_value(
+            &mut self.relations,
+            &context.scope,
+            context.type_of(source),
+            given,
+        );
+        let own = self.relations.tables.own();
+        let shown = self
+            .relations
+            .evidence_of(&context.scope, context.scope.home(), witness, own);
+        self.relations.meet_for(shown, regions);
+        shown
+    }
+
+    /// Protects a place for as long as the variable is in use.
+    pub fn freeze(
+        &mut self,
+        context: &Context<'_>,
+        kind: LoanKind,
+        variable: Variable,
+        source: body::Place,
+    )
+        requires ready { IsWalkOf context.now self.old }
+        requires variable { HasVariable (body_of context.now) variable }
+        requires source { body.HasPlace (body_of context.now) source }
+        ensures { GoesOn self.old self.new }
+    {
+        if let Some(place) = self.place(context, source) {
+            self.lend_to(variable, kind, place);
+        }
+        self.define(variable);
+    }
+
+    fn lend_to(&mut self, holder: Variable, kind: LoanKind, place: PlaceId)
+        requires ready { IsWalk self.old }
+        requires holder { holder.field-0 < self.old.facts.variables }
+        requires place { HasPlace self.old.facts place }
+        ensures { GoesOn self.old self.new }
+    {
+        if kind == LoanKind::Reserved {
+            self.facts.add_access(Action::Borrow, place);
+        }
+        let regions = self.regions_of(holder);
+        let origin = self.relations.origin_at(regions, 0);
+        self.add_loan(kind, place, origin);
+    }
+
+    // Values
+
+    /// Uses an operand, and gives its regions.
+    #[inline]
+    pub fn operand(&mut self, operand: Operand) -> Regions
+        requires ready { IsWalk self.old }
+        requires operand { variables_for operand ≤ self.old.facts.variables }
+        ensures grows { GoesOn self.old self.new }
+        ensures valid { result.end ≤ self.new.relations.tables.regions }
+    {
+        let (variable, action) = match operand {
+            Operand::Copy(variable) => (variable, Action::Read),
+            Operand::Move(variable) => (variable, Action::Move),
+            Operand::Constant(..) => return IdRange::empty(),
+        };
+        let Some(id) = self.facts.local_of(variable) else {
+            return IdRange::empty();
+        };
+
+        let root = self.facts.local(id).root;
+        self.facts.add_access(action, root);
+        self.facts.place(root).regions
+    }
+
+    #[inline]
+    fn regions_of(&self, variable: Variable) -> Regions
+        requires ready { IsWalk self.now }
+        requires variable { variable.field-0 < self.now.facts.variables }
+        ensures { result.end ≤ self.now.relations.tables.regions }
+    {
+        match self.facts.local_of(variable) {
+            Some(local) => self.facts.place(self.facts.local(local).root).regions,
+            None => IdRange::empty(),
+        }
+    }
+
+    #[inline]
+    fn rvalue(&mut self, context: &Context<'_>, variable: Variable, value: Rvalue) -> Regions
+        requires ready { IsWalkOf context.now self.old }
+        requires variable { HasVariable (body_of context.now) variable }
+        requires value { RvalueIn (body_of context.now) value }
+        requires typed { Sets context.now variable value }
+        ensures grows { GoesOn self.old self.new }
+        ensures valid { result.end ≤ self.new.relations.tables.regions }
+    {
+        let ty = context.function.declaration(variable).ty;
+        match value {
+            Rvalue::Operand(operand)
+            | Rvalue::Repeat(operand, _)
+            | Rvalue::ToSlice(operand, _)
+            | Rvalue::Unary(_, operand) => self.operand(operand),
+            Rvalue::Binary(_, left, right) => {
+                self.operand(left);
+                self.operand(right);
+                IdRange::empty()
+            }
+            Rvalue::Read(place) => self.load(context, Action::Read, place),
+            Rvalue::Take(place) => self.load(context, Action::Move, place),
+            Rvalue::Borrow(access, place) => self.borrow(
+                context,
+                variable,
+                action_of(access),
+                place,
+            ),
+            Rvalue::Address(place) => {
+                let is_mutable = matches!(
+                    context.table().head_at(ty),
+                    Head::Pointer { is_mutable: true }
+                );
+                self.load(
+                    context,
+                    if is_mutable {
+                        Action::BorrowMut
+                    } else {
+                        Action::Borrow
+                    },
+                    place,
+                )
+            }
+            Rvalue::VariantOf(place) => {
+                self.load(context, Action::ReadTag, place);
+                IdRange::empty()
+            }
+            Rvalue::ConstValue(_) | Rvalue::WideConstant(_) => IdRange::empty(),
+            Rvalue::BorrowStatic(_) => static_value(&mut self.relations, &context.scope, ty),
+            Rvalue::ThreadLocal(_) => thread_local(&mut self.relations, &context.scope, ty),
+            Rvalue::Construct(variant, fields) => self.construct(
+                context,
+                ty,
+                variant,
+                context.function.operands(fields),
+            ),
+            Rvalue::Cast(operand) => {
+                let regions = self.operand(operand);
+                if !self.summary.has_lifetime(ty) {
+                    return IdRange::empty();
+                }
+                cast(
+                    &mut self.relations,
+                    &context.scope,
+                    context.function.operand_type(operand),
+                    regions,
+                    ty,
+                )
+            }
+            Rvalue::Reborrow(place) => self.reborrow(context, ty, place),
+            Rvalue::ToTable(witness, markers) => to_table(
+                &mut self.relations,
+                context,
+                ty,
+                witness,
+                context.function.types(markers),
+            ),
+            Rvalue::ToPointer(callee) => to_pointer(
+                &mut self.relations,
+                context,
+                context.function.callee(callee),
+                ty,
+            ),
+        }
+    }
+
+    #[inline]
+    fn load(&mut self, context: &Context<'_>, action: Action, source: body::Place) -> Regions
+        requires ready { IsWalkOf context.now self.old }
+        requires source { body.HasPlace (body_of context.now) source }
+        ensures grows { GoesOn self.old self.new }
+        ensures valid { result.end ≤ self.new.relations.tables.regions }
+    {
+        match self.place(context, source) {
+            Some(place) => self.use_place(action, place),
+            None => IdRange::empty(),
+        }
+    }
+
+    #[inline]
+    fn use_place(&mut self, action: Action, id: PlaceId) -> Regions
+        requires ready { IsWalk self.old }
+        requires id { HasPlace self.old.facts id }
+        ensures grows { GoesOn self.old self.new }
+        ensures valid { result.end ≤ self.new.relations.tables.regions }
+    {
+        self.facts.add_access(action, id);
+        let place = self.facts.place(id);
+        if !place.is_mutable && matches!(action, Action::BorrowMut | Action::Pin) {
+            self.relations.report(Error::BorrowsImmutable {
+                variable: self.facts.declared_at(id),
+            });
+        }
+        place.regions
+    }
+
+    /// A temporary in a local has no scope that ends, so a reference to it is refused.
+    fn stored_place(&mut self, context: &Context<'_>, source: body::Place) -> Option<PlaceId>
+        requires ready { IsWalkOf context.now self.old }
+        requires source { body.HasPlace (body_of context.now) source }
+        ensures grows { GoesOn self.old self.new }
+        ensures valid { IfSome result (HasPlace self.new.facts) }
+        ensures refused { OnNone result (self.new.relations.tables.refused ≡ 1) }
+    {
+        if !context.function.has_address(source) {
+            self.relations.tables.refuse();
+            return None;
+        }
+        self.borrowed_place(context, source)
+    }
+
+    /// It has a local, or the body is refused.
+    fn borrowed_place(&mut self, context: &Context<'_>, source: body::Place) -> Option<PlaceId>
+        requires ready { IsWalkOf context.now self.old }
+        requires source { body.HasPlace (body_of context.now) source }
+        ensures grows { GoesOn self.old self.new }
+        ensures valid { IfSome result (HasPlace self.new.facts) }
+        ensures refused { OnNone result (self.new.relations.tables.refused ≡ 1) }
+    {
+        let place = self.place(context, source);
+        if place.is_none() {
+            self.relations.tables.refuse();
+        }
+        place
+    }
+
+    fn borrow(
+        &mut self,
+        context: &Context<'_>,
+        destination: Variable,
+        action: Action,
+        source: body::Place,
+    ) -> Regions
+        requires ready { IsWalkOf context.now self.old }
+        requires destination { HasVariable (body_of context.now) destination }
+        requires source { body.HasPlace (body_of context.now) source }
+        ensures grows { GoesOn self.old self.new }
+        ensures valid { result.end ≤ self.new.relations.tables.regions }
+    {
+        let Some(place) = self.stored_place(context, source) else {
+            return IdRange::empty();
+        };
+        let pointee = self.use_place(action, place);
+
+        // With no other lifetime to relate, the loan can go straight into the destination's.
+        if pointee.is_empty() {
+            let regions = self.regions_of(destination);
+            let origin = self.relations.origin_at(regions, 0);
+            self.lend(action, place, origin);
+            return IdRange::empty();
+        }
+        self.new_reference(action, place, pointee)
+    }
+
+    fn new_reference(&mut self, action: Action, place: PlaceId, pointee: Regions) -> Regions
+        requires ready { IsWalk self.old }
+        requires place { HasPlace self.old.facts place }
+        requires pointee { pointee.end ≤ self.old.relations.tables.regions }
+        ensures grows { GoesOn self.old self.new }
+        ensures valid { result.end ≤ self.new.relations.tables.regions }
+        ensures some { result.start < result.end }
+    {
+        let origin = self.relations.tables.add_origin(Holder::Statement);
+        self.lend(action, place, origin);
+        let own = self.relations.single(origin);
+        self.relations.concat(own, pointee)
+    }
+
+    fn lend(&mut self, action: Action, place: PlaceId, origin: OriginId)
+        requires ready { IsWalk self.old }
+        requires place { HasPlace self.old.facts place }
+        requires origin { HasOrigin self.old.relations.tables origin }
+        ensures { GoesOn self.old self.new }
+    {
+        self.require_path_outlives(place, origin);
+        let kind = if matches!(action, Action::Borrow) {
+            LoanKind::Shared
+        } else {
+            LoanKind::Unique
+        };
+        self.add_loan(kind, place, origin);
+    }
+
+    /// Of a slice or a `dyn`, at type `ty`.
+    fn reborrow(&mut self, context: &Context<'_>, ty: Ty, source: body::Place) -> Regions
+        requires ready { IsWalkOf context.now self.old }
+        requires ty { HasType (body_of context.now) ty }
+        requires source { body.HasPlace (body_of context.now) source }
+        requires to { IsWide (seen_in context.now) (body_of context.now) ty }
+        requires from {
+            OfPlace
+              (seen_in context.now)
+              (body_of context.now)
+              source
+              (IsWide (seen_in context.now) (body_of context.now))
+        }
+        ensures grows { GoesOn self.old self.new }
+        ensures valid { result.end ≤ self.new.relations.tables.regions }
+    {
+        let action = match context.access_of_wide_pointer(ty) {
+            Some(Access::Shared) => Action::Borrow,
+            _ => Action::BorrowMut,
+        };
+
+        let Some(pointer) = self.borrowed_place(context, source) else {
+            return IdRange::empty();
+        };
+        let place = self.behind_wide_pointer(context, pointer, context.type_of(source));
+        let pointee = self.use_place(action, place);
+        let regions = self.new_reference(action, place, pointee);
+        shorten_dyn(&mut self.relations, context, ty, regions)
+    }
+
+    fn add_loan(&mut self, kind: LoanKind, place: PlaceId, origin: OriginId)
+        requires ready { IsWalk self.old }
+        requires place { HasPlace self.old.facts place }
+        requires origin { HasOrigin self.old.relations.tables origin }
+        ensures { GoesOn self.old self.new }
+    {
+        let (local, issued) = (self.facts.place(place).local, self.facts.next_step());
+        if !self.facts.place(place).is_aliased {
+            self.share_sizes();
+            self.facts.push_loan(Loan {
+                kind,
+                place,
+                local,
+                origin,
+                issued,
+            });
+        }
+    }
+
+    /// A borrow can't outlast the references that it goes through, as far out as the last `&`. What a
+    /// reference points to outlasts an owning reference to that reference.
+    fn require_path_outlives(&mut self, borrowed: PlaceId, origin: OriginId)
+        requires ready { IsWalk self.old }
+        requires borrowed { HasPlace self.old.facts borrowed }
+        requires origin { HasOrigin self.old.relations.tables origin }
+        ensures { GoesOn self.old self.new }
+    {
+        let (mut id, mut is_behind_borrow) = (borrowed, false);
+        loop {
+            let (projection, parent) = (
+                self.facts.place(id).projection,
+                self.facts.place(id).parent,
+            );
+            self.require_step_outlives(parent, projection, is_behind_borrow, origin);
+            if matches!(
+                projection,
+                Projection::Root | Projection::RawDeref { .. } | Projection::Deref(Access::Shared)
+            ) {
+                return;
+            }
+            is_behind_borrow |= projection.is_indirect();
+            id = parent;
+        }
+    }
+
+    #[inline]
+    fn require_step_outlives(
+        &mut self,
+        parent: PlaceId,
+        projection: Projection,
+        is_behind_borrow: bool,
+        origin: OriginId,
+    )
+        requires ready { IsWalk self.old }
+        requires parent { HasPlace self.old.facts parent }
+        requires origin { HasOrigin self.old.relations.tables origin }
+        ensures { GoesOn self.old self.new }
+    {
+        if matches!(projection, Projection::Deref(_))
+            && (projection.is_indirect() || !is_behind_borrow)
+        {
+            let through = self
+                .relations
+                .origin_at(self.facts.place(parent).regions, 0);
+            self.relations.flow(through, origin);
+        }
+    }
+
+    /// Whether making a value of this type relates no lifetimes.
+    #[inline]
+    fn is_plain_type(&self, context: &Context<'_>, ty: Ty) -> bool
+        requires ready { IsWalkOf context.now self.now }
+        requires ty { HasType (body_of context.now) ty }
+    {
+        if self.summary.is_closed(ty) {
+            return true;
+        }
+        self.summary.are_plain(&[ty]) && context.closures.is_empty()
+    }
+
+    fn construct(
+        &mut self,
+        context: &Context<'_>,
+        ty: Ty,
+        variant: u32,
+        fields: &[Operand],
+    ) -> Regions
+        requires ready { IsWalkOf context.now self.old }
+        requires ty { HasType (body_of context.now) ty }
+        requires fields { All (OperandIn (body_of context.now)) fields.now }
+        requires few { length fields.now ≤ 4294967295 }
+        requires typed {
+            (index : ℕ)
+            → index < length fields.now
+            → HasField (seen_in context.now) (body_of context.now) variant index ty
+        }
+        ensures grows { GoesOn self.old self.new }
+        ensures valid { result.end ≤ self.new.relations.tables.regions }
+    {
+        let mut regions = IdRange::empty();
+        if !self.is_plain_type(context, ty) {
+            regions = new_value(&mut self.relations, &context.scope, ty);
+            require_closure_bounds(&mut self.relations, context, ty, regions);
+            if !self.summary.has_lifetime(ty) {
+                require_declared_bounds(&mut self.relations, &context.scope, ty, regions);
+            }
+        }
+
+        let mut index: u32 = 0;
+        for field in fields {
+            let given = self.operand(*field);
+            let (of, place) = (context.function.operand_type(*field), (variant, index));
+            give_field(&mut self.relations, context, ty, regions, place, of, given);
+            index += 1;
+        }
+        regions
+    }
+}
+
+/// `place` is the variant and the index of a field, which gets a value of the type `of`.
+#[inline]
+fn give_field(
+    relations: &mut Relations,
+    context: &Context<'_>,
+    ty: Ty,
+    regions: Regions,
+    place: (u32, u32),
+    of: Ty,
+    given: Regions,
+)
+    requires serves { Serves context.now.scope relations.old.tables }
+    requires types { HasType (body_of context.now) ty × HasType (body_of context.now) of }
+    requires typed { HasField (seen_in context.now) (body_of context.now) place.0 place.1 ty }
+    requires ids {
+        (regions.end ≤ relations.old.tables.regions) × (given.end ≤ relations.old.tables.regions)
+    }
+    ensures { Grows relations.old.tables relations.new.tables }
+{
+    if given.is_empty() {
+        return;
+    }
+    let (shape, (variant, index)) = (relations.shape(&context.scope, of), place);
+    let projection = Projection::Payload { variant, index };
+    let wanted = project(relations, context, ty, regions, projection);
+    subtype(relations, shape, given, wanted);
+}
+
+fn action_of(access: Access) -> Action {
+    match access {
+        Access::Shared => Action::Borrow,
+        Access::Unique => Action::BorrowMut,
+        Access::Pinned => Action::Pin,
+        Access::Owning => Action::Move,
+        Access::OwningPinned => Action::MoveInPlace,
+    }
+}

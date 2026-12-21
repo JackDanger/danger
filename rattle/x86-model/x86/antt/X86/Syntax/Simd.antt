@@ -1,0 +1,692 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Instructions on vector, mask and tile registers.
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, Size16Down, Size16Up, Size32Down, Size32Up}
+use X86.Init.{Bool, Option}
+use X86.State.Mxcsr.{RoundMode}
+use X86.State.Regs.{Gpr, KReg, MReg, Seg, VReg}
+use X86.State.Tiles.{TReg}
+use X86.Syntax.General.{Direction, PlainShift, ShiftOp, Sign}
+use X86.Syntax.Operand.{
+  Address, Alignment, Encoding, FloatScalar, FloatSource, GprMem, Half, Index, Length, MaskOperands,
+  Masking, Merged, MmxMem, OrMmx, Packed, RegImm, Scalar, ScalarForm, ScalarSource, Unary, Unmasked,
+  VecDest, VecForm, VecMem, VecSource, VexLength, Vsib, Writemask,
+}
+
+-- ## What lanes hold
+
+-- The width of a lane and, from 32 bits, whether the mnemonic names integers (VMOVDQA32) or floats
+-- (MOVAPS). Both give the same result.
+pub data Lane : Type 0 where
+  b8 b16 b32 b64 single double : Lane
+
+pub data Lane32Up : Type 0 where
+  b32 b64 single double : Lane32Up
+
+-- Integers or floats, as in `Lane`, where the width is fixed.
+pub data Domain : Type 0 where
+  int float : Domain
+
+pub data SsePrecision : Type 0 where
+  single double : SsePrecision
+
+-- ## Vector moves, widening and narrowing, gathers and scatters
+
+-- A narrow and a wide lane: byte, word, doubleword or quadword.
+pub data Widths : Type 0 where
+  bw bd bq wd wq dq : Widths
+
+pub data Narrowing : Type 0 where
+  truncate : Narrowing
+  saturate : (sign : Sign) → Narrowing
+
+pub data SimdMove : Type 0 where
+  -- With `movStore`: MOVAPS, MOVUPS, MOVDQA, MOVDQU and their variants.
+  mov : (alignment : Alignment) (lane : Lane) (form : VecForm Masking) (dst : VReg) (src : VecMem)
+      → SimdMove
+  movStore :
+      (alignment : Alignment) (lane : Lane) (form : VecForm (Option Writemask)) (dst : Address)
+      (src : VReg)
+      → SimdMove
+  lddqu : (form : VecForm ⊥) (dst : VReg) (src : Address) → SimdMove
+  vmovrs :
+      (lane : Size) (length : Length) (masking : Masking) (dst : VReg) (src : Address) → SimdMove
+  movntdq : (form : VecForm Unit) (dst : Address) (src : VReg) → SimdMove
+  -- MOVNTPS and MOVNTPD.
+  movntp : (precision : SsePrecision) (form : VecForm Unit) (dst : Address) (src : VReg) → SimdMove
+  movntdqa : (form : VecForm Unit) (dst : VReg) (src : Address) → SimdMove
+  -- MOVNTSS and MOVNTSD.
+  movntScalar : (lane : Size32Up) (dst : Address) (src : VReg) → SimdMove
+  -- With `movToInt`: VMOVW, MOVD and MOVQ. A vector destination's other lanes become zero.
+  movFromInt : (encoding : Encoding) (lane : Size16Up) (dst : VReg) (src : GprMem) → SimdMove
+  movToInt : (encoding : Encoding) (lane : Size16Up) (dst : GprMem) (src : VReg) → SimdMove
+  -- VMOVW, VMOVD and MOVQ between vector registers.
+  movLowest : (encoding : Encoding) (lane : Size16Up) (dst src : VReg) → SimdMove
+  -- With `movScalarLoad` and `movScalarStore`: VMOVSH, MOVSS and MOVSD.
+  movScalar : (lane : Size16Up) (operands : Merged Masking VReg) → SimdMove
+  -- The other lanes become zero.
+  movScalarLoad :
+      (lane : Size16Up) (form : ScalarForm Masking) (dst : VReg) (src : Address) → SimdMove
+  movScalarStore :
+      (lane : Size16Up) (form : ScalarForm (Option Writemask)) (dst : Address) (src : VReg)
+      → SimdMove
+  -- With `movHalfStore`: MOVLPS, MOVHPS, MOVLPD and MOVHPD. MOVHLPS and MOVLHPS read the other
+  -- half of a register.
+  movHalf : (precision : SsePrecision) (half : Half) (operands : Merged Unit VecMem) → SimdMove
+  movHalfStore :
+      (precision : SsePrecision) (half : Half) (encoding : Encoding) (dst : Address) (src : VReg)
+      → SimdMove
+  movddup : (operands : Unary VecMem) → SimdMove
+  -- MOVSLDUP and MOVSHDUP.
+  duplicateHalf : (half : Half) (operands : Unary VecMem) → SimdMove
+  pinsr : (lane : Size) (operands : Merged Unit GprMem) (index : Bits 8) → SimdMove
+  pextr :
+      (encoding : Encoding) (lane : Size) (dst : GprMem) (src : VReg) (index : Bits 8) → SimdMove
+  extractps : (encoding : Encoding) (dst : GprMem) (src : VReg) (index : Bits 8) → SimdMove
+  insertps :
+      (operands : Merged Unit VecMem) (srcIndex dstIndex : Bits 2) (zeroed : Bits 4) → SimdMove
+  -- VINSERTF128, VINSERTI32X4 and the like.
+  vinsert :
+      (lane : Lane32Up) (block : VexLength) (operands : Packed VecMem) (index : Bits 8) → SimdMove
+  -- VEXTRACTF128, VEXTRACTI32X4 and the like.
+  vextract : (lane : Lane32Up) (block : VexLength) (operands : VecDest) (index : Bits 8) → SimdMove
+  -- EXTRQ and INSERTQ move a bit field within the low 64 bits.
+  extrq : (dst control : VReg) → SimdMove
+  extrqImm : (dst : VReg) (length index : Bits 6) → SimdMove
+  insertq : (dst src : VReg) → SimdMove
+  insertqImm : (dst src : VReg) (length index : Bits 6) → SimdMove
+  -- PMOVZX and PMOVSX.
+  widen : (sign : Sign) (widths : Widths) (operands : Unary VecMem) → SimdMove
+  -- VPMOVQD, VPMOVSQD, VPMOVUSQD and the like.
+  narrow : (narrowing : Narrowing) (widths : Widths) (operands : VecDest) → SimdMove
+  -- With `pmovmskb`: the sign bits of the lanes.
+  movmsk : (lane : Size32Up) (form : VecForm ⊥) (dst : Gpr) (src : VReg) → SimdMove
+  pmovmskb : (form : VecForm ⊥) (dst : Gpr) (src : VReg) → SimdMove
+  -- A non-temporal store, at the address in RDI, of the bytes whose sign bit is set in `mask`.
+  maskmovdqu :
+      (encoding : Encoding) (seg : Seg) (addressSize : Size16Up) (src mask : VReg) → SimdMove
+  -- With `vmaskmovStore`: VMASKMOV and VPMASKMOV. The sign bits of `mask` select the lanes.
+  vmaskmovLoad : (lane : Lane32Up) (length : VexLength) (dst mask : VReg) (src : Address) → SimdMove
+  vmaskmovStore :
+      (lane : Lane32Up) (length : VexLength) (dst : Address) (mask src : VReg) → SimdMove
+  vgatherVex :
+      (lane : Lane32Up) (index : Size32Up) (length : VexLength) (dst : VReg) (src : Vsib)
+      (mask : VReg)
+      → SimdMove
+  vgather :
+      (lane : Lane32Up) (index : Size32Up) (length : Length) (dst : VReg) (src : Vsib)
+      (mask : Writemask)
+      → SimdMove
+  vscatter :
+      (lane : Lane32Up) (index : Size32Up) (length : Length) (dst : Vsib) (src : VReg)
+      (mask : Writemask)
+      → SimdMove
+
+-- ## MMX moves
+
+pub data MmxMove : Type 0 where
+  -- With `movToInt`: MOVD and MOVQ.
+  movFromInt : (size : Size32Up) (dst : MReg) (src : GprMem) → MmxMove
+  movToInt : (size : Size32Up) (dst : GprMem) (src : MReg) → MmxMove
+  movq : (dst src : MReg) → MmxMove
+  movq2dq : (dst : VReg) (src : MReg) → MmxMove
+  movdq2q : (dst : MReg) (src : VReg) → MmxMove
+  movntq : (dst : Address) (src : MReg) → MmxMove
+  pinsrw : (dst : MReg) (src : GprMem) (index : Bits 8) → MmxMove
+  pextrw : (dst : Gpr) (src : MReg) (index : Bits 8) → MmxMove
+  pmovmskb : (dst : Gpr) (src : MReg) → MmxMove
+  maskmovq : (seg : Seg) (addressSize : Size16Up) (src mask : MReg) → MmxMove
+
+-- ## Integer arithmetic and logic on lanes
+
+pub data PackedOp : Type 0 where
+  padd psub pand pandn por pxor pmull : PackedOp
+  -- The unsigned average, rounded up.
+  pavg : PackedOp
+  padds : (sign : Sign) → PackedOp
+  psubs : (sign : Sign) → PackedOp
+  pmin : (sign : Sign) → PackedOp
+  pmax : (sign : Sign) → PackedOp
+  pmulh : (sign : Sign) → PackedOp
+  -- PMULHRSW: the rounded product of two fixed-point fractions.
+  pmulhrs : PackedOp
+  -- PMULDQ and PMULUDQ: the full product of the low halves.
+  pmuldq : (sign : Sign) → PackedOp
+  -- PSIGN: the left lane times the sign of the right.
+  psign : PackedOp
+  -- Each lane has its own count.
+  shiftv : (op : ShiftOp) → PackedOp
+
+pub data LogicOp : Type 0 where
+  and andn or xor : LogicOp
+
+pub data PackedUnaryOp : Type 0 where
+  pabs vplzcnt vpopcnt vbitrev : PackedUnaryOp
+
+pub data PairwiseOp : Type 0 where
+  phaddw phaddd phaddsw phsubw phsubd phsubsw : PairwiseOp
+
+pub data PmaddOp : Type 0 where
+  pmaddwd pmaddubsw : PmaddOp
+
+pub data SlidingSumOp : Type 0 where
+  mpsadbw vdbpsadbw : SlidingSumOp
+
+pub data Overflow : Type 0 where
+  wrap saturate : Overflow
+
+pub data BitSum : Type 0 where
+  or xor : BitSum
+
+-- The operands of a shift by a constant. Only the EVEX form reads memory.
+pub data Shifted : Type 0 where
+  mmx : (dst : MReg) → Shifted
+  legacy : (dst : VReg) → Shifted
+  vex : (length : VexLength) (dst src : VReg) → Shifted
+  evex : (length : Length) (masking : Masking) (dst : VReg) (src : VecSource) → Shifted
+
+pub data SimdInt : Type 0 where
+  binary : (op : PackedOp) (lane : Size) (operands : OrMmx (Packed VecSource)) → SimdInt
+  -- ANDPS, ANDNPS, ORPS, XORPS and their PD forms.
+  floatLogic : (op : LogicOp) (precision : SsePrecision) (operands : Packed VecSource) → SimdInt
+  unary : (op : PackedUnaryOp) (lane : Size) (operands : OrMmx (Unary VecSource)) → SimdInt
+  -- Combines neighbouring lanes of each source.
+  horizontal : (op : PairwiseOp) (operands : OrMmx (Packed ⊥)) → SimdInt
+  -- One count for every lane, in the low 64 bits of the right source.
+  shift : (op : PlainShift) (lane : Size16Up) (operands : OrMmx (Packed VecMem)) → SimdInt
+  shiftImm : (op : ShiftOp) (lane : Size16Up) (operands : Shifted) (count : Bits 8) → SimdInt
+  -- VPSHLDV and VPSHRDV: `dst` is shifted, `left` fills and `right` holds the counts.
+  doubleShift : (direction : Direction) (lane : Size16Up) (operands : Packed VecSource) → SimdInt
+  -- VPSHLD and VPSHRD: `left` is shifted and `right` fills.
+  doubleShiftImm :
+      (direction : Direction) (lane : Size16Up) (operands : Packed VecSource) (count : Bits 8)
+      → SimdInt
+  -- Each lane is the sum of two products of half-width elements.
+  pmadd : (op : PmaddOp) (operands : OrMmx (Packed VecMem)) → SimdInt
+  psadbw : (operands : OrMmx Unmasked) → SimdInt
+  -- Sums of byte differences between a fixed and a sliding group of four.
+  slidingSum : (op : SlidingSumOp) (operands : Packed VecMem) (control : Bits 8) → SimdInt
+  -- VPDPBUSD and its variants: dot products added to the 32-bit lanes of `dst`.
+  vpdp :
+      (element : Size16Down) (leftSign rightSign : Sign) (overflow : Overflow)
+      (operands : Packed VecSource)
+      → SimdInt
+  vpmadd52 : (half : Half) (operands : Packed VecSource) → SimdInt
+  -- Multiply 16 by 16 bit matrices and add to `dst` in each 256 bits, with `sum` as addition.
+  vbmac : (sum : BitSum) (operands : Unmasked) → SimdInt
+  vpternlog : (lane : Size32Up) (operands : Packed VecSource) (table : Bits 8) → SimdInt
+  phminposuw : (encoding : Encoding) (dst : VReg) (src : VecMem) → SimdInt
+
+-- ## Comparison of integer lanes and strings
+
+-- Less and greater compare signed lanes, below and above unsigned ones. Lanes overlap if a bit
+-- is set in both.
+pub data IntPredicate : Type 0 where
+  equal notEqual less lessOrEqual greater greaterOrEqual : IntPredicate
+  below belowOrEqual above aboveOrEqual never always overlap disjoint : IntPredicate
+
+pub data StrLength : Type 0 where
+  -- Up to the first zero character.
+  implicit : StrLength
+  -- The absolute value of RAX for the left string and RDX for the right, read at `size`.
+  explicit : (size : Size32Up) → StrLength
+
+-- How each position of the right string is tested against the left string.
+pub data Aggregation : Type 0 where
+  equalAny : Aggregation
+  -- The left string lists lower and upper bounds in turn.
+  ranges : (sign : Sign) → Aggregation
+  equalEach : Aggregation
+  equalOrdered : Aggregation
+
+-- Negate no result, every result, or those inside the right string.
+pub data Polarity : Type 0 where
+  positive negative maskedNegative : Polarity
+
+-- An index goes to ECX and a mask to XMM0.
+pub data StrOutput : Type 0 where
+  firstIndex lastIndex bitMask charMask : StrOutput
+
+pub record StrCompare : Type 0 where
+  pub char : Size16Down
+  pub length : StrLength
+  pub aggregation : Aggregation
+  pub polarity : Polarity
+  pub output : StrOutput
+
+pub data SimdCompare : Type 0 where
+  -- Here and in `pcmpgt` a lane becomes all ones or zero.
+  pcmpeq : (lane : Size) (operands : OrMmx (Packed ⊥)) → SimdCompare
+  pcmpgt : (lane : Size) (operands : OrMmx (Packed ⊥)) → SimdCompare
+  -- VPCMP, VPCMPU, VPTESTM, VPTESTNM, and VPCMPEQ and VPCMPGT in EVEX.
+  vpcmp : (predicate : IntPredicate) (lane : Size) (operands : MaskOperands VecSource) → SimdCompare
+  ptest : (form : VecForm ⊥) (left : VReg) (right : VecMem) → SimdCompare
+  vtest : (lane : Size32Up) (length : VexLength) (left : VReg) (right : VecMem) → SimdCompare
+  vpconflict : (lane : Size32Up) (operands : Unary VecSource) → SimdCompare
+  -- Writes mask registers `2 * pair` and `2 * pair + 1`.
+  vp2intersect :
+      (lane : Size32Up) (length : Length) (pair : Bits 2) (left : VReg) (right : VecSource)
+      → SimdCompare
+  -- PCMPESTRI, PCMPESTRM, PCMPISTRI and PCMPISTRM.
+  pcmpstr :
+      (encoding : Encoding) (left : VReg) (right : VecMem) (control : StrCompare) → SimdCompare
+
+-- ## Rearranging lanes
+
+-- PSHUFW is `pshuflw` on MMX.
+pub data ShuffleOp : Type 0 where
+  pshuflw pshufhw pshufd vpermilps vpermilpd vpermq vpermpd : ShuffleOp
+
+pub data VpermOp : Type 0 where
+  vperm vpermi2 vpermt2 : VpermOp
+
+pub data PackSize : Type 0 where
+  wb dw : PackSize
+
+-- The sign bits of `selector` choose between the sources. In SSE it is XMM0.
+pub data SignBlend : Type 0 where
+  legacy : (dst : VReg) (right : VecMem) → SignBlend
+  vex : (length : VexLength) (dst left : VReg) (right : VecMem) (selector : VReg) → SignBlend
+
+pub data SimdShuffle : Type 0 where
+  -- `sign` is that of the results; the sources are signed.
+  pack : (sign : Sign) (size : PackSize) (operands : OrMmx (Packed VecSource)) → SimdShuffle
+  unpck : (half : Half) (lane : Lane) (operands : OrMmx (Packed VecSource)) → SimdShuffle
+  shuffle : (op : ShuffleOp) (operands : OrMmx (Unary VecSource)) (control : Bits 8) → SimdShuffle
+  -- SHUFPS and SHUFPD.
+  shufp : (lane : Size32Up) (operands : Packed VecSource) (control : Bits 8) → SimdShuffle
+  -- VSHUFF32X4, VSHUFI64X2 and the like.
+  vshuf : (lane : Lane32Up) (operands : Packed VecSource) (control : Bits 8) → SimdShuffle
+  -- VPERM2F128 and VPERM2I128.
+  vperm2 : (domain : Domain) (dst left : VReg) (right : VecMem) (control : Bits 8) → SimdShuffle
+  pshufb : (operands : OrMmx (Packed VecMem)) → SimdShuffle
+  -- VPERMILPS and VPERMILPD with a vector of indices.
+  vpermil : (lane : Size32Up) (operands : Packed VecSource) → SimdShuffle
+  -- A vector of indices into one or two whole vectors.
+  vperm : (op : VpermOp) (lane : Lane) (operands : Packed VecSource) → SimdShuffle
+  vpmultishiftqb : (operands : Packed VecSource) → SimdShuffle
+  vpshufbitqmb : (operands : MaskOperands VecMem) → SimdShuffle
+  palignr : (operands : OrMmx (Packed VecMem)) (count : Bits 8) → SimdShuffle
+  valign : (lane : Size32Up) (operands : Packed VecSource) (count : Bits 8) → SimdShuffle
+  -- PSLLDQ and PSRLDQ.
+  shiftBytes : (direction : Direction) (operands : Shifted) (count : Bits 8) → SimdShuffle
+  -- PBLENDW, VPBLENDD, BLENDPS and BLENDPD.
+  blend : (lane : Lane) (operands : Packed ⊥) (control : Bits 8) → SimdShuffle
+  blendv : (lane : Size) (operands : SignBlend) → SimdShuffle
+  -- The mask chooses between the sources.
+  vblendm : (lane : Lane) (operands : Packed VecSource) → SimdShuffle
+  vbroadcast : (lane : Lane) (operands : Unary VecMem) → SimdShuffle
+  vpbroadcastGpr :
+      (lane : Size) (length : Length) (masking : Masking) (dst : VReg) (src : GprMem) → SimdShuffle
+  vbroadcast32x2 :
+      (domain : Domain) (length : Length) (masking : Masking) (dst : VReg) (src : VecMem)
+      → SimdShuffle
+  -- VBROADCASTF128, VBROADCASTI32X4 and the like.
+  vbroadcastBlock :
+      (lane : Lane32Up) (block : VexLength) (form : VecForm Masking) (dst : VReg) (src : Address)
+      → SimdShuffle
+  vcompress : (lane : Lane) (operands : VecDest) → SimdShuffle
+  vexpand :
+      (lane : Lane) (length : Length) (masking : Masking) (dst : VReg) (src : VecMem) → SimdShuffle
+
+-- ## Mask registers
+
+pub data MaskMove : Type 0 where
+  copy : (dst src : KReg) → MaskMove
+  fromGpr : (dst : KReg) (src : Gpr) → MaskMove
+  toGpr : (dst : Gpr) (src : KReg) → MaskMove
+  fromMem : (dst : KReg) (src : Address) → MaskMove
+  toMem : (dst : Address) (src : KReg) → MaskMove
+
+pub data MaskOp : Type 0 where
+  kadd kand kandn kor kxnor kxor : MaskOp
+
+-- `size` is the low part of a mask register that is used; a write clears the rest.
+pub data Opmask : Type 0 where
+  kmov : (size : Size) (operands : MaskMove) → Opmask
+  -- KADD, KAND, KANDN, KOR, KXNOR and KXOR.
+  binary : (op : MaskOp) (size : Size) (dst left right : KReg) → Opmask
+  knot : (size : Size) (dst src : KReg) → Opmask
+  kshift : (direction : Direction) (size : Size) (dst src : KReg) (count : Bits 8) → Opmask
+  kunpck : (half : Size32Down) (dst high low : KReg) → Opmask
+  ktest : (size : Size) (left right : KReg) → Opmask
+  kortest : (size : Size) (left right : KReg) → Opmask
+  -- VPMOVB2M to VPMOVQ2M.
+  signsToMask : (lane : Size) (length : Length) (dst : KReg) (src : VReg) → Opmask
+  -- VPMOVM2B to VPMOVM2Q.
+  maskToLanes : (lane : Size) (length : Length) (dst : VReg) (src : KReg) → Opmask
+  vpbroadcastmb2q : (length : Length) (dst : VReg) (src : KReg) → Opmask
+  vpbroadcastmw2d : (length : Length) (dst : VReg) (src : KReg) → Opmask
+
+-- ## Floating-point arithmetic and comparison
+
+pub data FloatOp : Type 0 where
+  add sub mul div min max : FloatOp
+
+-- Arithmetic on `bfloat16` rounds to nearest and flushes denormals; MXCSR is not used.
+pub data Precision : Type 0 where
+  half single double bfloat16 : Precision
+
+pub data IeeePrecision : Type 0 where
+  half single double : IeeePrecision
+
+pub data Format16 : Type 0 where
+  half bfloat16 : Format16
+
+-- A quiet comparison raises invalid only on a signaling NaN; a signaling one, on any NaN.
+pub data CompareKind : Type 0 where
+  quiet signaling : CompareKind
+
+-- The answer of a comparison for each way two floats can be related.
+pub record FloatPredicate : Type 0 where
+  pub less : Bool
+  pub equal : Bool
+  pub greater : Bool
+  pub unordered : Bool
+  pub kind : CompareKind
+
+-- A product and a third term, either of which may be negated.
+pub data FmaOp : Type 0 where
+  fmadd fmsub fnmadd fnmsub : FmaOp
+
+-- `fmaddsub` subtracts in even lanes and adds in odd ones; `fmsubadd` does the reverse.
+pub data AlternatingOp : Type 0 where
+  fmaddsub fmsubadd : AlternatingOp
+
+-- The digits number the operands that are the two factors and the third term.
+pub data FmaOrder : Type 0 where
+  o132 o213 o231 : FmaOrder
+
+-- `vfcmulc` and `vfcmaddc` conjugate the right source.
+pub data ComplexOp : Type 0 where
+  vfmulc vfcmulc vfmaddc vfcmaddc : ComplexOp
+
+pub data HorizontalOp : Type 0 where
+  hadd hsub : HorizontalOp
+
+pub data SimdFloat : Type 0 where
+  scalar : (op : FloatOp) (precision : IeeePrecision) (operands : Scalar FloatScalar) → SimdFloat
+  packed : (op : FloatOp) (precision : Precision) (operands : Packed FloatSource) → SimdFloat
+  sqrtScalar : (precision : IeeePrecision) (operands : Scalar FloatScalar) → SimdFloat
+  sqrtPacked : (precision : Precision) (operands : Unary FloatSource) → SimdFloat
+  -- The other lanes of `dst` are kept.
+  fmaScalar :
+      (op : FmaOp) (order : FmaOrder) (precision : IeeePrecision) (operands : Scalar FloatScalar)
+      → SimdFloat
+  fmaPacked :
+      (op : FmaOp) (order : FmaOrder) (precision : Precision) (operands : Packed FloatSource)
+      → SimdFloat
+  fmaAlternating :
+      (op : AlternatingOp) (order : FmaOrder) (precision : IeeePrecision)
+      (operands : Packed FloatSource)
+      → SimdFloat
+  -- A lane is a pair of half-precision numbers, the real part first.
+  complexScalar : (op : ComplexOp) (operands : Scalar FloatScalar) → SimdFloat
+  complexPacked : (op : ComplexOp) (operands : Packed FloatSource) → SimdFloat
+  addsub : (precision : SsePrecision) (operands : Packed ⊥) → SimdFloat
+  -- HADD and HSUB combine neighbouring lanes.
+  horizontal : (op : HorizontalOp) (precision : SsePrecision) (operands : Packed ⊥) → SimdFloat
+  -- DPPS and DPPD sum the selected products of each 128 bits into the selected lanes.
+  dpp : (precision : SsePrecision) (operands : Packed ⊥) (products results : Bits 4) → SimdFloat
+  -- VDPPHPS and VDPBF16PS.
+  dotPairs : (format : Format16) (operands : Packed VecSource) → SimdFloat
+  cmpScalar :
+      (predicate : FloatPredicate) (precision : SsePrecision) (operands : Scalar ⊥) → SimdFloat
+  cmpPacked :
+      (predicate : FloatPredicate) (precision : SsePrecision) (operands : Packed ⊥) → SimdFloat
+  cmpScalarToMask :
+      (predicate : FloatPredicate) (precision : IeeePrecision) (mask : Option Writemask)
+      (dst : KReg) (left : VReg) (right : FloatScalar)
+      → SimdFloat
+  cmpPackedToMask :
+      (predicate : FloatPredicate) (precision : Precision) (operands : MaskOperands FloatSource)
+      → SimdFloat
+  -- COMIS and UCOMIS.
+  comis :
+      (kind : CompareKind) (precision : Precision) (left : VReg) (right : ScalarSource) → SimdFloat
+  -- VCOMX and VUCOMX, which also report in SF and OF.
+  vcomx : (kind : CompareKind) (precision : IeeePrecision) (left : VReg) (right : FloatScalar)
+      → SimdFloat
+
+-- ## Rounding, scaling, decomposition, selection, classification and estimates of floats
+
+pub data Inexact : Type 0 where
+  reported suppressed : Inexact
+
+-- Rounding to a multiple of `2 ^ -places`. MXCSR gives the mode if `mode` does not.
+pub record RoundGrid : Type 0 where
+  pub places : Bits 4
+  pub mode : Option RoundMode
+  pub inexact : Inexact
+
+-- Where a significand is put: [1, 2), [1/2, 2), [1/2, 1) or [3/4, 3/2).
+pub data Interval : Type 0 where
+  oneToTwo halfToTwo halfToOne aroundOne : Interval
+
+pub data SignKept : Type 0 where
+  kept cleared : SignKept
+
+pub data Negatives : Type 0 where
+  allowed invalid : Negatives
+
+pub data FloatUnaryOp : Type 0 where
+  -- ROUND and VRNDSCALE.
+  round : (grid : RoundGrid) → FloatUnaryOp
+  -- What rounding to the grid removes.
+  reduce : (grid : RoundGrid) → FloatUnaryOp
+  getexp : FloatUnaryOp
+  getmant : (interval : Interval) (sign : SignKept) (negatives : Negatives) → FloatUnaryOp
+
+pub data RangeOp : Type 0 where
+  min max minAbs maxAbs : RangeOp
+
+pub data RangeSign : Type 0 where
+  left selected positive negative : RangeSign
+
+-- The result when just one operand is a NaN.
+pub data NanRule : Type 0 where
+  nan number : NanRule
+
+pub data FloatBinaryOp : Type 0 where
+  scalef : FloatBinaryOp
+  range : (op : RangeOp) (sign : RangeSign) → FloatBinaryOp
+  minmax : (op : RangeOp) (sign : RangeSign) (rule : NanRule) → FloatBinaryOp
+  -- The right lane is a table of results, and `raises` a set of exceptions, by class of the left
+  -- lane.
+  fixupimm : (raises : Bits 8) → FloatBinaryOp
+
+pub data EstimateOp : Type 0 where
+  rcp rsqrt : EstimateOp
+
+pub data SimdMath : Type 0 where
+  unaryScalar :
+      (op : FloatUnaryOp) (precision : IeeePrecision) (operands : Scalar FloatScalar) → SimdMath
+  unaryPacked :
+      (op : FloatUnaryOp) (precision : Precision) (operands : Unary FloatSource) → SimdMath
+  binaryScalar :
+      (op : FloatBinaryOp) (precision : IeeePrecision) (operands : Scalar FloatScalar) → SimdMath
+  binaryPacked :
+      (op : FloatBinaryOp) (precision : Precision) (operands : Packed FloatSource) → SimdMath
+  -- The single-precision estimates of SSE.
+  estimateScalar : (op : EstimateOp) (operands : Scalar ⊥) → SimdMath
+  estimatePacked : (op : EstimateOp) (operands : Unary ⊥) → SimdMath
+  -- The estimates of AVX-512.
+  fineEstimateScalar :
+      (op : EstimateOp) (precision : IeeePrecision) (operands : Scalar VecMem) → SimdMath
+  fineEstimatePacked :
+      (op : EstimateOp) (precision : Precision) (operands : Unary VecSource) → SimdMath
+  -- `classes` is a set of kinds of number to test for.
+  fpclassScalar :
+      (precision : IeeePrecision) (mask : Option Writemask) (dst : KReg) (src : VecMem)
+      (classes : Bits 8)
+      → SimdMath
+  fpclassPacked :
+      (precision : Precision) (length : Length) (mask : Option Writemask) (dst : KReg)
+      (src : VecSource) (classes : Bits 8)
+      → SimdMath
+
+-- ## Conversion between number formats
+
+-- What becomes of the fractional part of a float: the CVT and CVTT mnemonics.
+pub data Fraction : Type 0 where
+  rounded truncated : Fraction
+
+-- In mnemonics PH, PS and PD are floats; W, DQ and QQ are integers, unsigned after a U.
+pub data Conversion : Type 0 where
+  float : (src dst : IeeePrecision) → Conversion
+  fromInt : (sign : Sign) (src : Size16Up) (dst : IeeePrecision) → Conversion
+  toInt : (fraction : Fraction) (src : IeeePrecision) (sign : Sign) (dst : Size16Up) → Conversion
+  -- VCVTTPS2DQS and the like: truncated, then the nearest integer that fits, or zero for NaN.
+  toSaturated : (src : SsePrecision) (sign : Sign) (dst : Size32Up) → Conversion
+  -- VCVTPS2IBS and the like: a saturated byte, zero-extended to the width of the source.
+  toByte : (fraction : Fraction) (src : Precision) (sign : Sign) → Conversion
+
+-- The 8-bit floats E5M2 and E4M3.
+pub data Format8 : Type 0 where
+  bf8 hf8 : Format8
+
+-- What infinity and numbers too large for the format become.
+pub data TooLarge : Type 0 where
+  notFinite largest : TooLarge
+
+-- The 16-bit elements of memory that are read into 32-bit lanes.
+pub data Elements : Type 0 where
+  even odd broadcast : Elements
+
+pub data SimdConvert : Type 0 where
+  packed : (conversion : Conversion) (operands : Unary FloatSource) → SimdConvert
+  scalar : (src dst : IeeePrecision) (operands : Scalar FloatScalar) → SimdConvert
+  -- CVTSI2SD, VCVTUSI2SD and the like.
+  fromGpr :
+      (sign : Sign) (size : Size32Up) (precision : IeeePrecision) (operands : Merged Unit GprMem)
+      → SimdConvert
+  -- As `fromGpr`, with the rounding mode fixed by the instruction.
+  fromGprStatic :
+      (sign : Sign) (size : Size32Up) (precision : IeeePrecision) (mode : RoundMode)
+      (dst left : VReg) (src : GprMem)
+      → SimdConvert
+  -- CVTSD2SI, VCVTSD2USI and the like.
+  toGpr :
+      (fraction : Fraction) (precision : IeeePrecision) (sign : Sign) (size : Size32Up) (dst : Gpr)
+      (src : ScalarSource)
+      → SimdConvert
+  -- VCVTTSD2SIS and the like.
+  toGprSaturated :
+      (precision : SsePrecision) (sign : Sign) (size : Size32Up) (dst : Gpr) (src : FloatScalar)
+      → SimdConvert
+  -- CVTPI2PS and CVTPI2PD.
+  fromMmx : (precision : SsePrecision) (dst : VReg) (src : MmxMem) → SimdConvert
+  -- CVTPS2PI and CVTPD2PI.
+  toMmx : (fraction : Fraction) (precision : SsePrecision) (dst : MReg) (src : VecMem) → SimdConvert
+  vcvtph2ps : (operands : Unary FloatScalar) → SimdConvert
+  -- MXCSR gives the mode if the instruction does not.
+  vcvtps2ph : (operands : VecDest) (mode : Option RoundMode) → SimdConvert
+  -- The 512-bit form that reports no exception.
+  vcvtps2phSae : (masking : Masking) (dst src : VReg) (mode : Option RoundMode) → SimdConvert
+  vcvtneps2bf16 : (operands : Unary VecSource) → SimdConvert
+  vcvtne2ps2bf16 : (operands : Packed VecSource) → SimdConvert
+  vcvt2ps2phx : (operands : Packed FloatSource) → SimdConvert
+  -- VCVTPH2BF8, VCVTPH2HF8S and the like.
+  halfToFp8 : (format : Format8) (tooLarge : TooLarge) (operands : Unary VecSource) → SimdConvert
+  -- VCVT2PH2BF8 and the like.
+  halfPairToFp8 :
+      (format : Format8) (tooLarge : TooLarge) (operands : Packed VecSource) → SimdConvert
+  -- VCVTBIASPH2BF8 and the like: bytes of the left source bias the rounding.
+  biasedToFp8 : (format : Format8) (tooLarge : TooLarge) (operands : Packed VecSource) → SimdConvert
+  vcvthf82ph : (operands : Unary VecMem) → SimdConvert
+  -- VCVTNEEPH2PS, VCVTNEOPH2PS, VBCSTNESH2PS and their BF16 versions.
+  loadSingles :
+      (format : Format16) (elements : Elements) (length : VexLength) (dst : VReg) (src : Address)
+      → SimdConvert
+
+-- ## Cryptography
+
+pub data AesRound : Type 0 where
+  aesenc aesenclast aesdec aesdeclast : AesRound
+
+-- The first and last steps of extending the message schedule of a hash by four words.
+pub data ScheduleStep : Type 0 where
+  msg1 msg2 : ScheduleStep
+
+-- A group of twenty rounds.
+pub data Sha1Stage : Type 0 where
+  first second third fourth : Sha1Stage
+
+pub data ShaOp : Type 0 where
+  sha1msg : (step : ScheduleStep) → ShaOp
+  sha1nexte : ShaOp
+  sha1rnds4 : (stage : Sha1Stage) → ShaOp
+  sha256msg : (step : ScheduleStep) → ShaOp
+  -- The message words are in XMM0.
+  sha256rnds2 : ShaOp
+
+pub data Sm3Op : Type 0 where
+  msg : (step : ScheduleStep) → Sm3Op
+  -- Rounds `2 * pair` and `2 * pair + 1`.
+  rnds2 : (pair : Bits 5) → Sm3Op
+
+pub data Sm4Op : Type 0 where
+  key4 rnds4 : Sm4Op
+
+pub data AffineInput : Type 0 where
+  plain fieldInverse : AffineInput
+
+pub data Crypto : Type 0 where
+  aes : (round : AesRound) (operands : Unmasked) → Crypto
+  aesimc : (encoding : Encoding) (dst : VReg) (src : VecMem) → Crypto
+  aeskeygenassist :
+      (encoding : Encoding) (dst : VReg) (src : VecMem) (roundConstant : Bits 8) → Crypto
+  sha : (op : ShaOp) (dst : VReg) (src : VecMem) → Crypto
+  sha512msg : (step : ScheduleStep) (dst src : VReg) → Crypto
+  sha512rnds2 : (dst left right : VReg) → Crypto
+  sm3 : (op : Sm3Op) (dst left : VReg) (right : VecMem) → Crypto
+  sm4 : (op : Sm4Op) (operands : Unmasked) → Crypto
+  pclmulqdq : (operands : Unmasked) (leftHalf rightHalf : Half) → Crypto
+  gf2p8mulb : (operands : Packed VecMem) → Crypto
+  -- GF2P8AFFINEQB and GF2P8AFFINEINVQB.
+  gf2p8affine : (input : AffineInput) (operands : Packed VecSource) (constant : Bits 8) → Crypto
+
+-- ## AMX tiles
+
+-- Row `i` is at `base + disp + i * stride`.
+pub record TileAddress : Type 0 where
+  pub seg : Seg
+  pub base : Option Gpr
+  pub stride : Option Index
+  pub disp : Bits 64
+  pub addressSize : Size16Up
+
+pub data TileProduct : Type 0 where
+  -- TDPBSSD, TDPBSUD, TDPBUSD and TDPBUUD.
+  int8 : (left right : Sign) → TileProduct
+  -- TDPBF16PS and TDPFP16PS, on pairs of 16-bit floats.
+  tdpbf16ps tdpfp16ps : TileProduct
+  -- The real or imaginary part of a complex product.
+  tcmmrlfp16ps tcmmimfp16ps : TileProduct
+  -- TDPBF8PS, TDPBHF8PS, TDPHBF8PS and TDPHF8PS.
+  fp8 : (left right : Format8) → TileProduct
+
+-- What becomes of each 32-bit element of a row.
+pub data RowConversion : Type 0 where
+  tilemovrow tcvtrowd2ps : RowConversion
+  -- TCVTROWPS2PHH, TCVTROWPS2BF16L and the like. The other half of the element is zero.
+  tcvtrowps2 : (format : Format16) (half : Half) → RowConversion
+
+-- The suffix of the TILELOADD mnemonic.
+pub data TileHint : Type 0 where
+  none t1 rs rst1 : TileHint
+
+pub data Amx : Type 0 where
+  ldtilecfg : (src : Address) → Amx
+  sttilecfg : (dst : Address) → Amx
+  tilerelease : Amx
+  tilezero : (dst : TReg) → Amx
+  -- TILELOADD, TILELOADDRS and their T1 forms.
+  tileloadd : (hint : TileHint) (dst : TReg) (src : TileAddress) → Amx
+  tilestored : (dst : TileAddress) (src : TReg) → Amx
+  -- Add the matrix product of `left` and `right` to `dst`.
+  multiplyAdd : (product : TileProduct) (dst left right : TReg) → Amx
+  -- The low four bits of `row` number the row.
+  rowToVector : (conversion : RowConversion) (dst : VReg) (src : TReg) (row : RegImm Size.b32) → Amx

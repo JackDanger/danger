@@ -1,0 +1,440 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Threads that borrow from the function that starts them.
+
+mod deferred;
+mod handle;
+
+pub use deferred::Deferred;
+pub use handle::ScopedJoinHandle;
+use core::marker::{Owns, PhantomData, Unconditional};
+use crate::alloc::{allocate_one, deallocate_one, out_of_memory};
+use crate::thread::builder::or_error;
+use crate::thread::orphans::{Claim, Claims, Next, scoped_claims, settle};
+use crate::thread::{Child, Ending, Joiner};
+#[cfg(panic = "unwind")]
+use crate::thread::Fault;
+use crate::{intrinsics, io, thread_local};
+
+/// Calls `work`, and then waits for every thread that was started in its scope.
+#[partial]
+pub fn scope<'env, F, T>(work: F) -> T
+where
+    F: FnOnce(&Scope<'env>) -> T,
+    requires { (it : specs.RefValue Unit) → F-FnOnce.pre work it }
+    ensures { (it : specs.RefValue Unit) × F-FnOnce.post work it result }
+    panics_only_if { (it : specs.RefValue Unit) × F-FnOnce.call_once-allows this-call work it panic }
+{
+    let mut count: u32 = 0;
+    let running = &raw mut count;
+    let scope = Scope {
+        running,
+        env: PhantomData,
+    };
+    let result = work(&scope);
+
+    unsafe { wait_for_all(running) };
+    let Scope { running: _, env: _ } = scope;
+    result
+}
+
+/// Its threads may borrow for `'env`, which lasts until they have all returned.
+///
+/// They can't borrow the scope itself. The dialect's has a second lifetime for that.
+pub struct Scope<'env> {
+    /// How many threads haven't returned.
+    pub(crate) running: *mut u32,
+    pub(crate) env: PhantomData<&'env mut &'env ()>,
+}
+
+unsafe impl<'env> Owns for Scope<'env> {
+    ghost Value = { Unit };
+    ghost decode = { λ _ _. tt };
+    ghost definition = { specs.scoped.definition Self-mir lifetime-env };
+}
+
+unsafe impl Sync for Scope<'_> {}
+
+impl<'env> Scope<'env> {
+    /// A caller that needs `work`'s postcondition gets it after the join, from the lemma `promise_kept`.
+    #[partial]
+    pub fn spawn<level l, F, T>(&self, work: F) -> ScopedJoinHandle<'env, T>
+    where
+        F: FnOnce() -> T + Send + 'env,
+        T: Send + Drop + 'env,
+        logic l
+        requires { F-FnOnce.pre work tt }
+        ensures* {
+            specs.thread.promising (λ ends it. result-source.decode ends result-model ≡ it)
+                λ ends model. Lift {l, l} (F-FnOnce.post (F-decode ends work-model) tt (T-decode ends model))
+        }
+        panics_only_if {
+            F-FnOnce.call_once-allows this-call work tt panic
+            ⊎ ((value : T) × T-Drop.drop-allows this-call value panic)
+        }
+    {
+        or_abort(self.try_start(true, 0, work))
+    }
+
+    /// `spawn`, with the size of the new thread's stack.
+    #[partial]
+    pub fn spawn_with_stack<level l, F, T>(
+        &self,
+        stack_size: usize,
+        work: F,
+    ) -> ScopedJoinHandle<'env, T>
+    where
+        F: FnOnce() -> T + Send + 'env,
+        T: Send + Drop + 'env,
+        logic l
+        requires { F-FnOnce.pre work tt }
+        ensures* {
+            specs.thread.promising (λ ends it. result-source.decode ends result-model ≡ it)
+                λ ends model. Lift {l, l} (F-FnOnce.post (F-decode ends work-model) tt (T-decode ends model))
+        }
+        panics_only_if {
+            F-FnOnce.call_once-allows this-call work tt panic
+            ⊎ ((value : T) × T-Drop.drop-allows this-call value panic)
+        }
+    {
+        or_abort(self.try_start(true, stack_size, work))
+    }
+
+    /// Its thread can be joined only once it has dropped its thread locals.
+    #[partial]
+    pub(crate) fn spawn_to_end<F>(&self, work: F) -> Ending
+    where
+        F: FnOnce() + Unconditional + Send + 'env,
+    {
+        Ending::of_scoped(or_abort(self.try_start(false, 0, work)))
+    }
+
+    /// The same, with a stack's size, and `Err` if Linux refuses the thread.
+    #[partial]
+    pub(crate) fn try_spawn_to_end<F>(&self, stack_size: usize, work: F) -> io::Result<Ending>
+    where
+        F: FnOnce() + Unconditional + Send + Drop + 'env,
+    {
+        Ok(Ending::of_scoped(or_error(self.try_start(false, stack_size, work))?))
+    }
+
+    /// The scope waits until the result has been run or dropped. It is always `Ok`, since running out of
+    /// memory aborts.
+    #[partial]
+    pub fn defer<F>(&self, work: F) -> io::Result<Deferred>
+    where
+        F: FnOnce() + Send + 'env,
+        requires { F-FnOnce.pre work tt }
+    {
+        Ok(deferred::prepare(self, work))
+    }
+
+    /// `defer`, for a thread that mustn't panic to run.
+    #[partial]
+    pub fn defer_without_panics<F>(&self, work: F) -> Deferred
+    where
+        F: FnOnce() + Send + 'env,
+        requires is_ready { F-FnOnce.pre work tt }
+        requires never_panics { (call : _) → F-FnOnce.call_once-allows call work tt panic → ⊥ }
+        ensures { result ≡ false }
+        panics_only_if { ⊥ }
+    {
+        deferred::prepare(self, work)
+    }
+
+    /// The closure comes back if Linux refuses the thread.
+    #[cfg(panic = "abort")]
+    #[partial]
+    pub(super) fn try_start<level l, F, T>(
+        &self,
+        is_early: bool,
+        stack_size: usize,
+        work: F,
+    ) -> Result<ScopedJoinHandle<'env, T>, F>
+    where
+        F: FnOnce() -> T + Send + 'env,
+        T: Send + Drop + 'env,
+        logic l
+        requires { F-FnOnce.pre work tt }
+        ensures* {
+            specs.thread.promising (λ ends it. result-source.decode ends result-model ≡ Ok it)
+                λ ends model. Lift {l, l} (F-FnOnce.post (F-decode ends work-model) tt (T-decode ends model))
+        }
+        panics_only_if {
+            F-FnOnce.call_once-allows this-call work tt panic
+            ⊎ ((value : T) × T-Drop.drop-allows this-call value panic)
+        }
+    {
+        let running = self.enter();
+        let Claims { mine, theirs } = scoped_claims::<T>(is_early);
+
+        let is_done: *mut u32 = unsafe { intrinsics::retype(allocate_one::<u32>()) };
+        unsafe { intrinsics::store(is_done, 0) };
+        let child = Child {
+            is_done,
+            result: unsafe { intrinsics::retype(allocate_one::<T>()) },
+        };
+
+        super::note_spawn();
+        let job: *mut Spawned<F, T> = unsafe {
+            intrinsics::retype(allocate_one::<Spawned<F, T>>())
+        };
+        unsafe {
+            intrinsics::store(
+                job,
+                Spawned {
+                    work,
+                    child,
+                    claim: theirs,
+                    running,
+                },
+            )
+        };
+        if unsafe { intrinsics::spawn(run::<F, T>, job, stack_size as u64) } {
+            return ScopedJoinHandle::started(Joiner(child), mine);
+        }
+        super::make_room();
+        if unsafe { intrinsics::spawn(run::<F, T>, job, stack_size as u64) } {
+            return ScopedJoinHandle::started(Joiner(child), mine);
+        }
+
+        let Spawned {
+            work,
+            child: _,
+            claim,
+            running: _,
+        } = unsafe { intrinsics::load(job) };
+        unsafe { deallocate_one::<Spawned<F, T>>(intrinsics::retype(job)) };
+        unsafe { deallocate_one::<T>(intrinsics::retype(child.result)) };
+        unsafe { deallocate_one::<u32>(intrinsics::retype(is_done)) };
+
+        // This subtracts 1. Nobody waits on the count while the scope is borrowed, so it needs no wake-up.
+        unsafe { intrinsics::fetch_add(running, !0) };
+        ScopedJoinHandle::refused(work, mine, claim)
+    }
+
+    /// The closure comes back if Linux refuses the thread.
+    #[cfg(panic = "unwind")]
+    #[partial]
+    pub(super) fn try_start<level l, F, T>(
+        &self,
+        is_early: bool,
+        stack_size: usize,
+        work: F,
+    ) -> Result<ScopedJoinHandle<'env, T>, F>
+    where
+        F: FnOnce() -> T + Send + 'env,
+        T: Send + Drop + 'env,
+        logic l
+        requires { F-FnOnce.pre work tt }
+        ensures* {
+            specs.thread.promising (λ ends it. result-source.decode ends result-model ≡ Ok it)
+                λ ends model. Lift {l, l} (F-FnOnce.post (F-decode ends work-model) tt (T-decode ends model))
+        }
+        panics_only_if {
+            F-FnOnce.call_once-allows this-call work tt panic
+            ⊎ ((value : T) × T-Drop.drop-allows this-call value panic)
+        }
+    {
+        let running = self.enter();
+        let Claims { mine, theirs } = scoped_claims::<T>(is_early);
+
+        let is_done: *mut u32 = unsafe { intrinsics::retype(allocate_one::<u32>()) };
+        unsafe { intrinsics::store(is_done, 0) };
+        let fault: *mut Fault = unsafe { intrinsics::retype(allocate_one::<Fault>()) };
+        unsafe { intrinsics::store(fault, Fault { panicked: false, data: core::ptr::null_mut(), table: core::ptr::null() }) };
+        let child = Child {
+            is_done,
+            result: unsafe { intrinsics::retype(allocate_one::<T>()) },
+            fault,
+        };
+
+        super::note_spawn();
+        let job: *mut Spawned<F, T> = unsafe {
+            intrinsics::retype(allocate_one::<Spawned<F, T>>())
+        };
+        unsafe {
+            intrinsics::store(
+                job,
+                Spawned {
+                    work,
+                    child,
+                    claim: theirs,
+                    running,
+                },
+            )
+        };
+        if unsafe { intrinsics::spawn(run::<F, T>, job, stack_size as u64) } {
+            return ScopedJoinHandle::started(Joiner(child), mine);
+        }
+        super::make_room();
+        if unsafe { intrinsics::spawn(run::<F, T>, job, stack_size as u64) } {
+            return ScopedJoinHandle::started(Joiner(child), mine);
+        }
+
+        let Spawned {
+            work,
+            child: _,
+            claim,
+            running: _,
+        } = unsafe { intrinsics::load(job) };
+        unsafe { deallocate_one::<Spawned<F, T>>(intrinsics::retype(job)) };
+        unsafe { deallocate_one::<T>(intrinsics::retype(child.result)) };
+        unsafe { deallocate_one::<u32>(intrinsics::retype(is_done)) };
+        unsafe { deallocate_one::<Fault>(intrinsics::retype(fault)) };
+
+        // This subtracts 1. Nobody waits on the count while the scope is borrowed, so it needs no wake-up.
+        unsafe { intrinsics::fetch_add(running, !0) };
+        ScopedJoinHandle::refused(work, mine, claim)
+    }
+
+    /// Counts one more thread. A full count aborts, as a full heap does.
+    #[partial]
+    fn enter(&self) -> *mut u32
+        ensures* { specs.scoped.is_counted lifetime-env result }
+        panics_only_if { ⊥ }
+    {
+        let running = self.running;
+        let mut seen = unsafe { intrinsics::atomic_load(running) };
+        while seen != !0 {
+            let found = unsafe { intrinsics::compare_exchange(running, seen, seen + 1) };
+            if found == seen {
+                return running;
+            }
+            seen = found;
+        }
+        intrinsics::heap_overflow()
+    }
+}
+
+#[partial]
+fn or_abort<H, F>(started: Result<H, F>) -> H
+    ensures { started ≡ Ok result }
+    panics_only_if { ⊥ }
+{
+    match started {
+        Ok(handle) => handle,
+        // The closure may have no `Drop`, so this has to move it out.
+        Err(_work) => out_of_memory(),
+    }
+}
+
+/// What a `Deferred` points to.
+struct Job<F> {
+    work: F,
+    running: *mut u32,
+}
+
+/// What a new thread is given, and frees.
+struct Spawned<F, T> {
+    work: F,
+    child: Child<T>,
+    claim: Claim<T>,
+    running: *mut u32,
+}
+
+#[cfg(panic = "abort")]
+#[partial]
+unsafe fn run<F: FnOnce() -> T, T: Drop>(job: *mut Spawned<F, T>)
+    spec rows {
+        specs.scoped.runs (types.thread-scoped-Spawned-name F-name T-name)
+            (types.thread-orphans-Claim-name T-name)
+            (specs.spawning.then_drops T-Drop.drop-total_if T-Drop.drop-allows F-FnOnce-call_once)
+    }
+{
+    let Spawned {
+        work,
+        child,
+        claim,
+        running,
+    } = unsafe { intrinsics::load(job) };
+    unsafe { deallocate_one::<Spawned<F, T>>(intrinsics::retype(job)) };
+    unsafe { intrinsics::store(child.result, work()) };
+
+    match claim.next() {
+        Next::End => {
+            unsafe { thread_local::destroy_all() };
+
+            // The flag may be freed as soon as it is set, but waking reads no memory.
+            unsafe { intrinsics::atomic_store(child.is_done, 1) };
+            intrinsics::wake_all(child.is_done);
+        }
+        Next::Signal(owed) => {
+            unsafe { intrinsics::atomic_store(child.is_done, 1) };
+            intrinsics::wake_all(child.is_done);
+            settle(owed);
+            unsafe { thread_local::destroy_all() };
+        }
+    }
+
+    // This subtracts 1. The count may be freed at once, but waking reads no memory.
+    if unsafe { intrinsics::fetch_add(running, !0) } == 1 {
+        intrinsics::wake_all(running);
+    }
+}
+
+#[cfg(panic = "unwind")]
+#[partial]
+unsafe fn run<F: FnOnce() -> T, T: Drop>(job: *mut Spawned<F, T>)
+    spec rows {
+        specs.scoped.runs (types.thread-scoped-Spawned-name F-name T-name)
+            (types.thread-orphans-Claim-name T-name)
+            (specs.spawning.then_drops T-Drop.drop-total_if T-Drop.drop-allows F-FnOnce-call_once)
+    }
+{
+    let Spawned {
+        work,
+        child,
+        claim,
+        running,
+    } = unsafe { intrinsics::load(job) };
+    unsafe { deallocate_one::<Spawned<F, T>>(intrinsics::retype(job)) };
+    let [mut slot] = core::slot::empty_array::<T, 1>();
+    let panicked = core::panicking::unwind::attempt(|| slot.put(work()));
+    if panicked {
+        let (data, table) = core::panicking::unwind::caught();
+        unsafe { intrinsics::store(child.fault, Fault { panicked: true, data, table }) };
+    } else {
+        unsafe { intrinsics::store(child.result, slot.take()) };
+    }
+
+    match claim.next() {
+        Next::End => {
+            unsafe { thread_local::destroy_all() };
+
+            // The flag may be freed as soon as it is set, but waking reads no memory.
+            unsafe { intrinsics::atomic_store(child.is_done, 1) };
+            intrinsics::wake_all(child.is_done);
+        }
+        Next::Signal(owed) => {
+            unsafe { intrinsics::atomic_store(child.is_done, 1) };
+            intrinsics::wake_all(child.is_done);
+            settle(owed);
+            unsafe { thread_local::destroy_all() };
+        }
+    }
+
+    // This subtracts 1. The count may be freed at once, but waking reads no memory.
+    if unsafe { intrinsics::fetch_add(running, !0) } == 1 {
+        intrinsics::wake_all(running);
+    }
+}
+
+/// Adding 0 finds the latest count, which a load might not.
+#[partial]
+pub(crate) unsafe fn wait_for_all(running: *mut u32)
+    ghost pool: { specs.scoped.Pool }
+    requires* { specs.scoped.may_close pool running }
+    ensures* { specs.scoped.is_closed pool }
+    panics_only_if { ⊥ }
+{
+    loop {
+        let seen = unsafe { intrinsics::fetch_add(running, 0) };
+        if seen == 0 {
+            return;
+        }
+        unsafe { intrinsics::wait(running, seen) };
+    }
+}

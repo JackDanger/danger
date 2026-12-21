@@ -1,0 +1,117 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Matching a call's input against a rule. It backtracks, so it accepts ambiguous input.
+--
+-- A fragment is passed on as its own tokens, in parentheses if it is an expression or a pattern of
+-- several. So it isn't opaque, and another macro may match on its parts.
+
+use Rattle.syntax.specs.Grammar as Grammar
+from Rattle.syntax.specs.Input use from_source, front
+from Rattle.syntax.specs.Lookahead use at
+from Rattle.syntax.specs.Notation use Rule, token
+from Rattle.syntax.specs.Tokens use is_closer
+from Rattle.syntax.types use token-TokenKind as TokenKind
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Lists use prefix_length
+from RattleReference.Macros.Hygiene use unmarked
+from RattleReference.Macros.Pieces use
+    Pieces, after_tree, first_byte, max_tokens, no_pieces, repetition, tree_len, variable,
+    variables_of, word
+from RattleReference.Macros.Reading use after_token, at_word
+from RattleReference.Prelude use
+    Bool, List, Option, String, Text, [], any, false, find, is_empty, length, map, none, not,
+    only_if, pair_up, reverse, skip, some, spells, suc, take, true, zero, ℕ, if◌then◌else◌, ◌++◌,
+    ◌-◌, ◌==◌, ◌||◌, ◌∷◌, ◌≤◌
+
+pub data Capture : Type 0 where
+  fragment : Text → Capture
+  no_rounds : Capture
+  round : (first rest : Capture) → Capture
+
+abbrev Reader : Type 0
+Reader = Text → Option (Text × Text)
+
+-- A fragment may go into antt text, where a line break matters. A comment has to keep its own.
+abbrev pub trimmed : Text → Text
+trimmed it =
+    if any (b'/' ==◌) it then it else take (length it - prefix_length (◌≤ b' ') (reverse it)) it
+
+abbrev by_rule : {A : Type 0} → Rule A → Reader
+by_rule rule source = do
+  let input = from_source source
+  found ← rule (Grammar.within (Grammar.fuel input)) input
+  let rest = front found.1
+  some (trimmed (take (length source - length rest) source), rest)
+
+abbrev grouped : Reader → Reader
+grouped reader source = do
+  it ← reader source
+  some (if is_empty (after_tree it.0) then it.0 else b'(' ∷ it.0 ++ [ b')' ], it.1)
+
+abbrev one_tree : Reader
+one_tree source =
+    only_if (not (is_empty source || is_closer (first_byte source)))
+      (take (tree_len source) source, after_tree source)
+
+abbrev readers : List (String × Reader)
+readers = [
+  ("tt", one_tree),
+  ("expr", grouped (by_rule Grammar.expr)),
+  ("ident", by_rule Grammar.name),
+  ("ty", by_rule Grammar.type),
+  ("literal", by_rule Grammar.literal_pat),
+  ("pat", grouped (by_rule Grammar.pat)),
+  ("pat_param", grouped (by_rule Grammar.alternative)),
+  ("path", by_rule (Grammar.path true)),
+  ("lifetime", by_rule (token (at TokenKind.Lifetime))),
+  ("vis", by_rule Grammar.visibility),
+  ("block", by_rule Grammar.block),
+  ("item", by_rule Grammar.item),
+  ("meta",
+      λ source.
+        let count = tree_len (b'[' ∷ source) - 2 in some (take count source, skip count source)),
+]
+
+-- It gives a capture for each variable that is left, in order.
+abbrev Matcher : Type 0
+Matcher = Text → Option (List Capture)
+
+abbrev after_word : Text → Matcher → Matcher
+after_word [] later source = later source
+after_word spelling later source =
+    only_if (at_word (unmarked spelling) (unmarked source)) (after_token source) >>= later
+
+mod _ (once : Matcher → Matcher) (names : List Text) (separator : Text) (later : Matcher) where
+  abbrev add_round : List Capture → List Capture
+  add_round found =
+      let others = skip (length names) found in
+      pair_up round (take (length names) found) others ++ skip (length names) others
+
+  abbrev or_stop : (may_stop : Bool) → Text → Option (List Capture) → Option (List Capture)
+  or_stop _ _ (some found) = some (add_round found)
+  or_stop true source none = later source >>= λ it. some (map (λ _. no_rounds) names ++ it)
+  or_stop false _ none = none
+
+  abbrev rounds : (at_most : ℕ) (may_stop : Bool) (before : Text) → Matcher
+  rounds zero may_stop _ source = or_stop may_stop source none
+  rounds (suc fewer) may_stop before source =
+      or_stop may_stop source
+        (after_word before (once λ rest. rounds fewer true separator rest) source)
+
+abbrev match_then : Pieces → (later : Matcher) → Matcher
+match_then no_pieces later source = later source
+match_then (word spelling rest) later source =
+    after_word spelling (λ it. match_then rest later it) source
+match_then (variable _ kind rest) later source = do
+  reader ← find (λ it. spells it.0 kind) readers
+  own ← reader.1 source
+  others ← match_then rest later own.1
+  some (fragment own.0 ∷ others)
+match_then (repetition inner separator sign rest) later source =
+    rounds (λ next it. match_then inner next it) (variables_of inner) separator
+      (λ it. match_then rest later it) (if sign == b'?' then 1 else max_tokens) (not (sign == b'+'))
+      [] source
+
+abbrev pub match_all : Pieces → Text → Option (List Capture)
+match_all matcher = match_then matcher λ rest. only_if (is_empty rest) []

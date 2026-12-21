@@ -1,0 +1,191 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Runs that a claim of termination rules out.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌≤◌
+from RattleDenotation.Program use Program
+from RattleGuarantees.Calls use calls_of, count
+from RattleGuarantees.Guarantee use Assumptions, Claim, IsCorrect, calls_at, main_call, may_block
+from RattleLanguage.Options use all
+from RattleLanguage.Syntax use FunctionId
+from RattleMachine.Fairness use
+    HasTurn, IsFair, MayHang, NeverHalts, Run, access_count, is_runnable, missed_writes
+from RattleMachine.History use Message
+from RattleMachine.Machine use
+    Deadlocked, MayDeadlock, Starts, State, Step, Steps, first_step, halted, has_ended, is_asleep,
+    is_blocked, no_steps, pauses, running, schedules, trace_of, wakes_up
+from RattleMachine.Thread use Thread
+from RattleMachine.World use World
+from native.Bool use leb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, []
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌≡◌
+
+not_both : (asleep blocked excused ended : Bool)
+    → cond asleep blocked ended ≡ true
+    → ¬ (not (cond asleep blocked (excused || ended)) ≡ true)
+not_both _ _ _ _ stuck runs = grind_qf only (stuck, runs)
+
+fewer_excuses : (asleep blocked fewer more ended : Bool)
+    → (fewer ≡ true → more ≡ true)
+    → not (cond asleep blocked (more || ended)) ≡ true
+    → not (cond asleep blocked (fewer || ended)) ≡ true
+fewer_excuses _ _ false _ _ _ runs = grind_qf only runs
+fewer_excuses _ _ true _ _ includes runs =
+    let excused = includes refl in grind_qf only (excused, runs)
+
+-- A fair run is still fair if more threads are excused.
+pub fair_with_more : {program : Program} (fewer more : MayHang)
+    → ((thread : Thread) → fewer thread ≡ true → more thread ≡ true)
+    → (run : Run program) → IsFair fewer run
+    → IsFair more run
+fair_with_more fewer more includes run fair =
+    let still_runnable : (id : ℕ) (state : State)
+        → is_runnable more state id ≡ true
+        → is_runnable fewer state id ≡ true =
+      λ id. elim [
+        | halted _ _ ↦ λ runs. runs
+        | running threads w ↦
+            let can_run : MayHang → Option Thread → Bool = λ test found. elim found [
+              | some thread ↦
+                  not (cond (is_asleep w id) (is_blocked w id) (test thread || has_ended id thread))
+              | none ↦ false
+            ] in
+            elim (get_elem? threads id)
+              as (λ found. can_run more found ≡ true → can_run fewer found ≡ true) [
+                | none ↦ λ runs. runs
+                | some thread ↦
+                    fewer_excuses (is_asleep w id) (is_blocked w id) (fewer thread) (more thread)
+                      (has_ended id thread) (includes thread)
+              ]
+      ] in
+    record {
+      to_threads = λ id now.
+          let it = fair.to_threads id now in
+          (it.0, it.1, λ runs. it.2 (still_runnable id (run.state it.0) runs));
+      to_writes = fair.to_writes;
+    }
+
+abbrev pub none_excused : MayHang
+none_excused _ = false
+
+pub on_fair_runs {κ μ} : {program : Program} {main : FunctionId} {claim : Claim {κ, μ}}
+    → IsCorrect program main claim
+    → (it : Assumptions) → claim.total ≡ some it
+    → (run : Run program) → Starts program (main_call main) (run.state 0)
+    → IsFair (may_block it) run
+    → (since : ℕ)
+    → ((time : ℕ)
+        → since ≤ time
+        → count it.finitely_many (calls_at run time) ≡ count it.finitely_many (calls_at run since))
+    → ¬ (NeverHalts run)
+on_fair_runs correct it claimed run starts fair since settles =
+    correct.terminates it claimed run starts
+      (record { is_fair = fair; since = since; settles = settles })
+
+mod _ (program : Program) where
+  -- An endless run in which, from some time on, every step is fair and does no IO.
+  pub record RunsOnFrom (first : State) : Type 0 where
+    pub run : Run program
+    pub starts : first ≡ run.state 0
+    pub endless : NeverHalts run
+    pub since : ℕ
+    pub goes_on : (time : ℕ)
+        → since ≤ time
+        → ((id : ℕ) → HasTurn none_excused run id time)
+          × (missed_writes (run.step time) ≡ [])
+          × (trace_of (run.state time) ≡ trace_of (run.state since))
+
+  abbrev pub IsRunning : State → Type 0
+  IsRunning state = (threads : List Thread) × (w : World) × (state ≡ running threads w)
+
+  pub was_running :
+      {before after : State} → Step program before after → IsRunning after → IsRunning before
+  was_running (schedules threads w _ _ _ _ _) _ = (threads, w, refl)
+  was_running (wakes_up threads w _ _) _ = (threads, w, refl)
+  was_running (pauses _) still = still
+
+  after_steps :
+      {before after : State} → Steps program before after → RunsOnFrom after → RunsOnFrom before
+  after_steps (no_steps _) rest = rest
+  after_steps {before} (first_step step more) rest =
+      let it = after_steps more rest in
+      let state : ℕ → State = elim [ zero ↦ before | suc time ↦ it.run.state time ] in
+      record {
+        run = record {
+          state = state;
+          step = elim [
+            | zero ↦ subst (Step program before) it.starts step
+            | suc time ↦ it.run.step time
+          ];
+        };
+        starts = refl;
+        endless = elim [
+          | zero ↦ was_running (subst (Step program before) it.starts step) (it.endless 0)
+          | suc time ↦ it.endless time
+        ];
+        since = suc it.since;
+        goes_on = elim [
+          | zero ↦ λ late. absurd (omega only late)
+          | suc time ↦ λ late. it.goes_on time (omega only late)
+        ];
+      }
+
+  runs_on_fairly : {first : State} (it : RunsOnFrom first) → IsFair none_excused it.run
+  runs_on_fairly it = record {
+    to_threads = λ id now. (now + it.since, omega, (it.goes_on (now + it.since) omega).0 id);
+    to_writes = λ now. (it.since,
+        λ time late.
+          ap (all λ (write : Message). leb (access_count (it.run.state now)) write.access)
+            (it.goes_on time late).1);
+  }
+
+  from_deadlock : (state : State) → Deadlocked state → RunsOnFrom state
+  from_deadlock (halted _ _) never = absurd never
+  from_deadlock (running threads w) stuck =
+      let can_run : ℕ → Option Thread → Bool = λ id found. elim found [
+        | some thread ↦
+            not
+              (cond (is_asleep w id) (is_blocked w id) (none_excused thread || has_ended id thread))
+        | none ↦ false
+      ] in
+      let cannot : (id : ℕ) (found : Option Thread)
+          → get_elem? threads id ≡ found
+          → ¬ (can_run id found ≡ true) =
+        λ id. elim [
+          | none ↦ λ _ runs. cc only runs
+          | some thread ↦ λ is_it.
+              not_both (is_asleep w id) (is_blocked w id) (none_excused thread)
+                (has_ended id thread) (stuck id thread is_it)
+        ] in
+      record {
+        run = record { state = λ _. running threads w; step = λ _. pauses _ };
+        starts = refl;
+        endless = λ _. (threads, w, refl);
+        since = 0;
+        goes_on = λ _ _. (λ id runs. absurd (cannot id _ refl runs), refl, refl);
+      }
+
+  mod _ {κ μ} (main : FunctionId) (claim : Claim {κ, μ}) (correct : IsCorrect program main claim)
+      {assumed : Assumptions} (claimed : claim.total ≡ some assumed) where
+    pub never_runs_on : (first last : State)
+        → Starts program (main_call main) first
+        → Steps program first last
+        → ¬ (RunsOnFrom last)
+    never_runs_on _ _ starts steps rest =
+        let it = after_steps steps rest in
+        on_fair_runs correct assumed claimed it.run
+          (subst (Starts program (main_call main)) it.starts starts)
+          (fair_with_more none_excused (may_block assumed)
+            (λ _ (clash : false ≡ true). absurd (cc only clash)) it.run (runs_on_fairly it))
+          it.since
+          (λ time late.
+            ap (λ trace. count assumed.finitely_many (calls_of trace)) (it.goes_on time late).2)
+          it.endless
+
+    pub never_deadlocks : ¬ (MayDeadlock program (main_call main))
+    never_deadlocks (first, last, starts, steps, stuck) =
+        never_runs_on first last starts steps (from_deadlock last stuck)

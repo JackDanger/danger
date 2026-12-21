@@ -1,0 +1,571 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Refinement between two bodies that have the same control flow and differ in their locals.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use Action, Context, as_bits, as_bool, gives, has_type
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, and_then, exiting, finish_with, normally, or_fault,
+    reserving, returning, run_action, run_arms, run_body, run_statement, write
+from RattleDenotation.Expressions use Locals, evaluate, read, update
+from RattleDenotation.Operations use for_tables
+from RattleDenotation.Tables use late_method
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use bind, is_some, only_if
+from RattleLanguage.Syntax use
+    AbortKind, Arms, Body, IntTy, Local, Operand, Rvalue, Statement, Ty, abort, arm, assign, block,
+    bool, exit, int, label, loop, otherwise, skip, switch, ◌⨾◌
+from RattleLanguage.Value use Value, bool, int, to_bits
+from RattleMirOptimizer.Operands use arm_for
+from RattleMirOptimizer.Proofs.Bodies use append-skip
+from RattleMirOptimizer.Proofs.Locals.Partial use AtMost, at_most_cases
+from RattleMirOptimizer.Proofs.Locals.Running use
+    AsksAlike, asking, asks_nothing, assign_faults, gives_plainly, refines_asking
+from RattleMirOptimizer.Proofs.Refinement use
+    Either, drop_reserve, refines_abort, refines_after, refines_bind, refines_fault,
+    refines_iterate, refines_pure, refines_weaken
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Refines, Setting
+from RattleTrees.Node use fault
+from RattleTrees.Proofs.Tree use bind-pure, bind_assoc, fault-bind, pure-bind
+from RattleTrees.Tree use node, pure, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Option use Option, none, none-ne-some, some
+from std.Path use ap, fun_ext, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+-- A relation between the new body's locals and the old one's.
+abbrev pub Relation : Type 1
+Relation = (new old : Locals) → Type 0
+
+abbrev pub Flows : (after : Relation) (exits : ℕ → Relation) (new old : Flow) → Type 0
+Flows after _ (normally new) (normally old) = after new old
+Flows _ exits (exiting depth new) (exiting other old) = (depth ≡ other) × exits other new old
+Flows _ _ (returning new) (returning old) = new ≡ old
+Flows _ _ _ _ = ⊥
+
+abbrev pub push {ℓ} : {A : Type ℓ} → A → (ℕ → A) → ℕ → A
+push first _ zero = first
+push _ rest (suc depth) = rest depth
+
+pub record Gives (context : Context) (locals : Locals) (e : Rvalue) (value : Value) : Type 0 where
+  pub is_given : evaluate context locals e ≡ gives value
+
+-- The expression faults, or gives this value if there is one.
+pub record GivesAtMost (context : Context) (locals : Locals) (e : Rvalue) (found : Option Value)
+    : Type 0 where
+  pub keeps :
+      (action : Action) → evaluate context locals e ≡ some action → bind found gives ≡ some action
+
+pub record Reads (context : Context) (locals : Locals) (a : Operand) (value : Value) : Type 0 where
+  pub is_read : read context locals a ≡ some value
+
+pub record Fits (context : Context) (types : List Ty) (x : Local) (value : Value) : Type 0 where
+  pub ty : Ty
+  pub found : get_elem? types x ≡ some ty
+  pub typed : has_type context value ty ≡ true
+
+mod _ (context : Context) (types : List Ty) where
+  pub run_arms-arm_for : (arms : Arms) (bits : ℕ) (locals : Locals)
+      → run_arms context types arms bits locals ≡ run_body context types (arm_for arms bits) locals
+  run_arms-arm_for (otherwise _) _ _ = refl
+  run_arms-arm_for (arm keys body rest) bits locals =
+      by_cases (run_arms-arm_for rest bits locals)
+        (is_some (RattleLanguage.Options.find (eqb bits) keys))
+    where
+      by_cases :
+          run_arms context types rest bits locals
+            ≡ run_body context types (arm_for rest bits) locals
+          → (is_taken : Bool)
+          → cond is_taken
+              (run_body context types body locals)
+              (run_arms context types rest bits locals)
+            ≡ run_body context types (cond is_taken body (arm_for rest bits)) locals
+      by_cases _ true = refl
+      by_cases later false = later
+
+  pub run_body-append : (first second : Body) (locals : Locals)
+      → run_body context types (append first second) locals
+        ≡ (run_body context types first locals >>= and_then (run_body context types second))
+  run_body-append skip second locals =
+      sym (pure-bind (normally locals) (and_then (run_body context types second)))
+  run_body-append (statement ⨾ rest) second locals =
+      let start = asking context statement locals (run_statement context types statement locals) in
+      ap (λ next. start >>= next) (fun_ext (by_cases λ it. run_body-append rest second it))
+      ∙ sym (bind_assoc start _ _)
+    where
+      by_cases :
+          ((it : Locals)
+            → run_body context types (append rest second) it
+              ≡ (run_body context types rest it >>= and_then (run_body context types second)))
+          → (flow : Flow)
+          → and_then (run_body context types (append rest second)) flow ≡ (
+              and_then (run_body context types rest) flow
+              >>= and_then (run_body context types second))
+      by_cases later (normally it) = later it
+      by_cases _ flow = sym (pure-bind flow (and_then (run_body context types second)))
+
+  pub run_assign : (x : Local) (e : Rvalue) (locals : Locals) (value : Value)
+      → Gives context locals e value
+      → run_statement context types (assign x e) locals ≡ finish_with context types locals x value
+  run_assign x e locals value known_value =
+      let finish = finish_with context types locals x in
+      (λ i.
+        (gives_plainly context locals x e value known_value.is_given).1 i (known_value.is_given i)
+        >>= finish)
+      ∙ pure-bind value finish
+
+  pub write-fits : (locals : Locals) (x : Local) (value : Value)
+      → Fits context types x value
+      → write context types locals x value ≡ some (update locals x value)
+  write-fits locals x value fit =
+      ap
+        (λ (it : Option Ty).
+          bind it λ own. only_if (has_type context value own) (update locals x value))
+        fit.found
+      ∙ ap (λ it. only_if it (update locals x value)) fit.typed
+
+  pub finish_with-fits : (locals : Locals) (x : Local) (value : Value)
+      → Fits context types x value
+      → finish_with context types locals x value ≡ pure (normally (update locals x value))
+  finish_with-fits locals x value fit =
+      ap (λ (it : Option Locals). or_fault (bind it λ changed. some (normally changed)))
+        (write-fits locals x value fit)
+
+mod _ {setting : Setting} {A B : Type 0} {Q : A → B → Type 0} where
+  pub refines_at : {t t' : Code A} {s s' : Code B}
+      → t' ≡ t
+      → s' ≡ s
+      → Refines setting Q t s
+      → Refines setting Q t' s'
+  refines_at new old h = subst₂ (Refines setting Q) (sym new) (sym old) h
+
+  -- Both compute something that may fault, and go on with the same result.
+  pub refines_step : {X : Type 0} {less more : Option X} {f : X → Code A} {g : X → Code B}
+      → AtMost less more
+      → ((it : X) → less ≡ some it → Refines setting Q (f it) (g it))
+      → Refines setting Q (or_fault more >>= f) (or_fault less >>= g)
+  refines_step {less = none} {g} _ _ = refines_at refl (fault-bind g) refines_fault
+  refines_step {less = some it} {f} {g} first rest =
+      refines_at (ap (λ found. or_fault found >>= f) (first.keeps it refl) ∙ pure-bind it f)
+        (pure-bind it g) (rest it refl)
+
+  pub refines_action : {less more : Option Action} {f : Value → Code A} {g : Value → Code B}
+      → AtMost less more
+      → ((it : Value) → Refines setting Q (f it) (g it))
+      → Refines setting Q (run_action more >>= f) (run_action less >>= g)
+  refines_action {f} {g} first rest =
+      at_most_cases first (λ a b. Refines setting Q (run_action b >>= f) (run_action a >>= g))
+        (λ _. refines_at refl (fault-bind g) refines_fault) λ _. refines_after _ rest
+
+-- The old body's write faults unless the value fits.
+pub refines_write :
+    {setting : Setting} {A B : Type 0} {Q : A → B → Type 0} {t : Code A} (context : Context)
+    (types : List Ty) (locals : Locals) (x : Local) (value : Value) (next : Option Locals → Code B)
+    → next none ≡ node fault
+    → (Fits context types x value → Refines setting Q t (next (some (update locals x value))))
+    → Refines setting Q t (next (write context types locals x value))
+refines_write {setting} {Q} {t} context types locals x value next faults rest =
+    by_type (get_elem? types x) refl
+  where
+    by_fit : (is_typed : Bool)
+        → (is_typed ≡ true → Fits context types x value)
+        → Refines setting Q t (next (only_if is_typed (update locals x value)))
+    by_fit true fit = rest (fit refl)
+    by_fit false _ = refines_at refl faults refines_fault
+
+    by_type : (found : Option Ty)
+        → get_elem? types x ≡ found
+        → Refines setting Q t
+            (next (bind found λ ty. only_if (has_type context value ty) (update locals x value)))
+    by_type (some ty) found =
+        by_fit (has_type context value ty) λ typed. record { ty = ty; found = found; typed = typed }
+    by_type none _ = refines_at refl faults refines_fault
+
+pub record Sides : Type 1 where
+  pub setting : Setting
+  pub context : Context
+  pub old_types : List Ty
+  pub new_types : List Ty
+
+pub record Simulates (sides : Sides) (exits : ℕ → Relation) (before : Relation) (old new : Body)
+    (after : Relation) : Type 1 where
+  pub runs : (l m : Locals)
+      → before l m
+      → Refines sides.setting
+          (Flows after exits)
+          (run_body sides.context sides.new_types new l)
+          (run_body sides.context sides.old_types old m)
+
+pub flows_weaken : {after after' : Relation} {exits exits' : ℕ → Relation}
+    → ((l m : Locals) → after l m → after' l m)
+    → ((depth : ℕ) (l m : Locals) → exits depth l m → exits' depth l m)
+    → (new old : Flow) → Flows after exits new old
+    → Flows after' exits' new old
+flows_weaken next _ (normally l) (normally m) h = next l m h
+flows_weaken _ next (exiting _ l) (exiting depth m) h = (h.0, next depth l m h.1)
+flows_weaken _ _ _ _ h = h
+
+and_then-skip : (flow : Flow) → and_then (λ locals. pure (normally locals)) flow ≡ pure flow
+and_then-skip (normally _) = refl
+and_then-skip _ = refl
+
+pub run_single : (context : Context) (types : List Ty) (it : Statement) (locals : Locals)
+    → run_body context types (it ⨾ skip) locals
+      ≡ asking context it locals (run_statement context types it locals)
+run_single context types it locals =
+    let start = asking context it locals (run_statement context types it locals) in
+    ap (λ next. start >>= next) (fun_ext and_then-skip) ∙ bind-pure start
+
+mod _ {sides : Sides} {exits : ℕ → Relation} where
+  pub by_skip : {before after : Relation}
+      → ((l m : Locals) → before l m → after l m)
+      → Simulates sides exits before skip skip after
+  by_skip implies = record {
+    runs = λ l m h. refines_pure (normally l) (normally m) (implies l m h);
+  }
+
+  pub by_weakening : {before before' after after' : Relation} {old new : Body}
+      → ((l m : Locals) → before' l m → before l m)
+      → ((l m : Locals) → after l m → after' l m)
+      → Simulates sides exits before old new after
+      → Simulates sides exits before' old new after'
+  by_weakening first last inner = record {
+    runs =
+        λ l m h. refines_weaken (flows_weaken last λ _ _ _ it. it) (inner.runs l m (first l m h));
+  }
+
+  pub by_same_body : {before after : Relation} {old new other : Body}
+      → new ≡ other
+      → Simulates sides exits before old new after
+      → Simulates sides exits before old other after
+  by_same_body {before} {after} {old} same =
+      subst (λ it. Simulates sides exits before old it after) same
+
+  -- The proof may depend on the locals.
+  pub by_state : {before after : Relation} {old new : Body}
+      → ((l m : Locals)
+          → before l m
+          → (start : Relation) × start l m × Simulates sides exits start old new after)
+      → Simulates sides exits before old new after
+  by_state each = record { runs = λ l m h. (each l m h).2.runs l m (each l m h).1 }
+
+  pub by_append : {before middle after : Relation} {a a' b b' : Body}
+      → Simulates sides exits before a a' middle
+      → Simulates sides exits middle b b' after
+      → Simulates sides exits before (append a b) (append a' b') after
+  by_append {middle} {after} {a} {a'} {b} {b'} first second = record {
+    runs = λ l m h.
+        refines_at (run_body-append _ _ a' b' l) (run_body-append _ _ a b m)
+          (refines_bind (first.runs l m h) rest);
+  }
+    where
+      rest : (new old : Flow)
+          → Flows middle exits new old
+          → Refines sides.setting
+              (Flows after exits)
+              (and_then (run_body sides.context sides.new_types b') new)
+              (and_then (run_body sides.context sides.old_types b) old)
+      rest (normally l) (normally m) h = second.runs l m h
+      rest (exiting _ _) (exiting _ _) h = refines_pure _ _ h
+      rest (returning _) (returning _) h = refines_pure _ _ h
+      rest _ _ h = absurd h
+
+  pub by_asking : {before after : Relation} (old new : Statement)
+      → ((l m : Locals) → before l m → AsksAlike sides.context sides.old_types old m new l)
+      → ((l m : Locals)
+          → before l m
+          → Refines sides.setting
+              (Flows after exits)
+              (run_statement sides.context sides.new_types new l)
+              (run_statement sides.context sides.old_types old m))
+      → Simulates sides exits before (old ⨾ skip) (new ⨾ skip) after
+  by_asking old new asks each = record {
+    runs = λ l m h.
+        refines_at (run_single sides.context sides.new_types new l)
+          (run_single sides.context sides.old_types old m)
+          (refines_asking (asks l m h) (each l m h));
+  }
+
+  -- The new statement asks for no tables.
+  pub by_statement : {before after : Relation} (old new : Statement)
+      → late_method new ≡ none
+      → ((l m : Locals)
+          → before l m
+          → Refines sides.setting
+              (Flows after exits)
+              (run_statement sides.context sides.new_types new l)
+              (run_statement sides.context sides.old_types old m))
+      → Simulates sides exits before (old ⨾ skip) (new ⨾ skip) after
+  by_statement old new early = by_asking old new λ _ _ _. asks_nothing early
+
+  pub by_cutting : {before : Relation} {a a' : Body} (b : Body)
+      → Simulates sides exits before a a' (λ _ _. ⊥)
+      → Simulates sides exits before (append a b) a' λ _ _. ⊥
+  by_cutting {before} {a} {a'} b first =
+      subst (λ it. Simulates sides exits before (append a b) it λ _ _. ⊥) (append-skip a')
+        (by_append {b = b} {b' = skip} first (record { runs = λ _ _ h. absurd h }))
+
+  pub by_exit : {before after : Relation} (depth : ℕ)
+      → ((l m : Locals) → before l m → exits depth l m)
+      → Simulates sides exits before (exit depth ⨾ skip) (exit depth ⨾ skip) after
+  by_exit depth implies =
+      by_statement _ _ refl
+        λ l m h. refines_pure (exiting depth l) (exiting depth m) (refl, implies l m h)
+
+  pub by_abort : {before after : Relation} (kind : AbortKind)
+      → Simulates sides exits before (abort kind ⨾ skip) (abort kind ⨾ skip) after
+  by_abort kind = by_statement _ _ refl λ _ _ _. refines_abort kind
+
+  pub by_fault : {before after : Relation} {new : Body} (old : Statement)
+      → ((l m : Locals)
+          → before l m
+          → run_statement sides.context sides.old_types old m ≡ node fault)
+      → Simulates sides exits before (old ⨾ skip) new after
+  by_fault old faults = record {
+    runs = λ l m h. refines_at refl (run_single sides.context sides.old_types old m) (
+        drop_reserve (is_some (late_method old)) for_tables refl
+          (refines_at refl (faults l m h) refines_fault));
+  }
+
+  -- The new body alone assigns a known value.
+  pub by_new_assign : {before after : Relation} (x : Local) (e : Rvalue)
+      → ((l m : Locals)
+          → before l m
+          → (value : Value) × Gives sides.context l e value
+            × Fits sides.context sides.new_types x value
+            × after (update l x value) m)
+      → Simulates sides exits before skip (assign x e ⨾ skip) after
+  by_new_assign x e each = record {
+    runs = λ l m h.
+        let (value, is_value, fit, holds) = each l m h in
+        refines_at
+          (run_single sides.context sides.new_types (assign x e) l
+            ∙ ap
+                (λ late.
+                  reserving (is_some late) for_tables
+                    (run_statement sides.context sides.new_types (assign x e) l))
+                (gives_plainly sides.context l x e value is_value.is_given).0
+            ∙ run_assign sides.context sides.new_types x e l value is_value
+            ∙ finish_with-fits _ _ l x value fit)
+          refl (refines_pure (normally (update l x value)) (normally m) holds);
+  }
+
+  -- The old body alone does, or faults.
+  pub by_old_assign : {before after : Relation} (x : Local) (e : Rvalue)
+      → ((l m : Locals)
+          → before l m
+          → (found : Option Value) × GivesAtMost sides.context m e found
+            × ((value : Value)
+                → found ≡ some value
+                → Fits sides.context sides.old_types x value
+                → after l (update m x value)))
+      → Simulates sides exits before (assign x e ⨾ skip) skip after
+  by_old_assign {after} x e each = record {
+    runs = λ l m h.
+        let (found, given, rest) = each l m h in
+        refines_at refl (run_single sides.context sides.old_types (assign x e) m) (
+          drop_reserve (is_some (late_method (assign x e))) for_tables refl
+            (by_cases l m (evaluate sides.context m e) refl found given.keeps rest));
+  }
+    where
+      by_cases : (l m : Locals) (result : Option Action)
+          → evaluate sides.context m e ≡ result
+          → (found : Option Value)
+          → ((action : Action)
+              → evaluate sides.context m e ≡ some action
+              → bind found gives ≡ some action)
+          → ((value : Value)
+              → found ≡ some value
+              → Fits sides.context sides.old_types x value
+              → after l (update m x value))
+          → Refines sides.setting
+              (Flows after exits)
+              (pure (normally l))
+              (run_statement sides.context sides.old_types (assign x e) m)
+      by_cases _ m none is _ _ _ =
+          refines_at refl (assign_faults sides.context sides.old_types m x e is) refines_fault
+      by_cases _ _ (some action) is none keeps _ = absurd (none-ne-some action (keeps action is))
+      by_cases l m (some action) is (some value) keeps rest =
+          refines_at refl
+            (run_assign sides.context sides.old_types x e m value
+              (record { is_given = is ∙ sym (keeps action is) }))
+            (refines_write sides.context sides.old_types m x value
+              (λ it. or_fault (bind it λ changed. some (normally changed))) refl
+              λ fit. refines_pure (normally l) (normally (update m x value)) (rest value refl fit))
+
+  pub by_label : {before : Relation} (number : ℕ)
+      → Simulates sides exits before (label number ⨾ skip) skip before
+  by_label number = record {
+    runs = λ l m h.
+        refines_at refl (run_single sides.context sides.old_types (label number) m)
+          (refines_pure (normally l) (normally m) h);
+  }
+
+mod _ {sides : Sides} {exits : ℕ → Relation} {before after : Relation} {old new : Body} where
+  pub by_exits : {inner : ℕ → Relation}
+      → ((depth : ℕ) (l m : Locals) → inner depth l m → exits depth l m)
+      → Simulates sides inner before old new after
+      → Simulates sides exits before old new after
+  by_exits implies inner = record {
+    runs = λ l m h. refines_weaken (flows_weaken (λ _ _ it. it) implies) (inner.runs l m h);
+  }
+
+  pub by_block :
+      Simulates sides (push after exits) before old new after
+      → Simulates sides exits before (block old ⨾ skip) (block new ⨾ skip) after
+  by_block inner =
+      by_statement _ _ refl
+        λ l m h. refines_bind (inner.runs l m h) λ a b it. refines_pure _ _ (leave a b it)
+    where
+      at_depth : (depth : ℕ) (l m : Locals)
+          → push after exits depth l m
+          → Flows after exits (after_block (exiting depth l)) (after_block (exiting depth m))
+      at_depth zero _ _ h = h
+      at_depth (suc _) _ _ h = (refl, h)
+
+      leave : (a b : Flow)
+          → Flows after (push after exits) a b
+          → Flows after exits (after_block a) (after_block b)
+      leave (normally _) (normally _) h = h
+      leave (exiting _ l) (exiting depth m) h =
+          subst
+            (λ it. Flows after exits (after_block (exiting it l)) (after_block (exiting depth m)))
+            (sym h.0) (at_depth depth l m h.1)
+      leave (returning _) (returning _) h = h
+      leave _ _ h = absurd h
+
+  pub by_loop :
+      Simulates sides (push before exits) before old new before
+      → Simulates sides exits before (loop old ⨾ skip) (loop new ⨾ skip) after
+  by_loop inner = by_statement _ _ refl (
+      refines_iterate _ _
+        λ l m h. refines_bind (inner.runs l m h) λ a b it. refines_pure _ _ (leave a b it))
+    where
+      at_depth : (depth : ℕ) (l m : Locals)
+          → push before exits depth l m
+          → Either before
+              (Flows after exits)
+              (after_iteration (exiting depth l))
+              (after_iteration (exiting depth m))
+      at_depth zero _ _ h = h
+      at_depth (suc _) _ _ h = (refl, h)
+
+      leave : (a b : Flow)
+          → Flows before (push before exits) a b
+          → Either before (Flows after exits) (after_iteration a) (after_iteration b)
+      leave (normally _) (normally _) h = h
+      leave (exiting _ l) (exiting depth m) h =
+          subst
+            (λ it.
+              Either before (Flows after exits) (after_iteration (exiting it l))
+                (after_iteration (exiting depth m)))
+            (sym h.0) (at_depth depth l m h.1)
+      leave (returning _) (returning _) h = h
+      leave _ _ h = absurd h
+
+-- A branch that one body alone takes.
+mod _ {sides : Sides} {exits : ℕ → Relation} {before after : Relation} where
+  pub by_old_cond : {new : Body} (a : Operand) (on_true on_false : Body)
+      → ((is_true : Bool)
+          → Simulates sides exits
+              (λ l m. before l m × Reads sides.context m a (bool is_true))
+              (cond is_true on_true on_false)
+              new after)
+      → Simulates sides exits before (Statement.cond a on_true on_false ⨾ skip) new after
+  by_old_cond {new} a on_true on_false each = record {
+    runs = λ l m h.
+        refines_at refl
+          (run_single sides.context sides.old_types (Statement.cond a on_true on_false) m)
+          (by_cases l m h (read sides.context m a) refl);
+  }
+    where
+      by_cases : (l m : Locals)
+          → before l m
+          → (found : Option Value) → read sides.context m a ≡ found
+          → Refines sides.setting
+              (Flows after exits)
+              (run_body sides.context sides.new_types new l)
+              (or_fault (bind found as_bool) >>= λ it.
+                cond it
+                  (run_body sides.context sides.old_types on_true m)
+                  (run_body sides.context sides.old_types on_false m))
+      by_cases l m h (some (bool true)) found =
+          refines_at refl (pure-bind true _) ((each true).runs l m (h, record { is_read = found }))
+      by_cases l m h (some (bool false)) found =
+          refines_at refl (pure-bind false _)
+            ((each false).runs l m (h, record { is_read = found }))
+      by_cases _ _ _ _ _ = refines_at refl (fault-bind _) refines_fault
+
+  pub by_old_switch : {new : Body} (a : Operand) (arms : Arms)
+      → ((ty : IntTy) (n : ℤ)
+          → Simulates sides exits
+              (λ l m. before l m × Reads sides.context m a (int ty n))
+              (arm_for arms (to_bits ty n))
+              new after)
+      → Simulates sides exits before (switch a arms ⨾ skip) new after
+  by_old_switch {new} a arms each = record {
+    runs = λ l m h.
+        refines_at refl (run_single sides.context sides.old_types (switch a arms) m)
+          (by_cases l m h (read sides.context m a) refl);
+  }
+    where
+      by_cases : (l m : Locals)
+          → before l m
+          → (found : Option Value) → read sides.context m a ≡ found
+          → Refines sides.setting
+              (Flows after exits)
+              (run_body sides.context sides.new_types new l)
+              (or_fault (bind found as_bits) >>= λ bits.
+                run_arms sides.context sides.old_types arms bits m)
+      by_cases l m h (some (int ty n)) found =
+          refines_at refl
+            (pure-bind (to_bits ty n) (λ bits. run_arms sides.context sides.old_types arms bits m)
+              ∙ run_arms-arm_for sides.context sides.old_types arms (to_bits ty n) m)
+            ((each ty n).runs l m (h, record { is_read = found }))
+      by_cases _ _ _ _ _ = refines_at refl (fault-bind _) refines_fault
+
+  pub by_new_cond : {old : Body} (b : Operand) (on_true on_false : Body) (is_true : Bool)
+      → ((l m : Locals) → before l m → Reads sides.context l b (bool is_true))
+      → Simulates sides exits before old (cond is_true on_true on_false) after
+      → Simulates sides exits before old (Statement.cond b on_true on_false ⨾ skip) after
+  by_new_cond b on_true on_false is_true known_value inner = record {
+    runs = λ l m h.
+        let branch = λ (it : Bool).
+          cond it (run_body sides.context sides.new_types on_true l)
+            (run_body sides.context sides.new_types on_false l) in
+        refines_at
+          (run_single sides.context sides.new_types (Statement.cond b on_true on_false) l
+            ∙ ap (λ (it : Option Value). or_fault (bind it as_bool) >>= branch)
+                (known_value l m h).is_read
+            ∙ pure-bind is_true branch
+            ∙ by_cases l is_true)
+          refl (inner.runs l m h);
+  }
+    where
+      by_cases : (l : Locals) (it : Bool)
+          → cond it
+              (run_body sides.context sides.new_types on_true l)
+              (run_body sides.context sides.new_types on_false l)
+            ≡ run_body sides.context sides.new_types (cond it on_true on_false) l
+      by_cases _ true = refl
+      by_cases _ false = refl
+
+  pub by_new_switch : {old : Body} (b : Operand) (arms : Arms) (ty : IntTy) (n : ℤ)
+      → ((l m : Locals) → before l m → Reads sides.context l b (int ty n))
+      → Simulates sides exits before old (arm_for arms (to_bits ty n)) after
+      → Simulates sides exits before old (switch b arms ⨾ skip) after
+  by_new_switch b arms ty n known_value inner = record {
+    runs = λ l m h.
+        let branch = λ (bits : ℕ). run_arms sides.context sides.new_types arms bits l in
+        refines_at
+          (run_single sides.context sides.new_types (switch b arms) l
+            ∙ ap (λ (it : Option Value). or_fault (bind it as_bits) >>= branch)
+                (known_value l m h).is_read
+            ∙ pure-bind (to_bits ty n) branch
+            ∙ run_arms-arm_for sides.context sides.new_types arms (to_bits ty n) l)
+          refl (inner.runs l m h);
+  }

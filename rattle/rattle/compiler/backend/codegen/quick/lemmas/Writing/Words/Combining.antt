@@ -1,0 +1,342 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Sums, products and the other operations on two words.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.flat.specs.Internal.Writing.Calculated use
+    Applies, Calculates, CanCombine, Combines, IsCombined, IsOperatorOf, IsWord
+from Rattle.flat.specs.Internal.Writing.Effects use
+    Computes, IsGiven, IsTarget, operand_for, word_at
+from Rattle.flat.specs.Internal.Writing.Forms use
+    IsScaleFor, IsSize, IsSmall, instruction, mem_of, rm_of, signed, size_of
+from Rattle.flat.specs.Internal.Writing.Moving use FetchesLow, Offers, offered
+from Rattle.flat.specs.Lemmas.Folds.Numbers use alu_swaps, which_alu
+from Rattle.flat.specs.Lemmas.Writing.Lines.Performing use multiplies, multiplies_by, takes_address
+from Rattle.flat.specs.Lemmas.Writing.Lines.Running use
+    gpr_kept, reaches_less, reaches_then, spares_less, spares_then, still_readable, word_kept,
+    word_register
+from Rattle.flat.specs.Lemmas.Writing.Words.Given use are_words
+from Rattle.flat.specs.Lemmas.Writing.Words.Offered use
+    after_offer, by_size, held_is_apart, is_moved, signed_half, signed_word
+from Rattle.flat.specs.Lemmas.Writing.Words.Results use by_alu, by_product, computes_by
+from Rattle.flat.specs.Lemmas.Writing.Words.Steps use size_fits
+from Rattle.flat.types use emit-Place as Place
+from Rattle.flat_ir.specs.Operators use width_of
+from Rattle.flat_ir.specs.Program use Program
+from Rattle.flat_ir.types use Kind, Op as Flat-Op
+from Rattle.flat_machine.specs.Internal.Selected use register
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.machine.specs.Sizes use size
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp
+from Rattle.x64.types use Op-Type as Op
+from Rattle.x64_theory.specs.Lemmas.Product use low_half_eq
+from RattleLemmas.Widths use bits, of_ℤ
+from RattleLemmas.Words use low_part
+from native.Bool use eqb
+from native.Nat use mod-mul-mod, mul-mod, mul_comm
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, ap₂, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Numbers
+
+mod _ where
+  unfolding bin
+
+  product_is : (a b bytes : ℕ)
+      → IsSize bytes
+      → let w = size (size_of bytes) in
+        low_part w a * low_part w b % 2 ^ bits w
+        ≡ bin BinOp.Mul (width_of bytes) (a % 256 ^ bytes) (b % 256 ^ bytes)
+  product_is a b =
+      by_size
+        (λ bytes.
+          let w = size (size_of bytes) in
+          low_part w a * low_part w b % 2 ^ bits w
+          ≡ bin BinOp.Mul (width_of bytes) (a % 256 ^ bytes) (b % 256 ^ bytes))
+        refl (mul-mod a b (2 ^ 64))
+
+  constant_product_is : (a word own bytes : ℕ)
+      → IsSize bytes
+      → IsSmall word × (word % 256 ^ min bytes 8 ≡ own % 256 ^ min bytes 8)
+      → let w = size (size_of bytes) in
+        low_part w a * of_ℤ w (signed word) % 2 ^ bits w
+        ≡ bin BinOp.Mul (width_of bytes) (a % 256 ^ bytes) (own % 256 ^ bytes)
+  constant_product_is a word _ _ (inl four) (_, same) = rw (four, signed_half word, rw four at same)
+  constant_product_is a word own _ (inr eight) (small, same) =
+      rw (eight, signed_word word small, rw eight at same)
+        (sym (mod-mul-mod a (own % 2 ^ 64) (2 ^ 64)))
+
+  sum_is : (a b c bytes : ℕ)
+      → IsSize bytes
+      → b % 256 ^ min bytes 8 ≡ c % 256 ^ min bytes 8
+      → low_part (size (size_of bytes)) ((a + b) % 2 ^ 64)
+        ≡ bin BinOp.Add (width_of bytes) (a % 256 ^ bytes) (c % 256 ^ bytes)
+  sum_is _ _ _ _ (inl four) same = rw four (omega only (rw four at same))
+  sum_is _ _ _ _ (inr eight) same = rw eight (omega only (rw eight at same))
+
+  low_half : (n : ℕ) → n % 2 ^ 64 % 2 ^ 32 ≡ n % 2 ^ 32
+  low_half _ = omega only
+
+  scaled_is : (a times sum own bytes : ℕ)
+      → IsSize bytes
+      → sum ≡ a * times
+      → times % 256 ^ min bytes 8 ≡ own % 256 ^ min bytes 8
+      → low_part (size (size_of bytes)) (sum % 2 ^ 64)
+        ≡ bin BinOp.Mul (width_of bytes) (a % 256 ^ bytes) (own % 256 ^ bytes)
+  scaled_is a times _ _ _ (inl four) whole same =
+      rw (four, whole, ← (rw four at same)) (low_half (a * times) ∙ mul-mod a times (2 ^ 32))
+  scaled_is a times _ _ _ (inr eight) whole same =
+      rw (eight, whole, ← (rw eight at same)) (mul-mod a times (2 ^ 64))
+
+  product_swaps :
+      (bytes a b : ℕ) → bin BinOp.Mul (width_of bytes) a b ≡ bin BinOp.Mul (width_of bytes) b a
+  product_swaps _ a b = rw (mul_comm a b)
+
+mod _ (op : Flat-Op) where
+  is_product : op.kind ≡ Kind.Multiply → (it : BinOp) → IsOperatorOf op it → it ≡ BinOp.Mul
+  is_product kind _ (inl (other, _)) = absurd (cc only (kind, other))
+  is_product _ _ (inr (_, same)) = same
+
+  is_sum : op.kind ≡ Kind.Alu → op.x ≡ 0 → (it : BinOp) → IsOperatorOf op it → it ≡ BinOp.Add
+  is_sum _ adds _ (inl (_, found)) = cc only (rw adds at found)
+  is_sum kind _ _ (inr (other, _)) = absurd (cc only (kind, other))
+
+  -- ## Into a register that has the left operand
+
+  abbrev pub Onto : (to : ℕ) (right : Place) → List Line → Type 0
+  Onto to right = Calculates (Place.Register to) right [ to, 11 ] to (λ _ _. Unit) (IsCombined op)
+
+  pub applied : (to : ℕ) (right : Place) (lines : List Line)
+      → op.kind ≡ Kind.Alu
+      → Applies op.x op.width to right lines
+      → Onto to right lines
+  applied _ _ _ kind applies place core are_low fits may =
+      reaches_less (applies place core are_low fits may) λ _ (spares, by). (spares,
+        λ it is. elim is [
+          | inl (_, found) ↦ by it found
+          | inr (other, _) ↦ absurd (cc only (kind, other))
+        ])
+
+  pub multiplied : (to : ℕ) (right : Place) (first : List Line)
+      → (op.kind ≡ Kind.Multiply) × IsSize op.width
+      → ((to < 16) × ¬ (to ≡ 11)) × IsWord right
+      → Offers right 11 first
+      → Onto to right (
+          first
+          ++ [ instruction (
+                Op.Imul
+                  (size_of op.width)
+                  (register to)
+                  (rm_of (operand_for (offered right 11)))) ])
+  multiplied to right _ (kind, is_size) ((is_word, other), word) offers place core are_low fits
+        may =
+      after_offer 11 (omega only) right offers word (are_low, fits, may.1)
+        λ middle got.
+          reaches_less
+            (multiplies place middle got.spares.0.fits to is_word _ _
+              (got.finds _ (size_fits _ is_size)))
+            λ _ sets.
+              (spares_then (spares_less [ to, 11 ] got.spares λ _ is. omega only is) sets.spares
+                  λ _ is. omega only is,
+                λ it is.
+                  sets.has
+                  ∙ low_half_eq _ _ _ _
+                  ∙ rw (is_product kind it is, word_register core to is_word,
+                        gpr_kept got.spares.0 to is_word λ is. omega only (is, other))
+                      (product_is (core.gpr to) _ op.width is_size))
+
+  -- Fetching the left operand leaves the right one.
+  abbrev pub IsFree : (left right : Place) (to own : ℕ) → Type 0
+  IsFree left right to own =
+      (own ≡ 0)
+      ⊎ ((own ≡ to)
+          × (¬ (right ≡ Place.Register to)
+              ⊎ ((right ≡ Place.Register to) × (left ≡ Place.Register to))))
+
+  pub in_place : (left right : Place) (to own : ℕ) (first second : List Line)
+      → CanCombine op left right to
+      → IsFree left right to own
+      → FetchesLow own left op.width first
+      → Onto own right second
+      → Combines op left right to own (first ++ second)
+  in_place left right to own _ _ can free fetches onto place core are_low fits may =
+      let is_word : (own < 16) × ¬ (own ≡ 4) = grind_qf only (free, can.is_target) in
+      reaches_then (fetches place core are_low fits may.0) λ middle (spares, low_bytes).
+        let fetched = low_bytes (is_moved own is_word.0 left) in
+        let by_place =
+          λ (either : (own ≡ 0) ⊎ (own ≡ 11) ⊎ (¬ (own ≡ 4) × ¬ (right ≡ Place.Register own))).
+            ap (λ n. n % 256 ^ op.width)
+              (word_kept spares right (held_is_apart right own can.are_held.1 either)) in
+        let stays : word_at middle right % 256 ^ op.width ≡ word_at core right % 256 ^ op.width =
+          elim free [
+            | inl zero ↦ by_place (inl zero)
+            | inr (same, inl apart) ↦ by_place (inr (inr (is_word.1, rw same apart)))
+            | inr (same, inr (one, other)) ↦ rw one (rw (other, same) at fetched)
+          ] in
+        let still = still_readable spares.0 (λ is. omega only (is, is_word)) right may.1 in
+        reaches_less (onto place middle are_low spares.0.fits (tt, still, tt)) λ _ (more, by).
+          (spares_then (spares_less [ to, 0, 11 ] spares λ _ is. grind_qf only (is, free)) more
+              λ _ is. grind_qf only (is, free),
+            λ it is. by it is ∙ ap₂ (bin it (width_of op.width)) fetched stays)
+
+  pub swapped : (left right : Place) (to own : ℕ) (lines : List Line)
+      → ¬ (op.x ≡ 5)
+      → Combines op right left to own lines
+      → Combines op left right to own lines
+  swapped _ _ _ _ _ other combines place core are_low fits may =
+      reaches_less (combines place core are_low fits (may.1, may.0, tt)) λ _ (spares, by). (spares,
+        λ it is. by it is ∙ elim is [
+          | inl (_, found) ↦ alu_swaps op.width _ _ (which_alu op.x it found) other
+          | inr (_, same) ↦ rw same (product_swaps op.width _ _)
+        ])
+
+  -- ## Into another register
+
+  mod _ (to : ℕ) (is_word : to < 16) (is_size : IsSize op.width) where
+    pub times_constant : (left : Place) (word own : ℕ) (first : List Line)
+        → (op.kind ≡ Kind.Multiply) × IsWord left
+        → IsSmall word × (word % 256 ^ min op.width 8 ≡ own % 256 ^ min op.width 8)
+        → Offers left 0 first
+        → Combines op left (Place.Constant own) to to (
+            first
+            ++ [ instruction (
+                  Op.ImulImm
+                    (size_of op.width)
+                    (register to)
+                    (rm_of (operand_for (offered left 0)))
+                    (signed word)) ])
+    times_constant left word own _ (kind, held) small offers place core are_low fits may =
+        after_offer 0 (omega only) left offers held (are_low, fits, may.0)
+          λ middle got.
+            reaches_less
+              (multiplies_by place middle got.spares.0.fits to is_word _ _ _
+                (got.finds _ (size_fits _ is_size)))
+              λ _ sets.
+                (spares_then (spares_less [ to, 0, 11 ] got.spares λ _ is. omega only is)
+                    sets.spares λ _ is. omega only is,
+                  λ it is.
+                    sets.has
+                    ∙ low_half_eq _ _ _ _
+                    ∙ rw (is_product kind it is)
+                        (constant_product_is _ word own op.width is_size small))
+
+    pub times_by_address : (factor scale word own : ℕ)
+        → (op.kind ≡ Kind.Multiply) × (factor < 16) × ¬ (factor ≡ 4)
+        → IsScaleFor word scale × (word % 256 ^ min op.width 8 ≡ own % 256 ^ min op.width 8)
+        → Combines op
+            (Place.Register factor)
+            (Place.Constant own)
+            to to
+            [ instruction (
+                Op.Lea
+                  (size_of op.width)
+                  (register to)
+                  (mem_of record { base = factor; index = factor; scale = scale; offset = 0 })) ]
+    times_by_address factor scale word own (kind, held, has_index) (times, same) place core _ fits
+          _ =
+        let indexed : eqb factor 4 ≡ false = grind_qf only has_index in
+        reaches_less (takes_address place core fits to is_word _ _) λ _ sets.
+          (spares_less [ to, 0, 11 ] sets.spares λ _ is. omega only is,
+            λ it is.
+              sets.has
+              ∙ rw (is_product kind it is, word_register core factor held, indexed)
+                  (scaled_is (core.gpr factor) word _ own op.width is_size
+                    (elim times [
+                      | inl (by, at) ↦ rw (by, at) (omega only)
+                      | inr (inl (by, at)) ↦ rw (by, at) (omega only)
+                      | inr (inr (by, at)) ↦ rw (by, at) (omega only)
+                    ])
+                    same))
+
+    pub plus_constant : (base word own : ℕ)
+        → (op.kind ≡ Kind.Alu) × (op.x ≡ 0) × (base < 16)
+        → IsSmall word × (word % 256 ^ min op.width 8 ≡ own % 256 ^ min op.width 8)
+        → Combines op
+            (Place.Register base)
+            (Place.Constant own)
+            to to
+            [ instruction (
+                Op.Lea
+                  (size_of op.width)
+                  (register to)
+                  (mem_of record { base = base; index = 4; scale = 0; offset = word % 2 ^ 32 })) ]
+    plus_constant base word own (kind, adds, held) (small, same) place core _ fits _ =
+        let again : word % 2 ^ 32 % 2 ^ 32 ≡ word % 2 ^ 32 = omega only in
+        reaches_less (takes_address place core fits to is_word _ _) λ _ sets.
+          (spares_less [ to, 0, 11 ] sets.spares λ _ is. omega only is,
+            λ it is.
+              sets.has
+              ∙ rw (is_sum kind adds it is, word_register core base held, again,
+                    signed_word word small)
+                  (sum_is _ _ own op.width is_size (
+                    by_size (λ bytes. word % 2 ^ 64 % 256 ^ min bytes 8 ≡ word % 256 ^ min bytes 8)
+                      (omega only) (omega only) op.width is_size
+                    ∙ same)))
+
+    pub plus_register : (base index : ℕ)
+        → (op.kind ≡ Kind.Alu) × (op.x ≡ 0) × (base < 16) × (index < 16) × ¬ (index ≡ 4)
+        → Combines op
+            (Place.Register base)
+            (Place.Register index)
+            to to
+            [ instruction (
+                Op.Lea
+                  (size_of op.width)
+                  (register to)
+                  (mem_of record { base = base; index = index; scale = 0; offset = 0 })) ]
+    plus_register base index (kind, adds, one, other, has_index) place core _ fits _ =
+        let indexed : eqb index 4 ≡ false = grind_qf only has_index in
+        let plain : core.gpr base + core.gpr index * 1 + 0 ≡ core.gpr base + core.gpr index =
+          omega only in
+        reaches_less (takes_address place core fits to is_word _ _) λ _ sets.
+          (spares_less [ to, 0, 11 ] sets.spares λ _ is. omega only is,
+            λ it is.
+              sets.has
+              ∙ rw (is_sum kind adds it is, word_register core base one,
+                    word_register core index other, indexed, plain)
+                  (sum_is _ _ _ op.width is_size refl))
+
+mod _ (program : Program) (op : Flat-Op) (left right : Place) (to : ℕ)
+    (kind : (op.kind ≡ Kind.Alu) ⊎ (op.kind ≡ Kind.Multiply)) where
+  pub can_combine :
+      IsGiven program op left right → IsTarget program op to → CanCombine op left right to
+  can_combine given target = elim kind [
+    | inl alu ↦
+        let words =
+          are_words program op left right given to _ target (rw alu at given.has_right_sides) in
+        let valid = rw alu at given.is_valid in
+        record {
+          are_held = (words.left, words.right);
+          is_target = words.target;
+          is_size = grind_qf only valid;
+          is_binary = inl (alu, grind_qf only valid);
+        }
+    | inr product ↦
+        let words =
+          are_words program op left right given to _ target (rw product at given.has_right_sides) in
+        record {
+          are_held = (words.left, words.right);
+          is_target = words.target;
+          is_size = grind_qf only (rw product at given.is_valid);
+          is_binary = inr product;
+        }
+  ]
+
+  pub computes_binary : (own : ℕ) (lines : List Line)
+      → (own < 16) × (to < 16)
+      → Combines op left right to own lines
+      → Computes program op left right to own lines
+  computes_binary own _ words combines =
+      computes_by to own (λ _ _. Unit) (IsCombined op) combines words (λ _ is. omega only is)
+        λ step. (tt,
+          λ n fits by. elim kind [
+            | inl alu ↦
+                by_alu program op left right step alu n fits λ it found. by it (inl (alu, found))
+            | inr product ↦
+                by_product program op left right step product n fits
+                  (by BinOp.Mul (inr (product, refl)))
+          ])

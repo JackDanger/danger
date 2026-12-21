@@ -1,0 +1,149 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR loads or stores once the code has found the address.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.mid.specs.Graph use Code, plain
+from Rattle.mid.specs.Meaning use Regs, effect, step
+from Rattle.mid.types use Inst
+from Rattle.o3_interface.specs.Held use ◌≼◌
+from Rattle.o3_interface.specs.Lowered use MirState, held_at, leads_now
+from Rattle.o3_rules.specs.Lemmas.Builtins.Memory use
+    Alters, AreShared, HasLoaded, MayWrite, at_load, at_store, leaves_after_store, may_write_stored,
+    settled_after_store, shows_after_store
+from Rattle.o3_rules.specs.Lemmas.Following use by_computing, is_now, knowing, later_again
+pub from Rattle.o3_rules.specs.Lemmas.Reading.Following use at_valid
+from Rattle.o3_rules.specs.Lemmas.Reading.Mid use mid_obeys
+from Rattle.o3_rules.specs.Lemmas.Reading.Values.Accessing use MayLoad, stood_for
+pub from Rattle.o3_rules.specs.Lemmas.Reading.Values.Accessing use finds_nans
+from Rattle.o3_rules.specs.Lemmas.Within use lasts_longer
+from Rattle.o3_tracking.specs.Activation use Stands, setting
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, Shows, this
+from Rattle.o3_tracking.specs.Reaching use Reaches
+pub from Rattle.o3_tracking.specs.Reaching use Prepares
+from Rattle.o3_tracking.specs.Shared.Loans use AreHidden
+from Rattle.o3_tracking.specs.Statements use Facts, ground_at, reader_of
+from Rattle.o3_tracking.specs.Within use Finds, Taken
+from Rattle.wide_run.specs.Run use Bytes
+from RattleDenotation.Operations use on_memory
+from RattleFunction.Agreement use IsWellFormed
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.MemoryOp use store
+from RattleLanguage.Value use Pointer
+from RattleMachine.Thread use Computation
+from RattleTables.Stored use Tables
+from RattleTrees.Node use op
+from RattleTrees.Tree use node
+from std.Bool use true
+from std.List use ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, subst⁻¹, ◌∙◌, ◌≡◌
+
+pub may_load : (it : Run) (known : Known) (pointer : Pointer) (size : ℕ) (Located : Tables → Facts)
+    → MayLoad
+        (reader_of it)
+        known pointer size
+        (Reaches it Located pointer)
+        (λ later. Located later.tables)
+        λ loaded later. HasLoaded it later pointer.address size loaded
+may_load it _ pointer size Located = record {
+  loads = λ _ _ _ _ _ align next settled shows.
+      at_load pointer size align next settled.is_laid_out
+        λ regs bytes holds. (shows regs bytes holds).1.0;
+  are_bytes = λ loaded now _ bytes has_loaded (agrees, _) i inside.
+      stood_for (this it) now (loaded i) _ (has_loaded.stand bytes i agrees inside)
+        (agrees.are_bytes _);
+  then = λ _ _ regs bytes same ready. subst⁻¹ (λ tables. Located tables regs bytes) same.1 ready.1;
+}
+
+-- MIR has stored these bytes, and Mid still has what it had `before`.
+pub record IsBehind (it : Run) (known : Known) (start size : ℕ) (before later : MirState)
+    : Type 0 where
+  pub scope : Scope
+  pub any_bytes : Bytes
+  pub is_settled : IsSettled it scope known before
+  pub is_valid : IsWellFormed (setting it.call) before.memory any_bytes
+  pub holds_more : held_at it.call.frame before ≼ held_at it.call.frame later
+  pub may_write : MayWrite (ground_at it later) start size
+  pub were_shared : AreShared it before start size
+  pub are_shared : AreShared it later start size
+
+mod _ {it : Run} {taken : Taken} {from : Code} {known : Known} {now : MirState} {tree : Computation}
+    {Given : Facts} (Located : Tables → Facts) (pointer : Pointer) where
+  -- Mid is behind MIR until it has written the bytes.
+  pub then_store :
+      {middle to : Code} (more : Taken) (size align : ℕ) (stored : Mir.Bytes)
+      (next : Unit {0} → Computation)
+      → (taken.registers ≤ more.registers)
+        × (taken.depth ≤ more.depth)
+        × (more.depth ≤ it.call.scene.area)
+      → AreHidden known.loans
+      → Prepares it taken from middle known now tree
+          (node (op (inl (on_memory (store pointer size align stored))) next))
+          Given Located pointer
+      → ((before later : MirState)
+          → IsBehind it known pointer.address size before later
+          → Alters it more middle to known later
+              (λ address. in_range (range pointer.address size) address ≡ true)
+              (λ regs bytes. Shows it known before regs bytes × Located before.tables regs bytes)
+              λ _ _ _ new.
+                (i : ℕ) → i < size → Stands (this it) before (stored i) (new (pointer.address + i)))
+      → Finds it taken from to known now tree Given next (λ _ _. Unit) λ _ _ _ _. Unit
+  then_store more size align stored next grows hidden first writes points scope Extra fits lasts
+        settled given rest =
+      first points scope Extra fits lasts settled given λ _ before is_later is_settled _.
+        at_valid is_settled.is_laid_out λ any_bytes valid.
+          at_store pointer size align stored next is_settled.is_laid_out (λ _ _ shows. shows.1.0)
+            λ later has_stored.
+              let still = settled_after_store it scope valid is_settled has_stored hidden in
+              at_valid still.0.is_laid_out λ others also_valid.
+                by_computing
+                  (writes before later
+                    (record {
+                      scope = scope;
+                      any_bytes = any_bytes;
+                      is_settled = is_settled;
+                      is_valid = valid;
+                      holds_more = has_stored.holds_more;
+                      may_write = may_write_stored it scope valid is_settled has_stored;
+                      were_shared = λ i inside. (has_stored.writes i inside).2;
+                      are_shared =
+                          λ i inside. has_stored.same_private _ ∙ (has_stored.writes i inside).2;
+                    })
+                    scope others _ _ (omega only (fits, grows)) still.0 also_valid
+                    (λ _ _ shows. (shows.0.0, shows.1.1))
+                    λ regs bytes new_regs new shows changes leaves stand.
+                      ((shows_after_store it scope valid is_settled has_stored regs new_regs bytes
+                            new hidden shows.0.0 changes stand,
+                          lasts_longer (grows.0, grows.1) lasts before regs bytes later new_regs new
+                            (leaves_after_store it scope valid is_settled has_stored leaves)
+                            shows.0.1),
+                        tt))
+                  (rest tt later (later_again is_later still.1) still.0 tt)
+
+-- Mid may take a step that does nothing.
+pub finds_past_pause :
+    {it : Run} {taken : Taken} {from to : Code} {known : Known} {now : MirState}
+    {tree : Computation} (Gives : MirState → Facts)
+    → (from ≡ to) ⊎ (from ≡ (plain Inst.Nop ∷ to.0, to.1))
+    → ((later : MirState) (regs : Regs) (bytes : Bytes)
+        → Shows it known later regs bytes
+        → Gives later regs bytes)
+    → Finds it taken from to known now tree
+        (λ _ _. Unit)
+        {Answer = Unit {0}}
+        (λ _. tree)
+        (λ _ _. Unit)
+        λ _. Gives
+unfolding step effect
+finds_past_pause {now} _ pauses gives _ _ _ _ _ settled _ rest =
+    let onward =
+      knowing _ (λ regs bytes shows. (shows, gives now regs bytes shows.0))
+        (rest tt now is_now settled tt) in
+    elim pauses [
+      | inl same ↦ rw same onward
+      | inr same ↦
+          by_computing (inr λ regs _ shows. rw same λ _. leads_now (regs, refl, shows)) onward
+    ]

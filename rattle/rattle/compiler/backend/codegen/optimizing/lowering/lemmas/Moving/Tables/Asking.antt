@@ -1,0 +1,233 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Code that reads tables and makes no call, one piece after another.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp, Operand as Word
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Bits use load_inside
+from Rattle.o3_rules.specs.Lemmas.Builtins.Generic.Shapes.Words use HasBits
+from Rattle.recipes.specs.Lemmas.Asking use still_asks
+from Rattle.recipes.specs.Types.Slots use Slots
+from Rattle.to_mid.specs.Internal.Asking use AreMore
+from Rattle.to_mid.specs.Internal.Branches use AreKept, Reckons
+from Rattle.to_mid.specs.Internal.Moves use Advances, LoadsBits, LoadsWord
+from Rattle.to_mid.specs.Internal.Shared.Tables.Places use
+    Answers, Cache, Covers, IsAt, IsLoaded, IsSeen, IsThere, IsValueAt, Replies
+from Rattle.to_mid.specs.Internal.Temporaries use Computes, ComputesIn, World, count, is_earlier
+from Rattle.to_mid.specs.Internal.Words use bytes_in, whole
+from Rattle.to_mid.specs.Lemmas.Building.Temporaries use
+    always, computes_nothing, then_when, when_less, when_of_in
+from Rattle.to_mid.specs.Lemmas.Building.Writing use no_code
+from Rattle.to_mid.specs.Lemmas.Moving.Branching use
+    IsSpared, reckons_by_computing, reckons_less, reckons_nothing, reckons_then, word_is_kept
+from Rattle.to_mid.specs.Lemmas.Moving.Reading use may_load
+from Rattle.to_mid.types use Declined, builder-Builder as Builder, shared-place-Located as Located
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Types use Concrete
+from RattleLemmas.Words use displace
+from std.Bool use Bool, false, true
+from std.Option use some as Some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+-- ## Words
+
+mod _ (x y : ℕ) where
+  unfolding bin
+
+  pub sum_of : whole BinOp.Add x y ≡ (x + y) % 2 ^ 64
+  sum_of = omega
+
+-- ## What stays
+
+mod _ {old new early : Builder} {writes : ℕ → Bool} {regs new_regs : Regs} {cache : Cache}
+    {address : ℕ} {ty : Concrete} where
+  pub still_value_at : {pointer table : Word}
+      → (is_earlier (count early) pointer ≡ true) × (is_earlier (count early) table ≡ true)
+      → IsSpared early old writes
+      → AreKept old new writes regs new_regs
+      → IsValueAt cache regs pointer table address ty
+      → IsValueAt cache new_regs pointer table address ty
+  still_value_at {pointer} {table} there spared kept at = record {
+    is_address = word_is_kept pointer there.0 spared kept ∙ at.is_address;
+    is_laid_out = rw (word_is_kept table there.1 spared kept) at.is_laid_out;
+  }
+
+  pub still_at : {it : Located}
+      → IsThere early it
+      → IsSpared early old writes
+      → AreKept old new writes regs new_regs
+      → IsAt cache regs it address ty
+      → IsAt cache new_regs it address ty
+  still_at {it} there spared kept at = record {
+    value = still_value_at (there.pointer, there.table) spared kept at.value;
+    has_term = at.has_term;
+    is_named = at.is_named;
+    own = rw (word_is_kept it.own there.own spared kept) at.own;
+  }
+
+pub still_covers :
+    (cache : Cache) {old new : Slots} → AreMore old new → Covers cache new → Covers cache old
+still_covers _ more covers request offset asks =
+    covers request offset (still_asks more.grows request offset asks)
+
+-- ## Steps
+
+mod _ {Question : Type 0} (Fits : Question → World → Regs → Type 0) where
+  pub nothing_yet : (builder : Builder) → Answers builder builder Fits λ _ _ _. Unit
+  nothing_yet builder = when_less _ _ (computes_nothing builder) (λ _ _ _. tt) λ _ _ _ _ _. tt
+
+  mod _ {a b c : Builder} {Known : Question → World → Regs → Type 0}
+      (More : Question → World → Regs → Type 0) (first : Answers a b Fits Known) where
+    pub then_gives : (Then : World → Regs → Type 0)
+        → ComputesIn b c (λ _ _. true) Then
+        → ((it : Question) (world : World) (regs : Regs)
+            → Fits it world regs
+            → Known it world regs
+            → Then world regs
+            → More it world regs)
+        → Answers a c Fits More
+    then_gives Then second gives =
+        then_when _ _ first (when_of_in _ Then second) (λ _ _ asked. (asked, λ _. refl))
+          λ world regs known gave it fits. gives it world regs fits (known it fits) gave
+
+    pub then_loads : (pointer : Word) (offset : ℤ) (result : Word)
+        → LoadsWord b c pointer offset result
+        → ((it : Question) (world : World) (regs : Regs)
+            → Fits it world regs
+            → Known it world regs
+            → (at n : ℕ) × IsLoaded world at n
+              × (displace (operand regs pointer) offset ≡ at)
+              × (operand regs result ≡ n → More it world regs))
+        → Answers a c Fits More
+    then_loads _ _ _ second loads =
+        then_when _ _ first (when_of_in _ _ second)
+          (λ world regs (it, fits). ((it, fits),
+            λ known.
+              let (at, _, loaded, is_at, _) = loads it world regs fits (known it fits) in
+              rw is_at (may_load world regs at 8 loaded.can_read)))
+          λ world regs known gave it fits.
+            let (_, _, loaded, is_at, more) = loads it world regs fits (known it fits) in
+            more (gave ∙ rw is_at loaded.has_word)
+
+    pub then_loads_bits : (width : Width) (pointer : Word) (offset : ℤ) (result : Word)
+        → LoadsBits b c width pointer offset result
+        → ((it : Question) (world : World) (regs : Regs)
+            → Fits it world regs
+            → Known it world regs
+            → (cache : Cache) × (n : ℕ) × IsSeen cache world
+              × HasBits cache.view (operand regs pointer) offset (bytes_in width) n
+              × (operand regs result ≡ n → More it world regs))
+        → Answers a c Fits More
+    then_loads_bits width _ _ _ second loads =
+        then_when _ _ first (when_of_in _ _ second)
+          (λ world regs (it, fits). ((it, fits),
+            λ known.
+              let (_, _, seen, has, _) = loads it world regs fits (known it fits) in
+              let (low, readable) = (seen.word _ _ has.is_filled).can_read in
+              rw has.is_inside.0 (
+                may_load world regs (has.at + has.skip) (bytes_in width)
+                  (omega only (low, has.is_inside),
+                    λ i inside.
+                      let same : has.at + has.skip + i ≡ has.at + (has.skip + i) = omega only in
+                      rw same (readable _ (omega only (inside, has.is_inside)))))))
+          λ world regs known gave it fits.
+            let (_, _, seen, has, more) = loads it world regs fits (known it fits) in
+            more (
+              gave
+              ∙ rw (has.is_inside.0, has.is_digit, ← (seen.word _ _ has.is_filled).has_word)
+                  (load_inside world.memory.at seen.are_bytes 8 has.skip _ has.at has.is_inside.1))
+
+  -- The question still fits once the code has run.
+  pub reckons_answer :
+      {old new : Builder} {Gives : Question → World → Regs → Type 0} (writes : ℕ → Bool)
+      → Answers old new Fits Gives
+      → Reckons old new writes
+          (λ world regs.
+            (it : Question) × ((last : Regs)
+              → AreKept old new writes regs last
+              → Fits it world last))
+          λ world _ last. (it : Question) → Fits it world last → Gives it world last
+  reckons_answer writes answers =
+      reckons_less writes _ _ (reckons_by_computing writes answers)
+        λ _ _ (it, fits). (λ last kept _. (it, fits last kept), λ _ _ gave. gave)
+
+-- ## Code that may decline
+
+abbrev pub Keeps : (old new : Builder) (regs last : Regs) → Type 0
+Keeps old new = AreKept old new λ _. false
+
+mod _ {Question : Type 0} (Fits : Question → World → Regs → Type 0)
+    (Gives : Question → Regs → Type 0) where
+  pub replies_by_quitting : {old new : Builder} (reason : Declined)
+      → Advances old new
+      → new.declined ≡ Some reason
+      → Replies old new Fits Gives
+  replies_by_quitting _ advances declined = record {
+    advances = advances;
+    back = λ _ _ before. absurd (cc only (before.others.is_accepted, declined));
+  }
+
+  pub replies_at_once : (builder : Builder)
+      → ((it : Question) (world : World) (regs last : Regs)
+          → Fits it world regs
+          → Keeps builder builder regs last
+          → Gives it last)
+      → Replies builder builder Fits Gives
+  replies_at_once builder gives =
+      reckons_less _ _ _ (reckons_nothing _ (no_code builder))
+        λ world regs _. (tt, λ last kept _ it fits. gives it world regs last fits kept)
+
+  pub replies_by_answering : {old new : Builder}
+      → Answers old new Fits (λ it _. Gives it)
+      → ((it : Question) (world : World) (regs last : Regs)
+          → Fits it world regs
+          → Keeps old new regs last
+          → Fits it world last)
+      → Replies old new Fits Gives
+  replies_by_answering answers lasts =
+      reckons_less _ _ _ (reckons_answer Fits _ answers) λ world regs (it, fits). ((it,
+          λ last kept. lasts it world regs last fits kept),
+        λ last kept gave other also. gave other (lasts other world regs last also kept))
+
+  mod _ {Other : Type 0} {OtherFits : Other → World → Regs → Type 0}
+      {OtherGives : Other → Regs → Type 0} where
+    pub replies_less : {old new : Builder}
+        → Replies old new OtherFits OtherGives
+        → ((it : Question) (world : World) (regs : Regs)
+            → Fits it world regs
+            → (other : Other) × OtherFits other world regs
+              × ((last : Regs) → Keeps old new regs last → OtherGives other last → Gives it last))
+        → Replies old new Fits Gives
+    replies_less replies asks = reckons_less _ _ _ replies λ world regs (it, fits).
+        (((asks it world regs fits).0, (asks it world regs fits).1),
+          λ last kept gave other also.
+            let own = asks other world regs also in own.2 last kept (gave own.0 own.1))
+
+    pub replies_then : {a b c : Builder} {First : Question → Regs → Type 0}
+        → Replies a b Fits First
+        → Replies b c OtherFits OtherGives
+        → ((it : Question) (world : World) (regs now : Regs)
+            → Fits it world regs
+            → Keeps a b regs now
+            → First it now
+            → (other : Other) × OtherFits other world now
+              × ((last : Regs) → Keeps b c now last → OtherGives other last → Gives it last))
+        → Replies a c Fits Gives
+    replies_then first second asks =
+        reckons_then _ first second λ world regs now (it, fits) kept known.
+          let own = asks it world regs now fits kept (known it fits) in
+          ((own.0, own.1),
+            λ last later gave other also.
+              let next = asks other world regs now also kept (known other also) in
+              next.2 last later (gave next.0 next.1))
+
+pub replies_by_computing : {old new : Builder} (Then : Regs → Type 0)
+    → Computes old new (λ _. true) Then
+    → Replies old new (λ (_ : Unit {0}) _ _. Unit) λ _. Then
+replies_by_computing Then computes =
+    reckons_less _ _ _ (reckons_by_computing _ (always Then computes))
+      λ _ _ _. (λ _ _ _. tt, λ _ _ gave _ _. gave)

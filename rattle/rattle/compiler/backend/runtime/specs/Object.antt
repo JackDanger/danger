@@ -1,0 +1,143 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What the runtime's object defines.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Contains, Fragment, Is, Meets
+from Rattle.assembler.types use Ud2
+from Rattle.base.specs.Item use item_id
+from Rattle.base.specs.Text use Text
+from Rattle.object.specs.Code use Code
+from Rattle.object.specs.Object use Definition, Object, symbol_of
+from Rattle.object.types use
+    IgnoreAction, MapPages, Overflow, Panic, RemapPages, Settings, Spawn, Start, SystemCall,
+    UnmapPages, Wait, Wake, contents-Contents as Kinds, symbol-Runtime as Runtime,
+    symbol-Symbol as Symbol, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Inputs use IsInputBounds
+from Rattle.runtime.specs.Launch use StartCode
+from Rattle.runtime.specs.Routines use
+    AdviseFileCode, EndBySignalCode, FillsTables, Hole, MapCode, MapFileCode, RemapCode,
+    ReportCode, SpawnCode, UnmapCode, WaitCode, WakeCode
+from Rattle.runtime.specs.Vdso use CallCode
+from Rattle.runtime.types use wanted-Calls as Calls
+from RattleBehavior.Budget use RuntimeConfig
+from RattleIntegers.Integer use pos
+from RattleLemmas.Quantifiers use All, Any
+from RattleLemmas.Text use codes
+from RattleLinux.Row use routine_of
+from RattleLinux.SystemCalls use Entry, allowed
+from native.Bool use eqb
+from native.List use replicate
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+pub record IsRoutineOf (name : Runtime) (fragment : Fragment) (it : Definition) : Type 0 where
+  pub has_symbol : symbol_of it ≡ Symbols.Runtime name
+  pub code : Code
+  pub is_code : it.contents ≡ Kinds.Code code
+  pub meets : Meets code fragment
+
+abbrev pub call_named : Text → Runtime
+call_named name = SystemCall (item_id [ name ])
+
+abbrev pub Provides : Object → Runtime → Fragment → Type 0
+Provides object name fragment = Any (IsRoutineOf name fragment) object.definitions
+
+abbrev pub IsCall : Text × ℕ × ℕ → Definition → Type 0
+IsCall call = IsRoutineOf (call_named call.0) (CallCode call.1 call.2)
+
+abbrev pub routine_for : Entry → Text × ℕ × ℕ
+routine_for it = (codes it.0, (routine_of it).1, (routine_of it).2)
+
+abbrev pub every_call : (id : ℕ) → Bool
+every_call _ = true
+
+abbrev pub has_id : List ℕ → (id : ℕ) → Bool
+has_id [] _ = false
+has_id (first ∷ rest) id = cond (eqb first id) true (has_id rest id)
+
+abbrev pub wanted_by : Calls → (id : ℕ) → Bool
+wanted_by calls id = cond calls.has_all true (has_id calls.ids id)
+
+abbrev pub wants_clock : (wanted : ℕ → Bool) → Bool
+wants_clock wanted = wanted (item_id [ codes "clock_gettime" ])
+
+abbrev pub HasIfWanted : (wanted : ℕ → Bool) → List Definition → Text × ℕ × ℕ → Type 0
+HasIfWanted wanted definitions call =
+    wanted (item_id [ call.0 ]) ≡ true → Any (IsCall call) definitions
+
+abbrev pub HasAllowedCalls : (wanted : ℕ → Bool) → List Definition → Type 0
+HasAllowedCalls wanted definitions =
+    All (λ it. HasIfWanted wanted definitions (routine_for it)) allowed
+
+abbrev pub IsReport : Definition → Type 0
+IsReport = IsRoutineOf (call_named (codes "report")) ReportCode
+
+abbrev pub HasReport : (wanted : ℕ → Bool) → List Definition → Type 0
+HasReport wanted definitions = wanted (item_id [ codes "report" ]) ≡ true → Any IsReport definitions
+
+abbrev pub IsEndBySignal : Definition → Type 0
+IsEndBySignal = IsRoutineOf (call_named (codes "end_by_signal")) EndBySignalCode
+
+abbrev pub HasEndBySignal : (wanted : ℕ → Bool) → List Definition → Type 0
+HasEndBySignal wanted definitions =
+    wanted (item_id [ codes "end_by_signal" ]) ≡ true → Any IsEndBySignal definitions
+
+-- A `struct sigaction` whose handler is `SIG_IGN`. It lies among the code, which never changes.
+abbrev pub ignore_action : Code
+ignore_action = record { bytes = 1 ∷ replicate 31 0; relocations = [] }
+
+abbrev pub breakpoint : Code
+breakpoint = record { bytes = [ 0xCC, 0x0F, 0x0B ]; relocations = [] }
+
+-- Four words, scratch bytes, and then the space for tables.
+abbrev pub IsSettings : (tables : ℕ) → Definition → Type 0
+IsSettings tables it =
+    (symbol_of it ≡ Symbols.Runtime Settings) × (it.contents ≡ Kinds.Zeroed (128 + tables) 8)
+
+-- The reserve, and 16 bytes for making a thread's first call.
+abbrev pub CountsReserve : RuntimeConfig → (reserve : ℕ) → Type 0
+CountsReserve config reserve = config.thread_overhead ≡ reserve + 16
+
+pub record IsRuntime (wanted : ℕ → Bool) (main : Symbol) (defaults : RuntimeConfig) (reserve : ℕ)
+    (object : Object) : Type 0 where
+  pub tables : ℕ
+  pub has_page : 4096 ≤ tables
+  pub ids : List ℕ
+  pub holes : List Hole
+  pub start : Provides object Start (
+      StartCode
+        (wants_clock wanted)
+        main defaults.stack_size tables
+        (pos reserve)
+        (FillsTables ids holes))
+  pub overflow : Provides object Overflow (Contains breakpoint)
+  pub panic : Provides object Panic (Is Ud2)
+  pub map : Provides object MapPages (MapCode (pos reserve))
+  pub unmap : Provides object UnmapPages UnmapCode
+  pub remap : Provides object RemapPages RemapCode
+  pub spawn : Provides object Spawn (SpawnCode (pos reserve))
+  pub wait : Provides object Wait WaitCode
+  pub wake : Provides object Wake WakeCode
+  pub action : Provides object IgnoreAction (Contains ignore_action)
+  pub report : HasReport wanted object.definitions
+  pub end_by_signal : HasEndBySignal wanted object.definitions
+  pub map_file : Any (IsRoutineOf (call_named (codes "map_file")) MapFileCode) object.definitions
+  pub advise_file :
+      Any (IsRoutineOf (call_named (codes "advise_file")) AdviseFileCode) object.definitions
+  pub calls : HasAllowedCalls wanted object.definitions
+  pub settings : Any (IsSettings tables) object.definitions
+  pub input_bounds : Any IsInputBounds object.definitions
+  pub reserve_fits : reserve < 2 ^ 31
+  pub counts_reserve : CountsReserve defaults reserve
+
+abbrev pub IsRuntimeWith :
+    (ids : List ℕ) (holes : List Hole) (wanted : ℕ → Bool) (main : Symbol)
+    (defaults : RuntimeConfig) (reserve : ℕ)
+    → Object
+    → Type 0
+IsRuntimeWith ids holes wanted main defaults reserve object =
+    (it : IsRuntime wanted main defaults reserve object) × (it.ids ≡ ids) × (it.holes ≡ holes)

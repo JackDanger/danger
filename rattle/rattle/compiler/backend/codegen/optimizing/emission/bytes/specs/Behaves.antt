@@ -1,0 +1,137 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the processor does at each line's address.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌
+from Rattle.o3_bytes.specs.Lines use
+    Line, Referent, address_of, branch_to, byte_of, call_to, item, jump_to, pool, pool_byte,
+    pool_header
+from Rattle.x64.specs.Exec use exec, named, push, rax, spanned
+from Rattle.x64.specs.Flags use holds
+from Rattle.x64.specs.State use Core, State
+from Rattle.x64.types use Cond, Inst, SyncOp
+from Rattle.x64_asm.types use Item
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from Rattle.x86_processor.specs.Instruction use Host, MayRun, Registers, Step
+from Rattle.x86_processor.specs.Internal.Atomics use Accesses
+from Rattle.x86_processor.specs.Internal.Permissions use permissions
+from Rattle.x86_processor.specs.Internal.Showing use Shows
+from RattleFunction.Processor use Access, Cpu, Image, Rights, atomic, plain, reads
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use IsWellFormed, at, set_gpr
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, true, ◌&&◌
+from std.List use List
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+-- The instruction makes this one indivisible access.
+abbrev pub Makes : Core → Inst → Access → Type 0
+Makes core (Inst.Sync SyncOp.Load width place register) access =
+    let it = Inst.Sync SyncOp.Load width place register in
+    access ≡ reads (range (named core it) (spanned it))
+Makes core it access = Accesses core.gpr it access
+
+-- The linker may send a call or a jump through a stub, which leaves the target in `rax`.
+abbrev pub arrived : (by_stub : Bool) (target : ℕ) → Core → Core
+arrived by_stub target core = record core {
+  gpr = cond by_stub (update core.gpr rax target) core.gpr;
+}
+
+mod _ (by_stub : Bool) (target : ℕ) where
+  abbrev pub calling : (next : ℕ) → Core → Option State
+  calling next core = push (arrived by_stub target core) next >>= λ pushed. some (at target pushed)
+
+  abbrev pub jumping : Core → Option State
+  jumping core = some (at target (arrived by_stub target core))
+
+  abbrev pub branching : Cond → (next : ℕ) → Core → Option State
+  branching condition next core = holds condition core.flags >>= λ taken.
+      some (at (cond taken target next) (arrived (by_stub && taken) target core))
+
+mod _ (host : Host) (image : Image) where
+  pub data Comes (rights : Rights) (Then : Cpu Registers → Type 0) : Cpu Registers → Type 0 where
+    has_come : {cpu : Cpu Registers} → Then cpu → Comes rights Then cpu
+    goes_on : {cpu : Cpu Registers}
+        → MayRun host image rights cpu
+        → ((later : Cpu Registers) → Step host image rights cpu later → Comes rights Then later)
+        → Comes rights Then cpu
+
+  -- At least one instruction runs under these rights, and this holds after the last.
+  abbrev pub Runs : Rights → (Then : Cpu Registers → Type 0) → Cpu Registers → Type 0
+  Runs rights Then cpu =
+      MayRun host image rights cpu
+      × ((later : Cpu Registers) → Step host image rights cpu later → Comes rights Then later)
+
+  abbrev pub IsShown : State → Cpu Registers → Type 0
+  IsShown state = Shows host view state.core state.pc
+
+  abbrev pub under : Rights → Core → Core
+  under rights core = record core { perm = permissions image rights }
+
+  -- The code at this address has this effect.
+  abbrev pub From : (address : ℕ) (effect : Core → Option State) → Type 0
+  From address effect =
+      (readable writable : ℕ → Bool) (core : Core) (cpu : Cpu Registers) (after : State)
+      → IsWellFormed core
+      → IsShown (at address core) cpu
+      → effect (under (plain readable writable) core) ≡ some after
+      → Runs (plain readable writable) (IsShown after) cpu
+
+  -- It is one instruction, which may be atomic.
+  abbrev pub Syncs : (address : ℕ) → Inst → (next : ℕ) → Type 0
+  Syncs address it next =
+      (access : Access) (core : Core) (cpu : Cpu Registers) (after : State)
+      → Makes core it access
+      → IsShown (at address core) cpu
+      → exec it next (under (atomic access) core) ≡ some after
+      → MayRun host image (atomic access) cpu
+        × ((later : Cpu Registers)
+            → Step host image (atomic access) cpu later
+            → IsShown after later)
+
+  abbrev pub HasConstant : (address byte : ℕ) → Type 0
+  HasConstant address byte =
+      (image.bytes address ≡ some byte) × (in_range image.code address ≡ true)
+
+  -- `address i` is where line `i` begins.
+  mod _ (address label : ℕ → ℕ) (place : Referent → ℕ) where
+    abbrev pub ItemBehaves : (here next : ℕ) → Item → Type 0
+    ItemBehaves here next (Item.Inst it) = From here (exec it next) × Syncs here it next
+    ItemBehaves here next (Item.Here it) = (label it.id ≡ here) × (next ≡ here)
+    ItemBehaves here _ (Item.Jmp to) = From here λ core. some (at (label to.id) core)
+    ItemBehaves here next (Item.Jcc condition to) = From here λ core.
+        holds condition core.flags >>= λ taken. some (at (cond taken (label to.id) next) core)
+    ItemBehaves here next (Item.AddrOf register it) =
+        From here λ core. some (at next (set_gpr core register.n (label it.id)))
+    ItemBehaves here next (Item.Entry table to) =
+        (next ≡ here + 4)
+        × ((i : ℕ)
+            → i < 4
+            → HasConstant (here + i) (byte_of ((label to.id + 2 ^ 64 - label table.id) % 2 ^ 32) i))
+    ItemBehaves _ _ _ = Unit
+
+    abbrev pub LineBehaves : (here next : ℕ) → Line → Type 0
+    LineBehaves here next (item it) = ItemBehaves here next it
+    LineBehaves here next (call_to it) =
+        (by_stub : Bool) × From here (calling by_stub (place it) next)
+    LineBehaves here _ (jump_to it) = (by_stub : Bool) × From here (jumping by_stub (place it))
+    LineBehaves here next (branch_to condition it) =
+        (by_stub : Bool) × From here (branching by_stub (place it) condition next)
+    LineBehaves here next (address_of register it) =
+        From here λ core. some (at next (set_gpr core register.n (place it)))
+
+    pub record Behaves (lines : List Line) (constants : List ℕ) : Type 0 where
+      pub each : (i : ℕ) (line : Line)
+          → get_elem? lines i ≡ some line
+          → LineBehaves (address i) (address (suc i)) line
+      pub are_low : (i : ℕ) → (address i < 2 ^ 47) × (label i < 2 ^ 47)
+      pub are_near : (first second : ℕ) → label first < label second + 2 ^ 31
+      pub places_are_low : (it : Referent) → place it < 2 ^ 47
+      pub has_pool : (i : ℕ)
+          → i < 8 * length constants
+          → HasConstant (place pool + pool_header + i) (pool_byte constants i)
+      pub pool_is_low : place pool + pool_header + 8 * length constants < 2 ^ 47

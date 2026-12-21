@@ -1,0 +1,702 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code for an operator or a literal gives the word of MIR's value.
+
+from Prim.Native.Nat use min, ℕ, ◌%◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Scalars use
+    Fact, GivesNew, IsBinary, IsGiven, IsLiteral, IsNew, IsTypeOf, IsUnary, IsWordOf, OnFloat,
+    OnFloats, OnWords, Reaches, all_bits, answer_type, bytes_of, combined, compared, condition_of,
+    fact_for, float_is, is_arithmetic, is_bool, is_comparison, is_test, on_floats as on_floats_as,
+    type_for, widened, word_is
+from Rattle.flat.specs.Internal.Types use is_float
+from Rattle.flat.specs.Lemmas.Readers.Operating.Facts use so
+from Rattle.flat.specs.Lemmas.Readers.Operating.Floats use is_short
+from Rattle.flat.specs.Lemmas.Readers.Operating.Integers use IsSized
+use Rattle.flat.specs.Lemmas.Readers.Operating.Sizes
+from Rattle.flat.specs.Lemmas.Readers.Operating.Sizes use sizes
+from Rattle.flat.specs.Lemmas.Readers.Operating.Words use no_float, words_agree
+from Rattle.flat.types use builder-Builder as Builder, data-Datum as Datum, data-Type as Data-Type
+from Rattle.flat_ir.specs.Operators use is_wide, is_width, x86_floats
+from Rattle.machine.types use Float as Kind
+from Rattle.mid.specs.Ops use bin, compare
+from Rattle.mid.types use BinOp
+from Rattle.mir.specs.Meaning use binary_op_of, mode_of, unary_op_of
+from Rattle.mir.types use
+    operator-BinaryOp as BinaryOp, operator-Mode as Mode, operator-UnaryOp as UnaryOp
+from Rattle.o3_rules.specs.Lemmas.Floats.Operators use
+    applying, copying_sign, multiplying_and_adding, operating
+from Rattle.o3_rules.specs.Lemmas.Floats.Values use operand
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use when_true
+from Rattle.o3_tracking.specs.Floats use
+    HasFormat, HoldsFloat, covers_binary, format_for, mul_add, operate
+from Rattle.o3_tracking.specs.Numbers use IsNumberOf, UnlessNone
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Scalar, a_bool, a_float, an_int, repr_of_scalar, scalar_repr
+from Rattle.x64_refinement.specs.Lemmas.Scalars.FloatValues use float_type, int_is_no_float, seen
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Floats use
+    binary_value-float, is_scalar_as, on_floats, sized_type, unary_value-float
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use
+    extend_int-low_bits, negate-to_word, to_word, to_word-lt
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Operators use IsWordKind
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Ranges use fits-not
+from Rattle.x64_refinement.specs.Lemmas.Values use
+    IsWordSized, int_is_scalar, scalar_of, scalar_of_int
+use RattleIeee.Arithmetic
+from RattleIeee.Bits use of_bits
+from RattleIeee.Float use Float, Format, binary32, binary64, is_nan
+from RattleIntegers.Integer use neg_ℤ, ℤ
+from RattleLanguage.Floats use
+    FloatTy, as_float, common_type, float_result, float_size, float_value, forget_nan, is_pattern
+from RattleLanguage.Operators use
+    binary_value, constant_value, float_binary, float_unary, mul_add_value, unary_value
+from RattleLanguage.Options use bind
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use fits-from_bits, to_bits-from_bits
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use Value, eqb_Format, fits, from_bits, to_bits, width
+from native.Bits use bit_not_of_lt, bit_xor-two-pow-sub-one, two-pow-le-two-pow
+from native.Bool use eqb, ltb
+from native.Nat use mod-eq_of_lt
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Option use none, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Types
+
+pub word_kind : (kind : Scalar) → is_float (type_for kind).form ≡ false → IsWordKind kind
+word_kind (a_float _) never = absurd (cc only never)
+word_kind _ _ = tt
+
+pub float_kind : (kind : Scalar)
+    → is_float (type_for kind).form ≡ true
+    → (f : Kind) × (kind ≡ a_float (format_for f))
+float_kind (a_float binary32) _ = (Kind.F32, refl)
+float_kind (a_float binary64) _ = (Kind.F64, refl)
+float_kind a_bool never = absurd (cc only never)
+float_kind (an_int _) never = absurd (grind_qf only never)
+
+pub float_width : (f : Kind)
+    → (float_size (format_for f) ≡ bytes_of f) × (min (float_size (format_for f)) 8 ≡ bytes_of f)
+float_width Kind.F32 = (refl, refl)
+float_width Kind.F64 = (refl, refl)
+
+pub has_format : (own : Format) (a : Value) → scalar_of a ≡ some (a_float own) → HasFormat own a
+has_format _ (Value.float _ _) same = cc only same
+has_format _ (Value.maybe_nan _ _) same = cc only same
+has_format own (Value.int ty n) never = absurd (int_is_no_float ty n own never)
+has_format _ _ never = absurd (cc only never)
+
+pub holds_float : (a : Value) (x : ℕ) → IsWordOf x a → HoldsFloat x a
+holds_float (Value.float _ _) _ it = it
+holds_float (Value.maybe_nan _ _) _ it = it
+holds_float _ _ _ = tt
+
+pub float_fact :
+    (f : Kind) (a : Value) → HasFormat (format_for f) a → fact_for a ≡ float_is (bytes_of f)
+float_fact f (Value.float _ _) same = rw (same, (float_width f).0)
+float_fact f (Value.maybe_nan _ _) same = rw (same, (float_width f).0)
+float_fact _ _ never = absurd never
+
+-- An operand that is a float.
+pub record IsFloat (ty : Data-Type) (a : Value) (x : ℕ) : Type 0 where
+  pub f : Kind
+  pub is_kind : scalar_of a ≡ some (a_float (format_for f))
+  pub is_type : ty ≡ type_for (a_float (format_for f))
+  pub has_format : HasFormat (format_for f) a
+  pub width : (min ty.size 8 ≡ bytes_of f) × (ty.size ≡ bytes_of f)
+  pub is_small : x < 256 ^ bytes_of f
+
+pub a_float_operand : (ty : Data-Type) (a : Value) (x : ℕ)
+    → is_float ty.form ≡ true
+    → IsTypeOf ty a
+    → IsWordOf x a
+    → IsFloat ty a x
+a_float_operand _ a x is_so (kind, is_kind, same) is_a =
+    let (f, own) = float_kind kind (rw same at is_so) in
+    let format = has_format (format_for f) a (rw own at is_kind) in
+    record {
+      f = f;
+      is_kind = rw own at is_kind;
+      is_type = rw (same, own);
+      has_format = format;
+      width = rw (same, own) ((float_width f).1, (float_width f).0);
+      is_small = is_short f x (operand (format_for f) x a format (holds_float a x is_a)).1.is_small;
+    }
+
+pub is_sized : (ty : Data-Type) (a : Value) → is_float ty.form ≡ false → IsTypeOf ty a → IsSized ty
+is_sized _ a is_not (kind, is_kind, same) =
+    rw same
+      (sizes kind (Sizes.is_short kind a is_kind (word_kind kind (rw same at is_not)))).is_sized
+
+-- ## Results
+
+abbrev IsBool : Value → Type 0
+IsBool (Value.bool _) = Unit
+IsBool _ = ⊥
+
+abbrev IsFloatOr : (is_one : Bool) → Format → Value → Type 0
+IsFloatOr is_one own value = cond is_one (HasFormat own value) (IsBool value)
+
+value_format : (own : Format) (forgets : Bool) (x : Float)
+    → HasFormat own (float_value (float_type own forgets) x)
+value_format _ true _ = refl
+value_format _ false _ = refl
+
+pub result_format : (mode : Mir.Mode) (own : Format) (forgets : Bool) (x : Float)
+    → UnlessNone (HasFormat own) (float_result mode (float_type own forgets) x)
+result_format Mir.strict own forgets x =
+    when_true (UnlessNone (HasFormat own)) tt (forgets || not (is_nan x)) _
+      λ _. value_format own forgets x
+result_format Mir.any_nan _ _ _ = refl
+result_format _ _ _ _ = tt
+
+float_or_bool : (f : Kind) (word : ℕ) (is_one : Bool) (value : Value)
+    → IsFloatOr is_one (format_for f) value
+    → IsNumberOf word value
+    → IsWordOf word value × (fact_for value ≡ cond is_one (float_is (bytes_of f)) word_is)
+float_or_bool f _ true (Value.float own bits) same number =
+    (number, float_fact f (Value.float own bits) same)
+float_or_bool f _ true (Value.maybe_nan own bits) same number =
+    (number, float_fact f (Value.maybe_nan own bits) same)
+float_or_bool _ _ false (Value.bool true) _ number = (number, refl)
+float_or_bool _ _ false (Value.bool false) _ number = (number, refl)
+float_or_bool _ _ true _ never _ = absurd never
+float_or_bool _ _ false _ never _ = absurd never
+
+pub gives_float_or :
+    {old new : Builder} {result : ℕ} {facts : List Fact} {value : Value} (f : Kind) (word : ℕ)
+    (is_one : Bool)
+    → IsFloatOr is_one (format_for f) value
+    → IsNumberOf word value
+    → Reaches old new facts (cond is_one (float_is (bytes_of f)) word_is result word)
+    → IsGiven old new result facts value
+gives_float_or {value = value} f word is_one kind number reached =
+    let (is_word, fact) = float_or_bool f word is_one value kind number in
+    record { word = word; is_word = is_word; reaches = rw fact reached }
+
+answer_for : (is_test : Bool) (kind : Scalar)
+    → answer_type is_test (type_for kind) ≡ type_for (cond is_test a_bool kind)
+answer_for true _ = refl
+answer_for false _ = refl
+
+pub new_float_or : (ty : Data-Type) (own : Format) (is_test : Bool) (value : Value)
+    → ty ≡ type_for (a_float own)
+    → IsFloatOr (not is_test) own value
+    → IsNew (answer_type is_test ty) value
+new_float_or _ _ true (Value.bool _) _ _ = ((a_bool, refl, refl), refl)
+new_float_or _ own false (Value.float _ _) same format = ((a_float own, rw format, same), refl)
+new_float_or _ own false (Value.maybe_nan _ _) same format = ((a_float own, rw format, same), refl)
+new_float_or _ _ true _ _ never = absurd never
+new_float_or _ _ false _ _ never = absurd never
+
+-- ## Two operands
+
+pub words_are_binary : {old new : Builder} {result : ℕ} (operator : BinaryOp) (first second : Datum)
+    → is_float first.ty.form ≡ false
+    → OnWords old new result first.ty operator first.at second.at
+    → IsBinary old new result operator first second
+words_are_binary operator first _ is_not it a b x y typed words value found =
+    let (kind, is_kind, same) = typed in
+    let is_word = word_kind kind (rw same at is_not) in
+    let (covered, computes) = it (is_sized first.ty a is_not typed) in
+    let own = words_agree operator kind a b value x y covered (is_kind, is_word) words found in
+    (((_, own.is_plain.0, rw same (answer_for (is_comparison operator) kind)), own.is_plain.1),
+      record {
+        word = own.word;
+        is_word = own.is_word;
+        reaches =
+            rw (no_float a kind is_kind is_word, own.are_words.0, own.are_words.1)
+              (computes x y own.word (rw same own.is_computed));
+      })
+
+-- O3's rules have `copy_sign` apart from the others.
+abbrev IsDone : BinaryOp → Type 0
+IsDone operator =
+    (is_arithmetic operator ≡ false → condition_of operator false < 16)
+    × ¬ (operator ≡ BinaryOp.CopySign)
+
+by_operator : (P : BinaryOp → Type 0)
+    → ((mode : Mode)
+        → (P (BinaryOp.Add mode) × P (BinaryOp.Sub mode))
+          × (P (BinaryOp.Mul mode) × P (BinaryOp.Div mode))
+          × (P (BinaryOp.Min mode) × P (BinaryOp.Max mode)))
+    → (P BinaryOp.Eq × P BinaryOp.Ne × P BinaryOp.Lt)
+      × (P BinaryOp.Le × P BinaryOp.Gt × P BinaryOp.Ge)
+    → (operator : BinaryOp) → IsDone operator
+    → P operator
+by_operator _ each _ (BinaryOp.Add mode) _ = (each mode).0.0
+by_operator _ each _ (BinaryOp.Sub mode) _ = (each mode).0.1
+by_operator _ each _ (BinaryOp.Mul mode) _ = (each mode).1.0
+by_operator _ each _ (BinaryOp.Div mode) _ = (each mode).1.1
+by_operator _ each _ (BinaryOp.Min mode) _ = (each mode).2.0
+by_operator _ each _ (BinaryOp.Max mode) _ = (each mode).2.1
+by_operator _ _ _ BinaryOp.CopySign never = absurd (never.1 refl)
+by_operator _ _ tests BinaryOp.Eq _ = tests.0.0
+by_operator _ _ tests BinaryOp.Ne _ = tests.0.1
+by_operator _ _ tests BinaryOp.Lt _ = tests.0.2
+by_operator _ _ tests BinaryOp.Le _ = tests.1.0
+by_operator _ _ tests BinaryOp.Gt _ = tests.1.1
+by_operator _ _ tests BinaryOp.Ge _ = tests.1.2
+by_operator _ _ _ _ never = absurd (omega only (never.0 refl))
+
+is_covered : (operator : BinaryOp) → IsDone operator → covers_binary operator ≡ true
+is_covered =
+    by_operator _ (λ _. ((refl, refl), (refl, refl), (refl, refl)))
+      ((refl, refl, refl), (refl, refl, refl))
+
+as_operated : (f : Kind) (x y : ℕ) (operator : BinaryOp)
+    → IsDone operator
+    → on_floats_as f operator x y ≡ operate x86_floats f operator x y
+as_operated _ _ _ =
+    by_operator _ (λ _. ((refl, refl), (refl, refl), (refl, refl)))
+      ((refl, refl, refl), (refl, refl, refl))
+
+either_or :
+    (operator : BinaryOp) → IsDone operator → is_arithmetic operator ≡ not (is_comparison operator)
+either_or =
+    by_operator _ (λ _. ((refl, refl), (refl, refl), (refl, refl)))
+      ((refl, refl, refl), (refl, refl, refl))
+
+abbrev Read : Type 0
+Read = FloatTy × Float
+
+in_one_format : (own : Format) (forgets : Bool) (x y : Float) (operator : BinaryOp)
+    → IsDone operator
+    → UnlessNone
+        (IsFloatOr (is_arithmetic operator) own)
+        (float_binary (binary_op_of operator) (float_type own forgets) x y)
+in_one_format own forgets _ _ =
+    by_operator _
+      (λ mode.
+        let any = result_format (mode_of mode) own forgets in
+        ((any _, any _), (any _, any _), (any _, any _)))
+      ((tt, tt, tt), (tt, tt, tt))
+
+in_common : (own other : Format) (i j : Bool) (x y : Float) (operator : BinaryOp) (value : Value)
+    → IsDone operator
+    → bind
+        (common_type (float_type own i) (float_type other j))
+        (λ ty. float_binary (binary_op_of operator) ty x y)
+      ≡ some value
+    → (other ≡ own) × IsFloatOr (is_arithmetic operator) own value
+in_common binary32 binary32 i j x y operator _ done found =
+    (refl, rw found at (in_one_format binary32 (i || j) x y operator done))
+in_common binary64 binary64 i j x y operator _ done found =
+    (refl, rw found at (in_one_format binary64 (i || j) x y operator done))
+in_common _ _ _ _ _ _ _ _ _ never = absurd (cc only never)
+
+as_common : (left right : Read) (operator : BinaryOp)
+    → IsDone operator
+    → on_floats (binary_op_of operator) left right
+      ≡ bind
+          (common_type left.0 right.0)
+          λ ty. float_binary (binary_op_of operator) ty left.1 right.1
+as_common _ _ =
+    by_operator _ (λ _. ((refl, refl), (refl, refl), (refl, refl)))
+      ((refl, refl, refl), (refl, refl, refl))
+
+read_float : (b : Value) (it : Read)
+    → as_float b ≡ some it
+    → (own : Format) × (forgets : Bool) × HasFormat own b × (it.0 ≡ float_type own forgets)
+read_float (Value.float own _) _ same =
+    (own, false, refl, ap (λ (it : Read). it.0) (sym (some-injective _ _ same)))
+read_float (Value.maybe_nan own _) _ same =
+    (own, true, refl, ap (λ (it : Read). it.0) (sym (some-injective _ _ same)))
+read_float _ _ never = absurd (cc only never)
+
+one_format : (own other : Format) (a : Value) → HasFormat own a → HasFormat other a → other ≡ own
+one_format _ _ (Value.float _ _) one also = sym also ∙ one
+one_format _ _ (Value.maybe_nan _ _) one also = sym also ∙ one
+one_format _ _ _ never _ = absurd never
+
+both_formats : (own : Format) (operator : BinaryOp) (a b value : Value)
+    → IsDone operator
+    → (scalar_of a ≡ some (a_float own)) × HasFormat own a
+    → binary_value (binary_op_of operator) a b ≡ some value
+    → HasFormat own b × IsFloatOr (is_arithmetic operator) own value
+both_formats own operator a b value done is_a found =
+    let (left, is_left, rest) =
+      bind_found (as_float a) _
+        (binary_value-float (binary_op_of operator) a b value is_a.0 found).0 in
+    let (right, is_right, last) = bind_found (as_float b) _ rest in
+    let (first, i, has_first, left_type) = read_float a left is_left in
+    let (second, j, has_second, right_type) = read_float b right is_right in
+    let computed =
+      rw (left_type, right_type, one_format own first a is_a.1 has_first) at
+        (sym (as_common left right operator done) ∙ last) in
+    let (same, kind) = in_common own second i j left.1 right.1 operator value done computed in
+    (rw (← same) has_second, kind)
+
+fused_format : (own : Format) (mode : Mir.Mode) (a b c value : Value)
+    → HasFormat own a × HasFormat own b × HasFormat own c
+    → mul_add_value mode a b c ≡ some value
+    → HasFormat own value
+fused_format own mode a b c value has found =
+    let (i, x, is_x) = reads a has.0 in
+    let (j, y, is_y) = reads b has.1 in
+    let (k, z, is_z) = reads c has.2 in by_format own i j k x y z (rw (is_x, is_y, is_z) at found)
+  where
+    reads : (it : Value)
+        → HasFormat own it
+        → (forgets : Bool) × (x : Float) × (as_float it ≡ some (float_type own forgets, x))
+    reads (Value.float _ _) same = rw (← same) (false, _, refl)
+    reads (Value.maybe_nan _ _) same = rw (← same) (true, _, refl)
+    reads _ never = absurd never
+
+    by_format : (format : Format) (i j k : Bool) (x y z : Float)
+        → bind
+            (bind
+              (common_type (float_type format i) (float_type format j))
+              (common_type (float_type format k)))
+            (λ ty. float_result mode ty (Arithmetic.mul_add ty.format x y z))
+          ≡ some value
+        → HasFormat format value
+    by_format binary32 i j k x y z is =
+        rw is at (result_format mode binary32 (k || (i || j)) (Arithmetic.mul_add binary32 x y z))
+    by_format binary64 i j k x y z is =
+        rw is at (result_format mode binary64 (k || (i || j)) (Arithmetic.mul_add binary64 x y z))
+
+pub floats_are_fused :
+    {old new : Builder} {result : ℕ} (ty : Data-Type) (left right addend : ℕ) (mode : Mir.Mode)
+    (a b c : Value) (x y z : ℕ)
+    → is_float ty.form ≡ true
+    → (IsTypeOf ty a × IsWordOf x a)
+      × (IsTypeOf ty b × IsWordOf y b)
+      × (IsTypeOf ty c × IsWordOf z c)
+    → ((f : Kind)
+        → min ty.size 8 ≡ bytes_of f
+        → Reaches old new
+            [ float_is (bytes_of f) left x, float_is (bytes_of f) right y,
+              float_is (bytes_of f) addend z ]
+            (float_is (bytes_of f) result (mul_add x86_floats f x y z)))
+    → GivesNew old new result ty
+        [ fact_for a left x, fact_for b right y, fact_for c addend z ]
+        (mul_add_value mode a b c)
+floats_are_fused ty _ _ _ mode a b c x y z is_so (first, second, third) computes value found =
+    let it = a_float_operand ty a x is_so first.0 first.1 in
+    let alike = λ (other : Value) (n : ℕ) (given : IsTypeOf ty other × IsWordOf n other).
+      let also = a_float_operand ty other n is_so given.0 given.1 in
+      let same : also.f ≡ it.f = same_kind also.f it.f (sym also.width.0 ∙ it.width.0) in
+      subst (λ (f : Kind). HasFormat (format_for f) other) same also.has_format in
+    let has_b = alike b y second in
+    let has_c = alike c z third in
+    let kind = fused_format _ mode a b c value (it.has_format, has_b, has_c) found in
+    let number = rw found at (
+      multiplying_and_adding x86_floats it.f mode x y z a b c it.has_format
+        (holds_float a x first.1, holds_float b y second.1, holds_float c z third.1)) in
+    (new_float_or ty _ false value it.is_type kind,
+      rw (float_fact it.f a it.has_format, float_fact it.f b has_b, float_fact it.f c has_c)
+        (gives_float_or it.f _ true kind number.1 (computes it.f it.width.0)))
+  where
+    same_kind : (f g : Kind) → bytes_of f ≡ bytes_of g → f ≡ g
+    same_kind Kind.F32 Kind.F32 _ = refl
+    same_kind Kind.F64 Kind.F64 _ = refl
+    same_kind _ _ never = absurd (omega only never)
+
+same_formats : (own other : Format) → eqb_Format own other ≡ true → other ≡ own
+same_formats binary32 binary32 _ = refl
+same_formats binary64 binary64 _ = refl
+same_formats _ _ never = absurd (cc only never)
+
+signed_formats : (own : Format) (a b value : Value)
+    → HasFormat own a
+    → binary_value Mir.copy_sign a b ≡ some value
+    → HasFormat own b × HasFormat own value
+signed_formats own (Value.float first _) (Value.float second _) _ has found =
+    let (alike, same) = only_if_found (eqb_Format first second) _ found in
+    (same_formats first second alike ∙ has, rw (← same) has)
+signed_formats own (Value.maybe_nan first _) (Value.float second _) _ has found =
+    let (alike, same) = only_if_found (eqb_Format first second) _ found in
+    (same_formats first second alike ∙ has, rw (← same) has)
+signed_formats _ (Value.float first _) (Value.maybe_nan second _) _ _ never =
+    absurd (grind_qf only never)
+signed_formats _ (Value.maybe_nan first _) (Value.maybe_nan second _) _ _ never =
+    absurd (grind_qf only never)
+signed_formats _ (Value.float _ _) _ _ _ never = absurd (cc only never)
+signed_formats _ (Value.maybe_nan _ _) _ _ _ never = absurd (grind_qf only never)
+signed_formats _ _ _ _ never _ = absurd never
+
+signs_are_binary : {old new : Builder} {result : ℕ} (first second : Datum)
+    → is_float first.ty.form ≡ true
+    → OnFloats old new result BinaryOp.CopySign (min first.ty.size 8) first.at second.at
+    → IsBinary old new result BinaryOp.CopySign first second
+signs_are_binary first _ is_so (_, computes) a b x y typed (is_a, is_b) value found =
+    let it = a_float_operand first.ty a x is_so typed is_a in
+    let (format, kind) = signed_formats (format_for it.f) a b value it.has_format found in
+    let also =
+      is_short it.f y (operand (format_for it.f) y b format (holds_float b y is_b)).1.is_small in
+    let number = rw found at (
+      copying_sign it.f it.f x y a b it.has_format format (holds_float a x is_a)
+        (holds_float b y is_b)) in
+    (new_float_or first.ty _ false value it.is_type kind,
+      rw (float_fact it.f a it.has_format, float_fact it.f b format)
+        (gives_float_or it.f _ true kind number.1
+          (rw it.width.0 at (computes it.f x y it.width.0 (rw it.width.0 (it.is_small, also))))))
+
+others_are_binary : {old new : Builder} {result : ℕ} (operator : BinaryOp) (first second : Datum)
+    → ¬ (operator ≡ BinaryOp.CopySign)
+    → is_float first.ty.form ≡ true
+    → OnFloats old new result operator (min first.ty.size 8) first.at second.at
+    → IsBinary old new result operator first second
+others_are_binary operator first _ other is_so (covered, computes) a b x y typed (is_a, is_b) value
+      found =
+    let done : IsDone operator = (covered, other) in
+    let it = a_float_operand first.ty a x is_so typed is_a in
+    let (format, kind) =
+      both_formats (format_for it.f) operator a b value done (it.is_kind, it.has_format) found in
+    let also =
+      is_short it.f y (operand (format_for it.f) y b format (holds_float b y is_b)).1.is_small in
+    let number = rw found at (
+      operating x86_floats it.f operator x y a b (is_covered operator done) it.has_format
+        (holds_float a x is_a) (holds_float b y is_b)) in
+    (new_float_or first.ty _ (is_comparison operator) value it.is_type
+        (rw (← either_or operator done) kind),
+      rw (float_fact it.f a it.has_format, float_fact it.f b format)
+        (gives_float_or it.f _ (is_arithmetic operator) kind number.1 (
+          rw (it.width.0, as_operated it.f x y operator done) at
+            (computes it.f x y it.width.0 (rw it.width.0 (it.is_small, also))))))
+
+pub floats_are_binary :
+    {old new : Builder} {result : ℕ} (operator : BinaryOp) (first second : Datum)
+    → is_float first.ty.form ≡ true
+    → OnFloats old new result operator (min first.ty.size 8) first.at second.at
+    → IsBinary old new result operator first second
+floats_are_binary BinaryOp.CopySign first second = signs_are_binary first second
+floats_are_binary operator first second = others_are_binary operator first second (cc only)
+
+-- ## One operand
+
+one_kind : (operator : UnaryOp) (own : Format) (forgets : Bool) (x : Float)
+    → UnlessNone
+        (IsFloatOr (not (is_test operator)) own)
+        (float_unary (unary_op_of operator) (float_type own forgets) x)
+one_kind UnaryOp.Neg own forgets _ = value_format own forgets _
+one_kind (UnaryOp.Abs Mode.Strict) own forgets _ = value_format own forgets _
+one_kind UnaryOp.IsNan _ _ _ = tt
+one_kind UnaryOp.Canonical _ _ _ = refl
+one_kind (UnaryOp.Sqrt mode) own forgets _ = result_format (mode_of mode) own forgets _
+one_kind (UnaryOp.ToWhole mode _) own forgets _ = result_format (mode_of mode) own forgets _
+one_kind _ _ _ _ = tt
+
+not_on_float : (a : Value) (own : Format) → HasFormat own a → unary_value Mir.not a ≡ none
+not_on_float (Value.float _ _) _ _ = refl
+not_on_float (Value.maybe_nan _ _) _ _ = refl
+not_on_float _ _ never = absurd never
+
+swapped : {A : Type 0} (b : Bool) (one other : A) → cond b one other ≡ cond (not b) other one
+swapped true _ _ = refl
+swapped false _ _ = refl
+
+pub same_type : {ty : Data-Type} (own : Mir.IntTy) (n other : ℤ)
+    → IsTypeOf ty (Value.int own n)
+    → IsTypeOf ty (Value.int own other)
+same_type own n other (kind, is_kind, same) =
+    let (sized, is_own) = scalar_of_int own n kind is_kind in
+    (kind, int_is_scalar own other sized ∙ ap some is_own, same)
+
+inverted : (count word : ℕ)
+    → word < 2 ^ count
+    → count ≤ 64
+    → combined 8 word (2 ^ count - 1) BinOp.Xor ≡ 2 ^ count - 1 - word
+unfolding bin
+inverted count word small few =
+    let most = two-pow-le-two-pow _ _ few in
+    let whole : (word % 256 ^ 8 ≡ word % 2 ^ count) × ((2 ^ count - 1) % 256 ^ 8 ≡ 2 ^ count - 1) =
+      omega only (small, most, mod-eq_of_lt small) in
+    rw (whole.0, whole.1) (bit_xor-two-pow-sub-one count word ∙ bit_not_of_lt count word small)
+
+flipped : (own : Mir.IntTy) (n : ℤ)
+    → IsWordSized own
+    → fits own n ≡ true
+    → combined 8 (to_word n) (all_bits (type_for (an_int own))) BinOp.Xor
+      ≡ to_word (from_bits own (2 ^ width own - 1 - to_bits own n))
+flipped Mir.u128 _ never _ = absurd never
+flipped Mir.i128 _ never _ = absurd never
+flipped Mir.u8 n _ has = inverted 8 (to_word n) (grind_qf only has) (omega only) ∙ grind_qf only has
+flipped Mir.u16 n _ has =
+    inverted 16 (to_word n) (grind_qf only has) (omega only) ∙ grind_qf only has
+flipped Mir.u32 n _ has =
+    inverted 32 (to_word n) (grind_qf only has) (omega only) ∙ grind_qf only has
+flipped _ n _ has = inverted 64 (to_word n) (to_word-lt n) (omega only) ∙ grind_qf only has
+
+mod _ {old new : Builder} {result : ℕ} (ty : Data-Type) (value : ℕ) where
+  pub float_is_unary : (operator : UnaryOp)
+      → is_float ty.form ≡ true
+      → OnFloat old new result operator (min ty.size 8) value
+      → IsUnary old new result operator ty value
+  float_is_unary operator is_so computes a x typed is_a found is_found =
+      let it = a_float_operand ty a x is_so typed is_a in
+      let own = format_for it.f in
+      let (forgets, read) = operand own x a it.has_format (holds_float a x is_a) in
+      let other : ¬ (operator ≡ UnaryOp.Not) =
+        λ flips. cc only (rw (flips, not_on_float a own it.has_format) at is_found) in
+      let computed =
+        rw read.reads_as at
+          (sym (unary_value-float (unary_op_of operator) a it.is_kind) ∙ is_found) in
+      let number =
+        rw is_found at
+          (applying x86_floats it.f operator x a it.has_format (holds_float a x is_a)) in
+      let kind = rw computed at (one_kind operator own forgets (seen forgets (of_bits own x))) in
+      (new_float_or ty own (is_test operator) found it.is_type kind,
+        rw (float_fact it.f a it.has_format) (
+          gives_float_or it.f _ (not (is_test operator)) kind number.1 (
+            rw (it.width.0, swapped (is_test operator) word_is (float_is (bytes_of it.f))) at
+              (computes it.f x other it.width.0 (rw it.width.0 it.is_small)))))
+
+  pub negates :
+      is_float ty.form ≡ false
+      → ((x : ℕ) → Reaches old new [ word_is value x ] (word_is result (combined 8 0 x BinOp.Sub)))
+      → IsUnary old new result UnaryOp.Neg ty value
+  unfolding bin
+  negates _ computes (Value.int own n) x typed (_, is_x, sized) found is_found =
+      let (in_range, same) =
+        only_if_found (fits own (neg_ℤ n)) (Value.int own (neg_ℤ n)) is_found in
+      let negated : combined 8 0 x BinOp.Sub ≡ to_word (neg_ℤ n) =
+        omega only (negate-to_word n, is_x, to_word-lt n) in
+      rw (← same) ((same_type own n _ typed, refl),
+        record {
+          word = to_word (neg_ℤ n);
+          is_word = (in_range, refl, sized);
+          reaches = so negated (computes x);
+        })
+  negates is_not _ (Value.float own _) _ (kind, is_kind, same) _ _ _ =
+      let other : kind ≡ a_float own = cc only is_kind in
+      absurd (cc only (rw (same, other) at is_not))
+  negates is_not _ (Value.maybe_nan own _) _ (kind, is_kind, same) _ _ _ =
+      let other : kind ≡ a_float own = cc only is_kind in
+      absurd (cc only (rw (same, other) at is_not))
+  negates _ _ _ _ _ _ _ never = absurd (cc only never)
+
+  pub tests_zero :
+      is_bool ty.form ≡ true
+      → ((x z : ℕ)
+          → compared 4 x 0 4 ≡ some z
+          → Reaches old new [ word_is value x ] (word_is result z))
+      → IsUnary old new result UnaryOp.Not ty value
+  unfolding compare
+  tests_zero _ computes (Value.bool true) x typed is_a _ found =
+      rw (← some-injective _ _ found)
+        ((typed, refl), record { word = 0; is_word = refl; reaches = computes x 0 (rw is_a) })
+  tests_zero _ computes (Value.bool false) x typed is_a _ found =
+      rw (← some-injective _ _ found)
+        ((typed, refl), record { word = 1; is_word = refl; reaches = computes x 1 (rw is_a) })
+  tests_zero form _ (Value.int own n) _ (kind, is_kind, same) _ _ _ =
+      absurd (grind_qf only (rw (same, ← (scalar_of_int own n kind is_kind).1) at form))
+  tests_zero _ _ _ _ _ _ _ never = absurd (cc only never)
+
+  pub flips :
+      is_bool ty.form ≡ false
+      → ((x : ℕ)
+          → Reaches old new
+              [ word_is value x ]
+              (word_is result (combined 8 x (all_bits ty) BinOp.Xor)))
+      → IsUnary old new result UnaryOp.Not ty value
+  flips _ computes (Value.int own n) x (kind, is_kind, same) is_a _ found =
+      let typed = same ∙ ap type_for (sym (scalar_of_int own n kind is_kind).1) in
+      rw (← some-injective _ _ found) ((same_type own n _ (kind, is_kind, same), refl),
+        record {
+          word = to_word (from_bits own (2 ^ width own - 1 - to_bits own n));
+          is_word = (fits-not own n, refl, is_a.2);
+          reaches = so (rw (typed, is_a.1) (flipped own n is_a.2 is_a.0)) (computes x);
+        })
+  flips other _ (Value.bool _) _ (kind, is_kind, same) _ _ _ =
+      let own : kind ≡ a_bool = cc only is_kind in absurd (cc only (rw (same, own) at other))
+  flips _ _ _ _ _ _ _ never = absurd (cc only never)
+
+-- ## Literals
+
+in_bytes : (ty : Mir.IntTy) → 256 ^ (width ty / 8) ≡ 2 ^ width ty
+in_bytes Mir.u8 = refl
+in_bytes _ = refl
+
+float_is_sized :
+    (own : Format) → (is_width (float_size own) ≡ true) × (is_wide (float_size own) ≡ true)
+float_is_sized binary32 = (refl, refl)
+float_is_sized binary64 = (refl, refl)
+
+record IsConstant (ty : Data-Type) (bits : ℕ) (value : Value) : Type 0 where
+  is_word : IsWordOf (widened ty bits) value
+  is_small : (is_width ty.size ≡ true) × (bits < 256 ^ ty.size)
+  is_wide : is_float ty.form ≡ true → is_wide ty.size ≡ true
+  fact : fact_for value ≡ cond (is_float ty.form) (float_is ty.size) word_is
+
+constant : (own : Mir.Ty) (kind : Scalar) (bits : ℕ) (value : Value)
+    → bits < 2 ^ 64
+    → repr_of_scalar own ≡ scalar_repr kind
+    → constant_value own bits ≡ some value
+    → IsConstant (type_for kind) bits value
+constant Mir.bool kind bits _ _ repr found =
+    let (few, same) = only_if_found (ltb bits 2) (Value.bool (eqb bits 1)) found in
+    let own : kind ≡ a_bool = cc only repr in
+    rw (own, ← same)
+      (record {
+        is_word = grind_qf only few;
+        is_small = (refl, grind_qf only few);
+        is_wide = λ never. absurd (cc only never);
+        fact = refl;
+      })
+constant (Mir.int ty) kind bits _ small repr found =
+    let (few, same) =
+      only_if_found (ltb bits (2 ^ width ty)) (Value.int ty (from_bits ty bits)) found in
+    let short : bits < 2 ^ width ty = grind_qf only few in
+    let (sized, is_int) = sized_type ty (is_scalar_as _ kind repr) in
+    let own : kind ≡ an_int ty = cc only (repr, is_int) in
+    let size = sizes (an_int ty) sized in
+    let in_range = fits-from_bits ty bits short in
+    rw (own, ← same)
+      (record {
+        is_word = (in_range,
+            size.widens bits small
+              ∙ extend_int-low_bits ty _ bits sized in_range small
+                  (mod-eq_of_lt short ∙ sym (to_bits-from_bits ty bits short)),
+            sized);
+        is_small = (size.is_sized.0, rw (in_bytes ty) short);
+        is_wide = λ never. absurd (cc only (never, size.is_sized.1));
+        fact = rw size.is_sized.1;
+      })
+constant (Mir.float format) kind bits _ _ repr found =
+    let (pattern, same) = only_if_found (is_pattern format bits) (Value.float format bits) found in
+    let own : kind ≡ a_float format = cc only repr in
+    let short : bits < 256 ^ float_size format = grind_qf only pattern in
+    rw (own, ← same)
+      (record {
+        is_word = (pattern, mod-eq_of_lt short);
+        is_small = ((float_is_sized format).0, short);
+        is_wide = λ _. (float_is_sized format).1;
+        fact = refl;
+      })
+constant (Mir.maybe_nan format) kind bits _ _ repr found =
+    let (pattern, same) = only_if_found (is_pattern format bits) (forget_nan format bits) found in
+    let own : kind ≡ a_float format = cc only repr in
+    let short : bits < 256 ^ float_size format = grind_qf only pattern in
+    rw (own, ← same)
+      (record {
+        is_word = rw (mod-eq_of_lt short) (pattern, refl);
+        is_small = ((float_is_sized format).0, short);
+        is_wide = λ _. (float_is_sized format).1;
+        fact = refl;
+      })
+constant Mir.raw_pointer kind bits _ small repr found =
+    let own : kind ≡ an_int Mir.u64 = cc only repr in
+    rw (own, ← some-injective _ _ found)
+      (record {
+        is_word = (omega only, omega only small, tt);
+        is_small = (refl, small);
+        is_wide = λ _. refl;
+        fact = refl;
+      })
+constant Mir.unit _ _ _ _ never _ = absurd (cc only never)
+constant _ _ _ _ _ _ never = absurd (cc only never)
+
+pub is_literal : {old new : Builder} (result : ℕ) (ty : Data-Type) (bits : ℕ)
+    → bits < 2 ^ 64
+    → ((is_width ty.size ≡ true) × (bits < 256 ^ ty.size)
+        → (is_float ty.form ≡ true → is_wide ty.size ≡ true)
+        → Reaches old new []
+            (cond (is_float ty.form) (float_is ty.size) word_is result (widened ty bits)))
+    → IsLiteral old new result ty bits
+is_literal _ ty bits small computes own value (kind, repr, same) found =
+    let it : IsConstant ty bits value = rw same (constant own kind bits value small repr found) in
+    (it.is_word, rw it.fact (computes it.is_small it.is_wide))

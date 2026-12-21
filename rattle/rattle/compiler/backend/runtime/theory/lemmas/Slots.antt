@@ -1,0 +1,374 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that takes a region out of a slot, clears it, or unmaps it.
+
+from Prim.Native.Nat use max, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Binds, Fragment, Is, Label, Placement, label_address, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass, HasCode
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, compared, compute, effective, exchanged, load, set_flags, set_register
+from Rattle.assembler.types use
+    Alu, Bits64, Cmp, CompareSwap, Imm, Locked, R10, R8, R9, Rax, Rdi, Rdx, Rsi, Rsp, Store, Swap,
+    instruction-Address as Address, instruction-Register as Register
+from Rattle.object.types use LocalsEnd, Settings, symbol-Symbol as Symbols
+from Rattle.runtime.specs.Routines use
+    ClearsLocals, ClearsWords, FindsDefaultSize, MakesRoom, MapCode, Releases, TakesFrom
+from Rattle.runtime_theory.specs.Built use locals_size, region_with, settings_address
+from Rattle.runtime_theory.specs.Lemmas.Regions use KeepsMost, finds_locals_size, finds_region_size
+from Rattle.runtime_theory.specs.Lemmas.Requests use
+    CallsLinux, Goal, HasFrame, IsIntact, IsRequest, Returning, checks, in_frame, mmap_words,
+    requests_with, returns, returns_last, same_word, saved_registers, task_of
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Performs, Runs, RunsFrom, Site, Task, adds, branches, branches_to, falls_through, here, labeled,
+    labeled_first, later, loads, passes, plainly, regroups, stops, stops_reading, subtracts,
+    symbol_is_low, takes_address, within, ◌◁◌
+from Rattle.runtime_theory.specs.Lemmas.Simple use
+    advice_for, at_least_one, gives_advice, needs_no_advice, requests_pages_with, skips_advice
+from RattleFunction.Processor use Image
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use range
+from native.Bool use eqb
+from native.List use get_or
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use [], ◌∷◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- The size of a region that may be in a slot.
+pub record Defaults (linked : Linked) (reserve : ℕ) : Type 0 where
+  pub constant : ℕ → Bool
+  pub default : ℕ
+  pub size : ℕ
+  pub may_read : AllPass constant (range (settings_address linked + 16) 8)
+  pub fits : reserve < 2 ^ 31
+  pub is_size : region_with default (locals_size linked + reserve + 16) ≡ size
+
+abbrev pub HasDefault :
+    {linked : Linked} {reserve : ℕ} → Defaults linked reserve → (bytes : ℕ → ℕ) → Type 0
+HasDefault {linked} it bytes = load 8 (settings_address linked + 16) bytes ≡ it.default
+
+-- The next instruction puts 0 in this word, which held `old`.
+pub record IsSwap (image : Image) (word : ℕ) (Then : (old : ℕ) → Goal) (pc : ℕ) (s : Core)
+    : Type 0 where
+  pub at : Placement
+  pub has_code : HasCode image at.image
+  pub place : Address
+  pub register : Register
+  pub next : ℕ
+  pub is : Is (Locked Swap Bits64 place register) at pc next
+  pub is_at : effective place s ≡ word
+  pub has_zero : s.register register ≡ 0
+  pub after : (old : ℕ) → old < 2 ^ 64 → Then old next (compute register old s)
+
+-- It puts `new` in this word, if that held 0.
+pub record IsExchange (image : Image) (word new : ℕ) (Then : (old : ℕ) → Goal) (pc : ℕ) (s : Core)
+    : Type 0 where
+  pub at : Placement
+  pub has_code : HasCode image at.image
+  pub place : Address
+  pub register : Register
+  pub next : ℕ
+  pub is : Is (Locked CompareSwap Bits64 place register) at pc next
+  pub is_at : effective place s ≡ word
+  pub has_words : (s.register Rax ≡ 0) × (s.register register ≡ new)
+  pub after : (old : ℕ) → Then old next (set_flags (exchanged (eqb old 0)) (set_register Rax old s))
+
+-- It stores 0 in this word, which the thread won't read.
+pub record IsClearing (image : Image) (word : ℕ) (Then : Goal) (pc : ℕ) (s : Core) : Type 0 where
+  pub at : Placement
+  pub has_code : HasCode image at.image
+  pub place : Address
+  pub register : Register
+  pub next : ℕ
+  pub is : Is (Store Bits64 place register) at pc next
+  pub is_at : effective place s ≡ word
+  pub has_zero : s.register register ≡ 0
+  pub after : Then next s
+
+mod _ (image : Image) (scratch : ℕ → Bool) where
+  abbrev pub Clearing : (count from : ℕ) → Goal → Goal
+  Clearing zero _ Then = Then
+  Clearing (suc count) from Then =
+      Runs image scratch scratch (IsClearing image from (Clearing count (from + 8) Then))
+
+  mod _ {linked : Linked} {reserve : ℕ} (it : Defaults linked reserve) where
+    abbrev pub Reading : Goal → Goal
+    Reading Then pc s =
+        HasDefault it s.bytes
+        → Runs image (λ address. scratch address || it.constant address) scratch Then pc s
+
+    abbrev pub AfterTaking : Goal → (old : ℕ) → Goal
+    AfterTaking Then old pc s =
+        (old ≡ 0 → Then pc s)
+        × (¬ (old ≡ 0) → Reading (IsRequest image scratch [ 11, old, it.size ] λ _. Then) pc s)
+
+    abbrev pub Releasing : (slot : ℕ) → Goal → Goal
+    Releasing slot Then =
+        Runs image scratch scratch
+          (IsSwap image (settings_address linked + slot) (AfterTaking Then))
+
+abbrev pub reading_task : (site : Site) (scratch constant : ℕ → Bool) → Goal → Task
+reading_task site scratch constant Then = record {
+  site = site;
+  readable = λ address. scratch address || constant address;
+  writable = scratch;
+  Then = Then;
+}
+
+mod _ {site : Site} {scratch : ℕ → Bool} {Rest : Fragment} {s : Core} where
+  pub finds_default_size : {reserve : ℕ} {Then : Goal} (it : Defaults site.at.image reserve)
+      → 0 < locals_size site.at.image
+      → HasDefault it s.bytes
+      → ((after : Core)
+          → after.register Rsi ≡ it.size
+          → KeepsMost s after
+          → Performs (task_of site scratch Then) Rest after)
+      → Performs
+          (reading_task site scratch it.constant Then)
+          (FindsDefaultSize (pos reserve) ▹ Rest)
+          s
+  finds_default_size {reserve} it has_locals has_default next =
+      regroups
+      ◁ regroups
+      ◁ takes_address
+      ◁ loads (settings_address site.at.image + 16) (omega only it.may_read.is_low)
+          (record {
+            each = λ address above below. grind_qf only (it.may_read.each address above below);
+            is_low = it.may_read.is_low;
+          })
+          has_default
+      ◁ stops_reading _ (λ _ may_write. rw may_write) (λ _ _ done. done)
+      ◁ finds_region_size reserve it.size (has_locals, it.fits) it.is_size next
+
+  pub takes : {r : Register} {Then : (old : ℕ) → Goal} (slot : ℕ)
+      → slot < 4096
+      → let ready = set_register r 0 (set_register R10 (settings_address site.at.image) s) in
+        (ready.register R10 ≡ settings_address site.at.image) × (ready.register r ≡ 0)
+        → ((old from to : ℕ)
+            → old < 2 ^ 64
+            → (Is (Alu Cmp r (Imm (pos 0))) ▹ Rest) site.at from to
+            → Then old from (compute r old ready))
+        → Performs
+            (task_of site scratch (IsSwap site.image (settings_address site.at.image + slot) Then))
+            (TakesFrom (pos slot) r ▹ Rest)
+            s
+  takes slot is_near has next = regroups ◁ takes_address ◁ regroups ◁ plainly ◁ regroups ◁ record {
+    from = λ code. stops (record {
+      at = site.at;
+      has_code = site.has_code;
+      place = _;
+      register = _;
+      next = _;
+      is = code.first;
+      is_at = omega only (has.0, is_near, symbol_is_low site.at.image (Symbols.Runtime Settings));
+      has_zero = has.1;
+      after = λ old fits. next old _ _ fits code.rest;
+    });
+  }
+
+mod _ (site : Site) (has_locals : 0 < locals_size site.at.image) {scratch : ℕ → Bool} where
+  mod _ {start : Core} (frame : HasFrame scratch start) {reserve : ℕ}
+      (it : Defaults site.at.image reserve) where
+    releases : {Rest : Fragment} {Then : Goal} {s : Core} (slot : ℕ)
+        → slot < 4096
+        → IsIntact start s
+        → ((after : Core) → IsIntact start after → Performs (task_of site scratch Then) Rest after)
+        → Performs
+            (task_of site scratch (
+              IsSwap site.image
+                (settings_address site.at.image + slot)
+                (AfterTaking site.image scratch it (Runs site.image scratch scratch Then))))
+            (Releases (pos slot) (pos reserve) ▹ Rest)
+            s
+    releases {Rest} {Then} slot is_near intact next = labeled_first λ done.
+        regroups
+        ◁ takes slot is_near (refl, refl)
+            λ old _ _ _ code.
+              (λ is_empty.
+                  (plainly {task = task_of site scratch Then}
+                      ◁ regroups
+                      ◁ branches (within (later (within (later here)))) refl (λ _. next _ intact)
+                          λ not_zero. absurd (grind_qf only (not_zero, is_empty))).from
+                    code,
+                λ is_full has_default.
+                  (plainly
+                        {task = reading_task site scratch it.constant (
+                          IsRequest site.image scratch [ 11, old, it.size ]
+                            λ _. Runs site.image scratch scratch Then)}
+                      ◁ regroups
+                      ◁ falls_through refl (grind_qf only is_full)
+                      ◁ regroups
+                      ◁ finds_default_size it has_locals has_default
+                          λ ready has_size (same_bytes, most, saved).
+                            let kept = λ (i : ℕ). ap (λ words. get_or words i 0) most in
+                            regroups
+                            ◁ requests_with (λ i. [ 11, kept 1 i, has_size i ])
+                                λ _ other _ same _ _ rest.
+                                  (passes done
+                                      ◁ next _ (kept 4 ∙ intact.0, saved ∙ intact.1,
+                                          same_word ready.bytes other.bytes same
+                                              (in_frame frame (start.register Rsp) omega)
+                                            ∙ ap (load 8 (start.register Rsp)) same_bytes
+                                            ∙ intact.2)).from
+                                    rest).from
+                    code)
+
+    pub makes_room : {Rest : Fragment} {Then : Goal} {s : Core} {from to : ℕ}
+        → IsIntact start s
+        → ((after : Core) → IsIntact start after → Performs (task_of site scratch Then) Rest after)
+        → (MakesRoom (pos reserve) ▹ Rest) site.at from to
+        → Releasing site.image scratch it 112
+            (Releasing site.image scratch it 120 (Runs site.image scratch scratch Then))
+            from s
+    makes_room intact next code =
+        (regroups ◁ releases 112 omega intact λ _ still. releases 120 omega still next).from code
+
+    pub record AfterMapping (size result pc : ℕ) (s : Core) : Type 0 where
+      pub succeeded :
+          result < 2 ^ 63
+          → needs_no_advice size ≡ true
+          → Returning site.image scratch start (λ word. word ≡ result) pc s
+      pub advises :
+          result < 2 ^ 63
+          → needs_no_advice size ≡ false
+          → CallsLinux site.image scratch
+              [ 28, result, size, advice_for size ]
+              (λ _. Returning site.image scratch start λ word. word ≡ result)
+              pc s
+      pub failed :
+          2 ^ 63 ≤ result
+          → Releasing site.image scratch it 112
+              (Releasing site.image scratch it 120
+                (Returning site.image scratch start λ word. word ≡ 0))
+              pc s
+
+    pub runs_map :
+        Performs
+          (task_of site scratch (
+            IsRequest site.image scratch
+              (mmap_words 0x22 (max 1 (start.register Rdi)))
+              (AfterMapping (max 1 (start.register Rdi)))))
+          (MapCode (pos reserve))
+          start
+    runs_map = labeled λ _.
+        plainly
+        ◁ at_least_one λ s has_size _ intact.
+          requests_pages_with has_size λ after fits kept saved same _ _ code.
+            let now : IsIntact start after = (kept.0 ∙ intact.0, saved ∙ intact.1,
+              same_word s.bytes after.bytes same (in_frame frame (start.register Rsp) omega)
+                ∙ intact.2) in
+            record {
+              succeeded = λ below is_small.
+                  (checks (later (later here)) fits (λ failed. absurd (omega only (failed, below)))
+                      λ _. skips_advice site frame now (ap needs_no_advice kept.1 ∙ is_small)).from
+                    code;
+              advises = λ below is_large. rw (← kept.1) (
+                  (checks (later (later here)) fits (λ failed. absurd (omega only (failed, below)))
+                      λ _. gives_advice site frame now (ap needs_no_advice kept.1 ∙ is_large)).from
+                    code);
+              failed = λ failed.
+                  (checks {task = task_of site scratch _} (later (later here)) fits
+                      (λ _. record {
+                        from = makes_room now λ _ still. plainly ◁ returns_last frame still refl;
+                      })
+                      λ below. absurd (omega only (failed, below))).from
+                    code;
+            }
+
+  -- Memory doesn't change as the thread sees it.
+  abbrev pub KeepsRegion : (s after : Core) → Type 0
+  KeepsRegion s after =
+      (after.bytes ≡ s.bytes)
+      × (after.register R8 ≡ s.register R8)
+      × (after.register Rsi ≡ s.register Rsi)
+      × (after.register Rsp ≡ s.register Rsp)
+      × (saved_registers after ≡ saved_registers s)
+
+  mod _ {Rest : Fragment} {Then : Goal} (first : Core)
+      (rest : (after : Core)
+        → KeepsRegion first after
+        → Performs (task_of site scratch Then) Rest after) where
+    clears_words : (count from : ℕ) (next : Label) {to : ℕ}
+        → (ClearsWords next ▹ Rest) site.at (label_address site.at next) to
+        → (s : Core) → KeepsRegion first s
+        → (s.register Rdi ≡ from)
+          × (s.register R9 ≡ from + 8 * suc count)
+          × (s.register Rax ≡ 0)
+          × (s.register R9 < 2 ^ 48)
+        → IsClearing site.image from
+            (Clearing site.image scratch count (from + 8) (Runs site.image scratch scratch Then))
+            (label_address site.at next)
+            s
+    clears_words zero from next code s keeps has = record {
+      at = site.at;
+      has_code = site.has_code;
+      place = _;
+      register = _;
+      next = _;
+      is = code.first.first;
+      is_at = omega only has;
+      has_zero = has.2;
+      after =
+          (regroups {task = task_of site scratch Then}
+              ◁ adds (from + 8) refl (omega only has) λ _.
+                regroups ◁ plainly ◁ falls_through refl (grind_qf only has.1) ◁ rest _ keeps).from
+            (record { middle = _; first = code.first.rest; rest = code.rest });
+    }
+    clears_words (suc count) from next code s keeps has = record {
+      at = site.at;
+      has_code = site.has_code;
+      place = _;
+      register = _;
+      next = _;
+      is = code.first.first;
+      is_at = omega only has;
+      has_zero = has.2;
+      after =
+          (regroups
+                {task = task_of site scratch (
+                  IsClearing site.image (from + 8) (
+                    Clearing site.image scratch count (from + 8 + 8)
+                      (Runs site.image scratch scratch Then)))}
+                {Rest = Rest}
+              ◁ adds (from + 8) refl (omega only has) λ _.
+                regroups
+                ◁ plainly
+                ◁ branches_to next refl
+                    (λ _. stops (
+                      clears_words count (from + 8) next code _ keeps
+                        (refl, omega only has.1, has.2, has.3)))
+                    λ same. absurd (grind_qf only (same, has.1))).from
+            (record { middle = _; first = code.first.rest; rest = code.rest });
+    }
+
+    pub clears_locals : (count from : ℕ)
+        → (8 * suc count ≡ locals_size site.at.image)
+          × (from + locals_size site.at.image ≡ first.register R8 + first.register Rsi)
+          × (first.register R8 + first.register Rsi < 2 ^ 48)
+        → Performs
+            (task_of site scratch (
+              IsClearing site.image from (
+                Clearing site.image scratch count
+                  (from + 8)
+                  (Runs site.image scratch scratch Then))))
+            (ClearsLocals ▹ Rest)
+            first
+    clears_locals count from sizes =
+        let end = first.register R8 + first.register Rsi in
+        labeled_first λ next.
+          regroups
+          ◁ finds_locals_size has_locals λ _.
+            regroups
+            ◁ plainly
+            ◁ regroups
+            ◁ adds end refl (omega only sizes) λ _.
+              regroups
+              ◁ plainly
+              ◁ regroups
+              ◁ subtracts from refl (omega only sizes) λ _. regroups ◁ plainly ◁ regroups ◁ record {
+                from = λ code. rw (sym code.first.1) (
+                    stops (
+                      clears_words count from next ((here {label = next}).find code) _
+                        (refl, refl, refl, refl, refl) (refl, omega only sizes, refl, sizes.2)));
+              }

@@ -1,0 +1,598 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a function's contract and its callees' give the checker.
+mod Contracts {𝓁} where
+from Prim.Native.Nat use suc, ℕ, ◌^◌, ◌≤◌
+from RattleAssertions.Assertion {𝓁} use Resources, emp
+from RattleChecker.Generics.Meets {𝓁} use stated_bounds
+from RattleChecker.Goals {𝓁} use CallClauses, Claims
+from RattleChecker.Meaning {𝓁} use
+    HasScratch, Scene, TypeLaws, TypeMeaning, When, concrete_for, constant_at, fixed_lifetimes,
+    fixing, lifetime_for, meaning_of, resource_meaning, scheme_name, typed_operands, with_scratch,
+    without_dangling
+from RattleChecker.Places {𝓁} use is_free
+from RattleChecker.Proofs.Tests {𝓁} use never_both
+from RattleChecker.Steps {𝓁} use Resident
+from RattleChecker.Tables {𝓁} use
+    CalleeInfo, PointerUse, Starring, Tables, call_rest, call_statement, info, is_in_place,
+    is_well_formed, unnamed_type
+from RattleChecker.Tests use Passes
+use RattleDenotation.Operations as ops
+from RattleDescriptions.Callable {𝓁} use AllOutlive, Callable, Regions, passed_as
+from RattleDescriptions.Calls use Receiver, ThisCall, as_a_value, in_place, panic
+from RattleDescriptions.Clauses {𝓁} use fensures*, frequires*
+from RattleDescriptions.Function {𝓁} use
+    Constraint, FunctionContract, callee_at, method_is, permissions_if, relaxed
+from RattleDescriptions.Linking.HostFacts {𝓁} use Has64BitPointers, on_this_target
+from RattleDescriptions.Mode {𝓁} use DoesNoMore, Effects, any_effects
+from RattleDescriptions.Use {𝓁} use of_the_host
+from RattleLanguage.MemoryOp use map_pages, unmap_pages
+from RattleLanguage.Options use traverse
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use heap_overflow, user_abort
+from RattleLanguage.Target use address_space, bits64
+from RattleLanguage.Types use Concrete
+from RattleLanguage.Value use Pointer, Value
+from RattleOwnership.Atom {𝓁} use has_room
+from RattleOwnership.Builtin {𝓁} use HasBuiltins, concretes, field_names
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Formula {𝓁} use Formula, fatom
+from RattleOwnership.Lifetime use Lifetime, ◌⊑◌
+from RattleOwnership.Model use Model, listed, nil
+from RattleOwnership.Name {𝓁} use Name, Subtype, arg_0, concrete_of
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Values use first_value, non_null_type, pointer_of
+from RattleSep.Statements.Control {𝓁} use Stack, before_body, in_function
+from RattleSep.Statements.Symbolic use
+    Assigned, CallTarget, Frame, local_type, operand_in, shown, target_in
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Spec {𝓁} use AreGranted
+from RattleSpecs.ThisTarget use ThisTarget, usize_bits
+from RattleStatements.Goal {𝓁} use MayRoam
+from RattleStatements.ThisTarget use usize_range
+from RattleStatements.Use {𝓁} use calls_function, calls_partially
+from RattleTypes.Lifetime use ⊑_refl
+from RattleTypes.Name {𝓁} use sub_refl
+from RattleTyping.Context {𝓁} use Before, Context, Evaluated, Past, Typing, with_operands
+from RattleTyping.Entry {𝓁} use
+    Entry, Subject, base_others, givens, own_call, own_clauses, own_instance, region_at, typing_of
+from RattleTyping.Givens {𝓁} use
+    Calls, AnySize, Givens, IsWantedTotal, NoSize, Reachable, Shown, Uses, a_callee, a_callee_at,
+    a_method_of, a_partial_callee, a_partial_callee_at, at_index, by_use, constraint_at,
+    instance_at, this_call
+from RattleTyping.Ranges {𝓁} use any_owned
+from RattleTyping.Rules.Calls {𝓁} use operand_models, operand_types
+from RattleTyping.Rules.Calls.Callees {𝓁} use
+    CallGoals, IsUnder, Requirement, no_requirement, requirement, with_result
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use Lift
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+abbrev pub bounds_under : Regions → List (ℕ × ℕ) → List (Lifetime × Lifetime)
+bounds_under _ [] = []
+bounds_under κ (it ∷ rest) = (lifetime_for κ it.0, lifetime_for κ it.1) ∷ bounds_under κ rest
+
+abbrev pub bounds_before :
+    Regions → List (ℕ × ℕ) → List (Lifetime × Lifetime) → List (Lifetime × Lifetime)
+bounds_before _ [] others = others
+bounds_before κ (it ∷ rest) others =
+    (lifetime_for κ it.0, lifetime_for κ it.1) ∷ bounds_before κ rest others
+
+abbrev pub method_in : Constraint → Concrete × ℕ × ℕ × Callable
+method_in (method_is witness trait index c) = (witness, trait, index, c)
+method_in (relaxed _ c) = method_in c
+method_in _ = (non_null_type, 0, 0,
+    record {
+      receiver = as_a_value;
+      parameters = [];
+      result = non_null_type;
+      Ghost = Lift {0, 𝓁} ⊥;
+      stated = λ never. absurd never.lower;
+      starred = none;
+    })
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ where
+  -- The typing rule of the statements that make a function pointer or a table, or call through one.
+  abbrev pub PointerRule :
+      Givens
+      → PointerUse
+      → CallTarget
+      → (c : Callable) → c.Ghost
+      → (Smaller : Ends → Model → Type 0) → Type (𝓁 + 2)
+  PointerRule G how target c ghost Smaller =
+      (X : Typing) (Δ : Context) (operands : List Evaluated) (sources : List Mir.Operand)
+      (A : Assigned) (rest : Mir.Body) (s : Stack) (x : ℕ) (name : Mir.FunctionRef)
+      → let Γ = with_operands operands Δ in
+        let it = c.stated ghost in
+        IsUnder G X Γ
+        → operand_types operands ≡ it.parameters
+        → Passes (is_well_formed (some how) x name sources)
+          × HasScratch X.frame (some how)
+          × (no_requirement c ≡ requirement c)
+        → local_type X.frame x ≡ some c.result
+        → target_in X.frame A none name ≡ some target
+        → traverse (operand_in A) sources ≡ some (typed_operands operands)
+        → CallGoals G Γ it Smaller (operand_models operands)
+        → ((words : Value × Value) (z : Value × Model)
+            → Past X (with_result G it (operand_models operands) z Γ)
+                ((x, (c.result, z.0)) ∷ with_scratch (some how) words A) (before_body rest s))
+        → Before X Γ A (call_statement (some how) x name sources)
+            (before_body (call_rest (some how) x sources rest) s)
+
+  -- A callee at each choice of its lifetimes, which include those in its generic arguments.
+  pub record CalleeMeaning (G : Givens) : Type (𝓁 + 2) where
+    pub callable : Regions → Callable
+    pub ghost : (κ : Regions) → (callable κ).Ghost
+    -- Of its own lifetime parameters.
+    pub positions : List ℕ
+    pub target : Regions → CallTarget
+    pub Smaller : Regions → Ends → Model → Type 0
+    -- The bounds between positions that its witnesses need. The table lists them before its own.
+    pub witness_bounds : List (ℕ × ℕ)
+    -- The positions that are always one of the caller's lifetime parameters, with which.
+    pub fixed : List (ℕ × Lifetime)
+    pub pointer_use : Option PointerUse
+    -- The positions that needn't last the call, as with `#[may_dangle]`.
+    pub dangling : List ℕ
+    pub reach : (κ : Regions) (α : Lifetime)
+        → ((i : ℕ) → α ⊑ without_dangling dangling κ i)
+        → AllOutlive (bounds_under (fixing fixed κ) witness_bounds)
+        → none ≡ pointer_use
+        → Reachable G α (target κ) (callable κ) (Smaller κ)
+    pub pointer_rule : (how : PointerUse)
+        → some how ≡ pointer_use
+        → (κ : Regions) → AllOutlive (bounds_under (fixing fixed κ) witness_bounds)
+        → PointerRule G how (target κ) (callable κ) (ghost κ) (Smaller κ)
+
+  mod _ (G : Givens) where
+    abbrev pub BoundsShown : (Regions → List Constraint) → Type (𝓁 + 1)
+    BoundsShown constraints =
+        (κ : Regions) (α : Lifetime) → ((i : ℕ) → α ⊑ κ i) → Shown G α (constraints κ)
+
+    mod _ (f : FunctionContract) (g : Regions → f.Generics)
+        (ghost : (κ : Regions) → (instance_at f (g κ)).callable.Ghost) (positions : List ℕ) where
+      abbrev pub lower_callee_at : (index : ℕ)
+          → Calls G (at_index index (calls_function f))
+          → MayRoam f
+          → BoundsShown (λ κ. (instance_at f (g κ)).constraints)
+          → CalleeMeaning G
+      lower_callee_at index used roams shown = record {
+        callable = λ κ. (instance_at f (g κ)).callable;
+        ghost = ghost;
+        positions = positions;
+        target = λ κ. CallTarget.a_function (callee_at f S.declarations (g κ));
+        Smaller = λ _. AnySize;
+        witness_bounds = [];
+        fixed = [];
+        dangling = [];
+        pointer_use = none;
+        pointer_rule = λ _ e. absurd (cc only e);
+        reach = λ κ α lasts _ _. a_callee_at index f (g κ) used roams (shown κ α lasts);
+      }
+
+      abbrev pub lower_callee :
+          Calls G (calls_function f)
+          → MayRoam f
+          → BoundsShown (λ κ. (instance_at f (g κ)).constraints)
+          → CalleeMeaning G
+      lower_callee = lower_callee_at 0
+
+      abbrev pub partial_callee_at : (index : ℕ)
+          → Calls G (at_index index (calls_partially f))
+          → MayRoam f
+          → BoundsShown (λ κ. (instance_at f (g κ)).constraints)
+          → CalleeMeaning G
+      partial_callee_at index used roams shown = record {
+        callable = λ κ. (instance_at f (g κ)).callable;
+        ghost = ghost;
+        positions = positions;
+        target = λ κ. CallTarget.a_function (callee_at f S.declarations (g κ));
+        Smaller = λ _. NoSize;
+        witness_bounds = [];
+        fixed = [];
+        dangling = [];
+        pointer_use = none;
+        pointer_rule = λ _ e. absurd (cc only e);
+        reach = λ κ α lasts _ _. a_partial_callee_at index f (g κ) used roams (shown κ α lasts);
+      }
+
+      abbrev pub partial_callee :
+          Calls G (calls_partially f)
+          → MayRoam f
+          → BoundsShown (λ κ. (instance_at f (g κ)).constraints)
+          → CalleeMeaning G
+      partial_callee = partial_callee_at 0
+
+      abbrev pub dangling_callee :
+          (dangling : List ℕ) (own : List (ℕ × Lifetime)) {Smaller : Ends → Model → Type 0}
+          → ((κ : Regions) (α : Lifetime)
+              → ((i : ℕ) → α ⊑ without_dangling dangling κ i)
+              → Reachable G α
+                  (CallTarget.a_function (callee_at f S.declarations (g κ)))
+                  (instance_at f (g κ)).callable
+                  Smaller)
+          → CalleeMeaning G
+      dangling_callee dangling own {Smaller} reach = record {
+        callable = λ κ. (instance_at f (g κ)).callable;
+        ghost = ghost;
+        positions = positions;
+        target = λ κ. CallTarget.a_function (callee_at f S.declarations (g κ));
+        Smaller = λ _. Smaller;
+        witness_bounds = [];
+        fixed = own;
+        dangling = dangling;
+        pointer_use = none;
+        pointer_rule = λ _ e. absurd (cc only e);
+        reach = λ κ α lasts _ _. reach κ α lasts;
+      }
+
+      abbrev pub lower_dangling : (dangling : List ℕ) (own : List (ℕ × Lifetime))
+          → Calls G (calls_function f)
+          → MayRoam f
+          → ((κ : Regions) (α : Lifetime)
+              → ((i : ℕ) → α ⊑ without_dangling dangling κ i)
+              → Shown G α (instance_at f (g κ)).constraints)
+          → CalleeMeaning G
+      lower_dangling dangling own used roams shown =
+          dangling_callee dangling own {Smaller = AnySize}
+            λ κ α lasts. a_callee f (g κ) used roams (shown κ α lasts)
+
+      abbrev pub partial_dangling : (dangling : List ℕ) (own : List (ℕ × Lifetime))
+          → Calls G (calls_partially f)
+          → MayRoam f
+          → ((κ : Regions) (α : Lifetime)
+              → ((i : ℕ) → α ⊑ without_dangling dangling κ i)
+              → Shown G α (instance_at f (g κ)).constraints)
+          → CalleeMeaning G
+      partial_dangling dangling own used roams shown =
+          dangling_callee dangling own {Smaller = NoSize}
+            λ κ α lasts. a_partial_callee f (g κ) used roams (shown κ α lasts)
+
+    -- A callee with an `outlived_by` among its constraints, or among those of an impl that it is given.
+    abbrev pub fixed_callee :
+        (own : List (ℕ × Lifetime)) (target : Regions → CallTarget) (c : Regions → Callable)
+        (Smaller : Ends → Model → Type 0) (ghost : (κ : Regions) → (c κ).Ghost) (positions : List ℕ)
+        (witness_bounds : List (ℕ × ℕ))
+        → ((κ : Regions) (α : Lifetime)
+            → ((i : ℕ) → α ⊑ κ i)
+            → AllOutlive (bounds_under (fixing own κ) witness_bounds)
+            → Reachable G α (target κ) (c κ) Smaller)
+        → CalleeMeaning G
+    fixed_callee own target c Smaller ghost positions witness_bounds reach = record {
+      callable = c;
+      ghost = ghost;
+      positions = positions;
+      target = target;
+      Smaller = λ _. Smaller;
+      witness_bounds = witness_bounds;
+      fixed = own;
+      dangling = [];
+      pointer_use = none;
+      pointer_rule = λ _ e. absurd (cc only e);
+      reach = λ κ α lasts outlives _. reach κ α lasts outlives;
+    }
+
+    mod _ (f : FunctionContract) (g : Regions → f.Generics)
+        (ghost : (κ : Regions) → (instance_at f (g κ)).callable.Ghost) (positions : List ℕ)
+        (own : List (ℕ × Lifetime)) (witness_bounds : List (ℕ × ℕ))
+        (shown : (κ : Regions) (α : Lifetime)
+          → ((i : ℕ) → α ⊑ κ i)
+          → AllOutlive (bounds_under (fixing own κ) witness_bounds)
+          → Shown G α (instance_at f (g κ)).constraints) where
+      abbrev pub lower_callee_within :
+          (index : ℕ) → Calls G (at_index index (calls_function f)) → MayRoam f → CalleeMeaning G
+      lower_callee_within index used roams =
+          fixed_callee own (λ κ. CallTarget.a_function (callee_at f S.declarations (g κ)))
+            (λ κ. (instance_at f (g κ)).callable) AnySize ghost positions witness_bounds
+            λ κ α lasts outlive. a_callee_at index f (g κ) used roams (shown κ α lasts outlive)
+
+      abbrev pub partial_callee_within :
+          (index : ℕ) → Calls G (at_index index (calls_partially f)) → MayRoam f → CalleeMeaning G
+      partial_callee_within index used roams =
+          fixed_callee own (λ κ. CallTarget.a_function (callee_at f S.declarations (g κ)))
+            (λ κ. (instance_at f (g κ)).callable) NoSize ghost positions witness_bounds
+            λ κ α lasts outlive.
+              a_partial_callee_at index f (g κ) used roams (shown κ α lasts outlive)
+
+    -- The same for a bound that may be relaxed.
+    abbrev pub relaxed_callee : (position : ℕ)
+        → let it = method_in (constraint_at G.constraints position) in
+          (ghost : Regions → it.3.Ghost) (positions : List ℕ) (own : List (ℕ × Lifetime))
+          → BoundsShown (λ _. [ method_is it.0 it.1 it.2 it.3 ])
+          → CalleeMeaning G
+    relaxed_callee position ghost positions own shown =
+        let it = method_in (constraint_at G.constraints position) in
+        fixed_callee own (λ _. CallTarget.a_method it.0 it.1 it.2 []) (λ _. it.3) AnySize ghost
+          positions [] λ κ α lasts _. a_method_of it.3 (shown κ α lasts)
+
+    -- A method that the call shows its witness to have.
+    abbrev pub method_callee :
+        (witness : Regions → Concrete) (trait index : ℕ) (c : Regions → Callable)
+        (ghost : (κ : Regions) → (c κ).Ghost) (positions : List ℕ) (own : List (ℕ × Lifetime))
+        (witness_bounds : List (ℕ × ℕ))
+        → ((κ : Regions) (α : Lifetime)
+            → ((i : ℕ) → α ⊑ κ i)
+            → AllOutlive (bounds_under (fixing own κ) witness_bounds)
+            → Shown G α [ method_is (witness κ) trait index (c κ) ])
+        → CalleeMeaning G
+    method_callee witness trait index c ghost positions own witness_bounds shown =
+        fixed_callee own (λ κ. CallTarget.a_method (witness κ) trait index []) c AnySize ghost
+          positions witness_bounds λ κ α lasts outlive. a_method_of (c κ) (shown κ α lasts outlive)
+
+    -- The goals `-requires`, `-allowed` in two parts, and `-smaller`.
+    abbrev pub clauses_for : CalleeMeaning G → Regions → CallClauses
+    clauses_for f κ =
+        let it = (f.callable κ).stated (f.ghost κ) in
+        record {
+          Requires = λ π m. record {
+            requires : it.Requires (this_call G π) m;
+            is_total : G.IsTotal π → G.size π ≤ G.budget.size → it.IsTotal (this_call G π) m;
+            allowed : DoesNoMore (it.Allows (this_call G π) m) (G.Allows π);
+            smaller : G.IsTotal π → f.Smaller κ π m;
+          };
+          Ensures = λ π. it.Ensures (this_call G π);
+        }
+
+    abbrev pub all_clauses : List (CalleeMeaning G) → List CallClauses
+    all_clauses [] = []
+    all_clauses (f ∷ rest) = clauses_for f (λ _. []) ∷ all_clauses rest
+
+    abbrev pub Description : Callable → Type (𝓁 + 1)
+    Description c =
+        (Receiver × Name × Requirement c)
+        × (Name × List Concrete × Concrete)
+        × (List Lifetime × List (Lifetime × Lifetime))
+        × Option CallTarget
+        × CallClauses
+        × Option PointerUse
+        × List (ℕ × Lifetime)
+        × (List ℕ × List Lifetime)
+
+    -- The table is read at ρ, which is κ with the fixed lifetimes put in. `offered` is what the call
+    -- gives for the callee's `requires*`.
+    abbrev pub DescribesAt : (offered : (c : Callable) → Requirement c) (own : Regions)
+        → Frame
+        → List TypeMeaning
+        → CalleeInfo
+        → CalleeMeaning G
+        → (κ ρ : Regions) → Assigned
+        → Type (𝓁 + 1)
+    DescribesAt offered own F types listed f κ ρ A =
+        let c = f.callable κ in
+        let it = c.stated (f.ghost κ) in
+        let parameters = field_names (map (scheme_name types ρ) listed.parameters) in
+        ◌≡◌ {A = Description c} ((listed.receiver, parameters, offered c),
+            (scheme_name types ρ listed.result, passed_as listed.receiver (concretes parameters),
+              concrete_for types listed.result.type),
+            (map (lifetime_for ρ) f.positions, stated_bounds ρ listed),
+            target_in F A none listed.name, clauses_for f λ _. [],
+            cond (is_in_place listed.receiver) none listed.pointer_use,
+            fixed_lifetimes own listed.fixed, (listed.dangling,
+            map (lifetime_for (without_dangling listed.dangling ρ)) f.positions))
+          ((c.receiver, it.parameters, requirement c), (it.result, c.parameters, c.result),
+            (it.lifetimes, bounds_before ρ f.witness_bounds it.outlives), some (f.target κ),
+            clauses_for f κ, f.pointer_use, f.fixed, (f.dangling, it.lifetimes))
+
+    -- The table's entry describes the callee. This is `λ _ _. refl`.
+    abbrev pub DescribesWith : (offered : (c : Callable) → Requirement c) (own : Regions)
+        → Frame
+        → List TypeMeaning
+        → CalleeInfo
+        → CalleeMeaning G
+        → Type (𝓁 + 1)
+    DescribesWith offered own F types listed f =
+        (κ : Regions) (A : Assigned)
+        → DescribesAt offered own F types listed f κ (fixing f.fixed κ) A
+
+    abbrev pub Describes :
+        (own : Regions) → Frame → List TypeMeaning → CalleeInfo → CalleeMeaning G → Type (𝓁 + 1)
+    Describes own F types listed f = DescribesWith no_requirement own F types listed f
+
+    abbrev pub AllDescribed : (own : Regions)
+        → Frame
+        → List TypeMeaning
+        → (ℕ → CalleeInfo)
+        → List (CalleeMeaning G)
+        → Type (𝓁 + 1)
+    AllDescribed _ _ _ _ [] = Unit {𝓁 + 1}
+    AllDescribed own F types listed (f ∷ rest) =
+        Describes own F types (listed 0) f × AllDescribed own F types (λ i. listed (suc i)) rest
+
+  -- The scene is of a call that has these givens. This is `refl`.
+  abbrev pub IsGiven : Givens → Scene → Type (𝓁 + 2)
+  IsGiven G Z = IsUnder G Z.typing (record {
+    token = Z.token;
+    live = [];
+    variables = [];
+    operands = [];
+    Facts = λ _. Lift {0, 𝓁} ⊥;
+    others = Z.others;
+    guards = [];
+    most_guards = 0;
+  })
+
+  mod _ {subject : Subject} (e : Entry subject) where
+    -- A callee that isn't confined needs a caller that isn't. The equation is `refl`.
+    pub callee_roams : (is_confined : Bool)
+        → (is_confined || not subject.contract.is_confined) ≡ true
+        → AreGranted (permissions_if is_confined)
+    callee_roams true _ = tt
+    callee_roams false is_free =
+        (elim subject.contract.is_confined
+            as (λ own.
+              not own ≡ true
+              → AreGranted (permissions_if own)
+              → AreGranted (permissions_if false)) [
+                | true ↦ λ clash. never_both refl clash
+                | false ↦ λ _ granted. granted
+              ])
+          is_free e.roams
+
+    pub never_total :
+        ((this : ThisCall) → (own_clauses e).IsTotal this e.arguments.models → Lift {0, 𝓁} ⊥)
+        → IsWantedTotal (givens e)
+        → ⊥
+    never_total never is_total = let it = e.may_be_total is_total in (never it.0 it.1).lower
+
+    abbrev pub Callees : Type (𝓁 + 2)
+    Callees = List (CalleeMeaning (givens e))
+
+    abbrev pub claims_of : List TypeMeaning → List (CalleeMeaning (givens e)) → Claims
+    claims_of types callees = record {
+      Invariant = λ type. (meaning_of types type).IsValid;
+      Facts = λ type. (meaning_of types type).Facts;
+      Released = λ type. (meaning_of types type).Released;
+      calls = let listed = all_clauses (givens e) callees in λ _. listed;
+      Ensures = λ π. (own_clauses e).Ensures (own_call e π) e.arguments.models;
+      MayPanic = λ π. (givens e).Allows π panic;
+      IsTotal = (givens e).IsTotal;
+      target = S.declarations.target;
+      constants = constant_at (typing_of e).frame;
+      hands = [];
+      ghost_calls = [];
+      ghost_drops = [];
+      Leaves = λ _ result ghost. Lift {0, 𝓁} (ghost ≡ result);
+      slots = [];
+      starring = none;
+    }
+
+    -- This is `refl`. A starred postcondition may mention the result's model, but not its bytes.
+    abbrev pub FitsStarred : Tables → List TypeMeaning → Option Starring → Type (𝓁 + 1)
+    FitsStarred _ _ none = none ≡ (own_instance e).callable.starred
+    FitsStarred tables types (some it) =
+        let starred = (own_instance e).callable.starred in
+        let resource = λ (type : ℕ). (meaning_of types type).resource λ _. [] in
+        ◌≡◌ {A = Bool × Formula × (Model → Value → Formula)} ((info tables it.on_entry).has_mir,
+            resource it.on_entry nil, λ m _. resource it.on_return m)
+          (false, frequires* e.arguments starred, fensures* e.arguments starred)
+
+    abbrev pub receiver_address : Pointer
+    receiver_address = pointer_of (first_value e.arguments.values)
+
+    -- A receiver in place is a resident until the function returns, and its memory is then the caller's again.
+    abbrev pub receiver_left : List Resident → Receiver → Option Formula
+    receiver_left _ as_a_value = none
+    receiver_left residents (in_place _) = elim residents [
+      | [] ↦
+          some (fatom (has_room (concrete_of (arg_0 (own_clauses e).parameters)) receiver_address))
+      | _ ∷ _ ↦ none
+    ]
+
+    abbrev pub scene_of : Tables → List TypeMeaning → List (CalleeMeaning (givens e)) → Scene
+    scene_of tables types callees = record {
+      tables = tables;
+      types = types;
+      claims = claims_of types callees;
+      typing = typing_of e;
+      parameters = region_at e;
+      fixed_atoms = λ _. 0;
+      token = e.token;
+      others = base_others (givens e) emp;
+      frame = λ residents _. receiver_left residents (own_instance e).callable.receiver;
+      stack = in_function;
+    }
+
+  abbrev pub HasWords : Tables → Type 0
+  HasWords tables = When tables.has_wide_words (S.declarations.target.pointer_size ≡ bits64)
+
+  pub words_law : (tables : Tables)
+      → HasWords tables
+      → tables.has_wide_words ≡ true
+      → S.declarations.target.pointer_size ≡ bits64
+  words_law tables it e = subst (λ b. When b (S.declarations.target.pointer_size ≡ bits64)) e it
+
+  pub wide_pointers : (G : Givens)
+      → Uses G (of_the_host 2 Has64BitPointers)
+      → S.declarations.target.pointer_size ≡ bits64
+  wide_pointers G used = (by_use G (of_the_host 2 Has64BitPointers) used).lower.size
+
+  pub word_size : ⦃this : ThisTarget⦄ (G : Givens)
+      → Uses G on_this_target
+      → address_space S.declarations.target ≡ 2 ^ usize_bits
+  word_size G used = ap address_space (by_use G on_this_target used).lower.it ∙ usize_range
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ ⦃B : HasBuiltins⦄ (Z : Scene) where
+  pub resource_laws : (resource : Regions → Model → Formula)
+      → TypeLaws Z (unnamed_type []) (resource_meaning resource)
+  resource_laws _ = record {
+    erases = λ _. refl;
+    is_mir = tt;
+    subtypes = λ _ _ _. sub_refl _;
+    lengthens = tt;
+    copies = tt;
+    is_scalar = tt;
+    is_char = tt;
+    is_mut = tt;
+    as_shared = tt;
+    facts = λ _ _ _. any_owned _;
+    as_sequence = tt;
+    pins = tt;
+    releases = tt;
+    as_data = tt;
+    is_valid = λ _ _. tt;
+  }
+
+pub same_lifetime_within : {α : Lifetime} → α ⊑ α
+same_lifetime_within = ⊑_refl
+
+pub sub_same : {T : Name} → Subtype T T
+sub_same {T} = sub_refl T
+
+-- ---- The field `allowed`, for a caller with plain clauses. Its goals are only about panics.
+
+abbrev pub Panics : Effects → Type 𝓁
+Panics it = it panic
+
+abbrev pub BansAtMostPanics : Effects → Type 𝓁
+BansAtMostPanics it =
+    it (ops.abort heap_overflow)
+    × ((work arguments : _) → it (ops.spawn work arguments))
+    × ((name operands : _) → it (ops.system_call name operands))
+    × ((size : _) → it (ops.on_world (ops.plain (map_pages size))))
+    × ((start size : _) → it (ops.on_world (ops.plain (unmap_pages start size))))
+    × ((word expected deadline : _) → it (ops.on_world (ops.wait word expected deadline)))
+    × ((word count : _) → it (ops.on_world (ops.wake word count)))
+    × ((start size new_size : _) → it (ops.on_world (ops.remap_pages start size new_size)))
+
+-- Its type computes to that for each `panics_only_if` too.
+pub bans_at_most_panics : BansAtMostPanics any_effects
+bans_at_most_panics =
+    (tt, λ _ _. tt, λ _ _. tt, λ _. tt, λ _ _. tt, λ _ _ _. tt, λ _ _. tt, λ _ _ _. tt)
+
+from_panics : (callee caller : Effects)
+    → (callee panic → caller panic)
+    → BansAtMostPanics caller
+    → DoesNoMore callee caller
+from_panics _ _ panics _ (ops.abort user_abort) _ does = panics does
+from_panics _ _ _ others (ops.abort heap_overflow) _ _ = others.0
+from_panics _ _ _ others (ops.spawn work arguments) _ _ = others.1 work arguments
+from_panics _ _ _ others (ops.system_call name operands) _ _ = others.2 name operands
+from_panics _ _ _ others (ops.on_world (ops.plain (map_pages size))) _ _ = others.3 size
+from_panics _ _ _ others (ops.on_world (ops.plain (unmap_pages start size))) _ _ =
+    others.4 start size
+from_panics _ _ _ others (ops.on_world (ops.wait word expected deadline)) _ _ =
+    others.5 word expected deadline
+from_panics _ _ _ others (ops.on_world (ops.wake word count)) _ _ = others.6 word count
+from_panics _ _ _ others (ops.on_world (ops.remap_pages start size new_size)) _ _ =
+    others.7 start size new_size
+from_panics _ _ _ _ _ bannable _ = absurd (bannable tt)
+
+-- A callee with a limit and a `panics_only_if` panics only if both allow it.
+pub beside_limit : {Limited Cause Allowed : Type 𝓁} → (Cause → Allowed) → Limited × Cause → Allowed
+beside_limit passes both = passes both.1
+
+-- The equation is `refl`. It lets antt find both limits, so that no call's proof spells them out.
+pub by_panics : {Goal : Type 𝓁} {callee caller : Effects}
+    → DoesNoMore callee caller ≡ Goal
+    → (callee panic → caller panic)
+    → BansAtMostPanics caller
+    → Goal
+by_panics {callee} {caller} is_goal panics others =
+    subst (λ (It : Type 𝓁). It) is_goal (from_panics callee caller panics others)
+
+pub panics_too : {callee caller : Effects} → DoesNoMore callee caller → callee panic → caller panic
+panics_too within = within panic false≢true

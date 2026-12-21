@@ -1,0 +1,164 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Where the fields of the allocator's structs are, and what masking an address finds.
+mod Fields {𝓁} where
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.core.specs.Unsafe.Span use at_address
+from Rattle.heap.crate.proofs.Laws.Shapes {𝓁} use
+    page_variants, segment_fields, segment_variants, unpacked
+from Rattle.heap.specs.Basics use word
+from Rattle.heap.specs.Layout use
+    IsBlock, IsInside, IsPage, IsSegment, Page, PageType, Segment, SegmentType, block_at,
+    block_offset, header_of, inside, page_field, page_header, page_start, segment_field
+from Rattle.heap.specs.Pages use delayed_top
+from Rattle.heap.specs.Sizes use header, segment_size
+from Rattle.heap.specs.State use Local, guest, local_field
+from RattleLanguage.Target use PointerSize, bits32, bits64, word_bytes
+from RattleLanguage.Types use Concrete, Declarations, array_of, no_args
+from RattleLanguage.Value use Pointer
+from RattleMemory.Memory use pointer_into
+from RattleOwnership.Values use
+    IsPlace, field_pointer, fields_for, layout_for, layout_if_any, offset_in, type_size
+from RattleSep.Places.Offsets {𝓁} use element_found, first_field
+from RattleSep.Places.Typing use array_variants, field_inside, field_place, the_variant
+from RattleSep.Statements.Scalars use of_size
+from RattleTriples.Locations use offset_by
+from native.List use get_elem?
+from native.Nat use add-mul, zero-mul
+from std.Logic use inl, inr
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- What `segment::of` gives.
+abbrev pub masked : Pointer → Pointer
+masked p = at_address p (p.address - p.address % segment_size)
+
+start_bounds : (s : Segment) (j : ℕ) → j * s.page_size ≤ page_start s j
+start_bounds s zero = omega (zero-mul s.page_size)
+start_bounds s (suc j) = grind
+
+mod _ ⦃D : Declarations⦄ where
+  field_offset : (c : Concrete) (k : ℕ) (p : Pointer)
+      → field_pointer c 0 k p ≡ offset_by p (offset_in (fields_for c 0) k)
+  unfolding field_pointer
+  field_offset c k p = refl
+
+  pub word_bounds : 4 ≤ word × word ≤ 8
+  unfolding layout_for layout_if_any
+  word_bounds = of_each D.target.pointer_size
+    where
+      of_each : (size : PointerSize) → 4 ≤ word_bytes (of_size size) × word_bytes (of_size size) ≤ 8
+      of_each bits32 = omega
+      of_each bits64 = omega
+
+  -- ---- Segments and pages. An equation about `get_elem?` is `refl`.
+
+  mod _ {s : Segment} (it : IsSegment s) where
+    pub few_pages : 0 < s.page_count × s.page_count ≤ 32
+    few_pages = elim it.shape [
+      | inl small ↦ omega small.2
+      | inr (inl medium) ↦ omega medium.2
+      | inr (inr large) ↦ omega large.2
+    ]
+
+    segment_field_place :
+        {T : Concrete} (k : ℕ) → get_elem? segment_fields k ≡ some T → IsPlace T (segment_field s k)
+    segment_field_place =
+        field_place it.is_place (the_variant (segment_variants it.types) 0 refl)
+          (unpacked {arguments = no_args} it.types.segment refl)
+
+    pub page_place : (j : ℕ) → j < 32 → IsPlace PageType (page_header s j)
+    page_place j h =
+        field_place (segment_field_place 9 refl) (the_variant (array_variants PageType 32) 0 refl)
+          refl j (element_found PageType 32 j h)
+
+    pub segment_link : segment_field s 0 ≡ header_of s
+    segment_link =
+        first_field it.is_place.has_layout (segment_variants it.types) it.types.segment refl _
+
+    pub page_link : (j : ℕ) → page_field s j 0 ≡ page_header s j
+    page_link j =
+        first_field (page_place 0 omega).has_layout (page_variants it.types) it.types.page refl _
+
+    masked_inside : (offset : ℕ) → offset < segment_size → masked (inside s offset) ≡ header_of s
+    masked_inside offset h = ap (pointer_into s.block) (omega it.aligned)
+
+    in_header : {T : Concrete} (k : ℕ)
+        → get_elem? segment_fields k ≡ some T
+        → offset_in (fields_for SegmentType 0) k + type_size T ≤ header
+    in_header k e = omega (it.header_fits,
+        field_inside it.is_place.has_layout (the_variant (segment_variants it.types) 0 refl) k e)
+
+    pub masked_field : {T : Concrete} (k : ℕ)
+        → get_elem? segment_fields k ≡ some T
+        → masked (segment_field s k) ≡ header_of s
+    masked_field k e =
+        ap masked (field_offset SegmentType k (header_of s))
+        ∙ masked_inside _ (omega (in_header k e))
+
+    pub masked_page : (j : ℕ) → j < 32 → masked (page_header s j) ≡ header_of s
+    masked_page j h =
+        let pages = array_of PageType 32 in
+        let start = offset_in (fields_for SegmentType 0) 9 in
+        let more = offset_in (fields_for pages 0) j in
+        let fits =
+          field_inside (segment_field_place 9 refl).has_layout
+            (the_variant (array_variants PageType 32) 0 refl) j (element_found PageType 32 j h) in
+        let is : s.address + start + more ≡ s.address + (start + more) = omega in
+        ap masked (
+          field_offset pages j _
+          ∙ ap (λ p. offset_by p more) (field_offset SegmentType 9 (header_of s))
+          ∙ ap (pointer_into s.block) is)
+        ∙ masked_inside (start + more) (omega (in_header 9 refl))
+
+  pub page_index : {P : Page} → IsPage P → P.index < 32
+  page_index it = omega (it.index, (few_pages it.segment).1)
+
+  mod _ (P : Page) (i offset : ℕ) (p : Pointer) (it : IsBlock P i)
+      (within : IsInside P i offset p) where
+    -- How far into its segment the pointer is.
+    pub inside_bounds :
+        let n = block_offset P i + offset in
+        n < segment_size × (n / 2 ^ P.segment.page_shift ≡ P.index)
+    inside_bounds =
+        let s = P.segment in
+        let n = block_offset P i + offset in
+        let index = it.0.index in
+        let fits : block_offset P (i + 1) ≤ (P.index + 1) * s.page_size = omega it.1 in
+        let next = add-mul i 1 P.block_size in
+        let short = within.1 in
+        elim it.0.segment.shape [
+          | inl small ↦
+              let count = small.2 in
+              let low =
+                subst (λ size. P.index * size ≤ page_start s P.index) small.1
+                  (start_bounds s P.index) in
+              let high =
+                subst (λ size. block_offset P (i + 1) ≤ (P.index + 1) * size) small.1 fits in
+              (omega, subst (λ shift. n / 2 ^ shift ≡ P.index) (sym small.0) omega)
+          | inr (inl medium) ↦
+              let count = medium.2 in
+              let low =
+                subst (λ size. P.index * size ≤ page_start s P.index) medium.1
+                  (start_bounds s P.index) in
+              let high =
+                subst (λ size. block_offset P (i + 1) ≤ (P.index + 1) * size) medium.1 fits in
+              (omega, subst (λ shift. n / 2 ^ shift ≡ P.index) (sym medium.0) omega)
+          | inr (inr large) ↦
+              let count = large.2 in
+              let high =
+                subst (λ size. block_offset P (i + 1) ≤ (P.index + 1) * size) large.1 fits in
+              (omega, subst (λ shift. n / 2 ^ shift ≡ P.index) (sym large.0) omega)
+        ]
+
+    pub masked_within : masked p ≡ header_of P.segment
+    masked_within = ap masked within.0 ∙ masked_inside it.0.segment _ inside_bounds.0
+
+  pub at_its_start : (P : Page) (i : ℕ) → IsBlock P i → IsInside P i 0 (block_at P i)
+  at_its_start P i it = (ap (inside P.segment) omega, omega it.0.block_size.0)
+
+  pub guest_top : (H : Local) (k : ℕ) → local_field H 3 ≡ delayed_top (guest H k)
+  unfolding field_pointer
+  guest_top H k = refl

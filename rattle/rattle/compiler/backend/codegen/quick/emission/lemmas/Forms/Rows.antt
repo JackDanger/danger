@@ -1,0 +1,146 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the model does for the four instructions that `Inst` lacks.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.flat_machine.specs.Lines use
+    Line, calls_through, effect, exchanges, pops, pushes, word_below
+from Rattle.x64.specs.Exec use goto, pop, push
+from Rattle.x64.specs.Operand use addr, low, reg
+from Rattle.x64.specs.State use Core, State
+from Rattle.x64.types use Mem-Type as Mem
+from Rattle.x64_performs.specs.Lemmas.General.Scalar use tmem
+from Rattle.x64_performs.specs.Lemmas.Performs use view
+from RattleIntegers.Integer use negsuc
+from RattleLanguage.Options use ◌>>=◌
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLemmas.Memory use update
+from RattleLemmas.Processor use at, load, set_gpr
+from RattleLemmas.Proofs.Options use by_bind
+from RattleLists.Cases use same_some
+from RattleX86Execution.Proofs.Representation use Represents_gpr_fits, Represents_of_state
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-pure
+from RattleX86Execution.Representation use Executes
+from RattleX86Instructions.Proofs.Addresses use
+    Represents-IsAddress, Represents-load_fits, Wp-readMem
+from RattleX86Instructions.Proofs.Jumps use Wp-Tracking-apply, Wp-callTo, Wp-popValue, Wp-pushValue
+from RattleX86Instructions.Proofs.Registers use IsRegister-ofNumber, Wp-readGpr, Wp-writeGpr
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt
+from X86.Base.Size use Size, Size16Up, bytes
+use X86.Insn.General.Branch
+use X86.Insn.General.Exchange
+use X86.Insn.General.StackInstr
+use X86.Insn.Instr as Running
+from X86.Insn.ReadWrite use
+    RegMem-read, RegMem-rmwDest, RegMemImm-read, RmwDest-modify, readReg, writeReg
+use X86.Syntax.General as Syntax
+from X86.Syntax.Instr use Instr
+from X86.Syntax.Operand use Encoding, RegMem, RegMemImm
+from native.Bool use ltb
+from std.Option use Option, some
+from std.Path use ap, fun_ext, refl, ◌∙◌, ◌≡◌
+
+abbrev pub pushing : (register : ℕ) → Instr
+pushing register =
+    Instr.stack (Syntax.StackInstr.push Size16Up.b64 (RegMemImm.reg (low (reg register))))
+
+abbrev pub popping : (register : ℕ) → Instr
+popping register =
+    Instr.stack (Syntax.StackInstr.pop Size16Up.b64 (RegMem.reg (low (reg register))))
+
+abbrev pub exchanging : (first second : ℕ) → Instr
+exchanging first second =
+    Instr.exchange (Syntax.Exchange.xchg Size.b64 (RegMem.reg (low (reg second))) (low (reg first)))
+
+abbrev pub calling_through : (register : ℕ) → Instr
+calling_through register = Instr.branch (
+    Syntax.Branch.callIndirect Syntax.Tracking.tracked Size16Up.b64
+      (RegMem.mem (addr (Mem.Base (reg register) (negsuc 7)))))
+
+-- These lines name no label and no symbol.
+abbrev pub effect_of : Line → (next : ℕ) → Core → Option State
+effect_of = effect (λ _. 0) λ _. 0
+
+abbrev pub Performs : Line → Instr → Type 1
+Performs line = Executes view Encoding.legacy (effect_of line)
+
+pub push_runs : (register : ℕ) → register < 16 → Performs (pushes register) (pushing register)
+unfolding Running.exec StackInstr.run RegMemImm-read readReg
+push_runs register is_real = record {
+  out = λ _ _ core next _ _ _ related fresh ran _.
+      by_bind (push core (core.gpr register)) (λ after. some (at next after)) ran
+        λ _ pushed ends. Wp-bind (
+          Wp-readGpr Size.b64 related (IsRegister-ofNumber is_real) refl (
+            Wp-pushValue related fresh _ refl
+              (rw (toNat-ofNat_of_lt 64 _ (Represents_gpr_fits related register is_real)) pushed)
+              λ _ _ later. Represents_of_state ends later));
+}
+
+pub pop_runs : (register : ℕ) → register < 16 → Performs (pops register) (popping register)
+unfolding Running.exec StackInstr.run StackInstr.popInto writeReg
+pop_runs register is_real = record {
+  out = λ _ _ core next _ _ _ related fresh ran _.
+      let ending = λ (it : ℕ × Core). some (at next (set_gpr it.1 register it.0)) in
+      by_bind (pop core) ending ran λ _ popped ends.
+        by_bind (load core 8 (core.gpr 4))
+          (λ word. some (word, set_gpr core 4 ((core.gpr 4 + 8) % 2 ^ 64))) popped
+          λ _ loaded same. Wp-bind (
+            Wp-popValue related fresh loaded λ _ _ moved is_word.
+              Wp-writeGpr Size.b64 moved (IsRegister-ofNumber is_real) _ is_word
+                λ _ later. Represents_of_state (ap ending (same_some same) ∙ ends) later);
+}
+
+either_order : (registers : ℕ → ℕ) (first second : ℕ)
+    → update (update registers second (registers first)) first (registers second)
+      ≡ update (update registers first (registers second)) second (registers first)
+unfolding update
+either_order registers first second = fun_ext λ other. grind_qf only
+
+pub exchange_runs : (first second : ℕ)
+    → (first < 16) × (second < 16)
+    → Performs (exchanges first second) (exchanging first second)
+unfolding Running.exec Exchange.run RegMem-rmwDest RmwDest-modify readReg writeReg
+exchange_runs first second are_real = record {
+  out = λ _ _ core next _ _ _ related _ ran _.
+      let is_word = λ (n : ℕ) (is_real : n < 16).
+        toNat-ofNat_of_lt 64 _ (Represents_gpr_fits related n is_real) in
+      Wp-bind (
+        Wp-readGpr Size.b64 related (IsRegister-ofNumber are_real.0) refl (
+          Wp-bind (Wp-bind (
+            Wp-readGpr Size.b64 related (IsRegister-ofNumber are_real.1) refl (
+              Wp-bind (
+                Wp-writeGpr Size.b64 related (IsRegister-ofNumber are_real.1) _
+                  (is_word first are_real.0)
+                  λ _ halfway. Wp-pure _ (
+                    Wp-writeGpr Size.b64 halfway (IsRegister-ofNumber are_real.0) _
+                      (is_word second are_real.1)
+                      λ _ later.
+                        Represents_of_state
+                          (ap (λ registers. some (at next (record core { gpr = registers })))
+                              (either_order core.gpr first second)
+                            ∙ ran)
+                          later)))))));
+}
+
+pub call_runs :
+    (register : ℕ) → register < 16 → Performs (calls_through register) (calling_through register)
+unfolding Running.exec Branch.run RegMem-read bytes
+call_runs register is_real = record {
+  out = λ _ _ core next _ _ _ related fresh ran is_low.
+      by_bind (load core 8 (word_below (core.gpr register))) (λ code. push core next >>= goto code)
+        ran
+        λ code loaded rest. by_bind (push core next) (goto code) rest λ pushed has_pushed went.
+          let lands = only_if_found (ltb code (2 ^ 47)) (at code pushed) went in
+          Wp-bind (
+            Wp-readMem Size.b64 related fresh
+              (Represents-IsAddress related
+                (tmem (Mem.Base (reg register) (negsuc 7)) (is_real, grind_qf only)))
+              refl loaded
+              (Wp-bind (
+                Wp-callTo related fresh _ _
+                  (toNat-ofNat_of_lt 64 code (omega only (Represents-load_fits related 8 _ loaded)))
+                  (grind_qf only lands.0) refl has_pushed
+                  λ _ _ later.
+                    Wp-Tracking-apply later _ (Represents_of_state (ap some lands.1) later))));
+}

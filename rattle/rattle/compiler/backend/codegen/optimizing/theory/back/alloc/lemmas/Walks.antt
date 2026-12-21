@@ -1,0 +1,397 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A walk is a simulation: the function after allocation answers each step of the function before
+-- it.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌^◌
+from Rattle.alloc_theory.specs.Alike use SameCond
+use Rattle.alloc_theory.specs.Allocated as A
+from Rattle.alloc_theory.specs.Allocated use
+    Allocated, Edge, Ends, Free, Paired, Walk, received, sent
+from Rattle.alloc_theory.specs.Lemmas.Calls use Knows-call, Knows-in_line, call-unnamed
+from Rattle.alloc_theory.specs.Lemmas.Knows use
+    Is, Knows, Knows-after, Knows-before, Knows-put, Knows-put_after, Knows-put_before, Knows-start,
+    Named, Named-put, Numbers, knows-unnamed, knows_Demand, knows_Read
+from Rattle.alloc_theory.specs.Lemmas.Locs use
+    Held, first, held, parts, put-unnamed, rest, same-high, same-masks, same_flags, same_low,
+    unnamed, unnamed-with, upper-above, upper-same, with_unnamed
+from Rattle.alloc_theory.specs.Lemmas.Ops use After, Alike-runs, Also
+from Rattle.alloc_theory.specs.Names use All, Names, Read, Side, both, reg, writes, ◌⇒◌
+from Rattle.equation.types use Equation, Pair, Val
+from Rattle.machine.types use Reg
+from Rattle.wide_low.specs.Graph use Code, End, Graph
+from Rattle.wide_low.specs.Lemmas.Calls use after_in_line, after_jump
+from Rattle.wide_low.specs.Meaning use
+    Regs, State, above, after_call, any_flags, core, finish, from_core, get, goto, holds_bits,
+    meaning, put, put_both, receive_all, restored, state, step, word_in
+from Rattle.wide_low.specs.Target use Target
+from Rattle.wide_low.types use Inst, Loc
+from Rattle.wide_run.specs.Calls use Calls
+from Rattle.wide_run.specs.Lemmas.Lagging use
+    Goal, MayPause, Phase, Replies, calls, has_lines, moves as goes, returns, stands_still
+from Rattle.wide_run.specs.Places use Places, Where, gpr, stack, vec
+from Rattle.wide_run.specs.Run use
+    Act, AreBytes, AreWords, Around, Bytes, Junk, Mem, call, go, refill, ret, stuck
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Instructions use perform
+from RattleLemmas.Options use IfSome
+from RattleLemmas.Processor use Core, set_gpr
+from RattleLemmas.Proofs.Tests use Passes-eqb_self, true_of_Passes
+from native.Bool use eqb
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+map_same : {A : Type 0} (f g : A → ℕ) (xs : List A) → All (λ x. f x ≡ g x) xs → map f xs ≡ map g xs
+map_same f g [] h = refl
+map_same f g (x ∷ xs) h = ap₂ ◌∷◌ (first h) (map_same f g xs (rest h))
+
+Every-element : (P : ℕ → Type 0) (xs : List ℕ) (k : ℕ) → All P xs → IfSome (get_elem? xs k) P
+Every-element P [] k h = tt
+Every-element P (x ∷ xs) zero h = first h
+Every-element P (x ∷ xs) (suc k) h = Every-element P xs k (rest h)
+
+restored_same : (now now' old old' : ℕ → ℕ) (rs : List ℕ)
+    → All (λ r. now r ≡ now' r) rs
+    → All (λ r. old r ≡ old' r) rs
+    → restored now old rs ≡ restored now' old' rs
+restored_same now now' old old' [] h k = refl
+restored_same now now' old old' (r ∷ rs) h k =
+    ap₂ ◌&&◌ (ap₂ eqb (first h) (first k)) (restored_same now now' old old' rs (rest h) (rest k))
+
+same_sent : {O C : Type 0} {τ : Target O C} (ρ ρ' : Regs τ) (p : Where)
+    → get ρ (sent p) ≡ get ρ' (sent p)
+    → word_in ρ ρ.outs p ≡ word_in ρ' ρ'.outs p
+same_sent ρ ρ' (gpr r) e = e
+same_sent ρ ρ' (vec x) e = ap (λ a. a % 2 ^ 64) e
+same_sent ρ ρ' (stack k) e = e
+
+same_received : {O C : Type 0} {τ : Target O C} (ρ ρ' : Regs τ) (p : Where)
+    → get ρ (received p) ≡ get ρ' (received p)
+    → word_in ρ ρ.ins p ≡ word_in ρ' ρ'.ins p
+same_received ρ ρ' (gpr r) e = e
+same_received ρ ρ' (vec x) e = ap (λ a. a % 2 ^ 64) e
+same_received ρ ρ' (stack k) e = e
+
+-- a free instruction is one step, which keeps the flags, the masks and the memory
+Free-step :
+    {O C : Type 0} {τ : Target O C} (π : ℕ → Places) (G : Graph τ) {s s' : Side} {i : Inst O}
+    → Free τ s i s'
+    → (ls : List (Inst O)) (e : End C) (ρ : Regs τ) (old : ℕ → ℕ) (m : Mem) (g : Numbers)
+      (w : ℕ → Held) (n : ℕ)
+    → Named g w n s (held ρ)
+    → (ρ₁ : Regs τ) × (step π G (i ∷ ls) e ρ old m ≡ go (λ z. state (ls, e) ρ₁ old) m)
+      × Named g w n s' (held ρ₁)
+      × (unnamed ρ₁ ≡ unnamed ρ)
+unfolding step perform
+Free-step π G A.nop ls e ρ old m g w n h = (ρ, refl, h, refl)
+Free-step π G {s} (A.move d p bits) ls e ρ old m g w n h =
+    let moved =
+      subst (λ u. Is g w n (s p) (parts (get ρ p) u)) (sym (upper-above ρ d p bits)) (h p) in
+    (put_both ρ d (get ρ p) (above ρ p),
+      ap (λ b. cond b (go (λ z. state (ls, e) (put_both ρ d (get ρ p) (above ρ p)) old) m) stuck)
+        (true_of_Passes (eqb (holds_bits d) (holds_bits p))
+          (rw bits (Passes-eqb_self (holds_bits p)))),
+      Named-put g w n s ρ d (s p) _ _ h moved, put-unnamed ρ d _ _)
+Free-step π G {s} (A.constant d c sets) ls e ρ old m g w n h = (put ρ (Loc.Gpr d) (c % 2 ^ 64),
+    rw (step, sets), Named-put g w n s ρ (Loc.Gpr d) (some (Val.Const c)) _ 0 h refl, refl)
+
+scribbling :
+    {O C : Type 0} {τ : Target O C} (π : ℕ → Places) (G : Graph τ) (a : O) (d : Reg) (v : ℕ)
+    (ls : List (Inst O)) (e : End C) (ρ : Regs τ) (old : ℕ → ℕ) (m : Mem)
+    → perform (τ.meaning a) (core ρ m) ≡ some (set_gpr (core ρ m) d.n v)
+    → step π G (Inst.Op a ∷ ls) e ρ old m ≡ go (λ z. state (ls, e) (put ρ (Loc.Gpr d) v) old) m
+unfolding step
+scribbling π G a d v ls e ρ old m ran = rw (step, ran)
+
+mod _ {O C : Type 0} {τ : Target O C} (π : ℕ → Places) (G G' : Graph τ) (H : Allocated π G G') where
+  pub record Related (s t : State τ) : Type 0 where
+    pub here : List Equation
+    pub names : Names
+    pub walk : Walk τ π G.id H.equations here s.end t.end names s.lines t.lines
+    pub knows : Knows here names (held s.regs) (held t.regs)
+    pub level : unnamed s.regs ≡ unnamed t.regs
+    pub saved : All (λ r. s.first r ≡ t.first r) τ.saved
+
+  mod _ (X : Calls) (Q : Goal (State τ)) (may_stop : Bool) where
+    abbrev pub Runs : State τ → Mem → Type 0
+    Runs = Replies X (meaning π G') Q (Phase.before may_stop)
+
+    -- P follows from what a run of the source offers after this step
+    abbrev pub Answers : Act (State τ) → Mem → Type 0 → Type 0
+    Answers stuck m P = Unit {0}
+    Answers (go k m') m P =
+        ((z : Junk) (t : State τ)
+          → Related (k z) t
+          → Replies X (meaning π G') Q (Phase.before true) t m')
+        → P
+    Answers (call g ws k) m P =
+        (need : X.Need g ws m)
+        → ((rs : List ℕ) (at : Bytes) (w : Around) (z : Junk) (t : State τ)
+            → AreWords rs
+            → AreBytes at
+            → X.Gives g ws m need rs at w
+            → Related (k rs z) t
+            → Replies X (meaning π G') Q (Phase.answered rs at w) t (refill m at w))
+        → P
+    Answers (ret rs) m P = Q.Returned rs m → P
+
+    later :
+        (a : Act (State τ)) (m : Mem) {P P' : Type 0} → (P → P') → Answers a m P → Answers a m P'
+    later stuck m f h = tt
+    later (go k m') m f h = λ next. f (h next)
+    later (call g ws k) m f h = λ need next. f (h need next)
+    later (ret rs) m f h = λ q. f (h q)
+
+    mod _ (here : List Equation) (old old' : ℕ → ℕ) (saved : All (λ r. old r ≡ old' r) τ.saved)
+        (m : Mem) where
+      -- both go on at the same block
+      edge : (σ : Names) (ρ ρ' : Junk → Regs τ) (t : State τ) (l : Option ℕ)
+          → (meaning π G').act t m ≡ goto π G' ρ' old' m l
+          → IfSome l (Edge τ π G.id H.equations here σ)
+          → ((z : Junk) → Knows here σ (held (ρ z)) (held (ρ' z)))
+          → ((z : Junk) → unnamed (ρ z) ≡ unnamed (ρ' z))
+          → Answers (goto π G ρ old m l) m (Runs t m)
+      edge σ ρ ρ' t none e d k f = tt
+      edge σ ρ ρ' t (some b) e d k f = at (get_elem? G.blocks b) refl
+        where
+          at : (o : Option (Code O C))
+              → get_elem? G.blocks b ≡ o
+              → Answers
+                  (elim o [ none ↦ stuck | some c ↦ go (λ z. state c (ρ z) old) m ])
+                  m
+                  (Runs t m)
+          at none found = tt
+          at (some c) found =
+              let (c', found', block) = H.blocks b c found in
+              λ next.
+                goes (λ z. state c' (ρ' z) old') m (e ∙ rw (goto, found'))
+                  λ z. next z _ record {
+                    here = H.equations b;
+                    names = block.start;
+                    walk = block.walk;
+                    level = f z;
+                    saved = saved;
+                    knows =
+                        Knows-start _ block.start _ _ block.before block.after
+                          λ q i. knows_Demand here (k z) q (d q i);
+                  }
+
+      tests : {σ : Names} {c c' : C} (ρ ρ' : Regs τ)
+          → Knows here σ (held ρ) (held ρ')
+          → unnamed ρ ≡ unnamed ρ'
+          → (rs : List Pair) → SameCond τ rs c c'
+          → All (Read here σ) rs
+          → τ.holds c ρ.gpr ρ.flags ≡ τ.holds c' ρ'.gpr ρ'.flags
+      tests {c'} ρ ρ' k f rs same r =
+          same.equal ρ ρ' ρ.flags record {
+            low = λ p i. same_low (knows_Read here k p (r p i));
+            high = λ p i. same-high (knows_Read here k p (r p i));
+            masks = same-masks ρ ρ' f;
+          }
+          ∙ ap (τ.holds c' ρ'.gpr) (same_flags ρ ρ' f)
+
+      ends : {σ : Names} {e e' : End C}
+          → Ends τ π G.id H.equations here σ e e'
+          → (ρ ρ' : Regs τ) → Knows here σ (held ρ) (held ρ')
+          → unnamed ρ ≡ unnamed ρ'
+          → Answers (step π G [] e ρ old m) m (Runs (state ([], e') ρ' old') m)
+      unfolding step finish
+      ends {σ} (A.jumps b d) ρ ρ' k f = edge σ (λ z. ρ) (λ z. ρ') _ (some b) refl d (λ z. k) λ z. f
+      ends {σ} (A.branches {c} {c'} a b rs same r d d') ρ ρ' k f =
+          let to : Option Bool → Option ℕ = λ o. o >>= λ t. some (cond t a b) in
+          edge σ (λ z. ρ) (λ z. ρ') (state ([], End.jcc c' a b) ρ' old')
+            (to (τ.holds c ρ.gpr ρ.flags))
+            (ap (λ o. goto π G' (λ z. ρ') old' m (to o)) (sym (tests ρ ρ' k f rs same r)))
+            (which (τ.holds c ρ.gpr ρ.flags)) (λ z. k) λ z. f
+        where
+          which : (o : Option Bool)
+              → IfSome (o >>= λ t. some (cond t a b)) (Edge τ π G.id H.equations here σ)
+          which none = tt
+          which (some true) = d
+          which (some false) = d'
+      ends {σ} (A.branches₂ {c} {c'} {d = e} {d' = e'} a b rs ss same r same' r' d d') ρ ρ' k f =
+          let to : Option Bool → Option Bool → Option ℕ =
+            λ o o'. o >>= λ t. o' >>= λ u. some (cond (t || u) a b) in
+          edge σ (λ z. ρ) (λ z. ρ') (state ([], End.either c' e' a b) ρ' old')
+            (to (τ.holds c ρ.gpr ρ.flags) (τ.holds e ρ.gpr ρ.flags))
+            (ap₂ (λ o o'. goto π G' (λ z. ρ') old' m (to o o')) (sym (tests ρ ρ' k f rs same r))
+              (sym (tests ρ ρ' k f ss same' r')))
+            (either (τ.holds c ρ.gpr ρ.flags) (τ.holds e ρ.gpr ρ.flags)) (λ z. k) λ z. f
+        where
+          either : (o o' : Option Bool)
+              → IfSome
+                  (o >>= λ t. o' >>= λ u. some (cond (t || u) a b))
+                  (Edge τ π G.id H.equations here σ)
+          either none o' = tt
+          either (some t) none = tt
+          either (some true) (some u) = d
+          either (some false) (some true) = d
+          either (some false) (some false) = d'
+      ends {σ} (A.switches i b t i' b' t' ls r d) ρ ρ' k f =
+          let one : ℕ → Regs τ → Junk → Regs τ = λ p ρ₀ z. put ρ₀ (reg p) (z 0 % 2 ^ 64) in
+          let two : ℕ → ℕ → Regs τ → Junk → Regs τ =
+            λ p q ρ₀ z. put (one p ρ₀ z) (reg q) (z 1 % 2 ^ 64) in
+          let after : ℕ → ℕ → Regs τ → Junk → Regs τ =
+            λ p q ρ₀ z. with_unnamed (two p q ρ₀ z) (any_flags τ z) ρ₀.mask in
+          edge (writes σ [ reg b ⇒ reg b', reg t ⇒ reg t' ]) (after b t ρ) (after b' t' ρ') _
+            (get_elem? ls (ρ.gpr i))
+            (ap (λ n. goto π G' (after b' t' ρ') old' m (get_elem? ls n))
+              (sym (same_low (knows_Read here k (reg i ⇒ reg i') r))))
+            (Every-element _ ls _ d)
+            (λ z.
+              knows-unnamed here (two b t ρ z) (two b' t' ρ' z)
+                (Knows-put here (one b ρ z) (one b' ρ' z)
+                  (Knows-put here ρ ρ' k (reg b ⇒ reg b') _ 0 refl) (reg t ⇒ reg t') _ 0 refl)
+                (any_flags τ z) (any_flags τ z) ρ.mask ρ'.mask)
+            λ z. unnamed-with ρ ρ' _ _ _ _ refl (same-masks ρ ρ' f)
+      ends (A.returns r r') ρ ρ' k f = back (restored ρ.gpr old τ.saved) refl
+        where
+          back : (b : Bool)
+              → restored ρ.gpr old τ.saved ≡ b
+              → Answers
+                  (cond b (ret (map (word_in ρ ρ.ins) (π G.id).results)) stuck)
+                  m
+                  (Runs (state ([], End.ret) ρ' old') m)
+          back false e = tt
+          back true e =
+              let kept =
+                restored_same ρ.gpr ρ'.gpr old old' τ.saved
+                  (λ x i. same_low (knows_Read here k (both (reg x)) (r' x i))) saved in
+              let words = map_same (word_in ρ ρ.ins) (word_in ρ' ρ'.ins) _ λ p i.
+                same_received ρ ρ' p (same_low (knows_Read here k (both (received p)) (r p i))) in
+              let back' : step π G' [] End.ret ρ' old' m
+                  ≡ ret (map (word_in ρ ρ.ins) (π G.id).results) =
+                rw (← kept, e, H.id, words) in
+              returns _ back'
+      ends (A.traps e) ρ ρ' k f = tt
+
+      mod _ (e e' : End C) (xs ls : List (Inst O)) where
+        abbrev related : {σ' : Names}
+            → Walk τ π G.id H.equations here e e' σ' xs ls
+            → (ρ ρ' : Regs τ) → Knows here σ' (held ρ) (held ρ')
+            → unnamed ρ ≡ unnamed ρ'
+            → Related (state (xs, e) ρ old) (state (ls, e') ρ' old')
+        related {σ'} w ρ ρ' k f = record {
+          here = here;
+          names = σ';
+          walk = w;
+          knows = k;
+          level = f;
+          saved = saved;
+        }
+
+        abbrev onward :
+            List (Inst O) → End C → Regs τ → (ℕ → ℕ) → Option (Core τ.isa) → Act (State τ)
+        onward is end ρ first o = elim o [
+          | none ↦ stuck
+          | some c ↦ go (λ z. state (is, end) (from_core ρ c) first) (refill m c.mem m.world)
+        ]
+
+        paired : {σ σ' : Names} {x l : Inst O}
+            → Paired τ π G.id H.equations here σ x l σ'
+            → Walk τ π G.id H.equations here e e' σ' xs ls
+            → (ρ ρ' : Regs τ) → Knows here σ (held ρ) (held ρ')
+            → unnamed ρ ≡ unnamed ρ'
+            → Answers (step π G (x ∷ xs) e ρ old m) m (Runs (state (l ∷ ls, e') ρ' old') m)
+        unfolding step
+        paired {σ} (A.op {a} {b} rs ws h r) w ρ ρ' k f =
+            ran (perform (τ.meaning a) (core ρ m)) (Alike-runs here h σ ρ ρ' m r k f)
+          where
+            ran : (o : Option (Core τ.isa))
+                → Also (After here (writes σ ws) ρ ρ') o (perform (τ.meaning b) (core ρ' m))
+                → Answers (onward xs e ρ old o) m (Runs (state (Inst.Op b ∷ ls, e') ρ' old') m)
+            ran none also = tt
+            ran (some c) also =
+                let (c', runs, after) = also in
+                λ next.
+                  goes (λ z. state (ls, e') (from_core ρ' c') old') (refill m c.mem m.world)
+                    (ap (onward ls e' ρ' old') runs ∙ rw after.2)
+                    λ z. next z _ (related w (from_core ρ c) (from_core ρ' c') after.0 after.1)
+        paired (A.havoc x l bits) w ρ ρ' k f = λ next.
+            goes _ m
+              (ap (λ n. go (λ z. state (ls, e') (put_both ρ' l (z 0 % 2 ^ n) (z 1)) old') m)
+                (sym bits))
+              λ z. next z _ (
+                related w _ _
+                  (Knows-put here ρ ρ' k (x ⇒ l) _ (z 1) (upper-same l x (z 1) (sym bits)))
+                  (put-unnamed ρ x _ _ ∙ f ∙ sym (put-unnamed ρ' l _ _)))
+        paired (A.unused {a} x l touches) w ρ ρ' k f =
+            ran (perform (τ.meaning a) (core ρ m)) (touches (core ρ m))
+          where
+            ran : (o : Option (Core τ.isa))
+                → ((c : Core τ.isa) → o ≡ some c → (v : ℕ) × (c ≡ set_gpr (core ρ m) x.n v))
+                → Answers (onward xs e ρ old o) m (Runs (state (Inst.Havoc l ∷ ls, e') ρ' old') m)
+            ran none only = tt
+            ran (some c) only =
+                let (v, is) = only c refl in
+                rw is λ next. goes _ m refl λ z. next z _ (
+                  related w _ _
+                    (Knows-put_after here (put ρ (Loc.Gpr x) v) ρ'
+                      (Knows-put_before here ρ ρ' k (Loc.Gpr x) v 0) l _ (z 1))
+                    (f ∙ sym (put-unnamed ρ' l _ _)))
+        paired (A.address x l at) w ρ ρ' k f = λ next.
+            goes _ m refl λ z.
+              next z _ (related w _ _ (Knows-put here ρ ρ' k (Loc.Gpr x ⇒ Loc.Gpr l) _ 0 refl) f)
+        paired {σ} (A.call g cs jumps r t c) w ρ ρ' k f =
+            let words =
+              map_same (word_in ρ ρ.outs) (word_in ρ' ρ'.outs) _
+                λ p i. same_sent ρ ρ' p (same_low (knows_Read here k (both (sent p)) (r p i))) in
+            let p = π g.id in
+            λ need next.
+              calls g.id _ _
+                (ap
+                  (λ sent.
+                    call g.id sent
+                      λ ws z. state (ls, e') (receive_all (after_call p ρ' z) p.results ws) old')
+                  (sym words))
+                need
+                λ rs at world z small bytes gives. next rs at world z _ small bytes gives (
+                  related w _ _
+                    (rw (after_jump p ρ z jumps, after_jump p ρ' z jumps)
+                      (Knows-call here σ cs ρ ρ' z p.results rs k t c))
+                    (call-unnamed p ρ z p.results rs ∙ sym (call-unnamed p ρ' z p.results rs)))
+        paired {σ} (A.call_in_line g ns stays r are) w ρ ρ' k f =
+            let words =
+              map_same (word_in ρ ρ.outs) (word_in ρ' ρ'.outs) _
+                λ p i. same_sent ρ ρ' p (same_low (knows_Read here k (both (sent p)) (r p i))) in
+            let p = π g.id in
+            λ need next.
+              calls g.id _ _
+                (ap
+                  (λ sent.
+                    call g.id sent
+                      λ ws z. state (ls, e') (receive_all (after_call p ρ' z) p.results ws) old')
+                  (sym words))
+                need
+                λ rs at world z small bytes gives. next rs at world z _ small bytes gives (
+                  related w _ _
+                    (rw (after_in_line p ρ z stays, after_in_line p ρ' z stays, are)
+                      (Knows-in_line here σ ns ρ ρ' z rs k))
+                    (call-unnamed p ρ z p.results rs ∙ sym (call-unnamed p ρ' z p.results rs)))
+
+      pub walks :
+          {e e' : End C} {σ : Names} {xs ls : List (Inst O)}
+          ⦃may : MayPause (has_lines xs) may_stop⦄
+          → Walk τ π G.id H.equations here e e' σ xs ls
+          → (ρ ρ' : Regs τ) → Knows here σ (held ρ) (held ρ')
+          → unnamed ρ ≡ unnamed ρ'
+          → Answers (step π G xs e ρ old m) m (Runs (state (ls, e') ρ' old') m)
+      walks {e} {e'} (A.drop {s} {xs} {ls} free w) ρ ρ' k f =
+          let (ρ₁, steps, named, kept) = Free-step π G free xs e ρ old m _ _ _ k.before in
+          rw steps λ next. stands_still (
+            next (λ n. 0) _ (related e e' xs ls w ρ₁ ρ' (Knows-before here k s _ named) (kept ∙ f)))
+      walks {e} {e'} (A.add {l} {s} {xs} {ls} free w) ρ ρ' k f =
+          let (ρ₁, steps, named, kept) = Free-step π G' free ls e' ρ' old' m _ _ _ k.after in
+          later (step π G xs e ρ old m) m {P' = Runs (state (l ∷ ls, e') ρ' old') m}
+            (λ run. Replies.goes _ m steps λ z. run)
+            (walks w ρ ρ₁ (Knows-after here k s _ named) (f ∙ sym kept))
+      walks {e} {e'} (A.scribbles {a} {xs} {ls} d runs w) ρ ρ' k f =
+          let (v, ran) = runs (core ρ' m) in
+          later (step π G xs e ρ old m) m {P' = Runs (state (Inst.Op a ∷ ls, e') ρ' old') m}
+            (λ run. Replies.goes _ m (scribbling π G' a d v ls e' ρ' old' m ran) λ z. run)
+            (walks w ρ (put ρ' (Loc.Gpr d) v) (Knows-put_after here ρ ρ' k (Loc.Gpr d) v 0) f)
+      walks {e} {e'} (A.pair {xs} {ls} p w) ρ ρ' k f = paired e e' xs ls p w ρ ρ' k f
+      walks (A.end d) ρ ρ' k f = ends d ρ ρ' k f

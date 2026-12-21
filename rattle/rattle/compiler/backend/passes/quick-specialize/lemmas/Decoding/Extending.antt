@@ -1,0 +1,578 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The builder stays whole while `decode` adds rows, constants, lists and terms.
+
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.specializer.specs.Internal.Building use
+    AddsConstant, Advances, CanAppend, DoesIf, ExistsIn, HasConstant, IsSound, IsWhole, StaysWhole,
+    state_of
+from Rattle.specializer.specs.Internal.Decoding use
+    CanDecodeInto, CanExtend, Continues, Extended, GivesOperand
+from Rattle.specializer.specs.Internal.Stock use NamesTerm, StoreGrows
+from Rattle.specializer.specs.Internal.Tables use HasFlags, instruction_of, op_of, tables_of
+from Rattle.specializer.specs.Internal.Terms.Steps use Steps
+from Rattle.specializer.specs.Lemmas.Builder.Constants use plain, stays_sound, stocks_plain
+from Rattle.specializer.specs.Lemmas.Builder.Terms use
+    count_of, counted, more_terms, names_none, names_term
+from Rattle.specializer.specs.Lemmas.Builder.Whole use whole_with_terms
+from Rattle.specializer.specs.Lemmas.Building use
+    advances_itself, row_is_sound, store_begins, store_is_sound, terms_are_sound
+from Rattle.specializer.specs.Lemmas.Decoding.Pushing use lasts_as
+from Rattle.specializer.specs.Lemmas.Prefixes use is_itself, is_longer
+from Rattle.specializer.specs.Lemmas.Walk.Steady.Basics use
+    stays_with_row, stays_with_tables, written, written_exists
+from Rattle.specializer.specs.Types.Builder use Builder
+from Rattle.specializer.specs.Types.CodeStore use Store
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use builder-Stored as Stored, code-Instruction as Instruction
+from Rattle.specializer_passes.specs.Lemmas.Opening use adds_plain
+from Rattle.specializer_passes.specs.Nested use IsNesting, opens
+from Rattle.specializer_rules.specs.Building use
+    IsOpenAt, Lasts, ListsLast, RowsLast, Scene, State, can_be_read, has_list, is_lasting,
+    is_target, no_index
+from Rattle.specializer_rules.specs.Existing use AllExist, NamesExisting
+from Rattle.specializer_rules.specs.Finished use operands_in
+from Rattle.specializer_rules.specs.Lemmas.Building.Lasting use
+    begins_then, row_is_written, rows_then
+from Rattle.specializer_rules.specs.Lemmas.Building.Listing use
+    op_is_inside, row_found, row_is, same_op
+from Rattle.specializer_rules.specs.Lemmas.Existing use still_exist, unit_exists
+from Rattle.specializer_rules.specs.Open use row
+from Rattle.specializer_rules.specs.Scoping use Appends, is_inner
+from Rattle.specializer_rules.specs.Source use closes
+from RattleLanguage.Types use Declarations
+from RattleLists.Elements use at_below, is_below
+use RattleSpecializer.Code as Theory
+from RattleSpecializer.Code use Listing, Op
+from RattleTables.Table use IsIn
+from native.List use length, length-map
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], append-nil, append_assoc, map-append, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Values
+
+abbrev pub AllIn : Builder → List ℕ → Type 0
+AllIn b = AllExist (state_of b)
+
+mod _ (b : Builder) where
+  pub no_value : AllIn b []
+  no_value _ never = absurd never
+
+  pub one_value : {value : ℕ} → ExistsIn b value → AllIn b [ value ]
+  one_value exists _ (inl same) = subst (ExistsIn b) (sym same) exists
+  one_value _ _ (inr never) = absurd never
+
+  pub two_values :
+      {first second : ℕ} → ExistsIn b first → ExistsIn b second → AllIn b [ first, second ]
+  two_values exists _ _ (inl same) = subst (ExistsIn b) (sym same) exists
+  two_values _ exists value (inr rest) = one_value exists value rest
+
+-- ## Steps
+
+pub keeps_op : (old new : Listing) (position : ℕ) (op : Op)
+    → RowsLast old new
+    → ((row old position).op ≡ op) × (is_lasting op ≡ true) × ¬ (op ≡ Op.nothing)
+    → (row new position).op ≡ op
+keeps_op old new position _ rows (is, lasting, some_row) =
+    let inside = op_is_inside old position λ never. some_row (sym is ∙ never) in
+    let (later, there, like) =
+      rows position _ (row_found old position inside) (ap is_lasting is ∙ lasting) in
+    ap (λ (it : Theory.Instruction). it.op) (row_is new position later there) ∙ same_op like ∙ is
+
+block_or_loop : (op : Op) → is_target op ≡ true → (op ≡ Op.block) ⊎ (op ≡ Op.loop)
+block_or_loop Op.block _ = inl refl
+block_or_loop Op.loop _ = inr refl
+block_or_loop _ never = absurd (false≢true never)
+
+same_target : (old new : State) (target : ℕ)
+    → Lasts old new
+    → IsOpenAt old.out target × IsOpenAt new.out target
+    → (row new.out target).op ≡ (row old.out target).op
+same_target old new target lasts (was, is) = elim (block_or_loop _ was.is_one) [
+  | inl block ↦ elim (lasts.blocks target block).1 [
+    | inl (still, _) ↦ still ∙ sym block
+    | inr gone ↦ absurd (false≢true (sym (ap is_target gone) ∙ is.is_one))
+  ]
+  | inr loop ↦
+      keeps_op old.out new.out target Op.loop lasts.rows (loop, refl, λ never. cc only never)
+      ∙ sym loop
+]
+
+no_fewer : (old new : State) → Lasts old new → length old.variables ≤ length new.variables
+no_fewer old new lasts =
+    let which : (length old.variables ≤ length new.variables)
+        ⊎ (length new.variables < length old.variables) =
+      omega only in
+    elim which [
+      | inl fits ↦ fits
+      | inr more ↦
+          let (entry, found) = at_below old.variables (length new.variables) more in
+          let (_, there, _) = lasts.variables _ entry found in
+          absurd (omega only (is_below new.variables _ there))
+    ]
+
+-- The last step may close what was opened from `below` on.
+pub continues_below : {old middle new : Builder} {below : ℕ}
+    → Continues old middle
+    → IsWhole new × Advances middle new below
+    → (below < 2 ^ 32 → length old.out ≤ below)
+    → Continues old new
+continues_below {old} {middle} {new} first (whole, advances) early = record {
+  can = record {
+    whole = whole;
+    first_list =
+        omega only (first.can.first_list, advances.first_list, is_longer advances.store.lists);
+  };
+  still = λ value p. still_exist _ _ advances.lasts value (first.still value p);
+  rows =
+      rows_then (state_of old).out (state_of middle).out (state_of new).out first.rows
+        advances.lasts.rows;
+  opens = λ target was.
+      let (between, same) = first.opens target was in
+      let inside =
+        op_is_inside (state_of old).out target
+          λ never. false≢true (sym (ap is_target never) ∙ was.is_one) in
+      let is =
+        advances.opens target
+          (λ small. omega only (early small, inside, length-map old.out instruction_of)) between in
+      (is, same_target (state_of middle) (state_of new) target advances.lasts (between, is) ∙ same);
+  store = begins_then first.store advances.lasts.store;
+  first_list = advances.first_list ∙ first.first_list;
+  count = omega only (first.count, no_fewer (state_of middle) (state_of new) advances.lasts,
+      length-map middle.variables _, length-map new.variables _);
+  terms =
+      omega only (first.terms, more_terms advances.terms, counted middle.terms, counted new.terms);
+}
+
+pub continues_itself : {b : Builder} → CanExtend b → Continues b b
+continues_itself {b} can =
+    let lasts = (advances_itself b 0).lasts in
+    record {
+      can = can;
+      still = λ _ p. p;
+      rows = lasts.rows;
+      opens = λ _ p. (p, refl);
+      store = lasts.store;
+      first_list = refl;
+      count = omega only;
+      terms = omega only;
+    }
+
+pub continues : {old new : Builder}
+    → CanExtend old
+    → IsWhole new × Advances old new (2 ^ 32)
+    → Continues old new
+continues can step = continues_below (continues_itself can) step λ never. absurd (omega only never)
+
+pub continues_then : {a b c : Builder} → Continues a b → Continues b c → Continues a c
+continues_then {a} {b} {c} one two = record {
+  can = two.can;
+  still = λ value p. two.still value (one.still value p);
+  rows = rows_then (state_of a).out (state_of b).out (state_of c).out one.rows two.rows;
+  opens = λ target was.
+      let (between, same) = one.opens target was in
+      let (is, also_same) = two.opens target between in (is, also_same ∙ same);
+  store = begins_then one.store two.store;
+  first_list = two.first_list ∙ one.first_list;
+  count = omega only (one.count, two.count);
+  terms = omega only (one.terms, two.terms);
+}
+
+pub can_read : {old new : Builder} {earlier later : List ℕ}
+    → CanDecodeInto old earlier
+    → Continues old new
+    → later ≡ earlier
+    → CanDecodeInto new later
+can_read (_, are_open) step same =
+    (step.can, λ target p. (step.opens target (are_open target (rw same at p))).0)
+
+mod _ {targets : List ℕ} where
+  pub giving : {old new : Builder} {results : List ℕ} (values : List ℕ)
+      → Extended targets old new results
+      → AllIn new values
+      → Extended targets old new values
+  giving _ it given = record { continues = it.continues; given = given; nests = it.nests }
+
+  pub stays :
+      {b : Builder} (values : List ℕ) → CanExtend b → AllIn b values → Extended targets b b values
+  stays _ can given = record { continues = continues_itself can; given = given; nests = λ _ _ p. p }
+
+  pub gives_unit : {old new : Builder} {results : List ℕ}
+      → Extended targets old new results
+      → Extended targets old new [ 2 ^ 31 ]
+  gives_unit {new = new} it =
+      giving _ it (one_value new (unit_exists (state_of new) it.continues.can.whole.intact.values))
+
+  pub then : {a b c : Builder} {first results : List ℕ}
+      → Extended targets a b first
+      → Extended targets b c results
+      → Extended targets a c results
+  then one two = record {
+    continues = continues_then one.continues two.continues;
+    given = two.given;
+    nests = λ scopes among p. two.nests scopes among (one.nests scopes among p);
+  }
+
+  pub then_both : {a b c : Builder} {first second : ℕ}
+      → Extended targets a b [ first ]
+      → Extended targets b c [ second ]
+      → Extended targets a c [ first, second ]
+  then_both {c = c} one two =
+      giving _ (then one two)
+        (two_values c (two.continues.still _ (one.given _ (inl refl))) (two.given _ (inl refl)))
+
+  pub anywhere : {old new : Builder} {results : List ℕ}
+      → Extended [] old new results
+      → Extended targets old new results
+  anywhere it = record {
+    continues = it.continues;
+    given = it.given;
+    nests = λ scopes _. it.nests scopes λ _ never. absurd never;
+  }
+
+  pub value_of :
+      {old new : Builder} {value : ℕ} → Extended targets old new [ value ] → ExistsIn new value
+  value_of it = it.given _ (inl refl)
+
+-- ## Rows
+
+-- It neither starts nor ends a body, nor leaves one.
+abbrev pub IsFlat : Op → Type 0
+IsFlat op = (opens op ≡ false) × (closes op ≡ false) × ¬ (op ≡ Op.exit)
+
+-- It also names no variable.
+abbrev pub is_simple : Op → Bool
+is_simple Op.get = false
+is_simple Op.set = false
+is_simple Op.storage = false
+is_simple Op.end_storage = false
+is_simple Op.block = false
+is_simple Op.end_block = false
+is_simple Op.loop = false
+is_simple Op.end_loop = false
+is_simple Op.switch = false
+is_simple Op.case = false
+is_simple Op.end_switch = false
+is_simple Op.exit = false
+is_simple _ = true
+
+-- It also names no term that the builder looks into.
+abbrev pub is_common : Op → Bool
+is_common Op.field = false
+is_common Op.element = false
+is_common Op.further = false
+is_common op = is_simple op
+
+pub common_kind : (op : Op) → is_common op ≡ true → (is_simple op ≡ true) × (names_term op ≡ false)
+common_kind Op.field never = absurd (false≢true never)
+common_kind Op.element never = absurd (false≢true never)
+common_kind Op.further never = absurd (false≢true never)
+common_kind Op.storage never = absurd (false≢true never)
+common_kind _ common = (common, refl)
+
+differs : (op other : Op) → is_simple op ≡ true → is_simple other ≡ false → ¬ (op ≡ other)
+differs _ _ simple not_simple same = false≢true (sym not_simple ∙ sym (ap is_simple same) ∙ simple)
+
+simple_kind : (op : Op)
+    → is_simple op ≡ true
+    → ((opens op ≡ false) × (closes op ≡ false)) × (is_lasting op ≡ true) × (is_target op ≡ false)
+simple_kind Op.storage never = absurd (false≢true never)
+simple_kind Op.end_storage never = absurd (false≢true never)
+simple_kind Op.block never = absurd (false≢true never)
+simple_kind Op.end_block never = absurd (false≢true never)
+simple_kind Op.loop never = absurd (false≢true never)
+simple_kind Op.end_loop never = absurd (false≢true never)
+simple_kind Op.switch never = absurd (false≢true never)
+simple_kind Op.case never = absurd (false≢true never)
+simple_kind Op.end_switch never = absurd (false≢true never)
+simple_kind Op.exit never = absurd (false≢true never)
+simple_kind _ _ = ((refl, refl), refl, refl)
+
+simple_is_flat : (op : Op) → is_simple op ≡ true → IsFlat op
+simple_is_flat op simple =
+    let (starts, ends) = (simple_kind op simple).0 in (starts, ends, differs op Op.exit simple refl)
+
+inner_is_flat : (op : Op) → is_inner op ≡ true → IsFlat op
+inner_is_flat Op.get _ = (refl, refl, λ never. cc only never)
+inner_is_flat Op.set _ = (refl, refl, λ never. cc only never)
+inner_is_flat Op.extract _ = simple_is_flat Op.extract refl
+inner_is_flat Op.variant_of _ = simple_is_flat Op.variant_of refl
+inner_is_flat Op.further _ = simple_is_flat Op.further refl
+inner_is_flat _ never = absurd (false≢true never)
+
+nests_with : (out added : Listing) (scopes : List ℕ)
+    → ((it : Theory.Instruction) → IsIn it added → IsFlat it.op)
+    → IsNesting out scopes
+    → IsNesting (out ++ added) scopes
+nests_with out [] _ _ nesting = rw (append-nil out) nesting
+nests_with out (first ∷ rest) scopes flat nesting = rw (append_assoc out [ first ] rest) at (
+    nests_with (out ++ [ first ]) rest scopes (λ it p. flat it (inr p))
+      (adds_plain out scopes first (flat first (inl refl)) nesting))
+
+pub record CanPut (b : Builder) (it : Instruction) : Type 0 where
+  pub has_flags : HasFlags it
+  pub simple : is_simple (op_of it.op) ≡ true
+  pub lists_last : ListsLast (tables_of b.store) b.first_list (state_of b).out (instruction_of it)
+  pub operands : AllIn b (operands_in (tables_of b.store) (instruction_of it))
+  pub term : NamesTerm (count_of b.terms) (instruction_of it)
+
+pub can_put : (b : Builder) (it : Instruction)
+    → HasFlags it × (is_common (op_of it.op) ≡ true) × (has_list (op_of it.op) ≡ false)
+    → AllIn b (operands_in (tables_of b.store) (instruction_of it))
+    → CanPut b it
+can_put _ it (flags, common, unlisted) operands = record {
+  has_flags = flags;
+  simple = (common_kind _ common).0;
+  lists_last = λ never. absurd (false≢true (sym unlisted ∙ never));
+  operands = operands;
+  term = names_none _ (instruction_of it) (common_kind _ common).1;
+}
+
+mod _ {b : Builder} {it : Instruction} (can : CanPut b it) where
+  names : NamesExisting (state_of b) (length (state_of b).out) (instruction_of it)
+  names = record {
+    operands = can.operands;
+    variable = elim [
+      | inl never ↦ absurd (differs _ Op.get can.simple refl never)
+      | inr never ↦ absurd (differs _ Op.set can.simple refl never)
+    ];
+    arms = λ never. absurd (differs _ Op.switch can.simple refl never);
+    returned = λ never. absurd (differs _ Op.block can.simple refl never);
+  }
+
+  pub can_write : CanAppend b it
+  can_write =
+      let (_, lasting, no_target) = simple_kind _ can.simple in
+      record {
+        plain = record {
+          has_flags = can.has_flags;
+          is_lasting = lasting;
+          is_no_target = no_target;
+          lists_last = can.lists_last;
+        };
+        names =
+            subst (λ here. NamesExisting (state_of b) here (instruction_of it))
+              (length-map b.out instruction_of) names;
+        term = can.term;
+      }
+
+mod _ (old : Builder) (it : Instruction) (is_reachable : Bool) (stored : Stored)
+    (held : (stored ≡ old.stored) ⊎ (stored.storage ≡ no_index)) where
+  abbrev new : Builder
+  new = written old it is_reachable stored
+
+  pub rows_are : (state_of new).out ≡ (state_of old).out ++ [ instruction_of it ]
+  rows_are = map-append instruction_of old.out [ it ]
+
+  -- Any row but an exit or the end of a block.
+  pub continues_with :
+      CanExtend old
+      → HasFlags it × (¬ (op_of it.op ≡ Op.exit) × ¬ (op_of it.op ≡ Op.end_block))
+      → (is_target (op_of it.op) ≡ true → it.b ≡ no_index)
+      → ListsLast (tables_of old.store) old.first_list (state_of old).out (instruction_of it)
+      → NamesExisting (state_of old) (length (state_of old).out) (instruction_of it)
+        × NamesTerm (count_of old.terms) (instruction_of it)
+      → Continues old new
+  continues_with can (flags, is_plain) unlinked lists (named, term) =
+      let whole = can.whole in
+      let (sound, moved, _) =
+        row_is_sound whole.declarations old whole.sound it flags is_plain unlinked lists in
+      continues can
+        (record {
+          declarations = whole.declarations;
+          sound = record {
+            table = sound.table;
+            stocked = sound.stocked;
+            built = rw rows_are (
+                row_is_written (state_of old) (instruction_of it) is_reachable is_plain unlinked
+                  whole.sound.built);
+            has_flags = sound.has_flags;
+            listed = sound.listed;
+          };
+          intact = (stays_with_row old it is_reachable stored whole.intact named term held).intact;
+        },
+          record {
+            terms = moved.terms;
+            own = refl;
+            store = moved.store;
+            instructions = refl;
+            lasts =
+                lasts_as (state_of old) (state_of new) (refl, refl, refl, refl)
+                  (refl, refl, refl, refl) moved.lasts;
+            types = moved.types;
+            opens = moved.opens;
+            floor = refl;
+            first_list = refl;
+          })
+
+  pub put : CanExtend old → CanPut old it → Extended [] old new []
+  put can may = record {
+    continues =
+        continues_with can (may.has_flags, (differs _ Op.exit may.simple refl,
+            differs _ Op.end_block may.simple refl))
+          (λ never. absurd (false≢true (sym (simple_kind _ may.simple).2 ∙ never))) may.lists_last
+          (names may, may.term);
+    given = no_value new;
+    nests = λ scopes _ nesting. rw rows_are (
+        adds_plain (state_of old).out scopes (instruction_of it) (simple_is_flat _ may.simple)
+          nesting);
+  }
+
+  pub put_value :
+      CanExtend old
+      → CanPut old it × (can_be_read (op_of it.op) ≡ true)
+      → Extended [] old new [ length old.out ]
+  put_value can (may, reads) =
+      giving _ (put can may) (one_value new (written_exists old it is_reachable stored reads))
+
+-- A step of the builder's own, which was passed a row or none.
+pub stepped :
+    {old new : Builder} {Q : Type 0} {P : Scene → State → State → Type 1}
+    {passed : Option Theory.Instruction} {results given others : List ℕ}
+    → CanExtend old × Q × ((it : Theory.Instruction) → passed ≡ some it → is_simple it.op ≡ true)
+    → DoesIf Q old new (2 ^ 32) P
+    → StaysWhole old new results
+    → Appends (state_of old) (state_of new) passed given others
+    → Extended [] old new results
+stepped {old} (can, q, simple) does whole appends = record {
+  continues = continues can (whole.whole, (does.at _ can.whole.sound q).1);
+  given = whole.given;
+  nests = λ scopes _ nesting. rw appends.out (
+      nests_with (state_of old).out appends.added scopes
+        (λ it p. elim (appends.rows it p) [
+          | inl is ↦ simple_is_flat it.op (simple it is)
+          | inr (inner, _) ↦ inner_is_flat it.op inner
+        ])
+        nesting);
+}
+
+pub no_row : (it : Theory.Instruction) → none ≡ some it → is_simple it.op ≡ true
+no_row it never = absurd (none-ne-some it never)
+
+pub this_row : {b : Builder} {own : Instruction}
+    → CanPut b own
+    → (it : Theory.Instruction) → some (instruction_of own) ≡ some it
+    → is_simple it.op ≡ true
+this_row {own = own} can it same =
+    subst (λ (x : Theory.Instruction). is_simple x.op ≡ true)
+      (some-injective (instruction_of own) it same) can.simple
+
+-- The row's operands have been read, and it gives a value.
+abbrev pub IsPrepared : (old b : Builder) → Instruction → Type 0
+IsPrepared old b it = Extended [] old b [] × CanPut b it × (can_be_read (op_of it.op) ≡ true)
+
+pub prepared : {old b : Builder} {it : Instruction}
+    → Extended [] old b (operands_in (tables_of b.store) (instruction_of it))
+    → (HasFlags it × (is_common (op_of it.op) ≡ true) × (has_list (op_of it.op) ≡ false))
+      × (can_be_read (op_of it.op) ≡ true)
+    → IsPrepared old b it
+prepared {b = b} {it} read (kind, reads) =
+    (giving [] read (no_value b), can_put b it kind read.given, reads)
+
+pub passed_row :
+    {old b new : Builder} {it : Instruction} {Q : Type 0} {P : Scene → State → State → Type 1}
+    {earlier results others : List ℕ}
+    → Extended [] old b earlier × CanPut b it × Q
+    → DoesIf Q b new (2 ^ 32) P
+    → StaysWhole b new results
+    → Appends (state_of b) (state_of new) (some (instruction_of it)) [] others
+    → Extended [] old new results
+passed_row (so_far, can, q) does whole appends =
+    then so_far (stepped (so_far.continues.can, q, this_row can) does whole appends)
+
+-- ## Terms and tables
+
+pub with_terms : {b : Builder} {P : Declarations → Type 0} (terms : Terms)
+    → CanExtend b
+    → Steps b.terms terms P × (terms.own ≡ b.terms.own)
+    → Extended [] b (record b { terms = terms }) []
+with_terms {b} terms can (steps, own) =
+    let whole = can.whole in
+    let (table, grows, _) = steps.at whole.declarations whole.sound.table in
+    let (_, advances, _) =
+      terms_are_sound whole.declarations b whole.sound terms (table, grows, own) in
+    record {
+      continues = continues can ((whole_with_terms b whole terms steps own).whole, advances);
+      given = λ _ never. absurd never;
+      nests = λ _ _ p. p;
+    }
+
+mod _ {b : Builder} (store : Store) (can : CanExtend b) where
+  abbrev stocked : Builder
+  stocked = record b { store = store }
+
+  restocked :
+      IsSound can.whole.declarations stocked × Advances b stocked (2 ^ 32)
+      → Extended [] b stocked []
+  restocked (sound, advances) = record {
+    continues =
+        continues can
+          (record {
+            declarations = can.whole.declarations;
+            sound = sound;
+            intact =
+                (stays_with_tables b b.terms store (can.whole.sound, can.whole.intact)
+                  (advances.terms, advances.store)).intact;
+          },
+            advances);
+    given = no_value stocked;
+    nests = λ _ _ p. p;
+  }
+
+  pub with_tables :
+      StoreGrows (tables_of b.store) (tables_of store)
+      → (store.instructions ≡ b.store.instructions) × (store.constants ≡ b.store.constants)
+      → Extended [] b stocked []
+  with_tables grows (instructions, constants) =
+      let was = can.whole.sound.stocked in
+      let begins = store_begins grows in
+      let (sound, advances, _) = store_is_sound _ b can.whole.sound store grows (instructions,
+        record {
+          has_unit = rw constants was.has_unit;
+          cond_keys = (begins.arms 0 _ was.cond_keys.0, begins.keys 0 _ was.cond_keys.1);
+          cond_last = begins.arms 1 _ was.cond_last;
+          constants = rw constants was.constants;
+        }) in
+      restocked (sound, advances)
+
+  pub with_constant : (ty bits value : ℕ)
+      → AddsConstant b.store store ty bits value × (ty < 20)
+      → (HasConstant b.store (2 ^ 31) → HasConstant store value)
+      → GivesOperand b stocked value
+  with_constant ty bits value (adds, small) there =
+      let which : (ty ≡ 0) ⊎ (0 < ty) = omega only in
+      let step : Extended [] b stocked [] = elim which [
+        | inl is_unit ↦ rw (adds.of_unit is_unit).0 (stays [] can (no_value b))
+        | inr other ↦
+            let (sound, advances, _) =
+              stays_sound b store value (plain ty bits)
+                (stocks_plain adds λ p. omega only (p, other)) _ can.whole.sound
+                (small, λ never. absurd (never refl)) in
+            restocked (sound, advances)
+      ] in
+      let unit : HasConstant b.store (2 ^ 31) =
+        λ _. omega only (can.whole.intact.values.unit, length-map b.store.constants _) in
+      (giving _ step (
+          one_value stocked (
+            inr (adds.is_constant,
+              omega only (there unit adds.is_constant, length-map store.constants _)))),
+        λ _ p _. p)
+
+pub with_list : {b : Builder} (more : List ℕ)
+    → CanExtend b
+    → Extended [] b (record b { store = record b.store { lists = b.store.lists ++ more } }) []
+with_list {b} more can =
+    with_tables (record b.store { lists = b.store.lists ++ more }) can
+      (record {
+        instructions = is_itself _;
+        lists = record { more = more; is = refl };
+        constants = is_itself _;
+        arms = is_itself _;
+        keys = is_itself _;
+        others = is_itself _;
+      })
+      (refl, refl)

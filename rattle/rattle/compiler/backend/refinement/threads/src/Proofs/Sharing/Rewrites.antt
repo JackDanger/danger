@@ -1,0 +1,733 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Plain operations that leave each block where it is.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌
+from RattleFunction.Agreement use Encodes, block_is, has_byte, is_own, is_real, is_visible, lies_on
+from RattleFunction.Operations use IsShared, MayFollow, perform_local, touched_after
+from RattleFunction.Processor use Processor
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Bytes use Bytes, Range, from_offset, in_range, is_inside, overwrite, range
+from RattleLanguage.MemoryOp use MemoryAnswer, MemoryOp, expose, find_static, load, store
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use StaticId
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use BlockId, Byte, Pointer, uninit
+from RattleMachine.History use Access, History, record_access
+from RattleMachine.World use World, access_at, perform_plain, plain_access
+from RattleMemory.Memory use
+    Block, Memory, MemoryChoice, ThreadId, block_id, has_address, holds_static, is_stack,
+    mark_exposed, perform_memory, pointer_into
+from RattleMemory.Result use done, require, undefined, ◌>>=◌
+from RattleThreads.Buffers use assigned
+from RattleThreads.Build use Build, Region, setting_of
+from RattleThreads.Proofs.Landing.Laws use lands_reshaped
+from RattleThreads.Proofs.Landing.Ledger use Misses
+from RattleThreads.Proofs.Sharing.Births use replaced_each
+from RattleThreads.Proofs.Sharing.Blocks use
+    Replaces, SameShape, becomes_place, becomes_real, becomes_view, becomes_visible, block_at,
+    block_cases, block_is_at, clear_of_holes, encodes_grows, misses_holes, own_view, real_at,
+    same_own_view, set_length, set_replaces, shape_has, view_shape
+from RattleThreads.Proofs.Sharing.Effect use
+    BlockChange, held_write_is_taken, is_rewritten, is_untouched, others_stay
+from RattleThreads.Proofs.Sharing.Invariant use
+    Core, Global, IsCurrent, Others, Shared, global_of, ledger_of, shared_with, writes_to
+from RattleThreads.Proofs.Sharing.Lookup use Spans, access_cases, access_is, find_cases, spans_has
+from RattleThreads.Proofs.Sharing.Pictured use
+    Accessed, Twins, accessed_nothing, accessed_range, pictured_is_low, pictured_once, plain_at,
+    present_accessed, replaces_nothing
+from RattleThreads.Proofs.Sharing.Recorded use
+    Notes, core_recorded, memory_is_defined, or_first, or_second, others_recorded, plain_is_noted,
+    recorded_writes
+from RattleThreads.Proofs.Sharing.Space use both_true, region_bounds, space_reshaped
+from RattleThreads.Proofs.Sharing.Sync use assigned_here, pictured
+from RattleThreads.Proofs.SharingLaws use Local, Whole, cache_of, with_local
+from native.Bool use eqb
+from native.List use length, set
+from std.Bool use Bool, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.List use List, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub rewritten : (change : (address : ℕ) → Byte → Byte) (shows : Bool) → Block → Block
+rewritten change shows block = record block {
+  contents = λ address. change address (block.contents address);
+  exposed = shows || block.exposed;
+}
+
+rewritten_shape : (change : ℕ → Byte → Byte) (shows : Bool) (block : Block)
+    → SameShape block (rewritten change shows block)
+rewritten_shape _ _ _ = record {
+  kind = refl;
+  addresses = refl;
+  live = refl;
+  writable = refl;
+  holes = refl;
+}
+
+mod _ {processor : Processor} (build : Build processor) (g : Global processor) (core : Core build g)
+    (id : ThreadId) {block : BlockId} {new : Block} {after : Memory}
+    (replaces : Replaces g.memory block new after) (same : SameShape (block_at g.memory block) new)
+    (changed : (address : ℕ)
+      → (new.contents address ≡ (block_at g.memory block).contents address)
+        ⊎ (writes_to (g.held id) block address ≡ true)) where
+  pub each_shape : (other : BlockId) → SameShape (block_at g.memory other) (block_at after other)
+  each_shape =
+      replaced_each replaces (λ other. SameShape (block_at g.memory other)) same
+        λ _ _. record { kind = refl; addresses = refl; live = refl; writable = refl; holes = refl }
+
+  each_byte : (other : BlockId) (address : ℕ)
+      → ((block_at after other).contents address ≡ (block_at g.memory other).contents address)
+        ⊎ (writes_to (g.held id) other address ≡ true)
+  each_byte =
+      replaced_each replaces
+        (λ other (it : Block).
+          (address : ℕ)
+          → (it.contents address ≡ (block_at g.memory other).contents address)
+            ⊎ (writes_to (g.held id) other address ≡ true))
+        changed λ _ _ _. inl refl
+
+  pub core_rewritten :
+      (new.exposed ≡ true
+        → is_real (block_at g.memory block) || (block_at g.memory block).exposed ≡ true)
+      → Core build (record g { memory = after })
+  core_rewritten exposed =
+      let means =
+        encodes_grows {Old = (cache_of build).Describes g.tables}
+          {New = (cache_of build).Describes g.tables} g.memory after (λ _ it. it)
+          λ other real.
+            (λ i.
+              is_real
+                (record (block_at after other) { addresses = (each_shape other).addresses i }))
+            ∙ real in
+      record {
+        space = space_reshaped core.space after each_shape (
+            replaced_each replaces
+              (λ other (it : Block).
+                it.exposed ≡ true
+                → is_real (block_at g.memory other) || (block_at g.memory other).exposed ≡ true)
+              exposed
+              λ other _.
+                or_second (is_real (block_at g.memory other)) (block_at g.memory other).exposed);
+        landing =
+            lands_reshaped g.real g.tags (ledger_of build g) core.landing
+              (ledger_of build (record g { memory = after }))
+              (record {
+                history = refl;
+                flat = λ _. refl;
+                held = λ _ _ it. it;
+                means = means;
+                one_place = λ address a b one two.
+                    core.space.disjoint a b address (sym (shape_has (each_shape a) address) ∙ one)
+                      (sym (shape_has (each_shape b) address) ∙ two);
+                gained =
+                    λ address other has. inl (sym (shape_has (each_shape other) address) ∙ has);
+                lost = λ address other has. inl (shape_has (each_shape other) address ∙ has);
+              });
+        encodes = λ other address has. elim (each_byte other address) [
+          | inr wrote ↦ inl (id, wrote)
+          | inl kept ↦
+              elim (core.encodes other address (sym (shape_has (each_shape other) address) ∙ has)) [
+                | inl dirty ↦ inl dirty
+                | inr clean ↦ inr (
+                    subst
+                      (λ it.
+                        Encodes ((cache_of build).Describes g.tables) after it (g.flat address))
+                      (sym kept) (means _ _ clean))
+              ]
+        ];
+        has_bytes = core.has_bytes;
+        has_image = core.has_image;
+        has_cache = core.has_cache;
+        aside = core.aside;
+        buffered = λ thread address waiting. elim (core.buffered thread address waiting) [
+          | inl (other, has, writable) ↦ inl (other, shape_has (each_shape other) address ∙ has,
+              (each_shape other).writable ∙ writable)
+          | inr on_stack ↦ inr on_stack
+        ];
+        real_bytes = core.real_bytes;
+        held_writable = λ thread other address wrote.
+            (each_shape other).writable ∙ core.held_writable thread other address wrote;
+        unborn = core.unborn;
+      }
+
+  pub others_rewritten : (region : Region)
+      → g.chart.regions id ≡ some region
+      → is_visible (setting_of build region) (block_at g.memory block) ≡ true
+      → (locals : ThreadId → Option (Local processor)) → Others build g locals id
+      → Others build (record g { memory = after }) locals id
+  others_rewritten region has_region visible =
+      others_stay build {id = id} {region = region} {g = g} {after = record g { memory = after }}
+        core.space
+        (record {
+          has_region = has_region;
+          others = λ _ _ _. (refl, refl, refl);
+          grows = replaces.grows;
+          blocks =
+              replaced_each replaces
+                (λ other. BlockChange build id region (block_at g.memory other))
+                (is_rewritten same visible) λ _ _. is_untouched refl;
+          misses = λ _ _ _ _ _ missed. missed;
+          in_blocks = λ other address has. elim (each_byte other address) [
+            | inl kept ↦ inl (shape_has (each_shape other) address ∙ has, kept, refl)
+            | inr wrote ↦ inr (core.held_writable id other address wrote,
+                held_write_is_taken build g id other address core.landing wrote)
+          ];
+          elsewhere = λ _. inl refl;
+          tables = inl refl;
+        })
+
+mod _ {processor : Processor} (build : Build processor) (whole : Whole processor) (id : ThreadId)
+    (own : Local processor) where
+  abbrev pub SharedAfter :
+      (memory : Memory) → History → (picture : Memory) (touched : List Access) → Type 0
+  SharedAfter memory history picture touched = Shared build (
+      with_local build (record whole { world.memory = memory; world.history = history }) id
+        (record own { memory = picture; touched = touched }))
+
+  -- The operation gives the same answer in the picture as it really does.
+  abbrev pub LocalOutcome : (o : MemoryOp) → MemoryChoice o → Type 0
+  LocalOutcome o choice =
+      (skipped : ℕ) × (answer : MemoryAnswer o) × (world : World) × (memory : Memory)
+      × (perform_plain x86_64 id o choice whole.world ≡ done (answer, world))
+      × (perform_local own.memory o choice skipped ≡ done (answer, memory))
+      × Shared build (
+          with_local build (record whole { world = world }) id
+            (record own {
+              memory = memory;
+              touched = touched_after (plain_access o answer) own.touched;
+            }))
+
+  pub local_outcome : (o : MemoryOp) (choice : MemoryChoice o)
+      → ¬ (perform_plain x86_64 id o choice whole.world ≡ undefined)
+      → (skipped : ℕ) (answer : MemoryAnswer o) (memory picture : Memory)
+      → perform_memory x86_64 o choice whole.world.memory ≡ done (answer, memory)
+      → perform_local own.memory o choice skipped ≡ done (answer, picture)
+      → (made : Option Access) → plain_access o answer ≡ made
+      → ((history : History)
+          → Notes id made whole.world.history history
+          → SharedAfter memory history picture (touched_after made own.touched))
+      → LocalOutcome o choice
+  local_outcome o choice defined skipped answer memory picture really pictured _ is_made stays =
+      let noted = plain_is_noted id o choice whole.world defined answer memory really in
+      let after =
+        subst (λ it. SharedAfter memory noted.0 picture (touched_after it own.touched))
+          (sym is_made)
+          (stays noted.0 (subst (λ it. Notes id it whole.world.history noted.0) is_made noted.1)) in
+      (skipped, answer, _, picture, noted.2, pictured,
+        record { ghost = after.ghost; core = after.core; present = after.present })
+
+  mod _ (shared : Shared build whole) (is_own_local : whole.locals id ≡ some own) where
+    -- An access is in the history, and has yet to change memory.
+    pub record Noted (block : BlockId) (inside : ℕ → Bool) (is_write : Bool) (history : History)
+        (touched : List Access) : Type 0 where
+      pub held : ThreadId → List Access
+      pub has_held : held id ≡ touched
+      pub core :
+          Core build (record (global_of whole shared.ghost) { history = history; held = held })
+      pub others :
+          Others build
+            (record (global_of whole shared.ghost) { history = history; held = held })
+            whole.locals id
+      pub accessed :
+          Accessed id block inside is_write whole.world.history own.touched history touched
+      pub wrote : (address : ℕ)
+          → is_write ≡ true
+          → inside address ≡ true
+          → writes_to (held id) block address ≡ true
+
+    noted_nothing :
+        (block : BlockId) → Noted block (λ _. false) false whole.world.history own.touched
+    noted_nothing block = record {
+      held = shared.ghost.held;
+      has_held = (shared.present id own is_own_local).has_held;
+      core = shared.core;
+      others = λ other theirs _. shared.present other theirs;
+      accessed = accessed_nothing id block whole.world.history own.touched;
+      wrote = λ _ never. absurd (false≢true never);
+    }
+
+    pub noted_range : (block : BlockId) (part : Range) (is_write : Bool) (history : History)
+        → record_access id (plain_at block part is_write) whole.world.history ≡ done history
+        → ((address : ℕ)
+            → is_write ≡ true
+            → in_range part address ≡ true
+            → (block_at whole.world.memory block).writable ≡ true)
+        → Noted block (in_range part) is_write history (plain_at block part is_write ∷ own.touched)
+    noted_range block part is_write history went writable =
+        let g = global_of whole shared.ghost in
+        let new = plain_at block part is_write in
+        let present = shared.present id own is_own_local in
+        record {
+          held = assigned g.held id (new ∷ g.held id);
+          has_held = assigned_here g.held id (new ∷ g.held id) ∙ λ i. new ∷ present.has_held i;
+          core =
+              core_recorded build g id new history own.region shared.core present.settled.has_region
+                went refl writable;
+          others =
+              others_recorded build g id new history own.region shared.core
+                present.settled.has_region went whole.locals
+                λ other theirs _. shared.present other theirs;
+          accessed =
+              accessed_range id block part is_write whole.world.history history own.touched went;
+          wrote = recorded_writes build g id new history;
+        }
+
+    shared_unchanged : SharedAfter whole.world.memory whole.world.history own.memory own.touched
+    shared_unchanged =
+        shared_with build whole shared.ghost id own shared.core
+          (λ other theirs _. shared.present other theirs) (shared.present id own is_own_local)
+
+    mod _ (block : BlockId)
+        (visible : is_visible (setting_of build own.region) (block_at own.memory block)
+          ≡ true) where
+      pub spans_in_picture : (pointer : Pointer) (size : ℕ)
+          → Spans whole.world.memory pointer size block
+          → Spans own.memory pointer size block
+      spans_in_picture pointer size spans =
+          let present = shared.present id own is_own_local in
+          let part = range pointer.address size in
+          let parts = both_true (block_at whole.world.memory block).live _ spans.0 in
+          (ap₂ ◌&&◌ ((present.flags block visible).1 parts.0) (
+              sym (
+                ap (is_inside part)
+                  (becomes_place (setting_of build own.region) present.becomes block visible).1)
+              ∙ parts.1),
+            misses_holes (block_at own.memory block).holes part λ address is_in.
+              (present.flags block visible).2 address (
+                clear_of_holes (block_at whole.world.memory block).holes part address spans.1
+                  is_in))
+
+      abbrev pub IsLiveAt : (address : ℕ) → Type 0
+      IsLiveAt address = has_address (block_at whole.world.memory block) address ≡ true
+
+      pub no_other_block : (other : BlockId) (address : ℕ)
+          → IsLiveAt address
+          → has_byte address (block_at own.memory other) ≡ true
+          → other ≡ block
+      no_other_block other address is_there has =
+          let present = shared.present id own is_own_local in
+          let same =
+            (becomes_place (setting_of build own.region) present.becomes block visible).1 in
+          by_test (is_real (block_at own.memory block))
+            (λ real. pictured_once present.well_formed other block address has (
+              grind_qf only (real, same, is_there, (present.flags block visible).1,
+                (present.flags block visible).2 address)))
+            λ hidden.
+              let is_mine : is_own (setting_of build own.region) (block_at own.memory block)
+                  ≡ true =
+                rw hidden at visible in
+              absurd (
+                grind_qf only (hidden, same, is_there,
+                  pictured_is_low present.well_formed other address has,
+                  (both_true (is_stack (block_at own.memory block).kind)
+                    (lies_on own.region.stack (block_at own.memory block).addresses) is_mine).1,
+                  (region_bounds shared.core.space id own.region
+                    present.settled.has_region).has_stack))
+
+      pub seen_is_current : (address : ℕ)
+          → IsLiveAt address
+          → has_byte address (block_at own.memory block) ≡ true
+          → ¬ (Misses whole.world.history id block address)
+          → (has_byte address (block_at whole.world.memory block) ≡ true)
+            × IsCurrent build (global_of whole shared.ghost) own block address
+      seen_is_current address is_there has has_seen =
+          let present = shared.present id own is_own_local in
+          let really : has_byte address (block_at whole.world.memory block) ≡ true =
+            grind_qf only (is_there, has,
+              (becomes_place (setting_of build own.region) present.becomes block visible).1) in
+          elim (present.contents block address really (grind_qf only has)) [
+            | inl (missed, _, _) ↦ absurd (has_seen missed)
+            | inr current ↦ (really, current)
+          ]
+
+      hidden_is_same :
+          (block_at own.memory block).live ≡ true
+          → is_real (block_at own.memory block) ≡ false
+          → block_at whole.world.memory block ≡ block_at own.memory block
+      hidden_is_same live hidden =
+          let setting = setting_of build own.region in
+          let is_mine : is_own setting (block_at own.memory block) ≡ true = rw hidden at visible in
+          (view_shape setting _ _
+              (becomes_view setting (shared.present id own is_own_local).becomes block)
+              (ap₂ ◌&&◌ live is_mine)).1
+            hidden
+
+      same_view_rewritten : (change : ℕ → Byte → Byte) (shows : Bool)
+          → own_view
+              (setting_of build own.region)
+              (rewritten change shows (block_at whole.world.memory block))
+            ≡ own_view
+                (setting_of build own.region)
+                (rewritten change shows (block_at own.memory block))
+      same_view_rewritten change shows =
+          let setting = setting_of build own.region in
+          let present = shared.present id own is_own_local in
+          let seen = block_at own.memory block in
+          let actual = block_at whole.world.memory block in
+          by_test (seen.live && not (is_real seen))
+            (λ is_hidden.
+              ap (λ it. own_view setting (rewritten change shows it))
+                (hidden_is_same (grind_qf only is_hidden) (grind_qf only is_hidden)))
+            λ not_hidden.
+              same_own_view setting actual _ (rewritten_shape change shows actual) (λ mine hidden.
+                absurd (
+                  grind_qf only (not_hidden, hidden,
+                    (both_true actual.live (is_own setting actual) mine).0,
+                    (becomes_place setting present.becomes block visible).1,
+                    (present.flags block visible).1)))
+              ∙ becomes_view setting present.becomes block
+              ∙ sym (
+                  same_own_view setting seen _ (rewritten_shape change shows seen) λ mine hidden.
+                    absurd (
+                      grind_qf only
+                        (not_hidden, hidden, (both_true seen.live (is_own setting seen) mine).0)))
+
+      shared_rewritten :
+          {inside : ℕ → Bool} {is_write : Bool} {history : History} {touched : List Access}
+          → Noted block inside is_write history touched
+          → ((address : ℕ) → inside address ≡ true → IsLiveAt address)
+          → (change : ℕ → Byte → Byte) (shows : Bool)
+          → ((address : ℕ)
+              → ((old : Byte) → change address old ≡ old)
+                ⊎ ((is_write ≡ true) × (inside address ≡ true)))
+          → (shows ≡ true → is_real (block_at own.memory block) ≡ true)
+          → (memory picture : Memory)
+          → Replaces whole.world.memory block
+              (rewritten change shows (block_at whole.world.memory block))
+              memory
+          → Replaces own.memory block (rewritten change shows (block_at own.memory block)) picture
+          → length picture ≡ length own.memory
+          → SharedAfter memory history picture touched
+      shared_rewritten {inside} {is_write} {history} {touched} noted is_there change shows changes
+            may_show memory picture in_memory in_picture same_length =
+          let setting = setting_of build own.region in
+          let present = shared.present id own is_own_local in
+          let seen = block_at own.memory block in
+          let actual = block_at whole.world.memory block in
+          let same = becomes_place setting present.becomes block visible in
+          let middle : Global processor = record (global_of whole shared.ghost) {
+            history = history;
+            held = noted.held;
+          } in
+          let changed : (address : ℕ)
+              → (change address (actual.contents address) ≡ actual.contents address)
+                ⊎ (writes_to (noted.held id) block address ≡ true) =
+            λ address. elim (changes address) [
+              | inl kept ↦ inl (kept _)
+              | inr (is_store, is_in) ↦ inr (noted.wrote address is_store is_in)
+            ] in
+          let twins : Twins build (global_of whole shared.ghost) id own block inside is_write
+              (rewritten change shows seen) (rewritten change shows actual) =
+            record {
+              kind = same.0;
+              addresses = same.1;
+              writable = (present.flags block visible).0;
+              live = (present.flags block visible).1;
+              holes = (present.flags block visible).2;
+              view = same_view_rewritten change shows;
+              visible = visible;
+              place = inl (rewritten_shape change shows seen, rewritten_shape change shows actual);
+              freed = λ _ has. inl has;
+              alone = λ other address is_in. no_other_block other address (is_there address is_in);
+              within = λ address is_in has.
+                  let it =
+                    seen_is_current address (is_there address is_in) has
+                      (noted.accessed.has_seen address is_in) in
+                  (it.0, ap (change address) it.1.0, it.1.1, inr has);
+              beyond = λ address is_out _. elim (changes address) [
+                | inl kept ↦ (rewritten_shape change shows seen,
+                    rewritten_shape change shows actual, kept _, kept _)
+                | inr (_, is_in) ↦ absurd (false≢true (sym is_out ∙ is_in))
+              ];
+            } in
+          shared_with build (record whole { world.memory = memory; world.history = history })
+            (record shared.ghost { held = noted.held }) id _
+            (core_rewritten build middle noted.core id in_memory
+              (rewritten_shape change shows actual) changed
+              λ exposed. grind_qf only (exposed, may_show, same.1))
+            (others_rewritten build middle noted.core id in_memory
+              (rewritten_shape change shows actual) changed own.region present.settled.has_region
+              (becomes_visible setting present.becomes block visible) whole.locals noted.others)
+            (present_accessed build (global_of whole shared.ghost) id own present twins
+              noted.accessed in_picture in_memory noted.held noted.has_held
+              (omega (same_length, present.shorter, in_memory.grows)))
+
+      shared_read :
+          {inside : ℕ → Bool} {is_write : Bool} {history : History} {touched : List Access}
+          → Noted block inside is_write history touched
+          → ((address : ℕ) → inside address ≡ true → IsLiveAt address)
+          → SharedAfter whole.world.memory history own.memory touched
+      shared_read noted is_there =
+          shared_rewritten noted is_there (λ _ old. old) false (λ _. inl λ _. refl)
+            (λ never. absurd (false≢true never)) _ _ (replaces_nothing whole.world.memory block)
+            (replaces_nothing own.memory block) refl
+
+    mod _ (pointer : Pointer) (size : ℕ)
+        (follows : MayFollow (setting_of build own.region) own.memory pointer) where
+      pub followed : (block : BlockId)
+          → block_id pointer ≡ some block
+          → is_visible (setting_of build own.region) (block_at own.memory block) ≡ true
+      followed block has_block =
+          sym (block_is_at (is_visible (setting_of build own.region)) own.memory block refl)
+          ∙ follows block has_block
+
+      pub access_made : (is_write : Bool) (block : BlockId)
+          → block_id pointer ≡ some block
+          → access_at pointer size is_write false
+            ≡ some (plain_at block (range pointer.address size) is_write)
+      access_made is_write _ =
+          ap
+            λ found. bind found λ block. some (plain_at block (range pointer.address size) is_write)
+
+      -- An access of no bytes.
+      shared_empty :
+          eqb size 0 ≡ true
+          → (is_write : Bool) (history : History)
+          → Notes id (access_at pointer size is_write false) whole.world.history history
+          → SharedAfter whole.world.memory history own.memory
+              (touched_after (access_at pointer size is_write false) own.touched)
+      shared_empty is_empty is_write history = by_id (block_id pointer) refl
+        where
+          by_id : (found : Option BlockId)
+              → block_id pointer ≡ found
+              → let made =
+                  bind found λ block. some (plain_at block (range pointer.address size) is_write) in
+                Notes id made whole.world.history history
+                → SharedAfter whole.world.memory history own.memory (touched_after made own.touched)
+          by_id none _ same =
+              subst (λ it. SharedAfter whole.world.memory it own.memory own.touched) (sym same)
+                shared_unchanged
+          by_id (some block) has_block went =
+              shared_read block (followed block has_block)
+                (noted_range block (range pointer.address size) is_write history went
+                  λ _ _ is_in. absurd (grind_qf only (is_in, is_empty)))
+                λ _ is_in. absurd (grind_qf only (is_in, is_empty))
+
+      pub on_load : (align : ℕ)
+          → ¬ (perform_plain x86_64 id (load pointer size align) tt whole.world ≡ undefined)
+          → LocalOutcome (load pointer size align) tt
+      on_load align defined =
+          let o : MemoryOp = load pointer size align in
+          let not_undefined = memory_is_defined id o tt whole.world defined in
+          by_test (eqb (pointer.address % align) 0)
+            (λ aligned.
+              by_test (eqb size 0)
+                (λ is_empty.
+                  local_outcome o tt defined 0 (λ _. uninit) whole.world.memory own.memory
+                    (rw (aligned, is_empty)) (rw (aligned, is_empty)) _ refl
+                    (shared_empty is_empty false))
+                λ not_empty. elim (access_cases whole.world.memory pointer size) [
+                  | inr never ↦ absurd (not_undefined (rw (aligned, not_empty, never)))
+                  | inl (block, has_block, spans) ↦
+                      let visible = followed block has_block in
+                      let part = range pointer.address size in
+                      let loaded : Memory → Bytes = λ memory.
+                        overwrite (range 0 size)
+                          (from_offset pointer.address (block_at memory block).contents)
+                          λ _. uninit in
+                      let loads : (memory : Memory)
+                          → Spans memory pointer size block
+                          → perform_memory x86_64 o tt memory ≡ done (loaded memory, memory) =
+                        λ memory inside. rw (aligned, not_empty,
+                          (access_is memory pointer size block has_block inside).0) in
+                      let is_there : (address : ℕ)
+                          → in_range part address ≡ true
+                          → IsLiveAt block visible address =
+                        spans_has whole.world.memory pointer size block spans in
+                      let noting : (history : History)
+                          → record_access id (plain_at block part false) whole.world.history
+                            ≡ done history
+                          → Noted block (in_range part) false history
+                              (plain_at block part false ∷ own.touched) =
+                        λ history went.
+                          noted_range block part false history went
+                            λ _ never. absurd (false≢true never) in
+                      let outcome =
+                        plain_is_noted id o tt whole.world defined _ _ (loads _ spans) in
+                      let has_seen =
+                        (noting outcome.0 (
+                          subst (λ it. Notes id it whole.world.history outcome.0)
+                            (access_made false block has_block) outcome.1)).accessed.has_seen in
+                      let in_picture = spans_in_picture block visible pointer size spans in
+                      let same_byte : (address : ℕ)
+                          → in_range part address ≡ true
+                          → (block_at own.memory block).contents address
+                            ≡ (block_at whole.world.memory block).contents address =
+                        λ address is_in.
+                          by_test (is_real (block_at own.memory block))
+                            (λ real.
+                              (seen_is_current block visible address (is_there address is_in)
+                                (ap₂ ◌&&◌ real (
+                                  spans_has own.memory pointer size block in_picture address is_in))
+                                (has_seen address is_in)).1.0)
+                            λ hidden. sym λ i.
+                              (hidden_is_same block visible
+                                  (both_true (block_at own.memory block).live _ in_picture.0).0
+                                  hidden i).contents
+                                address in
+                      let same_bytes : (index : ℕ)
+                          → loaded own.memory index ≡ loaded whole.world.memory index =
+                        λ index.
+                          by_test (in_range (range 0 size) index)
+                            (λ is_in. rw is_in (same_byte _ (grind_qf only is_in)))
+                            λ is_out. rw is_out in
+                      local_outcome o tt defined 0 (loaded whole.world.memory) whole.world.memory
+                        own.memory (loads _ spans)
+                        (loads _ in_picture ∙ λ i. done (λ index. same_bytes index i, own.memory)) _
+                        (access_made false block has_block)
+                        λ history went. shared_read block visible (noting history went) is_there
+                ])
+            λ misaligned. absurd (not_undefined (rw misaligned))
+
+      pub on_store : (align : ℕ) (bytes : Bytes)
+          → ¬ (perform_plain x86_64 id (store pointer size align bytes) tt whole.world ≡ undefined)
+          → LocalOutcome (store pointer size align bytes) tt
+      on_store align bytes defined =
+          let o : MemoryOp = store pointer size align bytes in
+          let not_undefined = memory_is_defined id o tt whole.world defined in
+          by_test (eqb (pointer.address % align) 0)
+            (λ aligned.
+              by_test (eqb size 0)
+                (λ is_empty.
+                  local_outcome o tt defined 0 tt whole.world.memory own.memory
+                    (rw (aligned, is_empty)) (rw (aligned, is_empty)) _ refl
+                    (shared_empty is_empty true))
+                λ not_empty. elim (access_cases whole.world.memory pointer size) [
+                  | inr never ↦ absurd (not_undefined (rw (aligned, not_empty, never)))
+                  | inl (block, has_block, spans) ↦
+                      by_test (block_at whole.world.memory block).writable
+                        (λ writable.
+                          let visible = followed block has_block in
+                          let part = range pointer.address size in
+                          let change : ℕ → Byte → Byte =
+                            λ address old. overwrite part bytes (λ _. old) address in
+                          let stored : Memory → Memory = λ memory.
+                            set memory block (rewritten change false (block_at memory block)) in
+                          let stores : (memory : Memory)
+                              → Spans memory pointer size block
+                              → (block_at memory block).writable ≡ true
+                              → perform_memory x86_64 o tt memory ≡ done (tt, stored memory) =
+                            λ memory inside can_write.
+                              let checked : perform_memory x86_64 o tt memory ≡ (
+                                  require (block_at memory block).writable
+                                  >>= (λ _. done (stored memory))
+                                  >>= λ after. done (tt, after)) =
+                                rw (aligned, not_empty,
+                                  (access_is memory pointer size block has_block inside).0) in
+                              checked ∙ λ i.
+                              require (can_write i) >>= (λ _. done (stored memory)) >>= λ after.
+                              done (tt, after) in
+                          let in_picture = spans_in_picture block visible pointer size spans in
+                          local_outcome o tt defined 0 tt _ _ (stores _ spans writable)
+                            (stores _ in_picture (
+                              sym ((shared.present id own is_own_local).flags block visible).0
+                              ∙ writable))
+                            _ (access_made true block has_block)
+                            λ history went.
+                              shared_rewritten block visible
+                                (noted_range block part true history went λ _ _ _. writable)
+                                (spans_has whole.world.memory pointer size block spans) change false
+                                (λ address.
+                                  by_test (in_range part address) (λ is_in. inr (refl, is_in))
+                                    λ is_out. inl λ _. rw is_out)
+                                (λ never. absurd (false≢true never)) _ _
+                                (set_replaces whole.world.memory block _
+                                  (access_is whole.world.memory pointer size block has_block
+                                    spans).1)
+                                (set_replaces own.memory block _
+                                  (access_is own.memory pointer size block has_block in_picture).1)
+                                (set_length own.memory block _))
+                        λ read_only. absurd (not_undefined (
+                            rw (aligned, not_empty,
+                              (access_is whole.world.memory pointer size block has_block spans).0,
+                              read_only)))
+                ])
+            λ misaligned. absurd (not_undefined (rw misaligned))
+
+    pub on_expose :
+        (pointer : Pointer) → IsShared own.memory pointer → LocalOutcome (expose pointer) tt
+    on_expose pointer is_shared = (0, tt, _, _, refl, refl, by_id (block_id pointer) is_shared)
+      where
+        marked : (memory : Memory) (block : BlockId)
+            → is_real (block_at memory block) ≡ true
+            → Replaces memory block
+                (rewritten (λ _ old. old) true (block_at memory block))
+                (mark_exposed (some block) memory)
+              × (length (mark_exposed (some block) memory) ≡ length memory)
+        marked memory block real = elim (block_cases memory block) [
+          | inl (found, inside) ↦
+              rw found (set_replaces memory block _ inside, set_length memory block _)
+          | inr (_, unknown, _) ↦ absurd (false≢true (sym (ap is_real unknown) ∙ real))
+        ]
+
+        by_id : (found : Option BlockId)
+            → ((block : BlockId) → found ≡ some block → block_is is_real own.memory block ≡ true)
+            → SharedAfter
+                (mark_exposed found whole.world.memory)
+                whole.world.history
+                (mark_exposed found own.memory)
+                own.touched
+        by_id none _ = shared_unchanged
+        by_id (some block) is_public =
+            let real = sym (real_at own.memory block) ∙ is_public block refl in
+            let in_picture = marked own.memory block real in
+            shared_rewritten block (or_first _ _ real) (noted_nothing block)
+              (λ _ never. absurd (false≢true never)) (λ _ old. old) true (λ _. inl λ _. refl)
+              (λ _. real) _ _
+              (marked whole.world.memory block (
+                becomes_real (setting_of build own.region)
+                  (shared.present id own is_own_local).becomes block real)).0
+              in_picture.0 in_picture.1
+
+    pub on_find_static : (item : StaticId)
+        → ¬ (perform_plain x86_64 id (find_static item) tt whole.world ≡ undefined)
+        → LocalOutcome (find_static item) tt
+    on_find_static item defined =
+        let present = shared.present id own is_own_local in
+        elim (find_cases (holds_static item) refl whole.world.memory 0) [
+          | inr (missing, _) ↦
+              absurd (memory_is_defined id (find_static item) tt whole.world defined (rw missing))
+          | inl (block, found, holds, is_first) ↦
+              elim (find_cases (holds_static item) refl own.memory 0) [
+                | inr (_, none_holds) ↦ absurd (false≢true
+                      (sym (none_holds block) ∙ present.statics block item ∙ holds))
+                | inl (other, seen, also_holds, also_first) ↦
+                    let not_before : ¬ (other < block) = λ less.
+                      false≢true
+                        (sym (present.statics other item ∙ is_first other less) ∙ also_holds) in
+                    let not_after : ¬ (block < other) = λ less.
+                      false≢true
+                        (sym (also_first block less) ∙ present.statics block item ∙ holds) in
+                    let same : other ≡ block = omega (not_before, not_after) in
+                    let real : is_real (block_at own.memory other) ≡ true =
+                      elim (block_cases own.memory other) [
+                        | inl (is_there, _) ↦
+                            (present.well_formed.has_statics other _ item is_there also_holds).0
+                        | inr (_, unknown, _) ↦
+                            absurd (false≢true (sym (ap (holds_static item) unknown) ∙ also_holds))
+                      ] in
+                    let place : (block_at own.memory other).addresses
+                        ≡ (block_at whole.world.memory block).addresses =
+                      sym
+                        (becomes_place (setting_of build own.region) present.becomes other
+                          (or_first _ _ real)).1
+                      ∙ λ i. (block_at whole.world.memory (same i)).addresses in
+                    let in_picture : perform_memory x86_64 (find_static item) tt own.memory
+                        ≡ done
+                            (pointer_into (0 + other) (block_at own.memory other).addresses.start,
+                              own.memory) =
+                      rw seen in
+                    local_outcome (find_static item) tt defined 0
+                      (pointer_into (0 + block) (block_at whole.world.memory block).addresses.start)
+                      whole.world.memory own.memory (rw found)
+                      (in_picture ∙ λ i.
+                        done (pointer_into (0 + same i) (place i).start, own.memory))
+                      none refl
+                      λ _ unchanged.
+                        subst (λ it. SharedAfter whole.world.memory it own.memory own.touched)
+                          (sym unchanged) shared_unchanged
+              ]
+        ]

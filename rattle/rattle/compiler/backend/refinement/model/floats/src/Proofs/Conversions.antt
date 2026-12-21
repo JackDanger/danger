@@ -1,0 +1,232 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Conversions between the two formats, and to and from signed integers.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from RattleIeee.Bits use hid, to_bits, top
+from RattleIeee.Convert use of_int
+from RattleIeee.Float use Float, Format, binary32, binary64, down, fin, inf, up
+from RattleIeee.Round use round
+from RattleIntegers.Integer use ℤ
+from RattleLemmas.Floats use convert, convert_nan, convert_value, from_int, other_format, quieted
+from RattleLemmas.Lanes use join_lanes, lanes
+from RattleLemmas.Proofs.Tests use leb_of_le
+from RattleLemmas.Widths use Width, bits, bytes, sign_place, w8, width_of
+from RattleSep.Proofs.Ieee.Fits use down_pos
+from RattleSep.Proofs.Ieee.Nearest use div_same
+from RattleX86Arithmetic.Proofs.Lanes use toNat-ofLanes_converted
+from RattleX86Floats.Formats use
+    Pattern, controls_for, converted, default_controls, ieee_precision, infinity_bits, layout_of
+from RattleX86Floats.Proofs.Exact use one_pos, round_units_whole
+from RattleX86Floats.Proofs.Patterns use
+    Denotes-unpack, fraction_field, infinityCode-layout_of, one-layout_of, sign_field,
+    smallestNormal-layout_of, toNat-quiet-pack
+from RattleX86Floats.Proofs.Rounding use round_units-eq-round, toNat-finish, toNat-round
+from RattleX86Floats.Results use result_bits, truncate_value, truncated
+from RattleX86Floats.Values use Denotes, finites, infinities, nans, one
+from RattleX86Words.Conversions use from_Int
+from RattleX86Words.Proofs.Widths use toInt-eq-to_ℤ
+from RattleX86Words.Proofs.Words use toNat-mod, toNat-sub, toNat-zero, zext_self
+from X86.Arith.Convert use Conversion-apply, Fraction-control, convertFloat, floatToInt
+from X86.Arith.FloatArith use Precision-control
+use X86.Arith.Ieee as Model
+from X86.Arith.Ieee use FloatFormat, FloatResult-resize, FloatValue, toInteger, unpack
+from X86.Arith.Scalar use Sign-toInt
+from X86.Base.Bits use Bits, lane, ofLanes, ofNat, toInt, toNat, zext
+from X86.Base.Size use Size16Up
+from X86.State.Mxcsr use Mxcsr, RoundMode
+from X86.Std.BitVec use toNat_ofNat
+from X86.Std.Int use Int
+from X86.Syntax.General use Sign
+from X86.Syntax.Simd use Conversion, Fraction
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true
+from std.List use [], map
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## From an integer
+
+pub toNat-Ieee-ofInt : (format : Format) (mxcsr : Mxcsr) (width : Width) (word : Bits (bits width))
+    → toNat (Model.ofInt (layout_of format) (default_controls mxcsr) (toInt word)).value
+      ≡ from_int format width (toNat word)
+unfolding Model.ofInt from_int
+toNat-Ieee-ofInt format mxcsr width word =
+    of_any (toInt word)
+    ∙ ap (λ it. to_bits format (of_int format it)) (toInt-eq-to_ℤ width refl word)
+  where
+    of_magnitude : (sign : Bool) (magnitude : ℕ)
+        → let layout = layout_of format in
+          toNat
+            (Model.round layout
+              (default_controls mxcsr)
+              sign
+              (magnitude * Model.one layout)
+              1).value
+          ≡ to_bits format (round format sign magnitude 1)
+    of_magnitude _ _ = rw (toNat-round format mxcsr, one-layout_of format, round_units_whole format)
+
+    of_any : (integer : Int)
+        → toNat (Model.ofInt (layout_of format) (default_controls mxcsr) integer).value
+          ≡ to_bits format (of_int format (from_Int integer))
+    of_any (Int.ofNat magnitude) = rw (leb_of_le 0 magnitude omega) (of_magnitude false magnitude)
+    of_any (Int.negSucc below) = of_magnitude true (suc below)
+
+-- ## To an integer
+
+-- What `toSigned` makes of an operand.
+abbrev signed_word : (n : ℕ) → FloatFormat → FloatValue → ℕ
+signed_word n layout value =
+    let limit = 2 ^ (n - 1) in
+    toNat (toInteger layout RoundMode.towardZero limit (limit - 1) (ofNat n limit) value).value
+
+abbrev clamped : (n : ℕ) (sign : Bool) (whole : ℕ) → ℕ
+clamped n sign whole =
+    let limit = 2 ^ (n - 1) in
+    cond (ltb (cond sign limit (limit - 1)) whole) (limit % 2 ^ n)
+      (cond sign ((0 + 2 ^ n - whole % 2 ^ n) % 2 ^ n) (whole % 2 ^ n))
+
+signed_word-finite : (n : ℕ) (layout : FloatFormat) (sign : Bool) (count : ℕ)
+    → signed_word n layout (FloatValue.finite sign count)
+      ≡ clamped n sign (count / Model.one layout)
+unfolding toInteger Model.roundDiv Model.away
+signed_word-finite n layout sign count =
+    let whole = count / Model.one layout in
+    grind_qf (toNat_ofNat n whole, toNat_ofNat n (2 ^ (n - 1)), toNat-zero n,
+      toNat-sub (ofNat n 0) (ofNat n whole))
+
+clamped-eq-truncate_value : (width : Width) (sign : Bool) (digits : ℕ) (exponent : ℤ) (whole : ℕ)
+    → digits * up exponent / down exponent ≡ whole
+    → clamped (bits width) sign whole ≡ truncate_value width (fin sign digits exponent)
+clamped-eq-truncate_value w8 _ _ _ _ is_whole = rw is_whole grind_qf
+clamped-eq-truncate_value _ _ _ _ _ is_whole = rw is_whole grind_qf
+
+most_negative :
+    (width : Width) → toNat (ofNat (bits width) (2 ^ (bits width - 1))) ≡ 2 ^ sign_place width
+most_negative w8 = toNat_ofNat _ _
+most_negative _ = toNat_ofNat _ _
+
+truncate_value-inf :
+    (width : Width) (sign : Bool) → truncate_value width (inf sign) ≡ 2 ^ sign_place width
+truncate_value-inf w8 _ = grind_qf
+truncate_value-inf _ _ = grind_qf
+
+signed_word-eq-truncate_value : {format : Format} (width : Width) {value : FloatValue} {x : Float}
+    → Denotes format value x
+    → signed_word (bits width) (layout_of format) value ≡ truncate_value width x
+unfolding toInteger
+signed_word-eq-truncate_value {format} width (finites sign count digits exponent same _) =
+    signed_word-finite (bits width) (layout_of format) sign count
+    ∙ clamped-eq-truncate_value width sign digits exponent (count / Model.one (layout_of format))
+        (rw (one-layout_of format) (div_same _ _ count _ (down_pos exponent) (one_pos format) same))
+signed_word-eq-truncate_value width (nans _ _ _ _) = most_negative width
+signed_word-eq-truncate_value width (infinities sign) =
+    most_negative width ∙ sym (truncate_value-inf width sign)
+
+pub toNat-toSigned : (format : Format) (mxcsr : Mxcsr) (width : Width) (a : Pattern format)
+    → toNat
+        (Model.toSigned
+          (layout_of format)
+          (controls_for RoundMode.towardZero mxcsr)
+          (bits width)
+          a).value
+      ≡ truncated format width (toNat a)
+unfolding Model.toSigned
+toNat-toSigned format mxcsr width a =
+    signed_word-eq-truncate_value width (Denotes-unpack format RoundMode.towardZero mxcsr a)
+
+-- ## Between the formats
+
+payload_fits : (target : Format) (n : ℕ)
+    → let source = other_format target in
+      infinity_bits target + n % hid source * hid target / hid source < top target
+payload_fits binary32 _ = omega
+payload_fits binary64 _ = omega
+
+pub toNat-convert : (target : Format) (mxcsr : Mxcsr) (a : Pattern (other_format target))
+    → toNat
+        (Model.convert
+          (layout_of (other_format target))
+          (layout_of target)
+          (default_controls mxcsr)
+          a).value
+      ≡ convert target (toNat a)
+unfolding convert Model.convert Model.isNan Model.inUnitsOf Model.scale Model.exactly Model.finish
+    result_bits
+toNat-convert target mxcsr a =
+    by_operand refl (Denotes-unpack (other_format target) RoundMode.nearest mxcsr a)
+  where
+    by_operand : {value : FloatValue} {x : Float}
+        → unpack (layout_of (other_format target)) (default_controls mxcsr) a ≡ value
+        → Denotes (other_format target) value x
+        → toNat
+            (Model.convert
+              (layout_of (other_format target))
+              (layout_of target)
+              (default_controls mxcsr)
+              a).value
+          ≡ convert_value target (toNat a) x
+    by_operand unpacks (nans _ _ _ _) =
+        let source = other_format target in
+        rw (unpacks, sign_field source a, fraction_field source a, smallestNormal-layout_of source,
+            smallestNormal-layout_of target, infinityCode-layout_of target)
+          (toNat-quiet-pack target (leb (top source) (toNat a)) _ (payload_fits target (toNat a))
+            ∙ ap (quieted target) {y = convert_nan target (toNat a)} omega)
+    by_operand unpacks (infinities sign) =
+        rw unpacks (toNat-finish target mxcsr [] (Model.infinite sign))
+    by_operand unpacks (finites sign count digits exponent same _) =
+        let source = other_format target in
+        rw (unpacks, toNat-round target mxcsr, one-layout_of source, one-layout_of target)
+          (ap (to_bits target) (
+            round_units-eq-round target sign (count * one target) (1 * one source)
+              (digits * up exponent) (down exponent) (omega (one_pos source)) (down_pos exponent)
+              (omega (ap (◌* one target) same))))
+
+-- ## The instructions
+
+mod _ (mxcsr : Mxcsr) where
+  pub toNat-converted_float : (target : Format) (a : Pattern (other_format target))
+      → let conversion =
+          Conversion.float (ieee_precision (other_format target)) (ieee_precision target) in
+        toNat (converted mxcsr (width_of target) a conversion) ≡ convert target (toNat a)
+  unfolding Conversion-apply FloatResult-resize convertFloat Precision-control
+  toNat-converted_float binary32 a = simp zext_self (toNat-convert binary32 mxcsr a)
+  toNat-converted_float binary64 a = simp zext_self (toNat-convert binary64 mxcsr a)
+
+  pub toNat-converted_fromInt :
+      (format : Format) (size : Size16Up) (width : Width) (word : Bits (bits width))
+      → let conversion = Conversion.fromInt Sign.signed size (ieee_precision format) in
+        toNat (converted mxcsr (width_of format) word conversion)
+        ≡ from_int format width (toNat word)
+  unfolding Conversion-apply FloatResult-resize Sign-toInt
+  toNat-converted_fromInt format _ width word =
+      let result = (Model.ofInt (layout_of format) (default_controls mxcsr) (toInt word)).value in
+      grind_qf (toNat-Ieee-ofInt format mxcsr width word, same_width format result)
+    where
+      same_width :
+          (format : Format) (a : Pattern format) → toNat (zext (bits (width_of format)) a) ≡ toNat a
+      same_width binary32 a = ap toNat (zext_self a)
+      same_width binary64 a = ap toNat (zext_self a)
+
+  pub toNat-converted_toInt :
+      (format : Format) (size : Size16Up) (width : Width) (a : Pattern format)
+      → let conversion =
+          Conversion.toInt Fraction.truncated (ieee_precision format) Sign.signed size in
+        toNat (converted mxcsr width a conversion) ≡ truncated format width (toNat a)
+  unfolding Conversion-apply floatToInt Fraction-control Precision-control
+  toNat-converted_toInt binary32 _ width a =
+      rw (zext_self a) (toNat-toSigned binary32 mxcsr width a)
+  toNat-converted_toInt binary64 _ width a =
+      rw (zext_self a) (toNat-toSigned binary64 mxcsr width a)
+
+  -- A packed conversion fills `n` bits from the lanes in the low `size` bytes of a vector.
+  pub toNat-converted_packed :
+      {m : ℕ} (n size : ℕ) (from to : Width) {conversion : Conversion} (f : ℕ → ℕ)
+      → size / bytes from ≡ n / bits to
+      → ((a : Bits (bits from)) → toNat (converted mxcsr to a conversion) ≡ f (toNat a))
+      → (vector : Bits m)
+      → toNat (ofLanes n (bits to) λ i. converted mxcsr to (lane vector (bits from) i) conversion)
+        ≡ join_lanes to (map f (lanes size from (toNat vector)))
+  toNat-converted_packed n size from to {conversion} f same_count converts =
+      toNat-ofLanes_converted n size from to same_count (λ a. converted mxcsr to a conversion) f
+        λ a. rw (← converts a, toNat-mod)

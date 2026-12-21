@@ -1,0 +1,646 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The start of the prologue, which opens the frame and saves the arguments' words in it.
+--
+-- This also runs in a call that is about to abort, whose arguments may have any types. So it speaks
+-- only of words, and of the code's own plan instead of the activation's.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use ForEach, Placement, When
+from Rattle.assembler.specs.Lemmas.Bytes use
+    Writes, load-stored, load_cong, load_unchanged, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use
+    From, Goal, Runner, World, has_faulted, pass_reserves, set_register-twice
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, effective, load, set_bytes, set_flags, set_register, stored, wrap
+from Rattle.x64_refinement.specs.Convention use
+    Passing, Signature, Slot, Taken, after_argument, after_arguments, by_address, float_register,
+    float_slot, in_two_words, in_word, next_slot, next_word, none_taken, not_passed, slot_word,
+    stack_slot, take_next, word_register, word_slot
+from Rattle.x64_refinement.specs.Instructions use
+    Address, R10, R11, R8, R9, Rax, Rbp, Rcx, Rdi, Rdx, Register, Rsi, Rsp, Xmm
+from Rattle.x64_refinement.specs.Internal.Codegen use StoreWord
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Repr, above, all_types, below, depth_after, home, home_size, local_repr, locals_depth,
+    own_signature, plus, result_home, scalar_repr
+from Rattle.x64_refinement.specs.Internal.Prologue use
+    ExtendIfScalar, Fetch, OpenAnyFrame, OpenFrame, Receive, ReceiveAs, ReceiveFirst, SaveRegisters,
+    fixed_size, is_by_address, local_passing, taken_by
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, CanRead, CanWrite, DescribedIn, Heap, MayBuild, Reserves, at_address,
+    at_core, behind, entry_core, frame_base, frame_overflows, go, is_behind, stack_limit
+from Rattle.x64_refinement.specs.Lemmas.Copies use effective-plus
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Synchronizing use is_hidden
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    Kept, arguments_top, bounds, depth_after-suc, kept, own_exists, the_start
+from Rattle.x64_refinement.specs.Lemmas.Operands use
+    effective-below, run_check_stack, run_extend, run_lower_stack
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Parameters use
+    IsWithin, depth_grows, next_is_within, parameter_exists, take_next-stack, taken_by_all,
+    taken_grows, word_count, words_fit_home, ◌&◌
+from Rattle.x64_refinement.specs.Lemmas.Values use extend
+from Rattle.x64_refinement.specs.Linking use signature_in
+from RattleDenotation.Intrinsics use waiting
+from RattleDenotation.Program use Program
+from RattleDenotation.Tables use builds_tables
+from RattleFunction.Agreement use Encodes, has_byte, is_private
+from RattleFunction.Function use routine_of
+from RattleFunction.Operations use HasFaulted, resumed
+from RattleFunction.Processor use Setting
+from RattleFunction.Proofs.Blocks use any_at, by_equality
+from RattleFunction.Proofs.Frame use InFrame, Slots, Start, frame_at_start, is_spill, no_slots
+from RattleLanguage.Bytes use is_inside
+from RattleLanguage.Syntax use Function, Local, local_types
+from RattleLanguage.Value use Callee, Provenance
+from RattleMachine.Thread use Caller, Computation, at_node
+from RattleMemory.Memory use Memory
+from RattleTrees.Node use fault
+from RattleTrees.Proofs.Tree use root-node
+from RattleTrees.Tree use node
+from native.List use length
+from std.Bool use true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- A function's tree starts with these, and MIR waits at them until the prologue is over.
+abbrev pub entry_reserves : Program → Callee → Function → Reserves
+entry_reserves program callee f = record { frame = true; table = builds_tables f }
+
+pub faults_behind :
+    {linked : Linked} {runner : Runner linked} (goal : Goal runner) (w : World runner) (pc : ℕ)
+    (s : Core) (waiting : Reserves) (callers : List Caller)
+    → From goal (record w { thread = resumed (behind waiting (node fault)) callers }) pc s
+faults_behind goal w pc s waiting callers =
+    pass_reserves goal w pc s HasFaulted (λ _ is_fault. has_faulted is_fault)
+      (is_behind HasFaulted callers waiting (node fault)
+        (subst⁻¹ (λ n. HasFaulted (at_node n callers)) (root-node fault) tt))
+
+mod _ {linked : Linked} (this : Activation linked) where
+  abbrev pub first_heap : Heap
+  first_heap = record {
+    shared = record { memory = this.start.memory; tables = this.start.tables };
+    touched = this.start.touched;
+    reserves = entry_reserves this.host.setting.program this.site.callee this.plan.f;
+  }
+
+  pub may_instantiate : MayBuild first_heap
+  may_instantiate = refl
+
+  pub first_frame :
+      InFrame
+        (the_start this)
+        (DescribedIn this this.start.tables)
+        no_slots this.start.memory this.start.cpu.bytes
+  first_frame = frame_at_start {start = the_start this} this.is_entry.is_call.in_sync
+
+  pub is_free : (address : ℕ)
+      → (this.host.setting.stack.start ≤ address) × (address < arguments_top this)
+      → is_private this.host.setting this.start.memory address ≡ true
+  is_free address is_inside =
+      is_spill first_frame this.is_valid address is_inside.1
+        (grind_qf only (is_inside, (bounds this).3)) λ _ _ is_slot. absurd (cc only is_slot)
+
+  pub read_private : (h : Heap) (address size : ℕ)
+      → ((a : ℕ)
+          → (address ≤ a) × (a < address + size)
+          → is_private this.host.setting h.shared.memory a ≡ true)
+      → CanRead this h address size
+  read_private h address size is_hidden a low high = rw (is_hidden a (low, high))
+
+  pub write_private : (h : Heap) (address size : ℕ)
+      → ((a : ℕ)
+          → (address ≤ a) × (a < address + size)
+          → is_private this.host.setting h.shared.memory a ≡ true)
+      → CanWrite this h address size
+  write_private h address size is_hidden a low high = rw (is_hidden a (low, high))
+
+-- The code may write any private byte that isn't a caller's.
+pub frame_after_writes :
+    {setting : Setting} {start : Start setting} {Describes : Provenance → Type 0} {slots : Slots}
+    {memory : Memory} {bytes : ℕ → ℕ}
+    → InFrame start Describes slots memory bytes
+    → (new : ℕ → ℕ)
+    → ((a : ℕ)
+        → (new a ≡ bytes a)
+          ⊎ ((is_private setting memory a ≡ true) × ((a < start.top) ⊎ (start.is_lent a ≡ true))))
+    → InFrame start Describes slots memory new
+frame_after_writes {Describes} {memory} frame new changes = record {
+  agree = λ id found address is_found has.
+      subst⁻¹ (Encodes Describes memory (found.contents address))
+        (elim (changes address) [
+          | inl same ↦ same
+          | inr written ↦
+              absurd
+                (grind_qf only (written.0, any_at (has_byte address) memory id found is_found has))
+        ])
+        (frame.agree id found address is_found has);
+  grows = frame.grows;
+  blocks = frame.blocks;
+  are_new = frame.are_new;
+  keeps_callers = λ address is_above is_theirs.
+      grind_qf only
+        (changes address, is_above, is_theirs, frame.keeps_callers address is_above is_theirs);
+}
+
+below_wraps : (r : Register) (n : ℕ) (s : Core)
+    → n ≤ 2 ^ 64
+    → effective (below r n) s ≡ wrap (s.register r + 2 ^ 64 - n)
+below_wraps _ zero _ _ = omega only
+below_wraps _ (suc n) _ is_small = omega only is_small
+
+second_half : (depth : ℕ) (s : Core)
+    → (16 ≤ depth) × (depth ≤ 2 ^ 31) × (depth ≤ s.register Rbp) × (s.register Rbp < 2 ^ 47)
+    → effective (plus (below Rbp depth) 8) s ≡ s.register Rbp - depth + 8
+second_half zero _ is_deep = absurd (omega only is_deep)
+second_half (suc n) s is_deep =
+    effective-plus Rbp (below Rbp (suc n)) 8 s (inr refl, omega only is_deep) ∙ omega only is_deep
+
+-- The registers that bring the arguments.
+pub record Incoming : Type 0 where
+  pub words : List ℕ
+  pub floats : Xmm → ℕ
+  pub r10 : ℕ
+  pub r11 : ℕ
+
+abbrev pub incoming : Core → Incoming
+incoming s = record {
+  words = map s.register [ Rdi, Rsi, Rdx, Rcx, R8, R9 ];
+  floats = s.xmm;
+  r10 = s.register R10;
+  r11 = s.register R11;
+}
+
+same_word : (s t : Core)
+    → (incoming s).words ≡ (incoming t).words
+    → (index : ℕ) → s.register (word_register index) ≡ t.register (word_register index)
+same_word _ _ same zero = cc only same
+same_word _ _ same (suc zero) = cc only same
+same_word _ _ same (suc (suc zero)) = cc only same
+same_word _ _ same (suc (suc (suc zero))) = cc only same
+same_word _ _ same (suc (suc (suc (suc zero)))) = cc only same
+same_word _ _ same (suc (suc (suc (suc (suc _))))) = cc only same
+
+abbrev pub extend_if_scalar : Repr → (word : ℕ) → ℕ
+extend_if_scalar (scalar_repr kind) word = extend kind word
+extend_if_scalar _ word = word
+
+mod _ {linked : Linked} (this : Activation linked) (plan : Plan) where
+  abbrev pub HasSignature : Type 0
+  HasSignature =
+      signature_in this.host.linking this.host.setting (routine_of this.site) this.site.arguments
+      ≡ own_signature plan
+
+  pub top_is :
+      HasSignature
+      → arguments_top this
+        ≡ frame_base this + 16 + 8 * (taken_by plan (length plan.f.parameters)).stack
+  top_is has_signature = omega only ((bounds this).1,
+      ap (λ (it : Taken). it.stack)
+        (ap (λ (it : Signature). after_arguments it.parameters none_taken) has_signature
+          ∙ taken_by_all plan))
+
+  abbrev pub passed_word : Slot → ℕ
+  passed_word = slot_word this.host.setting (own_signature plan) (entry_core this)
+
+  abbrev pub home_at : Local → ℕ
+  home_at local = frame_base this - depth_after plan (suc local)
+
+  abbrev pub first_word : Local → ℕ
+  first_word local = passed_word (next_slot (local_passing plan local) (taken_by plan local))
+
+  abbrev pub second_word : Local → ℕ
+  second_word local = passed_word (next_word (take_next in_word (taken_by plan local)))
+
+  pub record IsReceived (bytes : ℕ → ℕ) (local : Local) : Type 0 where
+    pub first :
+        0 < word_count (local_passing plan local)
+        → load 8 (home_at local) bytes
+          ≡ wrap (extend_if_scalar (local_repr plan local) (first_word local))
+    pub second :
+        1 < word_count (local_passing plan local)
+        → load 8 (home_at local + 8) bytes ≡ wrap (second_word local)
+
+  abbrev pub FitsStack : Type 0
+  FitsStack =
+      (locals_depth plan ≤ plan.greatest_depth)
+      × (fixed_size plan ≤ 2 ^ 31)
+      × (stack_limit this + fixed_size plan ≤ frame_base this)
+
+  pub home_bounds :
+      FitsStack
+      → (local : Local) → local < length (local_types plan.f)
+      → (home_at local + home_size (local_repr plan local) + depth_after plan local
+          ≡ frame_base this)
+        × (16 ≤ depth_after plan local)
+        × (frame_base this ≤ home_at local + locals_depth plan)
+        × (8 * word_count (local_passing plan local) ≤ home_size (local_repr plan local))
+  home_bounds fits_stack local exists = omega only (fits_stack, depth_after-suc plan local,
+      depth_grows plan local local omega,
+      depth_grows plan (suc local) _ (own_exists plan local exists),
+      words_fit_home (local_repr plan local))
+
+  pub homes_in_order :
+      FitsStack
+      → (a b : Local) → a < b
+      → b < length (local_types plan.f)
+      → home_at b + home_size (local_repr plan b) ≤ home_at a
+  homes_in_order fits_stack a b is_before exists =
+      omega only ((home_bounds fits_stack b exists).0, depth_grows plan (suc a) b is_before)
+
+  pub still_received : {old : ℕ → ℕ} {local : Local}
+      → IsReceived old local
+      → (new : ℕ → ℕ)
+      → ((a : ℕ)
+          → (home_at local ≤ a) × (a < home_at local + home_size (local_repr plan local))
+          → new a ≡ old a)
+      → IsReceived new local
+  still_received {old} {local} received new same =
+      let has_room = words_fit_home (local_repr plan local) in
+      record {
+        first = λ has.
+            load_cong 8 _ _ old new
+              (λ i is_below. ap (λ n. n % 256) (same _ (omega only (is_below, has, has_room))))
+            ∙ received.first has;
+        second = λ has.
+            load_cong 8 _ _ old new
+              (λ i is_below. ap (λ n. n % 256) (same _ (omega only (is_below, has, has_room))))
+            ∙ received.second has;
+      }
+
+  pub record IsOpen (k : Kept) (registers : Incoming) : Type 0 where
+    pub fits_stack : FitsStack
+    pub has_registers : (k.rsp + fixed_size plan ≡ frame_base this) × (k.rbp ≡ frame_base this)
+    pub keeps_others : k.others ≡ (kept (entry_core this)).others
+    pub keeps_incoming : registers ≡ incoming (entry_core this)
+    pub saves_rbp : load 8 (frame_base this) k.bytes ≡ (entry_core this).register Rbp
+    pub writes :
+        (a : ℕ) → (k.bytes a ≡ this.start.cpu.bytes a) ⊎ ((k.rsp ≤ a) × (a < frame_base this + 8))
+
+  -- The result's address is saved, and so are the first `count` parameters.
+  pub record HasSaved (count : ℕ) (bytes : ℕ → ℕ) : Type 0 where
+    pub result :
+        (own_signature plan).result ≡ by_address
+        → load 8 (frame_base this - 16) bytes ≡ (entry_core this).register R11
+    pub parameters : (local : Local) → local < count → IsReceived bytes local
+
+pub stored_or_same : (count address word : ℕ) (bytes : ℕ → ℕ) (a : ℕ)
+    → (stored count address word bytes a ≡ bytes a) ⊎ ((address ≤ a) × (a < address + count))
+stored_or_same count address word bytes a =
+    grind_qf only ((stored_writes count address word bytes).keeps a)
+
+mod _ {linked : Linked} (this : Activation linked) (plan : Plan) where
+  abbrev new_base : ℕ
+  new_base = effective (below Rsp 8) (entry_core this)
+
+  abbrev with_base : Core
+  with_base =
+      set_register Rbp new_base
+        (set_bytes 8 new_base ((entry_core this).register Rbp) (entry_core this))
+
+  abbrev new_bottom : ℕ
+  new_bottom = effective (below Rbp (fixed_size plan)) with_base
+
+  mod _ (fits : (locals_depth plan ≤ plan.greatest_depth) × (fixed_size plan ≤ 2 ^ 31)) where
+    may_lower :
+        (frame_base this < 2 ^ 47)
+        × (fixed_size plan ≤ 2 ^ 63)
+        × (new_bottom ≡ wrap (frame_base this + 2 ^ 64 - fixed_size plan))
+    may_lower =
+        omega only
+          (bounds this, fits, below_wraps Rbp (fixed_size plan) with_base (omega only fits))
+
+    is_now_open :
+        stack_limit this + fixed_size plan ≤ frame_base this
+        → IsOpen this plan (kept (set_register Rsp new_bottom with_base)) (incoming with_base)
+    is_now_open has_room =
+        let entry = entry_core this in
+        let is_base : new_base ≡ frame_base this = omega only (bounds this) in
+        let has_rsp : new_bottom + fixed_size plan ≡ frame_base this =
+          omega only (has_room, may_lower) in
+        record {
+          fits_stack = (fits.0, fits.1, has_room);
+          has_registers = (has_rsp, is_base);
+          keeps_others = refl;
+          keeps_incoming = refl;
+          saves_rbp =
+              subst (λ a. load 8 a with_base.bytes ≡ entry.register Rbp) is_base
+                (omega only (load-stored 8 new_base (entry.register Rbp) entry.bytes,
+                  this.host.follows.are_words this.start.cpu.registers Rbp));
+          writes = λ a.
+              omega only
+                (stored_or_same 8 new_base (entry.register Rbp) entry.bytes a, is_base, has_rsp);
+        }
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    (plan : Plan) {from : ℕ} (to : ℕ) where
+  pub run_open_frame :
+      OpenFrame plan at from to
+      → ((s : Core) → IsOpen this plan (kept s) (incoming s) → At aim tree (first_heap this) to s)
+      → At aim tree (first_heap this) from (entry_core this)
+  run_open_frame given rest =
+      let code = given.code in
+      let may = may_lower this plan given.fact in
+      go code.first tt
+        (write_private this (first_heap this) (new_base this plan) 8 λ a inside.
+          is_free this a
+            (omega only (bounds this, this.is_entry.is_call.passes.is_above_limit, inside)))
+        refl
+        (go code.rest.first tt tt refl (
+          go code.rest.rest.first tt tt refl (
+            run_check_stack at to
+              {s = set_register Rsp (new_bottom this plan) (with_base this plan)} (frame_base this)
+              (fixed_size plan) code.rest.rest.rest (refl, may.0, may.1, may.2)
+              (λ _. frame_overflows refl)
+              λ _ has_room. rest _ (is_now_open this plan given.fact has_room))))
+
+  pub run_open_any_frame :
+      OpenAnyFrame plan at from to
+      → ((s : Core) → IsOpen this plan (kept s) (incoming s) → At aim tree (first_heap this) to s)
+      → At aim tree (first_heap this) from (entry_core this)
+  run_open_any_frame given rest =
+      let code = given.code in
+      let may = may_lower this plan given.fact in
+      go code.first tt
+        (write_private this (first_heap this) (new_base this plan) 8 λ a inside.
+          is_free this a
+            (omega only (bounds this, this.is_entry.is_call.passes.is_above_limit, inside)))
+        refl
+        (go code.rest.first tt tt refl (
+          go code.rest.rest.first tt tt refl (
+            run_lower_stack at to
+              {s = set_register Rax (new_bottom this plan) (with_base this plan)} Rax
+              (frame_base this) (fixed_size plan) code.rest.rest.rest (refl, may.0, may.1, may.2)
+              (λ _. frame_overflows refl)
+              λ _ has_room. rest _ (is_now_open this plan given.fact has_room))))
+
+  mod _ {s : Core} (is_opened : IsOpen this plan (kept s) (incoming s)) where
+    pub run_save : (target : Address) (r : Register) (address : ℕ)
+        → StoreWord target r at from to
+        → effective target s ≡ address
+        → (frame_base this ≤ address + locals_depth plan) × (address + 8 ≤ frame_base this)
+        → ((t : Core)
+            → IsOpen this plan (kept t) (incoming t)
+            → Writes address 8 s.bytes t.bytes
+            → load 8 address t.bytes ≡ wrap (s.register r)
+            → At aim tree (first_heap this) to t)
+        → At aim tree (first_heap this) from s
+    run_save target r address code is_address inside rest =
+        let limits = bounds this & is_opened.fits_stack & is_opened.has_registers & inside in
+        go code tt
+          (write_private this (first_heap this) _ 8
+            λ a is_inside. is_free this a (omega only (limits, is_address, is_inside)))
+          refl
+          (at_core (ap (λ a. set_bytes 8 a (s.register r) s) (sym is_address)) (
+            rest (set_bytes 8 address (s.register r) s)
+              (record {
+                fits_stack = is_opened.fits_stack;
+                has_registers = is_opened.has_registers;
+                keeps_others = is_opened.keeps_others;
+                keeps_incoming = is_opened.keeps_incoming;
+                saves_rbp =
+                    load_unchanged 8 _ (stored_writes 8 address (s.register r) s.bytes)
+                      (inr inside.1)
+                    ∙ is_opened.saves_rbp;
+                writes = λ a.
+                    omega only (stored_or_same 8 address (s.register r) s.bytes a,
+                      is_opened.writes a, limits);
+              })
+              (stored_writes 8 address _ s.bytes) (load-stored 8 address _ s.bytes)))
+
+    run_fetch :
+        HasSignature this plan
+        → (slot : Slot) → Fetch slot at from to
+        → IsWithin (taken_by plan (length plan.f.parameters)).stack slot
+        → At aim tree (first_heap this) to (set_register Rax (passed_word this plan slot) s)
+        → At aim tree (first_heap this) from s
+    run_fetch _ (word_slot index) code _ rest = go code tt tt refl (
+        at_core
+          (ap (λ n. set_register Rax n s)
+            (sym (
+              same_word s (entry_core this)
+                (ap (λ (it : Incoming). it.words) is_opened.keeps_incoming) index)))
+          rest)
+    run_fetch _ (float_slot index) code _ rest = go code tt tt refl (
+        at_core
+          (ap (λ (it : Incoming). set_register Rax (it.floats (float_register index)) s)
+            (sym is_opened.keeps_incoming))
+          rest)
+    run_fetch has_signature (stack_slot index) code is_within rest =
+        let limits =
+          bounds this
+          & is_opened.fits_stack
+          & is_opened.has_registers
+          & top_is this plan has_signature
+          & is_within in
+        let address = effective (above Rbp (16 + 8 * index)) s in
+        let place = (entry_core this).register Rsp + 8 + 8 * index in
+        let is_place : address ≡ place = omega only limits in
+        let is_word =
+          ap (λ a. load 8 a s.bytes) is_place
+          ∙ load_cong 8 place place this.start.cpu.bytes s.bytes
+              λ i _. omega only (is_opened.writes (place + i), (bounds this).1) in
+        go code tt
+          (read_private this (first_heap this) address 8
+            λ a inside. is_free this a (omega only (limits, is_place, inside)))
+          refl (at_core (ap (λ n. set_register Rax n s) (sym is_word)) rest)
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation}
+    (plan : Plan) (has_signature : HasSignature this plan) where
+  run_extend_if_scalar : {from : ℕ} (to : ℕ) (repr : Repr) (word : ℕ) (s : Core)
+      → ExtendIfScalar repr at from to
+      → At aim tree (first_heap this) to (set_register Rax (extend_if_scalar repr word) s)
+      → At aim tree (first_heap this) from (set_register Rax word s)
+  run_extend_if_scalar to (scalar_repr kind) word s code rest =
+      run_extend at to kind code (at_core (sym (set_register-twice Rax word _ s)) rest)
+  run_extend_if_scalar _ _ _ _ code rest = at_address code rest
+
+  mod _ {from : ℕ} (to : ℕ) {s : Core} (is_opened : IsOpen this plan (kept s) (incoming s))
+      (local : Local) (is_parameter : local < length plan.f.parameters) where
+    run_receive_first : (slot : Slot)
+        → ReceiveFirst plan slot local at from to
+        → IsWithin (taken_by plan (length plan.f.parameters)).stack slot
+        → 8 ≤ home_size (local_repr plan local)
+        → ((t : Core)
+            → IsOpen this plan (kept t) (incoming t)
+            → Writes (home_at this plan local) 8 s.bytes t.bytes
+            → load 8 (home_at this plan local) t.bytes
+              ≡ wrap (extend_if_scalar (local_repr plan local) (passed_word this plan slot))
+            → At aim tree (first_heap this) to t)
+        → At aim tree (first_heap this) from s
+    run_receive_first slot code is_within has_room rest =
+        let limits =
+          bounds this
+          & is_opened.has_registers
+          & home_bounds this plan is_opened.fits_stack local
+              (parameter_exists plan local is_parameter)
+          & depth_after-suc plan local
+          & has_room in
+        let t =
+          set_register Rax (extend_if_scalar (local_repr plan local) (passed_word this plan slot))
+            s in
+        run_fetch at plan code.middle is_opened has_signature slot code.first is_within (
+          run_extend_if_scalar code.rest.middle (local_repr plan local) _ s code.rest.first (
+            run_save at plan to {s = t} is_opened (home plan local) Rax (home_at this plan local)
+              code.rest.rest (effective-below Rbp _ t (omega only limits) ∙ omega only limits)
+              (omega only limits) rest))
+
+  run_receive : {from : ℕ} (to : ℕ) {s : Core}
+      → IsOpen this plan (kept s) (incoming s)
+      → (local : Local) → local < length plan.f.parameters
+      → Receive plan local at from to
+      → ((t : Core)
+          → IsOpen this plan (kept t) (incoming t)
+          → Writes (home_at this plan local) (home_size (local_repr plan local)) s.bytes t.bytes
+          → IsReceived this plan t.bytes local
+          → At aim tree (first_heap this) to t)
+      → At aim tree (first_heap this) from s
+  run_receive {from} to {s} is_opened local is_parameter whole rest =
+      by_passing (local_passing plan local) refl whole (taken_grows plan (suc local) _ is_parameter)
+    where
+      one_word :
+          word_count (local_passing plan local) ≡ 1
+          → ReceiveFirst plan
+              (next_slot (local_passing plan local) (taken_by plan local))
+              local at from to
+          → (take_next (local_passing plan local) (taken_by plan local)).stack
+            ≤ (taken_by plan (length plan.f.parameters)).stack
+          → At aim tree (first_heap this) from s
+      one_word is_one code is_within =
+          let has_room : 8 ≤ home_size (local_repr plan local) =
+            omega only (is_one, words_fit_home (local_repr plan local)) in
+          run_receive_first to is_opened local is_parameter _ code
+            (next_is_within (local_passing plan local) _ _ is_within) has_room
+            λ t opened changes loads.
+              rest t opened
+                (record { keeps = λ a outside. changes.keeps a (omega only (outside, has_room)) })
+                (record {
+                  first = λ _. loads;
+                  second = λ is_two. absurd (omega only (is_one, is_two));
+                })
+
+      by_passing : (passing : Passing)
+          → local_passing plan local ≡ passing
+          → ReceiveAs plan passing (taken_by plan local) local at from to
+          → (after_argument passing (taken_by plan local)).stack
+            ≤ (taken_by plan (length plan.f.parameters)).stack
+          → At aim tree (first_heap this) from s
+      by_passing not_passed is code _ = at_address code (
+          rest s is_opened (record { keeps = λ _ _. refl })
+            (record {
+              first = λ has. absurd (omega only (has, ap word_count is));
+              second = λ has. absurd (omega only (has, ap word_count is));
+            }))
+      by_passing in_two_words is code is_within =
+          let taken = taken_by plan local in
+          let later = take_next in_word taken in
+          let address = home_at this plan local in
+          let limits =
+            bounds this
+            & home_bounds this plan is_opened.fits_stack local
+                (parameter_exists plan local is_parameter)
+            & depth_after-suc plan local
+            & ap word_count is in
+          run_receive_first code.middle is_opened local is_parameter _ code.first
+            (next_is_within in_word taken _ (omega only (is_within, take_next-stack in_word later)))
+            (omega only limits)
+            λ t opened first loads_first.
+              let fetched = set_register Rax (second_word this plan local) t in
+              run_fetch at plan code.rest.middle opened has_signature _ code.rest.first
+                (next_is_within in_word later _ is_within)
+                (run_save at plan to {s = fetched} opened _ Rax (address + 8) code.rest.rest
+                  (second_half (depth_after plan (suc local)) fetched
+                      (omega only (limits, opened.has_registers, opened.fits_stack))
+                    ∙ omega only opened.has_registers)
+                  (omega only limits)
+                  λ u still_open second loads_second.
+                    rest u still_open
+                      (record {
+                        keeps = λ a outside.
+                            second.keeps a (omega only (outside, limits))
+                            ∙ first.keeps a (omega only (outside, limits));
+                      })
+                      (record {
+                        first =
+                            λ _. rw is (load_unchanged 8 address second (inl omega) ∙ loads_first);
+                        second = λ _. loads_second;
+                      }))
+      by_passing _ is code is_within = one_word (ap word_count is) (rw is code) (rw is is_within)
+
+  run_receive_all : {from : ℕ} (to count : ℕ) {s : Core}
+      → IsOpen this plan (kept s) (incoming s)
+      → HasSaved this plan 0 s.bytes
+      → count ≤ length plan.f.parameters
+      → ForEach count (Receive plan) at from to
+      → ((t : Core)
+          → IsOpen this plan (kept t) (incoming t)
+          → HasSaved this plan count t.bytes
+          → At aim tree (first_heap this) to t)
+      → At aim tree (first_heap this) from s
+  run_receive_all _ zero {s} is_opened saved _ code rest = at_address code (rest s is_opened saved)
+  run_receive_all to (suc local) is_opened none_yet is_parameter code rest =
+      let is_local = parameter_exists plan local is_parameter in
+      run_receive_all code.middle local is_opened none_yet (omega only is_parameter) code.first
+        λ t opened saved.
+          run_receive to opened local is_parameter code.rest λ u still_open changes received.
+            rest u still_open (record {
+              result = λ is.
+                  load_unchanged 8 _ changes
+                    (inr (omega only (home_bounds this plan opened.fits_stack local is_local)))
+                  ∙ saved.result is;
+              parameters = λ other is_below.
+                  by_equality other local
+                    (λ same. subst⁻¹ (IsReceived this plan u.bytes) same received)
+                    λ differs.
+                      let is_before : other < local = omega only (is_below, differs) in
+                      still_received this plan (saved.parameters other is_before) u.bytes
+                        λ a inside. changes.keeps a (
+                          inr (
+                            omega only (inside,
+                              homes_in_order this plan opened.fits_stack other local is_before
+                                is_local)));
+            })
+
+  pub run_save_registers : {from : ℕ} (to : ℕ) {s : Core}
+      → IsOpen this plan (kept s) (incoming s)
+      → SaveRegisters plan at from to
+      → ((t : Core)
+          → IsOpen this plan (kept t) (incoming t)
+          → HasSaved this plan (length plan.f.parameters) t.bytes
+          → At aim tree (first_heap this) to t)
+      → At aim tree (first_heap this) from s
+  run_save_registers {from} to {s} is_opened code rest =
+      by_result (own_signature plan).result refl code.first
+    where
+      receive : (t : Core)
+          → IsOpen this plan (kept t) (incoming t)
+          → ((own_signature plan).result ≡ by_address
+              → load 8 (frame_base this - 16) t.bytes ≡ (entry_core this).register R11)
+          → At aim tree (first_heap this) code.middle t
+      receive t opened has_result =
+          run_receive_all to _ opened
+            (record {
+              result = has_result;
+              parameters = λ _ is_below. absurd (omega only is_below);
+            })
+            omega code.rest rest
+
+      by_result : (passing : Passing)
+          → (own_signature plan).result ≡ passing
+          → When (is_by_address passing) (StoreWord result_home R11) at from code.middle
+          → At aim tree (first_heap this) from s
+      by_result by_address _ saving =
+          let limits =
+            bounds this
+            & is_opened.fits_stack
+            & is_opened.has_registers
+            & (depth_grows plan (length (all_types plan)) (length (all_types plan)) omega).0 in
+          run_save at plan code.middle is_opened result_home R11 (frame_base this - 16) saving
+            (omega only limits) (omega only limits)
+            λ t opened _ loads. receive t opened λ _. omega only (loads,
+              ap (λ (it : Incoming). it.r11) is_opened.keeps_incoming,
+              this.host.follows.are_words this.start.cpu.registers R11)
+      by_result _ is saving =
+          at_address saving (receive s is_opened λ is_address. absurd (cc only (is, is_address)))

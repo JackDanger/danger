@@ -1,0 +1,345 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the emitter's parts do to a core.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Written use Adds
+from Rattle.flat.types use emit-Place as Place, encode-Encoder as Encoder, encode-Rm as Rm
+from Rattle.flat_ir.specs.Meaning use
+    State, address, computed, extended, has_class, number, test, value
+from Rattle.flat_ir.specs.Operators use widened
+from Rattle.flat_ir.specs.Program use
+    Placement, Program, gives_value, has_right_sides, has_true_class, is_valid, nothing, op_at,
+    symbol_at
+from Rattle.flat_ir.specs.Words use Word, low_part, plain, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_machine.specs.Allocated use may_hold, overwrites_rdx
+from Rattle.flat_machine.specs.Internal.Selected use condition_of, is_straight, run
+use Rattle.flat_machine.specs.Internal.Shows
+from Rattle.flat_machine.specs.Internal.Shows use Spells, SpellsAbove, register_word, word_in
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64.specs.Flags use holds
+from Rattle.x64.specs.State use Core
+from RattleLanguage.Options use all
+from RattleLemmas.Memory use Permission, allowed, can_read, can_write, load_bytes, store_bytes
+from RattleLemmas.Processor use IsWellFormed
+from RattleTables.Table use IsIn
+from native.Bool use eqb, leb
+from std.Bool use Bool, cond, false, not, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+pub record Writes (old new : Encoder) (Do : List Line → Type 0) : Type 1 where
+  pub lines : List Line
+  pub adds : Adds old new lines
+  pub are_straight : all is_straight lines ≡ true
+  pub does : Do lines
+
+abbrev pub Symbols : Type 0
+Symbols = Symbol → ℕ
+
+pub record Reaches (place : Symbols) (lines : List Line) (core : Core) (Then : Core → Type 0)
+    : Type 0 where
+  pub new : Core
+  pub ran : run place lines core ≡ some new
+  pub holds : Then new
+
+abbrev pub Runs :
+    (If : Symbols → Core → Type 0) (Then : Symbols → (old new : Core) → Type 0) → List Line → Type 0
+Runs If Then lines =
+    (place : Symbols) (core : Core)
+    → ((symbol : Symbol) → place symbol < 2 ^ 47)
+    → IsWellFormed core
+    → If place core
+    → Reaches place lines core (Then place core)
+
+-- ## What stays
+
+pub record KeepsBut (changed : List ℕ) (old new : Core) : Type 0 where
+  pub fits : IsWellFormed new
+  pub rights : new.perm ≡ old.perm
+  pub registers : (register : ℕ)
+      → register < 32
+      → ¬ IsIn register changed
+      → register_word new register ≡ register_word old register
+  pub vectors : (register : ℕ)
+      → (16 ≤ register) × (register < 32)
+      → ¬ IsIn register changed
+      → new.vec (register - 16) ≡ old.vec (register - 16)
+
+abbrev pub Spares : (changed : List ℕ) (old new : Core) → Type 0
+Spares changed old new = KeepsBut changed old new × (new.mem ≡ old.mem)
+
+-- The word is put in a register and a slot of `size` bytes, each of which may be missing.
+pub record Puts (size : ℕ) (home : ℕ × ℕ) (word : ℕ) (changed : List ℕ) (old new : Core)
+    : Type 0 where
+  pub keeps : KeepsBut (home.0 ∷ changed) old new
+  pub bytes : (address : ℕ)
+      → (new.mem address ≡ old.mem address)
+        ⊎ ¬ (home.1 ≡ 0xffffffff)
+          × (old.gpr 4 + home.1 ≤ address)
+          × (address < old.gpr 4 + home.1 + size)
+  pub in_register : ¬ (home.0 ≡ 255) → register_word new home.0 ≡ word
+  pub in_slot : ¬ (home.1 ≡ 0xffffffff) → load_bytes new.mem 8 (old.gpr 4 + home.1) ≡ word
+
+-- No value lives in these.
+abbrev pub scratch : List ℕ
+scratch = [ 0, 11, 30, 31 ]
+
+-- ## Places
+
+abbrev pub place_of : Place → Shows.Place
+place_of (Place.Register register) = Shows.in_register register
+place_of (Place.Slot offset) = Shows.in_slot offset
+place_of (Place.Constant word) = Shows.constant word
+place_of (Place.Frame offset) = Shows.in_frame (widened offset)
+
+abbrev pub word_at : Core → Place → ℕ
+word_at core place = word_in core (place_of place)
+
+abbrev pub May : (can : Permission → Bool) → Core → (size at : ℕ) → Type 0
+May can core size at = (at + size < 2 ^ 63) × (allowed can core.perm size at ≡ true)
+
+abbrev pub CanRead : Core → Place → Type 0
+CanRead core (Place.Slot offset) = (offset < 2 ^ 31) × May can_read core 8 (core.gpr 4 + offset)
+CanRead _ _ = Unit
+
+-- All sixteen bytes of a float's place.
+abbrev pub whole_at : Core → Place → ℕ
+whole_at core (Place.Register own) = core.vec (own - 16)
+whole_at core (Place.Slot offset) = load_bytes core.mem 16 (core.gpr 4 + offset)
+whole_at _ _ = 0
+
+abbrev pub CanReadWhole : Core → Place → Type 0
+CanReadWhole core (Place.Slot offset) =
+    (offset < 2 ^ 31) × May can_read core 16 (core.gpr 4 + offset)
+CanReadWhole _ _ = Unit
+
+-- Words and floats don't change sides.
+abbrev pub CanMove : (to : ℕ) → Place → Type 0
+CanMove to (Place.Register from) = (to < 32) × (from < 32) × (leb 16 to ≡ leb 16 from)
+CanMove to _ = to < 32
+
+-- Only `ANY` is a constant that goes to an `xmm` register, and it takes no code.
+abbrev pub IsMoved : (to : ℕ) → Place → Type 0
+IsMoved to (Place.Constant _) = to < 16
+IsMoved to (Place.Frame _) = to < 16
+IsMoved _ _ = Unit
+
+abbrev pub Fetches : (to : ℕ) (from : Place) → List Line → Type 0
+Fetches to from =
+    Runs (λ _ core. CanRead core from)
+      λ _ old new.
+        Spares [ to ] old new × (IsMoved to from → register_word new to ≡ word_at old from)
+
+abbrev pub operand_for : Place → Rm
+operand_for (Place.Slot offset) = record { base = 4; index = 4; scale = 0; offset = offset }
+operand_for (Place.Register it) = record { base = it % 16; index = 4; scale = 4; offset = 0 }
+operand_for _ = record { base = 0; index = 4; scale = 4; offset = 0 }
+
+abbrev pub AreApart : List (ℕ × Place) → Type 0
+AreApart [] = Unit
+AreApart (first ∷ rest) = ¬ IsIn first.0 (map (λ (it : ℕ × Place). it.0) rest) × AreApart rest
+
+pub record CanBeMade (moves : List (ℕ × Place)) : Type 0 where
+  pub are_apart : AreApart moves
+  pub each : (to : ℕ) (from : Place)
+      → IsIn (to, from) moves
+      → CanMove to from × ¬ IsIn to [ 4, 31 ] × ¬ (from ≡ Place.Register 31)
+
+abbrev pub MakesAll : List (ℕ × Place) → List Line → Type 0
+MakesAll moves =
+    Runs (λ _ core. (to : ℕ) (from : Place) → IsIn (to, from) moves → CanRead core from)
+      λ _ old new.
+        Spares (31 ∷ map (λ (it : ℕ × Place). it.0) moves) old new
+        × ((to : ℕ) (from : Place)
+            → IsIn (to, from) moves
+            → IsMoved to from
+            → register_word new to ≡ word_at old from)
+
+abbrev pub CanKeep : (home : ℕ × ℕ) (result : ℕ) → Type 0
+CanKeep home result =
+    (result < 32) × ((home.0 ≡ 255) ⊎ CanMove home.0 (Place.Register result) × ¬ (home.0 ≡ 4))
+
+abbrev pub LeavesLowHalf : (left right : Place) → List Line → Type 0
+LeavesLowHalf left right =
+    Runs (λ _ core. CanRead core left × CanRead core right)
+      λ _ old new. new.gpr 0 ≡ word_at old left % 2 ^ 64 * (word_at old right % 2 ^ 64) % 2 ^ 64
+
+-- The bytes of the slot that a register is stored to.
+abbrev pub room_for : (result : ℕ) → ℕ
+room_for result = cond (leb 16 result) 16 8
+
+abbrev pub PutsAway : (home : ℕ × ℕ) (result : ℕ) → List Line → Type 0
+PutsAway home result =
+    Runs
+      (λ _ core.
+        ¬ (home.1 ≡ 0xffffffff)
+        → (home.1 < 2 ^ 31) × May can_write core (room_for result) (core.gpr 4 + home.1))
+      λ _ old. Puts (room_for result) home (register_word old result) [] old
+
+-- ## Operations
+
+-- From its first two operands alone.
+abbrev pub is_calculated : Kind → Bool
+is_calculated Kind.Incoming = false
+is_calculated Kind.Get = false
+is_calculated Kind.Load = false
+is_calculated Kind.Select = false
+is_calculated Kind.FloatMulAdd = false
+is_calculated Kind.DivideLong = false
+is_calculated Kind.Carry = false
+is_calculated Kind.Atomic = false
+is_calculated Kind.Lanes = false
+is_calculated Kind.LanesBy = false
+is_calculated Kind.Broadcast = false
+is_calculated Kind.SetLane = false
+is_calculated kind = gives_value kind
+
+mod _ (program : Program) where
+  abbrev pub Suits : (index : ℕ) → Place → Type 0
+  Suits index place =
+      let op = op_at program index in
+      elim place [
+        | Place.Register it ↦ (gives_value op.kind ≡ true) × (may_hold (eqb op.class 16) it ≡ true)
+        | Place.Slot _ ↦ gives_value op.kind ≡ true
+        | Place.Constant word ↦
+            (op.kind ≡ Kind.Constant)
+            × (word ≡ op.c + 2 ^ 32 * op.d)
+            × (word < 2 ^ 64)
+            × (op.class ≤ 8)
+        | Place.Frame offset ↦ (op.kind ≡ Kind.Frame) × (offset < 2 ^ 31) × (op.class ≡ 8)
+      ]
+
+  -- An operation of a shaped program, with the places of its first two operands.
+  pub record IsGiven (op : Op) (first second : Place) : Type 0 where
+    pub is_valid : is_valid op ≡ true
+    pub has_true_class : has_true_class program op ≡ true
+    pub has_right_sides : has_right_sides program op ≡ true
+    pub any_is_zero : op_at program 0 ≡ record nothing { kind = Kind.Constant; class = 0 }
+    pub has_first : Suits op.a first
+    pub has_second : Suits op.b second
+
+  -- The result's home, or the scratch register of its kind.
+  abbrev pub IsTarget : Op → (to : ℕ) → Type 0
+  IsTarget op to = (may_hold (eqb op.class 16) to ≡ true) ⊎ (to ≡ cond (eqb op.class 16) 31 0)
+
+  mod _ (placement : Placement) (now : State) (core : Core) where
+    pub record Has (index : ℕ) (place : Place) : Type 0 where
+      pub can_read : CanRead core place
+      pub spells : (word : Word)
+          → value program placement now index ≡ some word
+          → Spells (word_at core place) word
+            × (word_at core place < 256 ^ (op_at program index).class)
+      pub above :
+          (op_at program index).class ≡ 16
+          → CanReadWhole core place
+            × ((word : Word)
+                → value program placement now index ≡ some word
+                → SpellsAbove (whole_at core place) word)
+
+  mod _ (op : Op) (first second : Place) where
+    -- From every state that the core shows.
+    abbrev pub From :
+        (If : Placement → State → Symbols → Core → Type 0)
+        (Then : Placement → State → (old new : Core) → Type 0)
+        → List Line
+        → Type 0
+    From If Then lines =
+        (placement : Placement) (now : State)
+        → Runs
+            (λ place core.
+              Has placement now core op.a first
+              × Has placement now core op.b second
+              × If placement now place core)
+            (λ _. Then placement now) lines
+
+    pub record Yields (to result : ℕ) (word : Word) (old new : Core) : Type 0 where
+      pub spares : Spares (to ∷ scratch ++ cond (overwrites_rdx op) [ 2 ] []) old new
+      pub spells : Spells (register_word new result) word
+      pub fits : register_word new result < 256 ^ op.class
+
+    abbrev pub Computes : (to result : ℕ) → List Line → Type 0
+    Computes to result lines =
+        (result < 32)
+        × (leb 16 result ≡ leb 16 to)
+        × ((symbol : ℕ → ℕ) (word : Word)
+            → From
+                (λ placement now place core.
+                  ((index : ℕ) → symbol (suc index) ≡ place (symbol_at program index))
+                  × (core.gpr 14 ≡ now.thread_pointer)
+                  × (computed program placement now symbol op ≡ some word)
+                  × (has_class program placement now op word ≡ true))
+                (λ _ _. Yields to result word) lines)
+
+    abbrev pub ComputesWith : (third : Place) (to result : ℕ) → List Line → Type 0
+    ComputesWith third to result lines =
+        (result < 32)
+        × (leb 16 result ≡ leb 16 to)
+        × ((symbol : ℕ → ℕ) (word : Word)
+            → From
+                (λ placement now _ core.
+                  Has placement now core op.c third
+                  × (computed program placement now symbol op ≡ some word))
+                (λ _ _. Yields to result word) lines)
+
+    abbrev pub Compares : List Line → Type 0
+    Compares lines =
+        (answer : Bool)
+        → From (λ placement now _ _. test program placement now op ≡ some answer)
+            (λ _ _ old new.
+              Spares scratch old new × (holds (condition_of op.x) new.flags ≡ some answer))
+            lines
+
+    abbrev pub loaded : Placement → State → (bits : ℕ) → Word
+    loaded placement now bits =
+        cond (eqb op.class 16) (low_part op.width (plain bits) unknown)
+          (extended program placement now op (not (eqb op.c 0)) (plain bits))
+
+    abbrev pub Loads : (to : ℕ) → List Line → Type 0
+    Loads to lines =
+        (at : ℕ)
+        → From
+            (λ placement now _ core.
+              (address program placement now op ≡ some at)
+              × May can_read core op.width at
+              × (has_class program placement now op
+                    (loaded placement now (load_bytes core.mem op.width at))
+                  ≡ true))
+            (λ placement now old.
+              Yields to to (loaded placement now (load_bytes old.mem op.width at)) old)
+            lines
+
+    abbrev pub Stores : (word : Place) → List Line → Type 0
+    Stores word lines =
+        (at : ℕ)
+        → From
+            (λ placement now _ core.
+              (address program placement now op ≡ some at)
+              × May can_write core op.width at
+              × CanRead core word)
+            (λ _ _ old new.
+              KeepsBut scratch old new
+              × ((byte : ℕ)
+                  → new.mem byte
+                    ≡ store_bytes old.mem op.width at (word_at old word % 256 ^ op.width) byte))
+            lines
+
+    abbrev pub Copies : List Line → Type 0
+    Copies lines =
+        (to from : ℕ)
+        → From
+            (λ placement now _ core.
+              (number program placement now 8 op.a ≡ some to)
+              × (number program placement now 8 op.b ≡ some from)
+              × (May can_write core op.d to × May can_read core op.d from)
+              × ((to ≡ from) ⊎ (to + op.d ≤ from) ⊎ (from + op.d ≤ to)))
+            (λ _ _ old new.
+              KeepsBut scratch old new
+              × ((byte : ℕ)
+                  → new.mem byte ≡ store_bytes old.mem op.d to (load_bytes old.mem op.d from) byte))
+            lines

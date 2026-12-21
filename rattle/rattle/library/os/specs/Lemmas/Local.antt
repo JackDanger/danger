@@ -1,0 +1,153 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- For the function that names a `ThreadLocal<T>`.
+mod Local {𝓁} where
+from Prim.Native.Nat use suc, ℕ
+from Rattle.core.specs.Threads.AtomicWord use a_u32
+from Rattle.core.specs.Lemmas.Steps.ByHand {𝓁} use FindsAlive, callee_floor
+from Rattle.core.specs.Lemmas.Steps.Unlimited {𝓁} use unlimited_by
+from Rattle.core.specs.Unsafe.Limits use IsUnlimited
+use Rattle.core.types {𝓁} as core_types
+from Rattle.os.specs.Local use
+    FitsExit, alive_at_exit, definition, exit_depth, exit_limit, in_a_cell, local_name, node_value,
+    optional, slot_type
+use Rattle.os.types {𝓁} as types
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleDescriptions.Callable {𝓁} use Callable
+from RattleDescriptions.Calls use
+    Floor, MayLockAtExit, ThisCall, alive_for, needs_for, no_cost, panic
+from RattleDescriptions.DataType {𝓁} use fixed_in, parameter_in
+from RattleDescriptions.Function {𝓁} use cycle_measure
+from RattleDescriptions.Mode {𝓁} use Effects, panics_only_if, same_measure
+from RattleDescriptions.ThreadLocal {𝓁} use ThreadLocalItem
+from RattleDescriptions.Use {𝓁} use Basics, Use, mir_impl
+from RattleIntegers.Integer use pos
+from RattleLanguage.Syntax use u64
+from RattleLanguage.Types use instance_of, to_args
+from RattleLanguage.Value use ptr, Pointer, Value, aggregate, no_provenance, to_values
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Formula {𝓁} use Definition
+from RattleOwnership.Model use Model, number
+from RattleOwnership.Name {𝓁} use Name, concrete_of
+from RattleOwnership.Setting {𝓁} use
+    Setting, the_base, the_declarations, the_lifetimes, the_machine, the_notes
+from RattleOwnership.Stage use Alive, AtMost, IsAlive, Suffices, up_to
+from RattleSpecs.Accounts use Thread
+from RattleSpecs.Contract {𝓁} use the_logic
+from RattleSpecs.Forms.Needs use Offers
+from RattleSpecs.Steps {𝓁, 𝓁} use on_thread
+from RattleStatements.Goal {𝓁} use Budget, own_floor
+from RattleStatements.Mode {𝓁} use all_but_panics
+from RattleStatements.Proofs.Effects {𝓁} use lets_all_but_panics
+from RattleTriples.Measure use by_step, no_calls, shallower
+from RattleTypes.Stage use at_most_trans, at_most_unbounded, still_alive, suffices_out
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use Lift, inl, inr
+from std.Option use none
+from std.Path use refl, subst, sym, ◌≡◌
+
+abbrev pub no_value : Name → Value
+no_value T = aggregate (concrete_of (optional T)) 0 (to_values [])
+
+abbrev pub empty_local : Name → Value
+empty_local T =
+    let nowhere : Pointer = record { address = 0; provenance = no_provenance } in
+    let slot = aggregate (slot_type T) 0 (
+      to_values
+        [ node_value {𝓁} nowhere nowhere nowhere (Value.int u64 (pos 0)), a_u32 0,
+          no_value (in_a_cell T), ptr nowhere ]) in
+    let cell = instance_of core_types.cell-UnsafeCell-head.id (to_args [ slot_type T ]) in
+    aggregate (concrete_of (local_name T)) 0 (to_values [ aggregate cell 0 (to_values [ slot ]) ])
+
+-- The stage is the compiler's `NAME-stage`.
+abbrev pub a_local : Name → (stage : ℕ) → ThreadLocalItem
+a_local T stage = record {
+  type = λ _. local_name T;
+  model = number stage;
+  value = λ _. empty_local T;
+}
+
+abbrev no_witnesses : (stage level : ℕ) → Floor
+no_witnesses stage level = record {
+  measure = no_calls;
+  generic = no_cost;
+  during = [];
+  level = suc level;
+  alive = alive_at_exit stage level;
+  depth = exit_depth;
+  rank = 0;
+  is_deep = λ _ _. inl omega;
+}
+
+-- What a destructor is called with. Its size, if it is in a cycle of calls, is below the limit.
+abbrev pub at_exit : Budget → (limit stage level : ℕ) → Budget
+at_exit B limit stage level = record {
+  wanted = record { is_total = true; may = all_but_panics false };
+  callees = B.callees;
+  witnesses = record (no_witnesses stage level) { rank = B.callees; is_deep = λ _ _. inl omega };
+  size = limit;
+  measure = cycle_measure (suc B.callees) (suc limit) (no_witnesses stage level);
+  is_enough = same_measure;
+  is_deep = λ _ _. inl omega;
+}
+
+pub exit_is_unlimited : IsUnlimited (all_but_panics false)
+exit_is_unlimited =
+    let effects = panics_only_if (Lift {0, 𝓁} ⊥) in
+    unlimited_by effects (all_but_panics false) refl
+      (lets_all_but_panics effects false λ never. absurd never.lower)
+
+abbrev pub call_at_exit : (stage level : ℕ) → Ends → ThisCall
+call_at_exit stage level π =
+    record { ends = π; lock_limit = exit_limit level; alive = alive_at_exit stage level; depth = exit_depth }
+
+-- What an impl of `Drop` has to claim.
+abbrev pub ReturnsAtExit :
+    (stage level : ℕ) (T : Type 0) (total_if : ThisCall → T → Type 𝓁) (allows : ThisCall → T → Effects) → Ends → Type 𝓁
+ReturnsAtExit stage level T total_if allows π =
+    let this = call_at_exit stage level π in
+    ((value : T) → total_if this value) × ¬ ((value : T) × allows this value panic)
+
+abbrev pub first_impl : List Use → ℕ
+first_impl [] = 0
+first_impl (mir_impl id _ ∷ _) = id
+first_impl (_ ∷ rest) = first_impl rest
+
+pub fits_exit : (B : Budget) (limit stage level height : ℕ)
+    → let E = at_exit B limit stage level in
+      FitsExit stage level (needs_for E.wanted (callee_floor E height))
+fits_exit B limit stage level height = record {
+  has_limit = refl;
+  uses_lower = refl;
+  is_bounded = (tt, by_step (shallower (inr (refl, omega))));
+}
+
+-- What the function's `total_if` has to give. At level 0 this is `λ _ _ _ _. tt`.
+abbrev pub AsksForLevel : Callable → (level : ℕ) → Type 𝓁
+AsksForLevel c level =
+    (x : c.Ghost) (this : ThisCall) (m : Model) → (c.stated x).IsTotal this m → MayLockAtExit level this
+
+pub level_here : (is_total : Bool) (floor : Floor) (level : ℕ) (has : Alive)
+    → (is_total ≡ true → AtMost (up_to level) (alive_for is_total floor).exit_level)
+    → Suffices (alive_for is_total floor) has
+    → AtMost (up_to level) has.exit_level
+level_here true floor level has asked h =
+    at_most_trans (up_to level) floor.alive.exit_level has.exit_level (asked refl)
+      (suffices_out floor.alive has h).1
+level_here false _ level _ _ h =
+    subst (λ (a : Alive). AtMost (up_to level) a.exit_level) (sym h) (at_most_unbounded (up_to level))
+
+mod _ ⦃R : Resources⦄ ⦃S : Setting⦄ where
+  abbrev pub local_meaning : Name → Definition
+  local_meaning a =
+      definition (fixed_in a).self (parameter_in types.thread_local-ThreadLocal-head a 0)
+
+  pub alive_here : {G : Basics} (B : Budget) (stage : ℕ) (t : Thread)
+      → FindsAlive G B stage
+      → Offers (needs_for B.wanted (own_floor B)) t
+      → IsAlive stage t.alive
+  alive_here B stage t met offers =
+      let own = (needs_for B.wanted (own_floor B)).alive in
+      still_alive stage own t.alive (suffices_out own t.alive offers.1).0 met.0.satisfied.fact.lower

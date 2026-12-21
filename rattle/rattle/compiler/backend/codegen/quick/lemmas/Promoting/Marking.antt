@@ -1,0 +1,553 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The marks, from the last operation back to the first.
+
+from Prim.Native.Nat use bit_or, max, suc, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Cells use Peeks
+from Rattle.flat.specs.Internal.Marking use
+    Halves, HasEntries, HasOperands, IsBased, IsDropped, IsMarked, IsNeeded, IsNoted, IsSeenFrame,
+    IsSeenSet, IsTame, IsValue, KeepsWidths, Notes, NotesAccess, NotesUse, NotesWidth, Raises,
+    access_of, object_of, offset_of, size_of, unused, words_of
+from Rattle.flat.specs.Lemmas.Tables.Defaults use numbered_exists
+from Rattle.flat.specs.View use program_of
+from Rattle.flat.types use builder-Builder as Builder, promote-Accesses as Accesses
+from Rattle.flat_ir.specs.Program use IsShaped, op_at, third
+from Rattle.flat_ir.types use Kind, Op, Room
+from Rattle.flat_rules.specs.Rebuilt use HasWord, missing
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLists.Elements use is_below, or_is
+from RattleLists.Ends use or_filled
+from native.Bits use bit_or-lt-two-pow, two-pow-le-two-pow, two-pow-pos
+from native.Bool use eqb, ltb
+from native.List use
+    get_elem?, get_or, get_or-eq_default, get_or-set-ne, get_or-set_same, length, length-replicate,
+    length-set, replicate, set
+from native.Nat use pow-suc
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Tables
+
+mod _ {old new : List ℕ} {index level : ℕ} (raises : Raises old new index level) where
+  pub raised_so : index < length old → get_or new index 0 ≡ max (get_or old index 0) level
+  raised_so inside = rw raises.is_set (get_or-set_same old index _ 0 inside)
+
+  pub raised : index < length old → level ≤ get_or new index 0
+  raised inside = omega only (raised_so inside)
+
+  pub not_raised : (other : ℕ) → ¬ (other ≡ index) → get_or new other 0 ≡ get_or old other 0
+  not_raised other differs =
+      rw raises.is_set (get_or-set-ne old index other _ 0 λ same. differs (sym same))
+
+  pub not_lowered : (other : ℕ) → get_or old other 0 ≤ get_or new other 0
+  not_lowered other =
+      by_test (eqb other index)
+        (λ equal.
+          let same : other ≡ index = grind_qf only equal in
+          by_test (ltb index (length old))
+            (λ inside. rw same (omega only (raised_so (grind_qf only inside))))
+            λ past. rw (same, get_or-eq_default old 0 {n = index} (grind_qf only past)) omega)
+        λ differs. omega only (not_raised other (grind_qf only differs))
+
+  pub same_count : length new ≡ length old
+  same_count = rw raises.is_set (length-set old index _)
+
+pub halves : (old offset width : ℕ) (is_half : Bool)
+    → (is_half ≡ true → width ≡ 4)
+    → Halves old (bit_or old (cond is_half (2 ^ (offset / 8 % 32)) 0)) offset width
+halves old _ _ false _ size _ few = bit_or-lt-two-pow _ old 0 few (two-pow-pos _)
+halves old offset _ true four size (inside, small) few =
+    let early : offset / 8 % 32 < (size + 7) / 8 = omega only (four refl, inside, small) in
+    let bit = offset / 8 % 32 in
+    let below : 2 ^ suc bit ≤ 2 ^ ((size + 7) / 8) = two-pow-le-two-pow _ _ early in
+    bit_or-lt-two-pow _ old _ few (omega only (below, pow-suc 2 bit, two-pow-pos bit))
+
+-- ## The entries of objects
+
+pub record Keeps (b : Builder) (old new : List Accesses) : Type 0 where
+  pub same_length : length new ≡ length old
+  pub escapes :
+      (object : ℕ) → (access_of old object).escapes ≡ true → (access_of new object).escapes ≡ true
+  pub fresh : (object : ℕ)
+      → ((access_of old object).first ≡ missing)
+        × ((access_of old object).halved < 2 ^ words_of b object)
+      → ((access_of new object).first ≡ missing)
+        × ((access_of new object).halved < 2 ^ words_of b object)
+  pub widths : (object : ℕ) → KeepsWidths (access_of old object) (access_of new object)
+
+pub same_widths : (it : Accesses) → KeepsWidths it it
+same_widths _ was = was
+
+mod _ {b : Builder} {old new : List Accesses} {object : ℕ} (notes : Notes b old new object) where
+  pub noted_here : access_of new object ≡ notes.entry
+  noted_here = rw notes.is_set (get_or-set_same old object notes.entry unused notes.exists)
+
+  pub noted_elsewhere : (other : ℕ) → ¬ (other ≡ object) → access_of new other ≡ access_of old other
+  noted_elsewhere other differs =
+      rw notes.is_set (get_or-set-ne old object other _ unused λ same. differs (sym same))
+
+  by_object : (Holds : (other : ℕ) → Accesses → Type 0) (other : ℕ)
+      → Holds object notes.entry
+      → (¬ (other ≡ object) → Holds other (access_of old other))
+      → Holds other (access_of new other)
+  by_object Holds other here elsewhere =
+      by_test (eqb other object)
+        (λ equal.
+          let same : other ≡ object = grind_qf only equal in
+          subst (λ at. Holds at (access_of new at)) (sym same)
+            (subst (Holds object) (sym noted_here) here))
+        λ differs.
+          let apart : ¬ (other ≡ object) = grind_qf only differs in
+          subst (Holds other) (sym (noted_elsewhere other apart)) (elsewhere apart)
+
+  keeps_noting : Keeps b old new
+  keeps_noting = record {
+    same_length = rw notes.is_set (length-set old object _);
+    escapes = λ other.
+        by_object (λ at it. (access_of old at).escapes ≡ true → it.escapes ≡ true) other
+          notes.escapes λ _ was. was;
+    fresh = λ other.
+        by_object
+          (λ at it.
+            ((access_of old at).first ≡ missing) × ((access_of old at).halved < 2 ^ words_of b at)
+            → (it.first ≡ missing) × (it.halved < 2 ^ words_of b at))
+          other (λ (first, few). (notes.first ∙ first, notes.halved few)) λ _ was. was;
+    widths = λ other.
+        by_object (λ at it. KeepsWidths (access_of old at) it) other notes.widths
+          λ _. same_widths (access_of old other);
+  }
+
+mod _ {b : Builder} {old new : List Accesses} (keeps : Keeps b old new) where
+  still_tame : (object : ℕ) → IsTame b old object → IsTame b new object
+  still_tame object (inl escapes) = inl (keeps.escapes object escapes)
+  still_tame _ (inr small) = inr small
+
+  still_noted : (op : Op) → IsNoted b old op → IsNoted b new op
+  still_noted _ (inl escapes) = inl (keeps.escapes _ escapes)
+  still_noted op (inr (inside, small, has)) =
+      inr (inside, small, λ whole. has (grind_qf only (whole, keeps.widths (object_of b op))))
+
+mod _ (b : Builder) (old new : List Accesses) (op : Op) (it entry : Accesses)
+    (found : get_elem? old (object_of b op) ≡ some it)
+    (is_set : new ≡ set old (object_of b op) entry) where
+  was : access_of old (object_of b op) ≡ it
+  was = or_is old (object_of b op) unused found
+
+  now : access_of new (object_of b op) ≡ entry
+  now = rw is_set (get_or-set_same old _ entry unused (is_below old _ found))
+
+  pub notes_escape : entry ≡ record it { escapes = true } → NotesAccess b old new op
+  notes_escape same =
+      (record {
+        entry = entry;
+        exists = is_below old _ found;
+        is_set = is_set;
+        escapes = λ _. rw same refl;
+        first = rw (was, same) refl;
+        halved = rw (was, same) λ few. few;
+        widths = rw (was, same) (same_widths it);
+      },
+        rw (was, same) refl, inl (rw (now, same) refl))
+
+  pub notes_inside : (room : Room)
+      → get_elem? b.objects (object_of b op) ≡ some room
+      → (offset_of b op + op.width ≤ room.size) × (room.size ≤ 256)
+      → ((entry.is_used ≡ it.is_used) × (entry.escapes ≡ it.escapes)) × (entry.first ≡ it.first)
+      → Halves it.halved entry.halved (offset_of b op % 2 ^ 32) op.width
+      → NotesWidth it entry (offset_of b op % 2 ^ 32) op.width (Peeks op (offset_of b op % 2 ^ 32))
+      → NotesAccess b old new op
+  notes_inside room is_room inside ((used, escapes), first) halved (widths, has) =
+      let size : size_of b (object_of b op) ≡ room.size =
+        ap (λ (own : Room). own.size) (or_is b.objects _ _ is_room) in
+      (record {
+        entry = entry;
+        exists = is_below old _ found;
+        is_set = is_set;
+        escapes = rw was λ before. escapes ∙ before;
+        first = rw was first;
+        halved = rw (was, size) (halved room.size (omega only inside, inside.1));
+        widths = rw was widths;
+      },
+        rw was used,
+        inr (rw size inside.0, rw size inside.1,
+          rw now λ whole. elim (has whole) [
+            | inl (wide, aligned) ↦ inl (wide, omega only (aligned, inside))
+            | inr (load, half) ↦ inr (load, omega only (half, inside))
+          ]))
+
+-- ## The marks
+
+mod _ (b : Builder) where
+  pub none_marked :
+      IsMarked b
+        (replicate (length b.ops) 0)
+        (replicate (length b.objects) unused)
+        (replicate (length b.variables) 0)
+        (length b.ops)
+  none_marked =
+      let blank = λ (index : ℕ). or_filled (length b.ops) 0 index in
+      let fresh = λ (object : ℕ). or_filled (length b.objects) unused object in
+      record {
+        all_ops = length-replicate _ 0;
+        all_objects = length-replicate _ unused;
+        all_variables = length-replicate _ 0;
+        words = λ index _ marked. absurd (marked (blank index));
+        pending = λ index _ (marked, _). absurd (marked (blank index));
+        tame = λ object used. absurd (cc only (rw (fresh object) at used));
+        fresh = λ object. rw (fresh object) (refl, two-pow-pos _);
+        dropped = λ _ inside _. absurd (omega only inside);
+        operands = λ index _ marked. absurd (marked (blank index));
+        sets = λ index _ (marked, _). absurd (marked (blank index));
+        frames = λ index _ (marked, _). absurd (marked (blank index));
+      }
+
+  mod _ (position : ℕ) {marks : List ℕ} {accesses : List Accesses} {last_sets : List ℕ}
+      (old : IsMarked b marks accesses last_sets (position + 1)) where
+    abbrev op : Op
+    op = op_at (program_of b) position
+
+    by_position : (Goal : ℕ → Type 0) (at : ℕ)
+        → position ≤ at
+        → Goal position
+        → (position + 1 ≤ at → Goal at)
+        → Goal at
+    by_position Goal at late here later =
+        by_test (eqb at position)
+          (λ equal. let same : position ≡ at = grind_qf only equal in subst Goal same here)
+          λ differs. later (grind_qf only (late, differs))
+
+    pub has_entries : IsShaped (program_of b) → HasEntries b accesses op
+    has_entries shaped = record {
+      all_objects = old.all_objects;
+      own = shaped.frames_exist position;
+      base = shaped.frames_exist op.a;
+    }
+
+    pub passes_over : (later : List ℕ)
+        → IsNeeded b last_sets later op position (get_or marks position 0) false
+        → IsMarked b marks accesses later position
+    passes_over _ (inr (never, _)) = absurd (cc only never)
+    passes_over _ (inl (_, same, why)) =
+        let unmarked : get_or marks position 0 ≡ 0 = elim why [
+          | inr (blank, _) ↦ blank
+          | inl (is_set, _) ↦
+              by_test (eqb (get_or marks position 0) 0) (λ blank. grind_qf only blank)
+                λ marked. absurd (elim (old.words position (omega only) (grind_qf only marked)) [
+                  | inl gives ↦ cc only (rw is_set at gives)
+                  | inr (inl kind) ↦ cc only (kind, is_set)
+                  | inr (inr kind) ↦ cc only (kind, is_set)
+                ])
+        ] in
+        rw same (record {
+          all_ops = old.all_ops;
+          all_objects = old.all_objects;
+          all_variables = old.all_variables;
+          words = λ index early. old.words index (omega only early);
+          pending = λ index early. old.pending index (omega only early);
+          tame = old.tame;
+          fresh = old.fresh;
+          dropped = λ at (late, inside).
+              by_position (IsDropped b marks) at late
+                (λ _. elim why [
+                  | inl unread ↦ inr (inl unread)
+                  | inr (_, inl may) ↦ inl may
+                  | inr (_, inr frame) ↦ inr (inr frame)
+                ])
+                λ later. old.dropped at (later, inside);
+          operands = λ at late.
+              by_position (HasOperands b marks accesses) at late
+                (λ marked. absurd (marked unmarked)) (old.operands at);
+          sets = λ at late.
+              by_position (IsSeenSet b marks last_sets) at late
+                (λ (marked, _). absurd (marked unmarked)) (old.sets at);
+          frames = λ at late.
+              by_position (IsSeenFrame b marks accesses) at late
+                (λ (marked, _). absurd (marked unmarked)) (old.frames at);
+        })
+
+    -- The marks after the operation and its operands have theirs.
+    record AreRaised (new : List ℕ) (first : ℕ) : Type 0 where
+      same_length : length new ≡ length marks
+      more : (index : ℕ) → get_or marks index 0 ≤ get_or new index 0
+      itself : get_or new position 0 ≡ max (get_or marks position 0) 1
+      operands : (first ≤ get_or new op.a 0) × (3 ≤ get_or new op.b 0) × IsValue new (third op)
+      only : (index : ℕ)
+          → (get_or new index 0 ≡ get_or marks index 0)
+            ⊎ (index ≡ position)
+            ⊎ (index ≡ op.a)
+            ⊎ (((index ≡ op.b) ⊎ (index ≡ third op)) × ((index ≡ 0) ⊎ (2 ≤ get_or new index 0)))
+
+    three_raised : {one two three : List ℕ} {first : ℕ}
+        → (op.a < position) × (op.b < position) × (position < length marks)
+        → third op ≡ 0
+        → Raises marks one position 1 × Raises one two op.a first × Raises two three op.b 3
+        → AreRaised three first
+    three_raised {two = two} early no_third (own, a, second) = record {
+      same_length = same_count second ∙ same_count a ∙ same_count own;
+      more = λ index.
+          omega only (not_lowered own index, not_lowered a index, not_lowered second index);
+      itself =
+          not_raised second position (omega only early)
+          ∙ not_raised a position (omega only early)
+          ∙ raised_so own early.2;
+      operands =
+          (omega only (raised a (omega only (early, same_count own)), not_lowered second op.a),
+            raised second (omega only (early, same_count own, same_count a)), inl no_third);
+      only = λ index.
+          by_test (eqb index position) (λ equal. inr (inl (grind_qf only equal)))
+            λ not_own.
+              by_test (eqb index op.a) (λ equal. inr (inr (inl (grind_qf only equal))))
+                λ not_a.
+                  by_test (eqb index op.b)
+                    (λ equal.
+                      let same : index ≡ op.b = grind_qf only equal in
+                      let inside : op.b < length two =
+                        omega only (early, same_count own, same_count a) in
+                      inr (inr (inr (inl same, inr (rw same (omega only (raised second inside)))))))
+                    λ not_b. inl (
+                      not_raised second index (grind_qf only not_b)
+                      ∙ not_raised a index (grind_qf only not_a)
+                      ∙ not_raised own index (grind_qf only not_own));
+    }
+
+    four_raised : {one two three four : List ℕ} {first : ℕ}
+        → (op.a < position) × (op.b < position) × (third op < position) × (position < length marks)
+        → Raises marks one position 1 × Raises one two op.a first × Raises two three op.b 3
+        → Raises three four (third op) 3
+        → AreRaised four first
+    four_raised {four = four} early (own, a, second) last =
+        let has_a = raised a (omega only (early, same_count own)) in
+        let has_b = raised second (omega only (early, same_count own, same_count a)) in
+        let has_c =
+          raised last (omega only (early, same_count own, same_count a, same_count second)) in
+        record {
+          same_length = same_count last ∙ same_count second ∙ same_count a ∙ same_count own;
+          more = λ index. omega only (not_lowered own index, not_lowered a index,
+              not_lowered second index, not_lowered last index);
+          itself =
+              not_raised last position (omega only early)
+              ∙ not_raised second position (omega only early)
+              ∙ not_raised a position (omega only early)
+              ∙ raised_so own early.3;
+          operands = (omega only (has_a, not_lowered second op.a, not_lowered last op.a),
+              omega only (has_b, not_lowered last op.b), inr (omega only has_c));
+          only = λ index.
+              by_test (eqb index position) (λ equal. inr (inl (grind_qf only equal)))
+                λ not_own.
+                  by_test (eqb index op.a) (λ equal. inr (inr (inl (grind_qf only equal))))
+                    λ not_a.
+                      by_test (eqb index op.b)
+                        (λ equal.
+                          let same : index ≡ op.b = grind_qf only equal in
+                          inr (inr (
+                            inr (inl same,
+                              inr (rw same (omega only (has_b, not_lowered last op.b)))))))
+                        λ not_b.
+                          by_test (eqb index (third op))
+                            (λ equal.
+                              let same : index ≡ third op = grind_qf only equal in
+                              inr (inr (
+                                inr (inr same,
+                                  inr (
+                                    subst (λ at. 2 ≤ get_or four at 0) (sym same)
+                                      (omega only has_c))))))
+                            λ not_third. inl (
+                              not_raised last index (grind_qf only not_third)
+                              ∙ not_raised second index (grind_qf only not_b)
+                              ∙ not_raised a index (grind_qf only not_a)
+                              ∙ not_raised own index (grind_qf only not_own));
+        }
+
+    mod _ (shaped : IsShaped (program_of b)) (late : 0 < position) {new later : List ℕ}
+        {noted : List Accesses} {first : ℕ}
+        (needed : IsNeeded b last_sets later op position (get_or marks position 0) true)
+        (use_of : NotesUse b accesses noted op (get_or marks position 0) first)
+        (raised_now : AreRaised new first) where
+      keeps : Keeps b accesses noted
+      keeps = elim use_of [
+        | inl (_, _, notes, _, _) ↦ keeps_noting notes
+        | inr (inl (_, _, (notes, _, _))) ↦ keeps_noting notes
+        | inr (inr (_, _, same)) ↦ rw same (record {
+          same_length = refl;
+          escapes = λ _ was. was;
+          fresh = λ _ was. was;
+          widths = λ object. same_widths (access_of accesses object);
+        })
+      ]
+
+      still_used : (object : ℕ)
+          → (access_of accesses object).is_used ≡ true
+          → (access_of noted object).is_used ≡ true
+      still_used object = elim use_of [
+        | inl (_, _, notes, used, _) ↦
+            by_object notes (λ at it. (access_of accesses at).is_used ≡ true → it.is_used ≡ true)
+              object (λ _. used) λ _ was. was
+        | inr (inl (_, _, (notes, same, _))) ↦
+            by_object notes (λ at it. (access_of accesses at).is_used ≡ true → it.is_used ≡ true)
+              object (λ was. same ∙ was) λ _ was. was
+        | inr (inr (_, _, same)) ↦ rw same λ was. was
+      ]
+
+      tame : (object : ℕ) → (access_of noted object).is_used ≡ true → IsTame b noted object
+      tame object = elim use_of [
+        | inl (frame, _, notes, _, escapes) ↦
+            let marked : ¬ (get_or marks position 0 ≡ 0) = elim needed [
+              | inl (never, _, _) ↦ absurd (cc only never)
+              | inr (_, inl (is_set, _, _)) ↦ absurd (cc only (is_set, frame))
+              | inr (_, inr (_, _, if_frame)) ↦ if_frame frame
+            ] in
+            by_object notes (λ at it. it.is_used ≡ true → IsTame b noted at) object
+              (λ _. elim (old.pending position (late, omega only) (marked, frame)) [
+                | inl value ↦ inl (rw (noted_here notes) (escapes value))
+                | inr was ↦ still_tame keeps op.c was
+              ])
+              λ _ was. still_tame keeps object (old.tame object was)
+        | inr (inl (_, _, (notes, same, _))) ↦
+            by_object notes (λ at it. it.is_used ≡ true → IsTame b noted at) object
+              (λ was. still_tame keeps _ (old.tame _ (sym same ∙ was)))
+              λ _ was. still_tame keeps object (old.tame object was)
+        | inr (inr (_, _, same)) ↦ rw same (old.tame object)
+      ]
+
+      same_after : (at : ℕ) → position + 1 ≤ at → get_or new at 0 ≡ get_or marks at 0
+      same_after at after =
+          let (a, second, last) = shaped.operands_come_first position late in
+          elim (raised_now.only at) [
+            | inl same ↦ same
+            | inr (inl own) ↦ absurd (omega only (own, after))
+            | inr (inr (inl is_a)) ↦ absurd (omega only (is_a, a.0, after))
+            | inr (inr (inr (inl is_b, _))) ↦ absurd (omega only (is_b, second.0, after))
+            | inr (inr (inr (inr is_c, _))) ↦ absurd (omega only (is_c, last.0, after))
+          ]
+
+      still_value : (index : ℕ) → IsValue marks index → IsValue new index
+      still_value _ (inl any) = inl any
+      still_value index (inr value) = inr (omega only (value, raised_now.more index))
+
+      first_operand :
+          (2 ≤ get_or new op.a 0) ⊎ (IsBased b op × ¬ (get_or new op.a 0 ≡ 0) × IsNoted b noted op)
+      first_operand = elim use_of [
+        | inl (_, value, _, _, _) ↦ inl (omega only (value, raised_now.operands.0))
+        | inr (inl (based, base, (_, _, is_noted))) ↦
+            inr (based, omega only (base, raised_now.operands.0), is_noted)
+        | inr (inr (_, value, _)) ↦ inl (omega only (value, raised_now.operands.0))
+      ]
+
+      later_sets : (variable : ℕ) → get_or last_sets variable 0 ≤ get_or later variable 0
+      later_sets variable = elim needed [
+        | inl (never, _, _) ↦ absurd (cc only never)
+        | inr (_, inl (_, _, raises)) ↦ not_lowered raises variable
+        | inr (_, inr (_, same, _)) ↦ rw same (omega only)
+      ]
+
+      marks_one : IsMarked b new noted later position
+      marks_one =
+          let (a, second, last) = shaped.operands_come_first position late in
+          record {
+            all_ops = raised_now.same_length ∙ old.all_ops;
+            all_objects = keeps.same_length ∙ old.all_objects;
+            all_variables = elim needed [
+              | inl (never, _, _) ↦ absurd (cc only never)
+              | inr (_, inl (_, _, raises)) ↦ same_count raises ∙ old.all_variables
+              | inr (_, inr (_, same, _)) ↦ rw same old.all_variables
+            ];
+            words = λ index early marked. elim (raised_now.only index) [
+              | inl same ↦ old.words index (omega only early) (rw same at marked)
+              | inr (inl own) ↦ absurd (omega only (own, early))
+              | inr (inr (inl is_a)) ↦ subst (HasWord (program_of b)) (sym is_a) a.1
+              | inr (inr (inr (inl is_b, _))) ↦ subst (HasWord (program_of b)) (sym is_b) second.1
+              | inr (inr (inr (inr is_c, _))) ↦ subst (HasWord (program_of b)) (sym is_c) last.1
+            ];
+            pending = λ index early (marked, frame). elim (raised_now.only index) [
+              | inl same ↦ elim (old.pending index (omega only early) (rw same at marked, frame)) [
+                | inl value ↦ inl (omega only (value, same))
+                | inr was ↦ inr (still_tame keeps _ was)
+              ]
+              | inr (inl own) ↦ absurd (omega only (own, early))
+              | inr (inr (inl is_a)) ↦
+                  subst (λ at. (2 ≤ get_or new at 0) ⊎ IsTame b noted (op_at (program_of b) at).c)
+                    (sym is_a)
+                    (elim first_operand [
+                      | inl value ↦ inl value
+                      | inr (_, _, inl escapes) ↦ inr (inl escapes)
+                      | inr (_, _, inr inside) ↦ inr (inr inside.1)
+                    ])
+              | inr (inr (inr (_, inl any))) ↦ absurd (omega only (any, early))
+              | inr (inr (inr (_, inr value))) ↦ inl value
+            ];
+            tame = tame;
+            fresh = λ object. keeps.fresh object (old.fresh object);
+            dropped = λ at (after, inside).
+                by_position (IsDropped b new) at after
+                  (λ blank. absurd (omega only (blank, raised_now.itself)))
+                  λ beyond blank.
+                    old.dropped at (beyond, inside) (sym (same_after at beyond) ∙ blank);
+            operands = λ at after.
+                by_position (HasOperands b new noted) at after
+                  (λ _. (elim first_operand [ inl value ↦ inl (inr value) | inr based ↦ inr based ],
+                    inr (omega only raised_now.operands.1), raised_now.operands.2))
+                  λ beyond marked.
+                    let (own, other, final) =
+                      old.operands at beyond λ blank. marked (same_after at beyond ∙ blank) in
+                    (elim own [
+                      | inl value ↦ inl (still_value _ value)
+                      | inr (based, was, is_noted) ↦ inr (based,
+                          omega only (was, raised_now.more (op_at (program_of b) at).a),
+                          still_noted keeps (op_at (program_of b) at) is_noted)
+                    ],
+                      still_value _ other, still_value _ final);
+            sets = λ at after.
+                by_position (IsSeenSet b new later) at after
+                  (λ (_, is_set). elim needed [
+                    | inl (never, _, _) ↦ absurd (cc only never)
+                    | inr (_, inl (_, read, raises)) ↦
+                        (read, raised raises (rw old.all_variables (numbered_exists b op.c read)))
+                    | inr (_, inr (other, _, _)) ↦ absurd (other is_set)
+                  ])
+                  λ beyond (marked, is_set).
+                    let (read, early) =
+                      old.sets at beyond (λ blank. marked (same_after at beyond ∙ blank), is_set) in
+                    (read, omega only (early, later_sets (op_at (program_of b) at).c));
+            frames = λ at after.
+                by_position (IsSeenFrame b new noted) at after
+                  (λ (_, frame). elim use_of [
+                    | inl (_, _, notes, used, escapes) ↦
+                        rw (noted_here notes)
+                          (used, λ value. escapes (omega only (value, raised_now.itself)))
+                    | inr (inl ((access, _, _), _, _)) ↦ absurd (grind_qf only (access, frame))
+                    | inr (inr (other, _, _)) ↦ absurd (other frame)
+                  ])
+                  λ beyond (marked, frame).
+                    let same = same_after at beyond in
+                    let (used, escapes) =
+                      old.frames at beyond (λ blank. marked (same ∙ blank), frame) in
+                    (still_used _ used,
+                      λ value. keeps.escapes _ (escapes (omega only (value, same))));
+          }
+
+    pub marks_operands :
+        (seen : Op) (mark first : ℕ) {one two three new later : List ℕ} {noted : List Accesses}
+        → IsShaped (program_of b) × (0 < position)
+        → (seen ≡ op) × (get_elem? marks position ≡ some mark)
+        → IsNeeded b last_sets later seen position mark true
+          × NotesUse b accesses noted seen mark first
+        → Raises marks one position 1 × Raises one two seen.a first × Raises two three seen.b 3
+        → ((third seen ≡ 0) × (new ≡ three)) ⊎ Raises three new (third seen) 3
+        → IsMarked b new noted later position
+    marks_operands _ _ first (shaped, late) (is_op, is_mark) (needed, use_of) raises last =
+        let (a, second, final) = shaped.operands_come_first position late in
+        let same = or_is marks position 0 is_mark in
+        let inside = is_below marks position is_mark in
+        marks_one shaped late {first = first} (rw same (rw is_op at needed))
+          (rw same (rw is_op at use_of))
+          (elim last [
+            | inl (no_third, done) ↦
+                rw done
+                  (three_raised (a.0, second.0, inside) (rw is_op at no_third) (rw is_op at raises))
+            | inr more ↦
+                four_raised (a.0, second.0, final.0, inside) (rw is_op at raises) (rw is_op at more)
+          ])

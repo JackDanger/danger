@@ -1,0 +1,384 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which bytes are the function's, and what may change in them.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Rsp
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use load
+from Rattle.x64_refinement.specs.Convention use Holds, bytes_from, padded
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, holds_weaken
+from RattleDenotation.Expressions use Locals, update
+from RattleFunction.Agreement use IsWellFormed, has_byte, is_private
+from RattleFunction.Proofs.Blocks use any_at, by_equality
+from RattleFunction.Proofs.Frame use Grows, InFrame, grows_reflexive, is_spill, stays_encoded
+from RattleLanguage.Bytes use end_of
+from RattleLanguage.Syntax use Local
+from RattleLanguage.Value use Value
+from RattleMemory.Memory use Memory
+from RattleMini.Frames use Home, first_home, result_depth
+from RattleMini.Objects use size
+from RattleMiniProof.Invariant use
+    Activation, Described, HasValue, Heap, IsFrame, IsLaidOut, Scope, encoding_in, entry_core,
+    frame_pointer, is_temporary, rights_in, stack_pointer, the_frame, the_start
+from RattleMiniProof.Machine.Meaning use AllIn
+from RattleMiniProof.Machine.Scene use Fits, Scene
+from RattleMiniProof.Objects.Claims use IsOf
+from RattleMiniProof.Objects.Layouts use has_size
+from RattleMiniProof.Objects.Typing use is_of_type, size_of_value
+from native.Bool use eqb
+from std.Bool use cond, false, true
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub same_load : (count address : ℕ) (new old : ℕ → ℕ)
+    → ((a : ℕ) → address ≤ a → a < address + count → new a ≡ old a)
+    → load count address new ≡ load count address old
+unfolding load
+same_load zero _ _ _ _ = refl
+same_load (suc count) address new old same = rw (same address omega omega,
+    same_load count (address + 1) new old λ a low high. same a (omega only low) (omega only high))
+
+mod _ {linked : Linked} (this : Activation linked) where
+  abbrev pub arguments_top : ℕ
+  arguments_top = (the_start this).top
+
+  pub record IsOrdered : Type 0 where
+    pub has_reserve : this.host.setting.stack.start + 4112 ≤ stack_pointer this
+    pub has_frame : stack_pointer this + this.plan.size ≡ frame_pointer this
+    pub has_return : frame_pointer this + 16 ≤ arguments_top
+    pub is_inside : arguments_top ≤ end_of this.host.setting.stack
+    pub is_low : frame_pointer this + 16 < 2 ^ 47
+    pub has_plan :
+        (first_home ≤ this.plan.homes_end)
+        × (this.plan.homes_end ≤ this.plan.limit)
+        × (this.plan.limit ≤ this.plan.size)
+
+  pub is_ordered : IsOrdered
+  is_ordered =
+      let passed = this.is_entry.is_call.passes in
+      let bounds : (this.host.setting.stack.start + 4112 + this.plan.size + 8
+            ≤ (entry_core this).register Rsp)
+          × ((entry_core this).register Rsp + 8 ≤ arguments_top)
+          × (arguments_top ≤ end_of this.host.setting.stack) =
+        (omega only (passed.has_limit, this.has_room), omega,
+          omega only passed.has_result_place.is_above) in
+      let mapped =
+        this.is_valid.is_mapped ((entry_core this).register Rsp) (grind_qf only bounds) in
+      record {
+        has_reserve = omega only bounds;
+        has_frame = omega only bounds;
+        has_return = omega only bounds;
+        is_inside = bounds.2;
+        is_low = omega only (bounds, mapped);
+        has_plan = omega only this.is_planned.is_ordered;
+      }
+
+  pub frame_fits : Fits (the_frame this)
+  frame_fits = record {
+    pointer = omega only is_ordered.is_low;
+    thread = omega only this.is_entry.is_call.passes.has_thread_pointer;
+    places = λ item offset found. omega only (this.host.places_fit item offset found);
+  }
+
+  abbrev pub scene_of : (h : Heap) (bytes : ℕ → ℕ) → ((address : ℕ) → bytes address < 256) → Scene
+  scene_of h bytes are_bytes = record {
+    frame = the_frame this;
+    fits = frame_fits;
+    rights = rights_in this h;
+    bytes = bytes;
+    are_bytes = are_bytes;
+  }
+
+  abbrev pub home_address : Home → ℕ
+  home_address it = frame_pointer this - it.depth
+
+  abbrev pub IsSpare : (address : ℕ) → Type 0
+  IsSpare address =
+      (frame_pointer this ≤ address + first_home) × (address + result_depth < frame_pointer this)
+
+  -- The function keeps something here.
+  abbrev pub IsOwn : (address : ℕ) → Type 0
+  IsOwn address =
+      ((frame_pointer this ≤ address + this.plan.homes_end)
+        × (address + first_home < frame_pointer this))
+      ⊎ ((frame_pointer this ≤ address + result_depth) × (address < arguments_top))
+
+  -- A statement may write here.
+  abbrev pub IsScratch : Scope this → (address : ℕ) → Type 0
+  IsScratch scope address =
+      ((this.host.setting.stack.start ≤ address) × (address + scope.top < frame_pointer this))
+      ⊎ IsSpare address
+
+  pub record IsHome (it : Home) : Type 0 where
+    pub has_size : size this.context.declarations it.type ≡ some it.size
+    pub is_inside :
+        (first_home + padded it.size ≤ it.depth)
+        × (it.depth ≤ this.plan.homes_end)
+        × (home_address it + it.depth ≡ frame_pointer this)
+
+  pub home_facts : (local : Local) (it : Home) → this.plan.home local ≡ some it → IsHome it
+  home_facts local it found =
+      let (_, layout, _, _, has_layout, same, low, high) = this.is_planned.is_home local it found in
+      record {
+        has_size = has_size this.context.declarations it.type layout has_layout ∙ ap some same;
+        is_inside = (low, high, omega only (high, is_ordered.has_plan, is_ordered.has_frame));
+      }
+
+  pub homes_are_apart : (a b : Local) (first second : Home)
+      → ¬ (a ≡ b)
+      → this.plan.home a ≡ some first
+      → this.plan.home b ≡ some second
+      → (home_address first + padded first.size ≤ home_address second)
+        ⊎ (home_address second + padded second.size ≤ home_address first)
+  homes_are_apart a b first second differ has_first has_second =
+      let order : (a < b) ⊎ (b < a) = omega only differ in
+      let here = (home_facts a first has_first).is_inside.2 in
+      let there = (home_facts b second has_second).is_inside.2 in
+      elim order [
+        | inl before ↦ inr (
+            omega only
+              (here, there, this.is_planned.are_apart a b first second before has_first has_second))
+        | inr past ↦ inl (
+            omega only
+              (here, there, this.is_planned.are_apart b a second first past has_second has_first))
+      ]
+
+  pub value_is_of :
+      {memory : Memory} {bytes : ℕ → ℕ} {local : Local} {value : Value}
+      (has : HasValue this memory bytes local value)
+      → IsOf this.context.declarations value has.home.type
+  value_is_of {local} {value} has =
+      let (ty, _, listed, is_concrete, _, _, _, _) =
+        this.is_planned.is_home local has.home has.is_home in
+      let same : ty ≡ has.type = some-injective _ _ (sym listed ∙ has.has_type_listed) in
+      is_of_type this.context value has.type has.home.type (rw (← same) is_concrete) has.is_typed
+
+  pub still_holds : {memory later : Memory} {actual : ℕ → ℕ} {value : Value}
+      → Grows this.host.setting memory later
+      → Holds this.context.declarations (encoding_in this memory) value actual
+      → Holds this.context.declarations (encoding_in this later) value actual
+  still_holds grows = holds_weaken (stays_encoded (Described this) grows)
+
+  pub still_has_value :
+      {memory later : Memory} {bytes : ℕ → ℕ} {local : Local} {value : Value} (new : ℕ → ℕ)
+      (has : HasValue this memory bytes local value)
+      → Grows this.host.setting memory later
+      → ((address : ℕ)
+          → home_address has.home ≤ address
+          → address < home_address has.home + has.home.size
+          → new address ≡ bytes address)
+      → HasValue this later new local value
+  still_has_value {local} {value} new has grows same =
+      let sized =
+        size_of_value this.context.declarations value has.home.type has.home.size (value_is_of has)
+          (home_facts local has.home has.is_home).has_size in
+      record {
+        type = has.type;
+        home = has.home;
+        has_type_listed = has.has_type_listed;
+        is_home = has.is_home;
+        is_typed = has.is_typed;
+        holds =
+            holds_moves (bytes_from (home_address has.home) new) (still_holds grows has.holds)
+              λ i inside. same _ omega (omega only (inside, sized));
+      }
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {memory : Memory}
+    {bytes : ℕ → ℕ} (frame : IsLaidOut this scope memory bytes) where
+  mod _ {some_bytes : ℕ → ℕ} (well_formed : IsWellFormed this.host.setting memory some_bytes) where
+    pub is_unreachable : (address : ℕ)
+        → IsOwn this address ⊎ IsScratch this scope address
+        → is_private this.host.setting memory address ≡ true
+    is_unreachable address is_ours =
+        let order = is_ordered this in
+        let inside : (this.host.setting.stack.start ≤ address) × (address < arguments_top this) =
+          omega only (is_ours, order.has_reserve, order.has_frame, order.has_return, order.has_plan,
+            scope.has_top) in
+        is_spill frame.in_frame well_formed address inside.1
+          (grind_qf only (inside, order.is_inside))
+          λ id part is_block has.
+            let within : (part.addresses.start ≤ address) × (address < end_of part.addresses) =
+              grind_qf only has in
+            omega only
+              (within, scope.has_blocks id part is_block, is_ours, order.has_plan, scope.has_top)
+
+    -- Only bytes below the caller's that MIR can't reach have changed.
+    pub in_frame_after : (new : ℕ → ℕ)
+        → ((address : ℕ)
+            → (new address ≡ bytes address) ⊎ (IsOwn this address ⊎ IsScratch this scope address))
+        → InFrame (the_start this) (Described this) scope.blocks memory new
+    in_frame_after new changes =
+        let order = is_ordered this in
+        record {
+          agree = λ id block address found has. elim (changes address) [
+            | inl same ↦ rw same (frame.in_frame.agree id block address found has)
+            | inr is_ours ↦ absurd (
+                grind_qf only (is_unreachable address is_ours,
+                  any_at (has_byte address) memory id block found has))
+          ];
+          grows = frame.in_frame.grows;
+          blocks = frame.in_frame.blocks;
+          are_new = frame.in_frame.are_new;
+          keeps_callers = λ address above is_callers. elim (changes address) [
+            | inl same ↦ same ∙ frame.in_frame.keeps_callers address above is_callers
+            | inr is_ours ↦ absurd (omega only (is_ours, above, order.has_return, order.has_plan))
+          ];
+        }
+
+    mod _ (h : Heap) (same_memory : h.memory ≡ memory) (start count : ℕ) where
+      -- In the frame, and not in a block.
+      pub frame_is_readable :
+          stack_pointer this ≤ start
+          → ((a : ℕ) → start ≤ a → a < start + count → IsOwn this a ⊎ IsScratch this scope a)
+          → AllIn (rights_in this h).may_read start count
+      frame_is_readable above is_ours a low high =
+          let is_hidden : is_private this.host.setting h.memory a ≡ true =
+            rw same_memory (is_unreachable a (is_ours a low high)) in
+          let is_not : is_temporary this a ≡ false =
+            grind_qf only (above, low, (is_ordered this).has_reserve) in
+          grind_qf only (is_hidden, is_not)
+
+      pub frame_is_writable :
+          stack_pointer this ≤ start
+          → (start + count + 8 ≤ frame_pointer this) ⊎ (frame_pointer this ≤ start)
+          → ((a : ℕ) → start ≤ a → a < start + count → IsOwn this a ⊎ IsScratch this scope a)
+          → AllIn (rights_in this h).may_write start count
+      frame_is_writable above aside is_ours a low high =
+          let is_hidden : is_private this.host.setting h.memory a ≡ true =
+            rw same_memory (is_unreachable a (is_ours a low high)) in
+          let is_not : is_temporary this a ≡ false =
+            grind_qf only (above, low, (is_ordered this).has_reserve) in
+          grind_qf only (is_hidden, is_not, aside, low, high)
+
+    mod _ (h : Heap) (same_memory : h.memory ≡ memory) (it : Home) (facts : IsHome this it) where
+      pub home_is_readable : AllIn (rights_in this h).may_read (home_address this it) it.size
+      home_is_readable =
+          let order = is_ordered this in
+          frame_is_readable h same_memory _ _
+            (omega only (facts.is_inside, order.has_frame, order.has_plan))
+            λ _ low high. inl (inl (omega only (facts.is_inside, low, high)))
+
+      pub home_is_writable : AllIn (rights_in this h).may_write (home_address this it) it.size
+      home_is_writable =
+          let order = is_ordered this in
+          frame_is_writable h same_memory _ _
+            (omega only (facts.is_inside, order.has_frame, order.has_plan))
+            (inl (omega only facts.is_inside))
+            λ _ low high. inl (inl (omega only (facts.is_inside, low, high)))
+
+  pub still_laid_out : (later : Memory) (new : ℕ → ℕ)
+      → InFrame (the_start this) (Described this) scope.blocks later new
+      → ((address : ℕ)
+          → frame_pointer this ≤ address + result_depth
+          → address < frame_pointer this + 16
+          → new address ≡ bytes address)
+      → IsLaidOut this scope later new
+  still_laid_out _ new in_frame same =
+      let order = is_ordered this in
+      let is_deep : 64 ≤ frame_pointer this = omega only (order.has_frame, order.has_plan) in
+      record {
+        in_frame = in_frame;
+        has_return_address =
+            same_load 8 _ new bytes (λ a low high. same a (omega only low) (omega only high))
+            ∙ frame.has_return_address;
+        saves_rbp =
+            same_load 8 _ new bytes (λ a low high. same a (omega only low) (omega only high))
+            ∙ frame.saves_rbp;
+        has_image =
+            same_load 8 _ new bytes
+              (λ a low high. same a (omega only (low, is_deep)) (omega only (high, is_deep)))
+            ∙ frame.has_image;
+        has_result_address =
+            same_load 8 _ new bytes
+              (λ a low high. same a (omega only (low, is_deep)) (omega only (high, is_deep)))
+            ∙ frame.has_result_address;
+      }
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals}
+    {memory : Memory} {bytes : ℕ → ℕ} (frame : IsFrame this scope locals memory bytes) where
+  pub with_others_changes : (later : Memory) (new : ℕ → ℕ)
+      → Grows this.host.setting memory later
+      → InFrame (the_start this) (Described this) scope.blocks later new
+      → ((address : ℕ) → IsOwn this address → new address ≡ bytes address)
+      → IsFrame this scope locals later new
+  with_others_changes later new grows in_frame same = record {
+    is_laid_out = still_laid_out frame.is_laid_out later new in_frame λ address low high.
+        same address (inr (low, omega only (high, (is_ordered this).has_return)));
+    has_values = λ local value is_set.
+        let has = frame.has_values local value is_set in
+        let facts = home_facts this local has.home has.is_home in
+        still_has_value this new has grows
+          λ address low high. same address (inl (omega only (facts.is_inside, low, high)));
+  }
+
+  mod _ {some_bytes : ℕ → ℕ} (well_formed : IsWellFormed this.host.setting memory some_bytes) where
+    pub with_scratch : (new : ℕ → ℕ)
+        → ((address : ℕ) → (new address ≡ bytes address) ⊎ IsScratch this scope address)
+        → IsFrame this scope locals memory new
+    with_scratch new changes =
+        with_others_changes memory new grows_reflexive
+          (in_frame_after frame.is_laid_out well_formed new λ address. elim (changes address) [
+            | inl same ↦ inl same
+            | inr is_scratch ↦ inr (inr is_scratch)
+          ])
+          λ address is_own. elim (changes address) [
+            | inl same ↦ same
+            | inr is_scratch ↦
+                absurd (omega only (is_own, is_scratch, scope.has_top, (is_ordered this).has_plan))
+          ]
+
+    -- One local has a new value.
+    pub with_value :
+        (target : Local) (value : Value) (new : ℕ → ℕ) (has : HasValue this memory new target value)
+        → ((address : ℕ)
+            → (new address ≡ bytes address)
+              ⊎ ((home_address this has.home ≤ address)
+                  × (address < home_address this has.home + padded has.home.size))
+              ⊎ IsScratch this scope address)
+        → IsFrame this scope (update locals target value) memory new
+    with_value target value new has changes =
+        let order = is_ordered this in
+        let facts = home_facts this target has.home has.is_home in
+        record {
+          is_laid_out =
+              still_laid_out frame.is_laid_out memory new
+                (in_frame_after frame.is_laid_out well_formed new λ address.
+                  elim (changes address) [
+                    | inl same ↦ inl same
+                    | inr (inl inside) ↦ inr (inl (inl (omega only (inside, facts.is_inside))))
+                    | inr (inr is_scratch) ↦ inr (inr is_scratch)
+                  ])
+                λ address low high. elim (changes address) [
+                  | inl same ↦ same
+                  | inr other ↦
+                      absurd
+                        (omega only (other, low, facts.is_inside, scope.has_top, order.has_plan))
+                ];
+          has_values = λ local found is_set.
+              by_equality local target
+                (λ same.
+                  let test : eqb local target ≡ true = grind_qf only same in
+                  let is_value : value ≡ found =
+                    some-injective _ _
+                      (sym (ap (λ b. cond b (some value) (locals local)) test) ∙ is_set) in
+                  rw (same, ← is_value) has)
+                λ differs.
+                  let test : eqb local target ≡ false = grind_qf only differs in
+                  let old =
+                    frame.has_values local found
+                      (sym (ap (λ b. cond b (some value) (locals local)) test) ∙ is_set) in
+                  let place = home_facts this local old.home old.is_home in
+                  let apart =
+                    homes_are_apart this local target old.home has.home differs old.is_home
+                      has.is_home in
+                  still_has_value this new old grows_reflexive λ address low high.
+                    elim (changes address) [
+                      | inl same ↦ same
+                      | inr other ↦ absurd (
+                          omega only (other, low, high, apart, place.is_inside, scope.has_top,
+                            order.has_plan))
+                    ];
+        }

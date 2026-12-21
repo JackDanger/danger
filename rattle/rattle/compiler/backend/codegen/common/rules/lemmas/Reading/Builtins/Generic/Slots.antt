@@ -1,0 +1,158 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Reading the slots of a type's table.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.o3_interface.specs.Lowered use MirState, memory_at
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Arguments use
+    IsRequired, stays_term_table
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Cache use
+    past_slot, word_is_fixed, word_is_inside
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Words use loads_after
+from Rattle.o3_rules.specs.Lemmas.Reading.Within use Sees
+from Rattle.o3_tracking.specs.Activation use Activation, setting
+from Rattle.o3_tracking.specs.Known use Known
+from Rattle.o3_tracking.specs.Reading.Builtins.Finding use FindsWord, LoadsFilled
+from Rattle.o3_tracking.specs.Reading.Builtins.Tables use FindsTerm, declared
+from Rattle.o3_tracking.specs.Reading.Laws use Obeys
+from Rattle.o3_tracking.specs.Reading.Reader use IsMore, Reader, Taken
+from Rattle.o3_tracking.specs.Reading.Tables use ReadsTerm
+from Rattle.wide_run.specs.Run use Bytes, perm_of
+from Rattle.x64_refinement.specs.Internal.Thunk use is_named_term
+from RattleDenotation.Context use Context
+from RattleIntegers.Integer use negsuc, ℤ
+from RattleLanguage.Layout use Layout, layout_of
+from RattleLanguage.Options use bind, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Term, TermIndex, named_term
+from RattleLanguage.Types use
+    Concrete, Declarations, Environment, add_terms, concrete_term, instance_of, instantiate, lookup,
+    part_of, to_args
+from RattleLemmas.Memory use can_write
+from RattleMachine.Thread use Computation
+from RattleTables.Format use size_at
+from RattleTables.Proofs.Lists use in_back, in_front
+from native.Bool use eqb
+from native.List use get_elem?, length, length-append, length-map
+from std.Bool use false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub filled_is_fixed : (this : Activation) {now : MirState} (bytes : Bytes) (at n : ℕ)
+    → Sees this now
+    → now.tables.view.word at ≡ some n
+    → (i : ℕ) → i < 8
+    → can_write (perm_of (memory_at this.frame now bytes) (at + i)) ≡ false
+filled_is_fixed this _ at n sees found i small = elim (word_is_fixed this at n sees found i small) [
+  | inl cached ↦ grind_qf only (sees.well_formed.cache_is_apart (at + i) cached.0,
+      sees.well_formed.image_is_apart (at + i) (grind_qf only cached))
+  | inr constant ↦ grind_qf only constant
+]
+
+-- ## A term's table
+
+pub reads_term :
+    {it : Reader} ⦃laws : Obeys it⦄ {taken more : Taken} {from middle to : it.Code}
+    {term : TermIndex} {offset : ℤ} {table result : it.Word}
+    → IsMore it taken more
+    → it.IsEarly more table
+    → FindsTerm it taken from middle term table
+    → LoadsFilled it more middle to table offset result
+    → ReadsTerm it taken from to term offset result
+reads_term {it} {term = term} grows early finding loading = record {
+  reads = λ locals now tree value Holds stays found filled.
+      loads_after Holds grows early (stays_term_table it term value, stays)
+        (finding.finds locals now tree value found) loading λ address view. filled view address;
+}
+
+mod _ {it : Reader} {taken : Taken} {from to : it.Code} {term : TermIndex} {result : it.Word}
+    (locals : Known) (now : MirState) (tree : Computation) (value : Concrete)
+    (found : lookup it.context.environment term ≡ some value) where
+  pub reads_size : (layout : Layout)
+      → ReadsTerm it taken from to term (negsuc 7) result
+      → IsRequired it term
+      → layout_of (declared it) value ≡ some layout
+      → FindsWord it taken from to locals now tree (λ _ _. Unit) result λ n _. n ≡ layout.size
+  reads_size layout code listed has_layout =
+      code.reads locals now tree value _ (λ _ _ _ _ same. same) found
+        λ _ table cache small (_, ready).
+          let (_, words) = ready listed in
+          (words.layout.size,
+            rw (past_slot table size_at 7 refl (word_is_inside cache _ _ words.words.0) small)
+              words.words.0,
+            rw (some-injective words.layout layout (sym words.has_layout ∙ has_layout)))
+
+-- ## Named types
+
+abbrev pub IsNamed : Concrete → Type 0
+IsNamed (instance_of _ _) = Unit
+IsNamed _ = ⊥
+
+mod _ (declarations : Declarations) where
+  abbrev part : Concrete → ℕ → Option Concrete
+  part = part_of declarations declarations.limits.max_type_depth
+
+  abbrev adding : List Term → Environment → Environment
+  adding = add_terms declarations.target part
+
+  keeps_earlier : (terms : List Term) (earlier : Environment) (index : ℕ)
+      → index < length earlier
+      → get_elem? (adding terms earlier) index ≡ get_elem? earlier index
+  keeps_earlier [] _ _ _ = refl
+  keeps_earlier (term ∷ rest) earlier index inside =
+      let new : Environment = [ concrete_term declarations.target part earlier term ] in
+      keeps_earlier rest (earlier ++ new) index (omega only (inside, length-append earlier new))
+      ∙ in_front earlier new index inside
+
+  named_value : (term : Term) (earlier : Environment) (ty : Concrete)
+      → is_named_term (some term) ≡ true
+      → concrete_term declarations.target part earlier term ≡ some ty
+      → IsNamed ty
+  named_value (named_term id indices) earlier _ _ found =
+      let (arguments, _, same) =
+        bind_found (traverse (lookup earlier) indices) (λ it. some (instance_of id (to_args it)))
+          found in
+      subst IsNamed (some-injective _ _ same) tt
+  named_value _ _ _ never _ = absurd (cc only never)
+
+  named_among : (terms : List Term) (earlier : Environment) (position index : ℕ) (ty : Concrete)
+      → index ≡ length earlier + position
+      → is_named_term (get_elem? terms position) ≡ true
+      → lookup (adding terms earlier) index ≡ some ty
+      → IsNamed ty
+  named_among [] _ _ _ _ _ never _ = absurd (cc only never)
+  named_among (term ∷ rest) earlier zero index ty is_index named found =
+      let new : Environment = [ concrete_term declarations.target part earlier term ] in
+      let is_there =
+        keeps_earlier rest (earlier ++ new) index (omega only (is_index, length-append earlier new))
+        ∙ ap (get_elem? (earlier ++ new)) is_index
+        ∙ in_back earlier new 0 in
+      named_value term earlier ty named
+        (ap (λ (it : Option (Option Concrete)). bind it λ inner. inner) (sym is_there) ∙ found)
+  named_among (term ∷ rest) earlier (suc position) index ty is_index named found =
+      let new : Environment = [ concrete_term declarations.target part earlier term ] in
+      named_among rest (earlier ++ new) position index ty
+        (omega only (is_index, length-append earlier new)) named found
+
+pub term_is_named : (it : Reader) (term : TermIndex) (value : Concrete)
+    → let generics = it.call.function.generics in
+      generics.parameter_count ≤ term
+      → is_named_term (get_elem? generics.terms (term - generics.parameter_count)) ≡ true
+      → lookup it.context.environment term ≡ some value
+      → IsNamed value
+term_is_named it term value is_late named found =
+    let declarations = (setting it.call).program.declarations in
+    let generics = it.call.function.generics in
+    let arguments = it.call.site.callee.generic_args in
+    let (environment, is_made, same) =
+      bind_found (instantiate declarations generics arguments) _ it.has_context in
+    let (counted, is_added) =
+      only_if_found (eqb (length arguments) generics.parameter_count) _ is_made in
+    let is_environment : environment ≡ it.context.environment =
+      ap (λ (own : Context). own.environment) (some-injective _ it.context same) in
+    named_among declarations generics.terms (map some arguments) (term - generics.parameter_count)
+      term value (grind_qf only (is_late, counted, length-map {B = Option Concrete} arguments some))
+      named (rw (is_added ∙ is_environment) found)

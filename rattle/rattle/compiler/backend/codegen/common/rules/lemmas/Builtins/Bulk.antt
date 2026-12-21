@@ -1,0 +1,512 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Copying, filling and comparing many bytes.
+
+pub mod Moving
+pub mod Repeating
+pub mod Ordering
+pub mod Counting
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mid.specs.Graph use Code
+from Rattle.mid.specs.Meaning use Regs, operand, suits
+from Rattle.mid.types use Operand, Work
+from Rattle.o3_interface.specs.Held use ◌≼◌
+from Rattle.o3_interface.specs.Lowered use MirState, held_at
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use no_action
+from Rattle.o3_rules.specs.Lemmas.Builtins.Addresses use usize_in
+from Rattle.o3_rules.specs.Lemmas.Builtins.Bulk.Ordering use AreDigits, is_ordered
+from Rattle.o3_rules.specs.Lemmas.Builtins.Memory use
+    Alters, AreShared, HasLoaded, MayRead, MayWrite, finds_after_load, finds_by_storing,
+    still_loaded, still_reads
+from Rattle.o3_rules.specs.Lemmas.Builtins.Operating use
+    AreExactlyIn, IsExactlyIn, number_in, pointer_in
+from Rattle.o3_rules.specs.Lemmas.Finishing use finishing_rule
+from Rattle.o3_rules.specs.Lemmas.Following use as_tree, at_fault, knowing, moved_to
+from Rattle.o3_rules.specs.Lemmas.Machine.Accesses use HasStepped
+from Rattle.o3_rules.specs.Lemmas.Reading.Mid use mid_obeys
+from Rattle.o3_rules.specs.Lemmas.Within use finds_by_computing, finds_given, finds_learning
+from Rattle.o3_tracking.specs.Activation use Agrees, Public, Stands
+from Rattle.o3_tracking.specs.Builtins.Bulk use IsAnswer, IsOrdering, Yields, transferring
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, Shows, this, types
+from Rattle.o3_tracking.specs.Numbers use IsNumberOf
+from Rattle.o3_tracking.specs.Shared.Loans use AreHidden
+from Rattle.o3_tracking.specs.Statements use DoesStatement, Facts, ground_at
+from Rattle.o3_tracking.specs.Within use IsMore, Sets, Taken
+from Rattle.wide_run.specs.Run use AreBytes, Bytes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use number_found
+from RattleDenotation.Bulk use Transfer, bulk_transfer, comparing, finally, loading, storing
+from RattleDenotation.Context use Action, as_number, as_usize, gives
+from RattleDenotation.Denotation use finish_with, or_fault, run_action, run_transfer
+from RattleDenotation.Expressions use read
+from RattleDenotation.Operations use Call, Op
+from RattleIntegers.Integer use negsuc, pos
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use byte_number, in_range, range, read_number
+from RattleLanguage.Operators use ordering
+from RattleLanguage.Options use bind, only_if, traverse
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use
+    BulkOp, Local, compare_bytes, copy_bytes, copy_nonoverlapping, fill_bytes, i8, u8
+from RattleLanguage.Target use big_endian
+from RattleLanguage.Value use
+    Byte, Pointer, Value, byte, int, no_provenance, ptr, to_bits, uninit, unit
+from RattleMachine.Thread use Thread
+from RattleTrees.Node use ◌⊕◌
+from RattleTrees.Proofs.Tree use bind_assoc, fault-bind, node-bind, pure-bind
+from RattleTrees.Tree use Tree, ◌>>=◌
+from native.Bool use ltb
+from native.List use get_elem?
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## What the code has to do
+
+-- The operands have these words.
+pub record AreWords (first second count : Operand) (start other size : ℕ) (regs : Regs)
+    : Type 0 where
+  pub has_start : operand regs first ≡ start
+  pub has_other : operand regs second ≡ other
+  pub has_size : operand regs count ≡ size
+  pub start_fits : start < 2 ^ 64
+  pub other_fits : other < 2 ^ 64
+  pub size_fits : size < 2 ^ 64
+
+abbrev pub AreSet : (first second count : Operand) (start other size : ℕ) → Facts
+AreSet first second count start other size regs bytes =
+    AreWords first second count start other size regs × AreBytes bytes
+
+mod _ (it : Run) (taken : Taken) (from to : Code) (known : Known)
+    (first second count : Operand) where
+  abbrev pub Writes : MirState → (start other size : ℕ) (new : Bytes → ℕ → ℕ) → Type 1
+  Writes now start other size written =
+      MayWrite (ground_at it now) start size
+      → AreShared it now start size
+      → Alters it taken from to known now (λ address. in_range (range start size) address ≡ true)
+          (AreSet first second count start other size)
+          λ _ bytes _ new. (i : ℕ) → i < size → new (start + i) ≡ written bytes i
+
+  abbrev pub Copies : Work → Type 1
+  Copies work =
+      (now : MirState) (start origin size : ℕ)
+      → (origin + size < 2 ^ 64 → suits work origin start size ≡ true)
+      → MayRead (ground_at it now) origin size
+      → Writes now start origin size λ bytes i. bytes (origin + i)
+
+  abbrev pub Fills : Type 1
+  Fills = (now : MirState) (start n size : ℕ) → n < 256 → Writes now start n size λ _ _. n
+
+  abbrev pub Compares : (result : Operand) → Type 1
+  Compares result =
+      (now : MirState) (left right size : ℕ)
+      → MayRead (ground_at it now) left size
+      → MayRead (ground_at it now) right size
+      → Alters it taken from to known now (λ _. ⊥) (AreSet first second count left right size)
+          λ _ bytes new_regs _.
+            IsOrdering (λ i. bytes (left + i)) (λ i. bytes (right + i)) size
+              (operand new_regs result)
+
+-- ## MIR's side
+
+mod _ {it : Run} {taken : Taken} {from to : Code} {known : Known} {now : MirState} {Given : Facts}
+    {Good : Value → Type 0} {result : Operand} where
+  no_transfer : Yields it taken from to known now (transferring none) Given Good result
+  no_transfer = record {
+    finds = λ next _ _ _ _ _ _ _ _ _.
+        as_tree (ap (◌>>= next) (fault-bind run_transfer) ∙ fault-bind next) at_fault;
+  }
+
+  if_transfer : {A : Type 0} (option : Option A) (transfer : A → Option Transfer)
+      → ((a : A)
+          → option ≡ some a
+          → Yields it taken from to known now (transferring (transfer a)) Given Good result)
+      → Yields it taken from to known now (transferring (bind option transfer)) Given Good result
+  if_transfer none _ _ = no_transfer
+  if_transfer (some a) _ rest = rest a refl
+
+  running : (transfer : Transfer)
+      → Yields it taken from to known now (run_transfer transfer) Given Good result
+      → Yields it taken from to known now (transferring (some transfer)) Given Good result
+  running transfer =
+      subst⁻¹ (λ action. Yields it taken from to known now action Given Good result)
+        (pure-bind transfer run_transfer)
+
+  unless_refused : (test : Bool) (transfer : Transfer)
+      → (test ≡ true → Yields it taken from to known now (run_transfer transfer) Given Good result)
+      → Yields it taken from to known now (transferring (only_if test transfer)) Given Good result
+  unless_refused true transfer operates = running transfer (operates refl)
+  unless_refused false _ _ = no_transfer
+
+  given_more : {action : Tree (Op ⊕ Call) Value} {Less : Facts}
+      → ((regs : Regs) (bytes : Bytes) → Given regs bytes → Less regs bytes)
+      → Yields it taken from to known now action Less Good result
+      → Yields it taken from to known now action Given Good result
+  given_more implies yields = record {
+    finds = λ next hidden.
+        finds_given _ (λ regs bytes _. implies regs bytes) (yields.finds next hidden);
+  }
+
+  learning_of : {action : Tree (Op ⊕ Call) Value} (test : Bool)
+      → ((regs : Regs) (bytes : Bytes) → Given regs bytes → test ≡ true)
+      → (test ≡ true → Yields it taken from to known now action Given Good result)
+      → Yields it taken from to known now action Given Good result
+  learning_of test shown yields = record {
+    finds = λ next hidden.
+        finds_learning test (λ regs bytes _. shown regs bytes)
+          λ holds. (yields holds).finds next hidden;
+  }
+
+  if_action : {A : Type 0} (option : Option A) (action : A → Option Action)
+      → ((a : A)
+          → option ≡ some a
+          → Yields it taken from to known now (run_action (action a)) Given Good result)
+      → Yields it taken from to known now (run_action (bind option action)) Given Good result
+  if_action none _ _ = record { finds = λ next _ _ _ _ _ _ _ _ _. no_action next }
+  if_action (some a) _ rest = rest a refl
+
+  giving : (value : Value)
+      → Good value
+      → (Needs : Facts) (Gives : Regs → Bytes → Facts)
+      → Alters it taken from to known now (λ _. ⊥) Needs Gives
+      → ((regs : Regs) (bytes : Bytes)
+          → Shows it known now regs bytes
+          → Given regs bytes
+          → Needs regs bytes)
+      → ((regs : Regs) (bytes : Bytes) (new_regs : Regs) (new : Bytes)
+          → Shows it known now regs bytes
+          → Given regs bytes
+          → Gives regs bytes new_regs new
+          → IsNumberOf (operand new_regs result) value)
+      → Yields it taken from to known now (run_action (gives value)) Given Good result
+  giving value is_good _ _ alters needs has = record {
+    finds = λ next _ points scope Extra fits lasts settled given rest.
+        as_tree (pure-bind value next) (
+          finds_by_computing (λ regs _. IsNumberOf (operand regs result) value)
+            (λ own any_bytes First Then fit is_settled valid shown then.
+              alters own any_bytes First Then fit is_settled valid
+                (λ regs bytes holds.
+                  needs regs bytes (shown regs bytes holds).0 (shown regs bytes holds).1)
+                λ regs bytes new_regs new holds changes leaves gave.
+                  then regs bytes new_regs new holds changes leaves (
+                    has regs bytes new_regs new (shown regs bytes holds).0
+                      (shown regs bytes holds).1 gave))
+            points scope Extra fits lasts settled given
+            λ _ later is_later is_settled _. rest value later is_later is_settled is_good);
+  }
+
+  after_loading : (source : Pointer) (size : ℕ) (rest : Mir.Bytes → Transfer)
+      → ((regs : Regs) (bytes : Bytes) → Given regs bytes → Public (this it) now source.provenance)
+      → ((loaded : Mir.Bytes) (later : MirState) (thread : Thread)
+          → HasStepped (this it) now later thread
+          → HasLoaded it later source.address size loaded
+          → Yields it taken from to known later (run_transfer (rest loaded)) Given Good result)
+      → Yields it taken from to known now
+          (run_transfer (loading source size rest))
+          Given Good result
+  after_loading source size rest shown operates = record {
+    finds = λ next hidden points scope Extra fits lasts settled given then.
+        as_tree (node-bind _ next) (
+          finds_after_load source size 1 (λ loaded. run_transfer (rest loaded) >>= next) shown
+            (λ loaded later stepped has_loaded.
+              (operates loaded later _ stepped has_loaded).finds next hidden)
+            points scope Extra fits lasts settled given then);
+  }
+
+mod _ {it : Run} {taken : Taken} {from to : Code} {known : Known} {now : MirState}
+    (first second count : Operand) where
+  by_writing :
+      (Given : Facts) (target : Pointer) (other size : ℕ) (stored : Mir.Bytes)
+      (written : Bytes → ℕ → ℕ)
+      → ((regs : Regs) (bytes : Bytes)
+          → Shows it known now regs bytes
+          → Given regs bytes
+          → AreSet first second count target.address other size regs bytes)
+      → ((regs : Regs) (bytes : Bytes) → Given regs bytes → Public (this it) now target.provenance)
+      → ((bytes : Bytes) (i : ℕ)
+          → Agrees (this it) now bytes
+          → i < size
+          → Stands (this it) now (stored i) (written bytes i))
+      → ((later : MirState)
+          → held_at it.call.frame now ≼ held_at it.call.frame later
+          → Writes it taken from to known first second count later target.address other size
+              written)
+      → Yields it taken from to known now
+          (run_transfer (storing target size stored))
+          Given
+          (◌≡ unit)
+          (Operand.Imm 0)
+  by_writing Given target _ size stored _ are_set shown stand writes = record {
+    finds = λ next hidden points scope Extra fits lasts settled given rest.
+        as_tree (node-bind _ next) (
+          finds_by_storing (λ _ _. Unit) target size 1 stored (λ _. or_fault (some unit) >>= next)
+            hidden shown
+            (λ later holds_more may_write shared own any_bytes First Then fit is_settled valid needs
+                then.
+              writes later holds_more may_write shared own any_bytes First Then fit is_settled valid
+                (λ regs bytes it_holds.
+                  are_set regs bytes (needs regs bytes it_holds).0 (needs regs bytes it_holds).1)
+                λ regs bytes new_regs new it_holds changes leaves wrote.
+                  then regs bytes new_regs new it_holds changes leaves
+                    (λ i inside.
+                        rw (wrote i inside) (stand bytes i (needs regs bytes it_holds).0.0 inside),
+                      tt))
+            points scope Extra fits lasts settled given
+            λ _ later is_later is_settled _. as_tree (pure-bind unit next) (
+              knowing _ (λ _ _ shows. (shows.0, refl)) (rest unit later is_later is_settled refl)));
+  }
+
+-- ## The rules
+
+is_digit : (it : Run) (now : MirState) (own : Byte) (actual n : ℕ)
+    → Stands (this it) now own actual
+    → byte_number own ≡ some n
+    → n ≡ actual
+is_digit _ _ uninit _ _ _ never = absurd (cc only never)
+is_digit _ _ (byte _ _) _ _ stands found = grind_qf only (stands.0, found)
+
+byte_in : (it : Run) (now : MirState) (word n : ℕ)
+    → IsExactlyIn it now word (int u8 (pos n))
+    → (word ≡ n) × n < 256
+byte_in it now word n is_exact =
+    let same = (number_in it now word u8 n tt refl is_exact).0 in (same, rw (← same) is_exact.1)
+
+ordering_bits : (m n word : ℕ)
+    → ((ordering (pos m) (pos n) ≡ negsuc 0) × (word ≡ 255))
+      ⊎ ((ordering (pos m) (pos n) ≡ pos word) × word < 2)
+    → word ≡ to_bits i8 (ordering (pos m) (pos n))
+ordering_bits _ _ _ (inl (is_less, is_word)) = rw (is_less, is_word)
+ordering_bits _ _ _ (inr (is_more, is_small)) = rw is_more (omega only is_small)
+
+mod _ (it : Run) (now : MirState) (first second count : Operand) where
+  abbrev Points : (one other : Pointer) (size : ℕ) → Facts
+  Points one other size regs _ =
+      AreWords first second count one.address other.address size regs
+      × Public (this it) now one.provenance
+      × Public (this it) now other.provenance
+
+  points : (one other : Pointer) (value : Value) (size : ℕ) (regs : Regs) (bytes : Bytes)
+      → as_usize it.context value ≡ some size
+      → AreExactlyIn it now regs [ first, second, count ] [ ptr one, ptr other, value ]
+      → Points one other size regs bytes
+  points one other value size _ _ found given =
+      let has_one = pointer_in it now _ one given.0 in
+      let has_other = pointer_in it now _ other given.1.0 in
+      let has_size = usize_in it now _ value size found given.1.1.0 in
+      (record {
+        has_start = has_one.1;
+        has_other = has_other.1;
+        has_size = has_size.0;
+        start_fits = omega only (has_one.0, has_one.1);
+        other_fits = omega only (has_other.0, has_other.1);
+        size_fits = omega only has_size;
+      },
+        has_one.2, has_other.2)
+
+mod _ (it : Run) (taken : Taken) (from to : Code) (known : Known) (now : MirState)
+    (first second count : Operand) (operands : List Operand)
+    (are_first : (get_elem? operands 0 ≡ some first)
+      × (get_elem? operands 1 ≡ some second)
+      × (get_elem? operands 2 ≡ some count)) where
+  abbrev pub Transfers : BulkOp → List Value → (result : Operand) → Type 1
+  Transfers op values =
+      Yields it taken from to known now (transferring (bulk_transfer it.context op values))
+        (λ regs _. AreExactlyIn it now regs operands values) (IsAnswer op)
+
+  three : {a b c : Value} (regs : Regs)
+      → AreExactlyIn it now regs operands [ a, b, c ]
+      → AreExactlyIn it now regs [ first, second, count ] [ a, b, c ]
+  three {a} {b} {c} regs = by_list operands are_first
+    where
+      by_list : (list : List Operand)
+          → (get_elem? list 0 ≡ some first)
+            × (get_elem? list 1 ≡ some second)
+            × (get_elem? list 2 ≡ some count)
+          → AreExactlyIn it now regs list [ a, b, c ]
+          → AreExactlyIn it now regs [ first, second, count ] [ a, b, c ]
+      by_list [ x, y, z ] found given =
+          rw (← some-injective x first found.0, ← some-injective y second found.1,
+              ← some-injective z count found.2)
+            given
+      by_list [] _ never = absurd never
+      by_list [ _ ] _ never = absurd never.1
+      by_list [ _, _ ] _ never = absurd never.1.1
+      by_list (_ ∷ _ ∷ _ ∷ _ ∷ _) _ never = absurd never.1.1.1
+
+  copying : (work : Work) (target source : Pointer) (size : ℕ)
+      → (source.address + size < 2 ^ 64 → suits work source.address target.address size ≡ true)
+      → Copies it taken from to known first second count work
+      → Yields it taken from to known now
+          (run_transfer (loading source size (storing target size)))
+          (Points it now first second count target source size)
+          (◌≡ unit)
+          (Operand.Imm 0)
+  copying _ target source size suited copies =
+      after_loading source size (storing target size) (λ _ _ given. given.2)
+        λ loaded later _ stepped has_loaded.
+          by_writing first second count _ target source.address size loaded _
+            (λ _ _ shows given. (given.0, shows.0.are_bytes))
+            (λ _ _ given.
+              moved_to now later stepped.memory stepped.tables
+                (λ s. Public (this it) s target.provenance) given.1)
+            has_loaded.stand
+            λ last holds_more.
+              copies last target.address source.address size suited
+                (still_reads it later last source.address size holds_more has_loaded.may_read)
+
+  pub copy_transfers : (values : List Value)
+      → Copies it taken from to known first second count Work.Move
+      → Transfers copy_bytes values (Operand.Imm 0)
+  copy_transfers [ ptr target, ptr source, value ] copies =
+      if_transfer (as_usize it.context value) _ λ size found.
+        given_more
+          (λ regs bytes given.
+            points it now first second count target source value size regs bytes found
+              (three regs given))
+          (running _ (copying Work.Move target source size (λ low. grind_qf only low) copies))
+  copy_transfers [ ptr _, _, value ] _ =
+      if_transfer (as_usize it.context value) _ λ _ _. no_transfer
+  copy_transfers _ _ = no_transfer
+
+  pub separate_copy_transfers : (values : List Value)
+      → Copies it taken from to known first second count Work.Up
+      → Transfers copy_nonoverlapping values (Operand.Imm 0)
+  separate_copy_transfers [ ptr target, ptr source, value ] copies =
+      if_transfer (as_usize it.context value) _ λ size found.
+        given_more
+          (λ regs bytes given.
+            points it now first second count target source value size regs bytes found
+              (three regs given))
+          (unless_refused _ _
+            λ apart. copying Work.Up target source size (λ low. grind_qf only (low, apart)) copies)
+  separate_copy_transfers [ ptr _, _, value ] _ =
+      if_transfer (as_usize it.context value) _ λ _ _. no_transfer
+  separate_copy_transfers _ _ = no_transfer
+
+  pub fill_transfers : (values : List Value)
+      → Fills it taken from to known first second count
+      → Transfers fill_bytes values (Operand.Imm 0)
+  fill_transfers [ ptr target, filler, value ] fills =
+      if_transfer (as_usize it.context value) _ λ size found.
+        if_transfer (as_number u8 filler) _ λ n is_byte.
+          let is_number = number_found u8 filler n is_byte in
+          given_more (λ regs _. three regs)
+            (learning_of (ltb n 256)
+              (λ regs _ given. grind_qf only (byte_in it now _ n (rw is_number at given.1.0)))
+              λ is_small. running _ (
+                by_writing first second count _ target n size (λ _. byte n no_provenance) (λ _ _. n)
+                  (λ regs _ shows given.
+                    let has_target = pointer_in it now _ target given.0 in
+                    let has_byte = byte_in it now _ n (rw is_number at given.1.0) in
+                    let has_size = usize_in it now _ value size found given.1.1.0 in
+                    (record {
+                      has_start = has_target.1;
+                      has_other = has_byte.0;
+                      has_size = has_size.0;
+                      start_fits = omega only (has_target.0, has_target.1);
+                      other_fits = omega only has_byte;
+                      size_fits = omega only has_size;
+                    },
+                      shows.0.are_bytes))
+                  (λ _ _ given. (pointer_in it now _ target given.0).2) (λ _ _ _ _. (refl, tt))
+                  λ later _. fills later target.address n size (grind_qf only is_small)))
+  fill_transfers _ _ = no_transfer
+
+  mod _ (result : Operand)
+      (compares : Compares it taken from to known first second count result) where
+    deciding : (later : MirState) (left right size : ℕ) (a b : Mir.Bytes) (Given : Facts)
+        → HasLoaded it later left size a
+        → HasLoaded it later right size b
+        → ((regs : Regs) (bytes : Bytes)
+            → Given regs bytes
+            → AreWords first second count left right size regs)
+        → Yields it taken from to known later
+            (run_action (comparing size a b))
+            Given
+            (IsAnswer compare_bytes)
+            result
+    deciding later left right size a b Given has_left has_right sets =
+        if_action (read_number big_endian size a) _ λ m is_m.
+          if_action (read_number big_endian size b) _ λ n is_n.
+            giving (int i8 (ordering (pos m) (pos n))) (_, refl) _ _
+              (compares later left right size has_left.may_read has_right.may_read)
+              (λ regs bytes shows given. (sets regs bytes given, shows.0.are_bytes))
+              λ _ bytes _ _ shows _ ordered.
+                let digits : (start : ℕ) (loaded : Mir.Bytes)
+                    → HasLoaded it later start size loaded
+                    → AreDigits size loaded λ i. bytes (start + i) =
+                  λ start loaded has_loaded. record {
+                    each = λ i digit inside found.
+                        let same =
+                          is_digit it later (loaded i) _ digit
+                            (has_loaded.stand bytes i shows.0 inside) found in
+                        (same, rw same (shows.0.are_bytes (start + i)));
+                  } in
+                ordering_bits m n _ (
+                  is_ordered size a b _ _ m n _ (digits left a has_left) (digits right b has_right)
+                    is_m is_n ordered)
+
+    pub compare_transfers : (values : List Value) → Transfers compare_bytes values result
+    compare_transfers [ ptr left, ptr right, value ] =
+        if_transfer (as_usize it.context value) _ λ size found.
+          given_more
+            (λ regs bytes given.
+              points it now first second count left right value size regs bytes found
+                (three regs given))
+            (running _ (
+              after_loading left size (λ a. loading right size λ b. finally (comparing size a b))
+                (λ _ _ given. given.1)
+                λ a middle _ stepped has_left.
+                  after_loading right size (λ b. finally (comparing size a b))
+                    (λ _ _ given.
+                      moved_to now middle stepped.memory stepped.tables
+                        (λ s. Public (this it) s right.provenance) given.2)
+                    λ b later _ again has_right.
+                      deciding later left.address right.address size a b _
+                        (still_loaded it again has_left) has_right λ _ _ given. given.0))
+    compare_transfers [ ptr _, _, value ] =
+        if_transfer (as_usize it.context value) _ λ _ _. no_transfer
+    compare_transfers _ = no_transfer
+
+-- ## The statement
+
+pub bulk_rule :
+    {it : Run} {scope : Scope} {targets : List ℕ} {taken : Taken} (more : Taken)
+    {from middle to : Code} (target : Local) (op : BulkOp) (sources : List Syntax.Operand)
+    (result : Operand)
+    → scope.depth ≤ taken.depth
+    → IsMore it taken more
+    → scope.owned target ≡ none
+    → AreHidden scope.loans
+    → ((known : Known) (now : MirState) (values : List Value)
+        → IsSettled it scope known now
+        → traverse (read it.context known.locals) sources ≡ some values
+        → Yields it taken from middle known now
+            (transferring (bulk_transfer it.context op values))
+            (λ _ _. Unit)
+            (IsAnswer op)
+            result)
+    → ((known : Known) (now : MirState) (value : Value)
+        → IsAnswer op value
+        → Sets it more middle to known now
+            (λ regs _. IsNumberOf (operand regs result) value)
+            target value)
+    → DoesStatement it scope targets (Syntax.bulk target op sources) from to
+bulk_rule {it} {scope} {taken = taken} more {from} {middle} target op sources result fits grows
+      is_free hidden yields sets =
+    finishing_rule {IsAnswer = λ _ value _. IsAnswer op value}
+      {Gives = λ _ value _ regs _. IsNumberOf (operand regs result) value}
+      (omega only (fits, grows.depth)) more target (λ value. value) is_free grows.depth
+      (λ known now rest settled points own Extra fit lasts still given then.
+        let finish = finish_with it.context (types it) known.locals target in
+        let transfer =
+          bind (traverse (read it.context known.locals) sources) (bulk_transfer it.context op) in
+        as_tree
+          (ap (◌>>= rest) (sym (bind_assoc (or_fault transfer) run_transfer finish))
+            ∙ bind_assoc (transferring transfer) finish rest)
+          ((if_transfer (traverse (read it.context known.locals) sources) _
+              λ values found. yields known now values settled found).finds
+            _ (rw settled.has_loans hidden) points own Extra fit lasts still given then))
+      λ known value later. sets known later value

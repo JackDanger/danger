@@ -1,0 +1,276 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- When one whole program is another with some loads from read-only statics replaced by constants.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌<◌, ◌^◌
+from RattleBehavior.Behavior use Allows, Behavior, HangingCalls, IsSafe, Source
+from RattleBehavior.Budget use RuntimeConfig
+from RattleDenotation.Operations use Invocation
+from RattleDenotation.Program use Program
+from RattleLanguage.Syntax use
+    Arms, Body, Constant, Constants, Function, FunctionId, Generics, Local, Operand, Place, Rvalue,
+    Statement, Static, StaticId, Term, Ty, TypeId, abort, aggregate_constant, arm, array,
+    array_term, assign, block, bulk, call, const_term, constant, construct, copy, deref, exit,
+    field_of, further, generic, int, label, load, loop, named_term, next_constant, no_constants,
+    operand, otherwise, read_constant, repeat_constant, return, scalar_constant, skip,
+    static_pointer, store, switch, type_term, u32, unreachable, usize, variant_at, vector,
+    with_storage, ◌⨾◌
+from RattleMirOptimizer.BlockIds use CallsIgnoreIds, HasNoIds
+from RattleMirOptimizer.Constants use IsConstant, is_plain
+from RattleMirOptimizer.Foreign use IsTame
+from RattleMirOptimizer.Inlined use Functions, with_functions
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+pub record IsReadOnly (statics : List Static) (id : StaticId) (item : Static) : Type 0 where
+  pub is_listed : IsIn item statics
+  pub has_id : item.id ≡ id
+  pub read_only : item.writable ≡ false
+
+-- Two lists of terms with no parameter spell one type. A term names earlier terms alone.
+mod _ (own other : List Term) where
+  mutual
+    pub data SameType : Ty → Ty → Type 0 where
+      both_plain : (ty : Ty) → is_plain ty ≡ true → SameType ty ty
+      both_terms : {i j : ℕ} → SameTerm i j → SameType (generic i) (generic j)
+      plain_array : (ty : Ty) (count j : ℕ)
+          → is_plain ty ≡ true
+          → get_elem? other j ≡ some (type_term (array ty count))
+          → SameType (array ty count) (generic j)
+
+    pub data SameTerm : ℕ → ℕ → Type 0 where
+      spelled : {i j : ℕ} {s t : Term}
+          → get_elem? own i ≡ some s
+          → get_elem? other j ≡ some t
+          → SameSpelling i j s t
+          → SameTerm i j
+
+    pub data SameSpelling : ℕ → ℕ → Term → Term → Type 0 where
+      plain_types :
+          {i j : ℕ} (ty : Ty) → is_plain ty ≡ true → SameSpelling i j (type_term ty) (type_term ty)
+      plain_arrays : {i j : ℕ} (ty : Ty) (count : ℕ)
+          → is_plain ty ≡ true
+          → SameSpelling i j (type_term (array ty count)) (type_term (array ty count))
+      numbers : {i j : ℕ} (n : ℕ) → SameSpelling i j (const_term n) (const_term n)
+      names : {i j : ℕ} (id : TypeId) {left right : List ℕ}
+          → SameBefore i j left right
+          → SameSpelling i j (named_term id left) (named_term id right)
+      fixed_array : {i j a b n : ℕ} (count : ℕ)
+          → SameBefore i j [ a ] [ b ]
+          → count < 2 ^ 32
+          → (n < j) × (get_elem? other n ≡ some (const_term count))
+          → SameSpelling i j (type_term (array (generic a) count)) (array_term b n)
+      named_element : {i j a : ℕ} (ty : Ty) (count : ℕ)
+          → is_plain ty ≡ true
+          → (a < i) × (get_elem? own a ≡ some (type_term ty))
+          → SameSpelling i j (type_term (array (generic a) count)) (type_term (array ty count))
+      arrays : {i j a b m n : ℕ}
+          → SameBefore i j [ a, m ] [ b, n ]
+          → SameSpelling i j (array_term a m) (array_term b n)
+
+    pub data SameBefore : ℕ → ℕ → List ℕ → List ℕ → Type 0 where
+      no_terms : {i j : ℕ} → SameBefore i j [] []
+      next_term : {i j a b : ℕ} {left right : List ℕ}
+          → a < i
+          → b < j
+          → SameTerm a b
+          → SameBefore i j left right
+          → SameBefore i j (a ∷ left) (b ∷ right)
+
+abbrev pub constant_at : Constants → ℕ → Option Constant
+constant_at no_constants _ = none
+constant_at (next_constant first _) zero = some first
+constant_at (next_constant _ rest) (suc index) = constant_at rest index
+
+-- The place starts behind `x`, where `whole` lies, and its steps lead to this part of it.
+pub data Reaches (x : Local) (ty : Ty) (whole : Constant) : Place → Constant → Type 0 where
+  all_of_it : Reaches x ty whole (deref (copy x) ty) whole
+  its_field : {place : Place} {own : Ty} {variant index : ℕ} {fields : Constants} {part : Constant}
+      → Reaches x ty whole place (aggregate_constant own variant fields)
+      → constant_at fields index ≡ some part
+      → Reaches x ty whole (field_of place variant index) part
+  its_element : {place : Place} {own : Ty} {count index : ℕ} {part : Constant}
+      → Reaches x ty whole place (repeat_constant own count part)
+      → index < count
+      → Reaches x ty whole (field_of place 0 index) part
+
+-- The static that a local points into.
+abbrev pub Known : Type 0
+Known = Local → Option StaticId
+
+abbrev pub found_by : Known → Rvalue → Option StaticId
+found_by _ (static_pointer id) = some id
+found_by known (operand (copy x)) = known x
+found_by _ _ = none
+
+-- What may be known once `target` has been assigned.
+abbrev pub Follows : (seen before : Known) (target : Local) → Rvalue → (after : Known) → Type 0
+Follows seen before target rvalue after =
+    (x : Local) (id : StaticId)
+    → after x ≡ some id
+    → cond (eqb x target) (found_by seen rvalue) (before x) ≡ some id
+
+abbrev pub nothing : Known
+nothing _ = none
+
+abbrev pub either : Option StaticId → Option StaticId → Option StaticId
+either (some id) _ = some id
+either none other = other
+
+abbrev pub together : Known → Known → Known
+together first second x = either (first x) (second x)
+
+-- The statement has no body to fold, and assigns none of these locals.
+abbrev pub Spares : Known → Statement → Type 0
+Spares steady (vector target _) = steady target ≡ none
+Spares steady (bulk target _ _) = steady target ≡ none
+Spares steady (call target _ _) = steady target ≡ none
+Spares steady (read_constant target _ _ _) = steady target ≡ none
+Spares _ (store _ _) = Unit
+Spares _ (exit _) = Unit
+Spares _ (return _) = Unit
+Spares _ (label _) = Unit
+Spares _ (abort _) = Unit
+Spares _ unreachable = Unit
+Spares steady _ = steady ≡ nothing
+
+-- Each field is a scalar, which the operand spells.
+pub data AreScalars : Constants → List Operand → Type 0 where
+  no_scalar : AreScalars no_constants []
+  next_scalar : (ty : Ty) (bits : ℕ) {fields : Constants} {sources : List Operand}
+      → is_plain ty ≡ true
+      → AreScalars fields sources
+      → AreScalars (next_constant (scalar_constant ty bits) fields) (constant ty bits ∷ sources)
+
+-- What a body is folded under: the program's statics, the terms of its function, and the locals
+-- that point into one static whenever they have a value.
+pub record Scope : Type 0 where
+  pub statics : List Static
+  pub generics : Generics
+  pub steady : Known
+
+mod _ (scope : Scope) where
+  -- The place holds this part of a read-only static's first value.
+  pub record Holds (known : Known) (place : Place) (part : Constant) : Type 0 where
+    pub pointer : Local
+    pub ty : Ty
+    pub id : StaticId
+    pub item : Static
+    pub points : known pointer ≡ some id
+    pub is_read_only : IsReadOnly scope.statics id item
+    pub no_parameters : scope.generics.parameter_count ≡ 0
+    pub same_type : SameType scope.generics.terms item.terms ty item.type
+    pub reaches : Reaches pointer ty item.initial place part
+
+  pub data FoldsRvalue (known : Known) : (old new : Rvalue) → Type 0 where
+    same_rvalue : (it : Rvalue) → FoldsRvalue known it it
+    to_constant : (x : Local) (id : StaticId) (ty : Ty) (bits : ℕ)
+        → known x ≡ some id
+        → IsConstant scope.statics id ty bits
+        → FoldsRvalue known (load (deref (copy x) ty)) (operand (constant ty bits))
+    to_part : (place : Place) (ty : Ty) (bits : ℕ)
+        → Holds known place (scalar_constant ty bits)
+        → is_plain ty ≡ true
+        → FoldsRvalue known (load place) (operand (constant ty bits))
+    to_item : (x : Local) (ty : Ty) (count index bits : ℕ)
+        → Holds known (field_of (deref (copy x) (array ty count)) 0 index) (scalar_constant ty bits)
+        → is_plain ty ≡ true
+        → index < count
+        → index < 2 ^ 32
+        → FoldsRvalue known
+            (load (further (deref (copy x) ty) (constant usize index)))
+            (operand (constant ty bits))
+    to_variant : (place : Place) (ty : Ty) (variant : ℕ) (fields : Constants)
+        → Holds known place (aggregate_constant ty variant fields)
+        → variant < 2 ^ 32
+        → FoldsRvalue known (variant_at place) (operand (constant (int u32) variant))
+    to_built :
+        (place : Place) (own ty : Ty) (variant : ℕ) (fields : Constants) (sources : List Operand)
+        (it : Holds known place (aggregate_constant ty variant fields))
+        → SameType scope.generics.terms it.item.terms own ty
+        → AreScalars fields sources
+        → FoldsRvalue known (load place) (construct own variant sources)
+
+  -- What is known besides only lasts through assignments.
+  mutual
+    pub data Folds : Known → (old new : Body) → Type 0 where
+      at_end : {known : Known} → Folds known skip skip
+      assigning : {known after : Known} {e g : Rvalue} {old new : Body} (target : Local)
+          → FoldsRvalue (together known scope.steady) e g
+          → Follows (together known scope.steady) known target e after
+          → Follows (together known scope.steady) scope.steady target e scope.steady
+          → Folds after old new
+          → Folds known (assign target e ⨾ old) (assign target g ⨾ new)
+      forgetting : {known : Known} {s t : Statement} {old new : Body}
+          → FoldsInside s t
+          → Folds nothing old new
+          → Folds known (s ⨾ old) (t ⨾ new)
+
+    pub data FoldsInside : (old new : Statement) → Type 0 where
+      same_statement : (it : Statement) → Spares scope.steady it → FoldsInside it it
+      in_storage : {old new : Body} (x : Local) (ty : Ty)
+          → scope.steady x ≡ none
+          → Folds nothing old new
+          → FoldsInside (with_storage x ty old) (with_storage x ty new)
+      in_cond : {old new old' new' : Body} (test : Operand)
+          → Folds nothing old new
+          → Folds nothing old' new'
+          → FoldsInside (Statement.cond test old old') (Statement.cond test new new')
+      in_switch : {old new : Arms} (test : Operand)
+          → FoldsArms old new
+          → FoldsInside (switch test old) (switch test new)
+      in_block : {old new : Body} → Folds nothing old new → FoldsInside (block old) (block new)
+      in_loop : {old new : Body} → Folds nothing old new → FoldsInside (loop old) (loop new)
+
+    pub data FoldsArms : (old new : Arms) → Type 0 where
+      in_arm : {old new : Body} {olds news : Arms} (keys : List ℕ)
+          → Folds nothing old new
+          → FoldsArms olds news
+          → FoldsArms (arm keys old olds) (arm keys new news)
+      in_otherwise :
+          {old new : Body} → Folds nothing old new → FoldsArms (otherwise old) (otherwise new)
+
+-- Only the body changes.
+pub record IsFoldedFrom (statics : List Static) (old new : Function) : Type 0 where
+  pub body : Body
+  pub steady : Known
+  pub no_parameter : (x : Local) → x < length old.parameters → steady x ≡ none
+  pub folds :
+      Folds
+        (record { statics = statics; generics = old.generics; steady = steady })
+        nothing old.body body
+  pub same_rest : record old { body = body } ≡ new
+
+pub record IsFolded (source : Program) (functions : Functions) : Type 0 where
+  pub each : (id : FunctionId)
+      → (functions id ≡ source.functions id)
+        ⊎ ((old : Function) × (new : Function) × (source.functions id ≡ some old)
+            × (functions id ≡ some new)
+            × IsFoldedFrom source.statics old new)
+  pub is_tame : IsTame source.foreign
+
+-- The backend's premise carries over to the new program, and its conclusion carries back.
+abbrev pub Explains : (old new : Source) → Type 0
+Explains old new =
+    IsSafe old
+    → IsSafe new
+      × ((may_hang : HangingCalls) (behavior : Behavior)
+          → Allows new may_hang behavior
+          → Allows old may_hang behavior)
+
+-- The premises on ids are those of the other passes' theorem, whose proof it shares.
+abbrev pub FoldingComposes : Type 0
+FoldingComposes =
+    (config : RuntimeConfig) (source : Program) (functions : Functions) (main : Invocation)
+    → IsFolded source functions
+    → HasNoIds main
+    → CallsIgnoreIds source.system_calls
+    → Explains (record { program = source; main = main; config = config })
+        (record { program = with_functions source functions; main = main; config = config })

@@ -1,0 +1,319 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each kept edge carries to a block: the sames of its joins, what the phis' inputs say, the
+-- memory, and what the parent's end decides.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.mid.specs.Graph use End
+from Rattle.mid.types use Operand
+from Rattle.simplify.specs.Checks.Forming use idom
+from Rattle.simplify.specs.Lemmas.Walking.Blocks.Dues use All-map, Arrives-in
+from Rattle.simplify.specs.Lemmas.Walking.Blocks.Entered use up_named
+from Rattle.simplify.specs.Lemmas.Walking.Blocks.Entering use is_never
+from Rattle.simplify.specs.Lemmas.Walking.Blocks.Joining use
+    StartOk, entry_of, fs_live, join_Opened, joined, opens_small
+from Rattle.simplify.specs.Lemmas.Walking.Edges.Moving use widen_in
+from Rattle.simplify.specs.Lemmas.Walking.Steps.Telling use Has-speaks
+from Rattle.simplify.specs.View use phi_of
+from Rattle.simplify.specs.Walk.Between use
+    Carried, Ended, Flagged, Forgot, Keeping, NonJoin, NthOf, Opened, Over, Ready, Rewound, Setting,
+    SourceOk, TargetOk, block_at, bound_at, claimed_in, entered_at, input_at, input_of, join_of,
+    number_of, opens_at, said_all, said_of, source_of
+from Rattle.simplify.specs.Walk.Known use k_of
+from Rattle.simplify.specs.Walk.Told use WalkOk, tables_of, widen
+from Rattle.simplify.specs.Walk.Values use still_at
+from Rattle.simplify.types use
+    ssa-roles-Role as Role, values-known-Known as Known, walk-memory-Version as Version,
+    walk-state-Walk as Walker, walk-tables-phis-Inputs as Inputs
+from Rattle.simplify_theory.specs.Uses use All
+from Rattle.walk_theory.specs.Defined use block_lines, sames, source_names
+from Rattle.walk_theory.specs.Facts use Fact, current, is, loaded, never, same, tested, within
+from Rattle.walk_theory.specs.Leaves use Arrives
+from Rattle.walk_theory.specs.Lemmas.Defined use Bool-cases, all_of
+from Rattle.walk_theory.specs.Lemmas.Lines use All-sames, in_right, opens_row
+from Rattle.walk_theory.specs.Lemmas.Running use Arrives-both
+from Rattle.walk_theory.specs.Lemmas.Walks use all_join, member
+from Rattle.walk_theory.specs.Running use Due
+from Rattle.walk_theory.specs.Walked use NameFree, takes, ◌∈◌
+from RattleLemmas.Tests use Passes
+from native.List use get_or
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List, [], ◌++◌, ◌∷◌
+use std.List.Memᴰ
+from std.Logic use inl, inr
+from std.Option use none-ne-some, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- what holds of more facts
+pub Arrives-more : (fs gs : List Fact) (e : End) (l : ℕ) (hs : List Fact)
+    → All (λ f. f ∈ gs) fs
+    → Arrives fs e l hs
+    → Arrives gs e l hs
+Arrives-more fs gs e l hs sub a area ρ ρ' ε m u q =
+    a area ρ ρ' ε m (u.0, all_of _ fs λ f k. member _ gs f (member _ fs f k sub) u.1) q
+
+-- a join register has the number of its role
+pub number_of_lem :
+    (S : Setting) (ready : Ready S) (b r : ℕ) → r ∈ opens_at S b → NthOf S r (number_of S r)
+number_of_lem S ready b r m =
+    let st = (opens_row (source_of S) (join_of S) b r (block_lines (source_of S) b) m).3 in
+    let small = opens_small S ready b r m in
+    let role_r = get_or S.roles.of r Role.Value in go role_r refl _ st.4 small
+  where
+    go : (x : Role)
+        → get_or S.roles.of r Role.Value ≡ x
+        → (a : ℕ × ℕ) → join_of S r ≡ some a
+        → r < S.f.nregs
+        → NthOf S r (number_of S r)
+    go Role.Value q a j l = absurd (none-ne-some a (rw (phi_of, q) at j))
+    go (Role.Phi blk res n) q a j l = (l, blk, res, rw q refl)
+
+-- all that the inputs say, on each edge that has said it
+pub Arrives-said : (S : Setting) (ins : ℕ → Inputs) (fs : List Fact) (e : End) (l : ℕ) (rs : List ℕ)
+    → All (λ r. Arrives fs e l (said_of r (ins (number_of S r)))) rs
+    → Arrives fs e l (said_all S ins rs)
+unfolding said_all
+Arrives-said S ins fs e l [] h = λ area ρ ρ' ε m u q. tt
+Arrives-said S ins fs e l (r ∷ rs) h =
+    Arrives-both fs e l (said_of r (ins (number_of S r))) (said_all S ins rs) h.0
+      (Arrives-said S ins fs e l rs h.1)
+
+abbrev memory_name : Fact → ℕ
+memory_name (same s o) = 0
+memory_name (is d i) = 0
+memory_name (within o k) = 0
+memory_name (tested t b) = 0
+memory_name never = 0
+memory_name (current e) = e
+memory_name (loaded e o w a) = 0
+
+-- ---- the start of a block with kept edges
+mod _ (S : Setting) (ready : Ready S) (i : ℕ) (w w₁ w₂ : Walker) (ok₁ : WalkOk w₁) (ok₂ : WalkOk w₂)
+    (R : Rewound S i w) (pos : 0 < i) (small : i < S.a.graph.norder) (fl : Flagged w w₁)
+    (some_kept : 0 < (entered_at w (block_at S i)).kept) where
+  abbrev b : ℕ
+  b = block_at S i
+
+  abbrev p₀ : ℕ
+  p₀ = idom S.a.dom b
+
+  abbrev ever₀ : ℕ → Bool
+  ever₀ = widen R.ever []
+
+  abbrev ins : ℕ → Inputs
+  ins = input_of (tables_of w).phis
+
+  abbrev said_here : List Fact
+  said_here = cond (tables_of w₁).edges.open (bound_at S b) (said_all S ins (opens_at S b))
+
+  -- a register of a join is no register that is yet to be written, nor a new one
+  join_free : (r : ℕ) → r ∈ opens_at S b → (x : ℕ) → ¬ Passes (ever₀ x) → NonJoin S x → ¬ (r ≡ x)
+  join_free r m x n j e = elim j [
+    | inl big ↦ omega (opens_small S ready b r m, big, e)
+    | inr free ↦
+        let st = (opens_row (source_of S) (join_of S) b r (block_lines (source_of S) b) m).3 in
+        let h : join_of S x ≡ some (b, st.0.id) =
+          subst (λ (y : ℕ). join_of S y ≡ some (b, st.0.id)) e st.4 in
+        none-ne-some (b, st.0.id) (sym free ∙ h)
+  ]
+
+  join_source : (r : ℕ) → r ∈ opens_at S b → (f : Fact) → source_names f ≡ r ∷ [] → SourceOk S b 0 f
+  join_source r m f e =
+      let st = (opens_row (source_of S) (join_of S) b r (block_lines (source_of S) b) m).3 in
+      rw e (inr ((b, st.0.id), st.4), tt)
+
+  said_ok :
+      (n₁ r : ℕ) → r ∈ opens_at S b → All (StartOk S b n₁ ever₀) (said_of r (ins (number_of S r)))
+  said_ok n₁ r m = go (ins (number_of S r)) refl
+    where
+      Reg-target : (k : Known) → TargetOk S ever₀ (within (Operand.Reg record { id = r }) (k_of k))
+      Reg-target k x n j = join_free r m x n j
+
+      go : (v : Inputs) → ins (number_of S r) ≡ v → All (StartOk S b n₁ ever₀) (said_of r v)
+      go Inputs.None q = tt
+      go (Inputs.Same v k) q =
+          let q₁ : input_at w (number_of S r) ≡ Inputs.Same v k = q in
+          let has = R.tied.inputs_in r (number_of S r) (number_of_lem S ready b r m) v k q₁ in
+          let target : TargetOk S ever₀ (same r v) =
+            λ x n j. Has-speaks R.ever v has x λ t. n (widen_in R.ever [] x t) in
+          ((λ x l. tt, join_source r m (same r v) refl, target,
+              λ e. absurd (true≢false (sym (ap is_never e)))),
+            ((λ x l. tt, tt, Reg-target k, λ e. absurd (true≢false (sym (ap is_never e)))), tt))
+      go (Inputs.Differs k) q =
+          ((λ x l. tt, tt, Reg-target k, λ e. absurd (true≢false (sym (ap is_never e)))), tt)
+
+  said_All : (n₁ : ℕ) (rs : List ℕ)
+      → ((r : ℕ) → r ∈ rs → r ∈ opens_at S b)
+      → All (StartOk S b n₁ ever₀) (said_all S ins rs)
+  unfolding said_all
+  said_All n₁ [] h = tt
+  said_All n₁ (r ∷ rs) h =
+      all_join _ (said_of r (ins (number_of S r))) (said_all S ins rs)
+        (said_ok n₁ r (h r (Memᴰ.head refl))) (said_All n₁ rs λ q m. h q (Memᴰ.tail m))
+
+  bound_All : (n₁ : ℕ) (rs : List ℕ)
+      → ((r : ℕ) → r ∈ rs → r ∈ opens_at S b)
+      → All (StartOk S b n₁ ever₀) (said_all S (claimed_in S) rs)
+  unfolding said_all
+  bound_All n₁ [] h = tt
+  bound_All n₁ (r ∷ rs) h = ((λ x l. tt, tt, λ x n j. join_free r (h r (Memᴰ.head refl)) x n j,
+        λ e. absurd (true≢false (sym (ap is_never e)))),
+      bound_All n₁ rs λ q m. h q (Memᴰ.tail m))
+
+  pub said_here_lem : (n₁ : ℕ) → All (StartOk S b n₁ ever₀) said_here
+  said_here_lem n₁ = elim (Bool-cases (tables_of w₁).edges.open) [
+    | inl e ↦ rw e (bound_All n₁ (opens_at S b) λ r m. m)
+    | inr e ↦ rw e (said_All n₁ (opens_at S b) λ r m. m)
+  ]
+
+  -- each edge into the block owes what the inputs say
+  pub owed_said : All (λ (d : Due). (d.to ≡ b) → Arrives d.facts d.end b said_here) R.log.due
+  owed_said = all_of _ R.log.due λ d m e. elim (Bool-cases (tables_of w₁).edges.open) [
+    | inl o ↦ rw o (
+        Arrives-said S (claimed_in S) d.facts d.end b (opens_at S b) (
+          all_of _ (opens_at S b) λ r q.
+            let sd =
+              member _ R.log.due d m
+                (R.tied.books.bound r (number_of S r) (number_of_lem S ready b r q)) in
+            rw e at (sd (rw e q))))
+    | inr o ↦ rw o (
+        Arrives-said S ins d.facts d.end b (opens_at S b) (
+          all_of _ (opens_at S b) λ r q.
+            let n = number_of S r in
+            let sd = member _ R.log.due d m (R.tied.books.said r n (number_of_lem S ready b r q)) in
+            rw e at (sd (rw e q))))
+  ]
+
+  -- what the memory kept on each edge says, where they all agree
+  pub owed_memory : (near : b < S.f.nblocks)
+      → (entered_at w b).mixed ≡ false
+      → All
+          (λ (d : Due).
+            (d.to ≡ b) → Arrives d.facts d.end b [ current (entered_at w b).version.nth ])
+          R.log.due
+  owed_memory near mixed = all_of _ R.log.due λ d m e.
+      let has = member _ R.log.due d m (R.tied.books.versions b near some_kept mixed) e in
+      Arrives-in d.facts d.end b [ current (entered_at w b).version.nth ] (has, tt)
+
+  abbrev E : ℕ → Ended
+  E = R.ended
+
+  -- ---- memory gets a new name
+  mod _ (fg : Forgot w w₁) (gs : List Fact)
+      (C : Carried (E p₀).facts (E p₀).sc w₁ w₂ gs (E p₀).end b)
+      (owed_gs : All (λ (d : Due). (d.to ≡ b) → Arrives d.facts d.end b gs) R.log.due) where
+    abbrev n₁ : ℕ
+    n₁ = w₁.versions
+
+    abbrev fs_f : List Fact
+    fs_f = entry_of S b said_here [] gs
+
+    name_free : All (NameFree n₁) fs_f
+    name_free =
+        all_join _ (sames (opens_at S b)) (said_here ++ gs) (All-sames _ (opens_at S b) λ r m. tt) (
+          all_join _ said_here gs (All-map _ _ said_here (λ f h. h.0 n₁ omega) (said_here_lem n₁))
+            (All-map _ _ gs (λ f h. h n₁) C.named))
+
+    pub forget_Opened :
+        Opened S i 0 w₂ (joined S ready i w w₁ R pos small fl [ n₁ ] [ current n₁ ] said_here [] gs)
+    forget_Opened =
+        join_Opened S ready i w w₁ w₂ ok₁ ok₂ R pos small fl some_kept (omega fg.0) (rw fg.1 omega)
+          [ n₁ ] [ current n₁ ] said_here [] gs C (λ o. rw o refl) tt
+          (λ o v m. absurd (Memᴰ.not-nil m)) (λ o. rw o refl)
+          (all_of _ R.log.due λ d m e.
+            Arrives-both d.facts d.end b said_here gs (member _ R.log.due d m owed_said e)
+              (member _ R.log.due d m owed_gs e))
+          (λ Tr p H N e' e xs ls rest. takes n₁ N.0 name_free rest) (rw fg.1 (Memᴰ.head refl))
+          (((λ x l q. omega (l, q), tt, λ x n j. tt,
+              λ e. absurd (true≢false (sym (ap is_never e)))),
+            tt))
+          (said_here_lem (n₁ + 1)) tt
+          ((All-map _ _ (E p₀).facts (λ f h. h n₁ (omega fg.0))
+              (up_named S ready i w R pos small n₁ (omega fg.0)),
+            tt))
+
+    pub forget_live : ¬ (
+        never ∈ (joined S ready i w w₁ R pos small fl
+            [ n₁ ]
+            [ current n₁ ]
+            said_here [] gs).log.entry
+          b)
+    forget_live =
+        fs_live S ready i w w₁ w₂ ok₁ ok₂ R pos small fl some_kept (omega fg.0) (rw fg.1 omega)
+          [ n₁ ] [ current n₁ ] said_here [] gs C (λ o. rw o refl) tt
+          (λ o v m. absurd (Memᴰ.not-nil m)) (λ o. rw o refl)
+          (all_of _ R.log.due λ d m e.
+            Arrives-both d.facts d.end b said_here gs (member _ R.log.due d m owed_said e)
+              (member _ R.log.due d m owed_gs e))
+          (λ Tr p H N e' e xs ls rest. takes n₁ N.0 name_free rest) (rw fg.1 (Memᴰ.head refl))
+          (((λ x l q. omega (l, q), tt, λ x n j. tt,
+              λ e. absurd (true≢false (sym (ap is_never e)))),
+            tt))
+          (said_here_lem (n₁ + 1)) tt
+          ((All-map _ _ (E p₀).facts (λ f h. h n₁ (omega fg.0))
+              (up_named S ready i w R pos small n₁ (omega fg.0)),
+            tt))
+
+  -- ---- memory keeps its name: all edges agree on it
+  mod _ (near : b < S.f.nblocks) (mixed : (entered_at w b).mixed ≡ false)
+      (allowed : (tables_of w₁).edges.open ≡ true → still_at S.a b ≡ true)
+      (over : Over S.a (entered_at w b).version.home.id b)
+      (same_versions : w₁.versions ≡ w.versions)
+      (same_version : w₁.version ≡ (entered_at w b).version) (gs : List Fact)
+      (C : Carried (E p₀).facts (E p₀).sc w₁ w₂ gs (E p₀).end b)
+      (owed_gs : All (λ (d : Due). (d.to ≡ b) → Arrives d.facts d.end b gs) R.log.due) where
+    abbrev v₁ : ℕ
+    v₁ = w₁.version.nth
+
+    v_below : v₁ ≤ w₁.versions
+    v_below = rw (same_version, same_versions) (R.tied.version_below b near)
+
+    kept_v :
+        (tables_of w₁).edges.open ≡ true
+        → (v : ℕ) → current v ∈ (current v₁ ∷ [])
+        → Keeping S (entered_at w b) b v
+    kept_v o v m = elim (Memᴰ.cases_cons m) [
+      | inl e ↦ (allowed o, mixed,
+          ap (λ (x : Version). x.nth) (sym same_version) ∙ sym (ap memory_name e), some_kept, over)
+      | inr k ↦ absurd (Memᴰ.not-nil k)
+    ]
+
+    pub keep_Opened :
+        Opened S i 0 w₂ (joined S ready i w w₁ R pos small fl [] [] said_here [ current v₁ ] gs)
+    keep_Opened =
+        join_Opened S ready i w w₁ w₂ ok₁ ok₂ R pos small fl some_kept (omega same_versions) v_below
+          [] [] said_here [ current v₁ ] gs C (λ o. rw o refl) ((v₁, refl), tt) kept_v
+          (λ o. rw o refl)
+          (all_of _ R.log.due λ d m e.
+            Arrives-both d.facts d.end b said_here (current v₁ ∷ gs)
+              (member _ R.log.due d m owed_said e)
+              (Arrives-both d.facts d.end b [ current v₁ ] gs
+                (rw same_version (member _ R.log.due d m (owed_memory near mixed) e))
+                (member _ R.log.due d m owed_gs e)))
+          (λ Tr p H N e' e xs ls rest. rest)
+          (in_right (sames (opens_at S b)) (said_here ++ (current v₁ ∷ gs)) _
+            (in_right said_here (current v₁ ∷ gs) _ (Memᴰ.head refl)))
+          tt (said_here_lem (w₁.versions + 1)) ((λ x l q. omega (l, q, v_below), tt, λ x n j. tt,
+              λ e. absurd (true≢false (sym (ap is_never e)))),
+            tt)
+          tt
+
+    pub keep_live : ¬ (
+        never ∈ (joined S ready i w w₁ R pos small fl [] [] said_here [ current v₁ ] gs).log.entry
+          b)
+    keep_live =
+        fs_live S ready i w w₁ w₂ ok₁ ok₂ R pos small fl some_kept (omega same_versions) v_below []
+          [] said_here [ current v₁ ] gs C (λ o. rw o refl) ((v₁, refl), tt) kept_v (λ o. rw o refl)
+          (all_of _ R.log.due λ d m e.
+            Arrives-both d.facts d.end b said_here (current v₁ ∷ gs)
+              (member _ R.log.due d m owed_said e)
+              (Arrives-both d.facts d.end b [ current v₁ ] gs
+                (rw same_version (member _ R.log.due d m (owed_memory near mixed) e))
+                (member _ R.log.due d m owed_gs e)))
+          (λ Tr p H N e' e xs ls rest. rest)
+          (in_right (sames (opens_at S b)) (said_here ++ (current v₁ ∷ gs)) _
+            (in_right said_here (current v₁ ∷ gs) _ (Memᴰ.head refl)))
+          tt (said_here_lem (w₁.versions + 1)) ((λ x l q. omega (l, q, v_below), tt, λ x n j. tt,
+              λ e. absurd (true≢false (sym (ap is_never e)))),
+            tt)
+          tt

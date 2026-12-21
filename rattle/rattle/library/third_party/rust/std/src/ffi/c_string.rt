@@ -1,0 +1,651 @@
+// Modified by Anthropic, 2026-12-14
+
+//! Strings that end at their only zero byte. A contract sees their bytes, with the zero.
+
+use core::ffi::c_char;
+use core::marker::Model;
+use core::ops::DerefUnsized;
+use core::option::ToTarget;
+use core::slice::{self, words::find_byte};
+use core::str::{Utf8Error, from_utf8};
+use crate::borrow::{Borrow, Cow, CowStr, IntoOwned, Like, Reference};
+use crate::error::Error;
+use crate::fmt::{self, Debug, Display, Formatter};
+use crate::intrinsics;
+use crate::string::String;
+use crate::vec::Vec;
+use crate::write;
+
+/// Like `str`, this isn't a type.
+#[ref_form(RefCStr)]
+#[form_in(Cow, CowCStr)]
+pub enum CStr {}
+
+pub type CowCStr<'a> = Cow<RefCStr<'a>, CString>;
+
+impl<'a> RefCStr<'a> {
+    /// The last byte has to be the only zero.
+    pub fn from_bytes_with_nul(bytes: &'a [u8]) -> Result<RefCStr<'a>, FromBytesWithNulError>
+        ensures {
+            elim result [
+              | Ok text ↦ (text.now ≡ bytes.now) × specs.c_strings.IsTerminated bytes.now
+              | Err (Some position) ↦
+                  specs.bytes.IsFirstPlace bytes.now 0 0 (Some position) × (position + 1 < length bytes.now)
+              | Err None ↦ specs.bytes.IsFirstPlace bytes.now 0 0 None
+            ]
+        }
+    {
+        let len = bytes.len();
+        match find_byte(0, bytes) {
+            Some(position) if position + 1 == len => Ok(RefCStr { bytes }),
+            Some(position) => Err(FromBytesWithNulError::InteriorNul { position }),
+            None => Err(FromBytesWithNulError::NotNulTerminated),
+        }
+    }
+
+    pub fn from_bytes_until_nul(bytes: &'a [u8]) -> Result<RefCStr<'a>, FromBytesUntilNulError>
+        ensures {
+            elim result [
+              | Ok text ↦ (position : ℕ)
+                  × specs.bytes.IsFirstPlace bytes.now 0 0 (Some position)
+                  × (text.now ≡ take (position + 1) bytes.now)
+              | Err _ ↦ specs.bytes.IsFirstPlace bytes.now 0 0 None
+            ]
+        }
+    {
+        match find_byte(0, bytes) {
+            Some(position) => Ok(RefCStr { bytes: &bytes[..=position] }),
+            None => Err(FromBytesUntilNulError(())),
+        }
+    }
+
+    #[inline]
+    pub const unsafe fn from_bytes_with_nul_unchecked(bytes: &'a [u8]) -> RefCStr<'a>
+        requires { specs.c_strings.IsTerminated bytes.now }
+        ensures { result.now ≡ bytes.now }
+    {
+        RefCStr { bytes }
+    }
+
+    /// It reads one byte at a time, since nothing past the zero is the caller's to lend.
+    pub unsafe fn from_ptr(start: *const c_char) -> RefCStr<'a>
+        ghost bytes: { List ℕ }
+        requires { specs.c_strings.IsTerminated bytes }
+        requires* { specs.c_pointers.shared_at lifetime-a start bytes }
+        ensures { result.now ≡ bytes }
+    {
+        unsafe {
+            let start: *const u8 = intrinsics::retype(start);
+            let mut len = 0;
+            while *intrinsics::with_addr(start, intrinsics::addr(start) + len) != 0 {
+                len += 1;
+            }
+            RefCStr::from_bytes_with_nul_unchecked(slice::from_raw_parts(start, len + 1))
+        }
+    }
+}
+
+/// A borrowed `CString`, as a `&str` is a borrowed `String`.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[lang = "ref_c_str"]
+pub struct RefCStr<'a> {
+    /// These include the zero.
+    bytes: &'a [u8],
+    // The compiler knows this field by name, and proves it of a literal.
+    ghost is_terminated: { specs.c_strings.IsTerminated bytes.now },
+}
+
+impl<'a> Model for RefCStr<'a> {
+    ghost Value = { specs.RefValue (List ℕ) };
+    ghost RefCStr = { λ bytes. bytes };
+}
+
+impl<'a> RefCStr<'a> {
+    #[inline]
+    pub const fn as_ptr(self) -> *const c_char {
+        self.bytes.as_ptr().cast()
+    }
+
+    #[inline]
+    pub fn to_bytes(self) -> &'a [u8]
+        ensures { result.now ++ [ 0 ] ≡ self.now }
+    {
+        self.bytes.split_at(self.count_bytes()).0
+    }
+
+    #[inline]
+    pub const fn to_bytes_with_nul(self) -> &'a [u8]
+        ensures same { result.now ≡ self.now }
+        ensures is_terminated { specs.c_strings.IsTerminated self.now }
+    {
+        self.bytes
+    }
+
+    #[inline]
+    pub fn count_bytes(self) -> usize
+        ensures { result + 1 ≡ length self.now }
+    {
+        self.bytes.len() - 1
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool
+        ensures { result ≡ eqb (length self.now) 1 }
+    {
+        self.bytes.len() == 1
+    }
+
+    pub fn to_str(self) -> Result<&'a str, Utf8Error> {
+        from_utf8(self.to_bytes())
+    }
+
+    pub fn to_string_lossy(self) -> CowStr<'a> {
+        String::from_utf8_lossy(self.to_bytes())
+    }
+
+    pub fn to_owned(self) -> CString
+        ensures { result ≡ self.now }
+    {
+        CString { bytes: Vec::from(self.bytes) }
+    }
+}
+
+impl<'a> Default for RefCStr<'a> {
+    ghost is_default = { λ it. it.now ≡ [ 0 ] };
+
+    fn default() -> RefCStr<'a> {
+        RefCStr { bytes: "\0".as_bytes() }
+    }
+}
+
+#[derive(Drop, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CString {
+    /// These include the zero.
+    bytes: Vec<u8>,
+    ghost is_terminated: { specs.c_strings.IsTerminated bytes },
+}
+
+impl Model for CString {
+    ghost Value = { List ℕ };
+    ghost CString = { λ bytes. bytes };
+}
+
+impl Clone for CString {
+    ghost is_clone = { specs.clone.Equal };
+    ghost exact = { specs.clone.always };
+
+    fn clone(&self) -> CString {
+        self.as_c_str().to_owned()
+    }
+}
+
+impl CString {
+    /// Adds the zero, and fails if there is one already.
+    pub fn new<T: Into<Vec<u8>>>(text: T) -> Result<CString, NulError>
+        ensures { (bytes : List ℕ) × T-Into.into_gives text bytes × specs.c_strings.Terminates bytes result }
+    {
+        let mut bytes: Vec<u8> = text.into();
+        if let Some(position) = find_byte(0, bytes.as_slice()) {
+            return Err(NulError(position, bytes));
+        }
+        bytes.reserve_exact(1);
+        bytes.push(0);
+        Ok(CString { bytes })
+    }
+
+    #[inline]
+    pub fn as_c_str(&self) -> RefCStr<'_>
+        ensures { result.now ≡ self.now }
+    {
+        RefCStr { bytes: self.bytes.as_slice() }
+    }
+
+    #[inline]
+    pub fn as_bytes(&self) -> &[u8]
+        ensures { result.now ++ [ 0 ] ≡ self.now }
+    {
+        self.as_c_str().to_bytes()
+    }
+
+    #[inline]
+    pub fn as_bytes_with_nul(&self) -> &[u8]
+        ensures same { result.now ≡ self.now }
+        ensures is_terminated { specs.c_strings.IsTerminated self.now }
+    {
+        self.bytes.as_slice()
+    }
+
+    pub fn into_bytes(self) -> Vec<u8>
+        ensures { result ++ [ 0 ] ≡ self }
+    {
+        let mut bytes = self.bytes;
+        bytes.pop();
+        bytes
+    }
+
+    pub fn into_bytes_with_nul(self) -> Vec<u8>
+        ensures same { result ≡ self }
+        ensures is_terminated { specs.c_strings.IsTerminated self }
+    {
+        self.bytes
+    }
+
+    /// Adds the zero, and doesn't look for another.
+    pub unsafe fn from_vec_unchecked(mut bytes: Vec<u8>) -> CString
+        requires { specs.c_strings.IsTerminated (bytes ++ [ 0 ]) }
+        ensures { result ≡ bytes ++ [ 0 ] }
+    {
+        bytes.reserve_exact(1);
+        bytes.push(0);
+        CString { bytes }
+    }
+
+    #[inline]
+    pub unsafe fn from_vec_with_nul_unchecked(bytes: Vec<u8>) -> CString
+        requires { specs.c_strings.IsTerminated bytes }
+        ensures { result ≡ bytes }
+    {
+        CString { bytes }
+    }
+
+    /// The last byte has to be the only zero.
+    pub fn from_vec_with_nul(bytes: Vec<u8>) -> Result<CString, FromVecWithNulError>
+        ensures {
+            elim result [
+              | Ok text ↦ (text ≡ bytes) × specs.c_strings.IsTerminated bytes
+              | Err error ↦ (error.bytes ≡ bytes)
+                  × specs.bytes.IsFirstPlace bytes 0 0 error.cause
+                  × elim error.cause [ Some position ↦ position + 1 < length bytes | None ↦ Unit ]
+            ]
+        }
+    {
+        match RefCStr::from_bytes_with_nul(bytes.as_slice()) {
+            Ok(_) => Ok(CString { bytes }),
+            Err(cause) => Err(FromVecWithNulError { cause, bytes }),
+        }
+    }
+
+    /// Only `from_raw` can free it.
+    pub fn into_raw(self) -> *mut c_char
+        ensures { specs.c_strings.IsTerminated self }
+        ensures* { specs.c_pointers.owned_at result self }
+    {
+        let (buffer, len, capacity) = unsafe { self.into_fitted().into_parts() };
+
+        // The heap may have refused the smaller block.
+        if len != capacity {
+            intrinsics::heap_overflow();
+        }
+        unsafe { intrinsics::retype(buffer) }
+    }
+
+    pub unsafe fn from_raw(start: *mut c_char) -> CString
+        ghost bytes: { List ℕ }
+        requires { specs.c_strings.IsTerminated bytes }
+        requires* { specs.c_pointers.owned_at start bytes }
+        ensures { result ≡ bytes }
+    {
+        unsafe {
+            let start: *const u8 = intrinsics::retype(start);
+            let mut len = 0;
+            while *intrinsics::with_addr(start, intrinsics::addr(start) + len) != 0 {
+                len += 1;
+            }
+            CString::from_vec_with_nul_unchecked(Vec::from_parts(intrinsics::retype(start), len + 1, len + 1))
+        }
+    }
+
+    fn into_fitted(self) -> Vec<u8>
+        ensures { (result ≡ self) × specs.c_strings.IsTerminated self }
+    {
+        let mut bytes = self.bytes;
+        bytes.shrink_to_fit();
+        bytes
+    }
+
+    pub fn into_string(self) -> Result<String, IntoStringError> {
+        let error = match self.as_c_str().to_str() {
+            Ok(text) => return Ok(String::from(text)),
+            Err(error) => error,
+        };
+        Err(IntoStringError { inner: self, error })
+    }
+}
+
+impl Default for CString {
+    ghost is_default = { λ it. it ≡ [ 0 ] };
+
+    fn default() -> CString {
+        RefCStr::default().to_owned()
+    }
+}
+
+impl From<RefCStr<'_>> for CString {
+    ghost from_gives = { λ text result. result ≡ text.now };
+
+    fn from(text: RefCStr<'_>) -> CString {
+        text.to_owned()
+    }
+}
+
+impl From<CString> for Vec<u8> {
+    ghost from_gives = { λ text bytes. bytes ++ [ 0 ] ≡ text };
+
+    fn from(text: CString) -> Vec<u8> {
+        text.into_bytes()
+    }
+}
+
+impl<'a> DerefUnsized<'a> for CString {
+    type Ref = RefCStr<'a>;
+
+    #[inline]
+    fn deref(&'a self) -> RefCStr<'a> {
+        self.as_c_str()
+    }
+}
+
+impl<'a, 'b> DerefUnsized<'a> for RefCStr<'b> {
+    type Ref = RefCStr<'b>;
+
+    #[inline]
+    fn deref(&'a self) -> RefCStr<'b> {
+        *self
+    }
+}
+
+impl<'a, 'q> Like<RefCStr<'q>> for RefCStr<'a> {
+    ghost longer = { λ it. it };
+}
+
+impl<'q> Reference for RefCStr<'q> {
+    type At<'a> = RefCStr<'a>
+    where
+        Self: 'a;
+
+    #[inline]
+    fn shorten<'a>(self) -> RefCStr<'a>
+    where
+        Self: 'a,
+    {
+        self
+    }
+}
+
+impl<'q> Borrow<RefCStr<'q>> for CString {
+    ghost borrowed = { λ it. record { now = it } };
+
+    #[inline]
+    fn borrow<'a>(&'a self) -> RefCStr<'a>
+    where
+        RefCStr<'q>: 'a,
+    {
+        RefCStr {
+            bytes: self.bytes.as_slice(),
+        }
+    }
+}
+
+impl IntoOwned for RefCStr<'_> {
+    type Owned = CString;
+
+    ghost into_owned_gives = { λ it owned. owned ≡ it.now };
+
+    fn into_owned(self) -> CString {
+        self.to_owned()
+    }
+}
+
+impl<'a, 'b: 'a> DerefUnsized<'a> for CowCStr<'b> {
+    type Ref = RefCStr<'a>;
+
+    fn deref(&'a self) -> RefCStr<'a> {
+        match self {
+            Cow::Borrowed(text) => *text,
+            Cow::Owned(text) => text.as_c_str(),
+        }
+    }
+}
+
+impl<'a> From<RefCStr<'a>> for CowCStr<'a> {
+    ghost from_gives = { λ text cow. cow ≡ types.Borrowed text };
+
+    fn from(text: RefCStr<'a>) -> Self {
+        Cow::Borrowed(text)
+    }
+}
+
+impl<'a> From<&'a CString> for CowCStr<'a> {
+    ghost from_gives = { λ text cow. elim cow [ types.Borrowed it ↦ it.now ≡ text.now | types.Owned _ ↦ ⊥ ] };
+
+    fn from(text: &'a CString) -> Self {
+        Cow::Borrowed(text.as_c_str())
+    }
+}
+
+impl From<CString> for CowCStr<'_> {
+    ghost from_gives = { λ text cow. cow ≡ types.Owned text };
+
+    fn from(text: CString) -> Self {
+        Cow::Owned(text)
+    }
+}
+
+impl<'a> From<CowCStr<'a>> for CString {
+    ghost from_gives = { λ cow text. elim cow [ types.Borrowed it ↦ text ≡ it.now | types.Owned it ↦ text ≡ it ] };
+
+    fn from(text: CowCStr<'a>) -> CString {
+        match text {
+            Cow::Borrowed(text) => text.to_owned(),
+            Cow::Owned(text) => text,
+        }
+    }
+}
+
+impl<'a> ToTarget for &'a CString {
+    type Target = RefCStr<'a>;
+
+    ghost to_target_gives = { λ it target. target.now ≡ it.now };
+
+    #[inline]
+    fn to_target(it: &'a CString) -> RefCStr<'a> {
+        it.as_c_str()
+    }
+}
+
+impl Debug for RefCStr<'_> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_str("\"")?;
+        for chunk in self.to_bytes().utf8_chunks() {
+            for character in chunk.valid().chars() {
+                escape(f, character)?;
+            }
+            for byte in chunk.invalid() {
+                write!(f, "\\x{byte:02x}")?;
+            }
+        }
+        f.write_str("\"")
+    }
+}
+
+fn escape(f: &mut Formatter<'_>, character: char) -> fmt::Result {
+    match character {
+        '"' => f.write_str("\\\""),
+        '\x01'..='\x08' | '\x0b' | '\x0c' | '\x0e'..='\x1f' | '\x7f' => write!(f, "\\x{:02x}", character as u32),
+        _ => fmt::escape(f, character, '\''),
+    }
+}
+
+impl Debug for CString {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Debug::fmt(&self.as_c_str(), f)
+    }
+}
+
+// ---- Errors
+
+/// The position of a zero, and the bytes that have it.
+#[derive(Clone, Debug, Drop, PartialEq, Eq)]
+pub struct NulError(usize, Vec<u8>);
+
+impl Model for NulError {
+    ghost Value = { ℕ × List ℕ };
+    ghost NulError = { λ position bytes. (position, bytes) };
+}
+
+impl NulError {
+    pub fn nul_position(&self) -> usize
+        ensures { result ≡ self.now.0 }
+    {
+        self.0
+    }
+
+    pub fn into_vec(self) -> Vec<u8>
+        ensures { result ≡ self.1 }
+    {
+        self.1
+    }
+}
+
+impl Display for NulError {
+    ghost shows = { λ _. Some specs.fmt.message };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        write!(f, "nul byte found in provided data at position: {}", self.0)
+    }
+}
+
+impl From<NulError> for crate::io::Error {
+    fn from(_error: NulError) -> crate::io::Error {
+        crate::io::Error::with_message(crate::io::message!(InvalidInput, "data provided contains a nul byte"))
+    }
+}
+
+/// A contract sees the position, if there is one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FromBytesWithNulError {
+    InteriorNul { position: usize },
+    NotNulTerminated,
+}
+
+impl Model for FromBytesWithNulError {
+    ghost Value = { Option ℕ };
+    ghost InteriorNul = { λ position. Some position };
+    ghost NotNulTerminated = { None };
+}
+
+impl Display for FromBytesWithNulError {
+    ghost shows = { λ _. Some specs.fmt.message };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match *self {
+            FromBytesWithNulError::InteriorNul { position } => {
+                write!(f, "data provided contains an interior nul byte at byte position {position}")
+            }
+            FromBytesWithNulError::NotNulTerminated => f.write_message("data provided is not nul terminated"),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FromBytesUntilNulError(());
+
+impl Display for FromBytesUntilNulError {
+    ghost shows = { λ _. Some specs.fmt.message };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.write_message("data provided does not contain a nul")
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct IntoStringError {
+    inner: CString,
+    error: Utf8Error,
+}
+
+impl IntoStringError {
+    pub fn into_cstring(self) -> CString {
+        self.inner
+    }
+
+    pub fn utf8_error(&self) -> Utf8Error {
+        self.error
+    }
+}
+
+impl Debug for IntoStringError {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_struct("IntoStringError").field("inner", &self.inner).field("error", &self.error).finish()
+    }
+}
+
+impl Display for IntoStringError {
+    ghost shows = { λ _. Some specs.fmt.message };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.pad_message("C string contained non-utf8 bytes")
+    }
+}
+
+#[derive(Clone, Drop, PartialEq, Eq)]
+pub struct FromVecWithNulError {
+    cause: FromBytesWithNulError,
+    bytes: Vec<u8>,
+}
+
+impl FromVecWithNulError {
+    pub fn as_bytes(&self) -> &[u8]
+        ensures { result.now ≡ self.now.bytes }
+    {
+        self.bytes.as_slice()
+    }
+
+    pub fn into_bytes(self) -> Vec<u8>
+        ensures { result ≡ self.bytes }
+    {
+        self.bytes
+    }
+}
+
+/// How a `FromVecWithNulError` shows its cause.
+#[derive(Clone, Copy, Debug)]
+enum Cause {
+    InteriorNul(usize),
+    NotNulTerminated,
+}
+
+impl Debug for FromVecWithNulError {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        let cause = match self.cause {
+            FromBytesWithNulError::InteriorNul { position } => Cause::InteriorNul(position),
+            FromBytesWithNulError::NotNulTerminated => Cause::NotNulTerminated,
+        };
+        f.debug_struct("FromVecWithNulError").field("error_kind", &cause).field("bytes", &self.bytes).finish()
+    }
+}
+
+impl Display for FromVecWithNulError {
+    ghost shows = { λ _. Some specs.fmt.message };
+
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self.cause {
+            FromBytesWithNulError::InteriorNul { position } => {
+                write!(f, "data provided contains an interior nul byte at pos {position}")
+            }
+            FromBytesWithNulError::NotNulTerminated => f.write_message("data provided is not nul terminated"),
+        }
+    }
+}
+
+impl Error for NulError {}
+impl Error for FromBytesWithNulError {}
+impl Error for FromBytesUntilNulError {}
+impl Error for FromVecWithNulError {}
+
+impl Error for IntoStringError {
+    fn source(&self) -> Option<&(dyn Error + Drop + 'static)> {
+        Some(&self.error)
+    }
+}

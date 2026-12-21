@@ -1,0 +1,495 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An operation of Low, laid out: over the processor's registers, or with a cell for an operand.
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use format, size, width
+from Rattle.machine.types use Float, Reg, Size, Vreg, Width
+from Rattle.x64.specs.Exec use
+    Dst, Src, alu_writes, imm_val, imm_width, meaning as row, narrow, rm, to_rm, wide_high, xm
+from Rattle.x64.specs.Values use Flags, extend_val, holds
+from Rattle.x64.types use
+    AluOp, BitsOp, Cond, FloatOp, Imm, Mem-Type as Mem, Narrow, Op-Type as Op, Rm, ShiftOp, ThreeOp,
+    UnaryOp, WideOp, Xm
+from Rattle.x64_layout_theory.specs.Agrees use Apart, Layout, Same
+from Rattle.x64_layout_theory.specs.Laid use rsp_reg
+from Rattle.x64_layout_theory.specs.Lemmas.Reading use
+    ReadAs, ReadsAs, RealMem, cut, cuts, cuts_shift
+from Rattle.x64_layout_theory.specs.Lemmas.Writing use
+    Alike, Answer, Micro-same, Prefix, RunsAs, WriteAs, WritesAs
+from Rattle.x64_theory.specs.Lemmas.Rows use sound
+from RattleIeee.Float use Format, binary32, binary64
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Floats use other_format
+from RattleLemmas.Instructions use
+    FitsSource, SourcesFit, SourcesFitFrom, address_of, counted, gives, gpr, literal, mask, mem,
+    spread, to_gpr, to_mem, vec, whole
+from RattleLemmas.Proofs.Tests use lt_of_numerals
+from RattleLemmas.Widths use Width as W, bits, bytes, of_ℤ, w128, w16, w32, w64, w8, width_of
+from RattleLemmas.Words use low_part
+from native.List use get_or, length
+from native.Nat use lt_trans, mod-eq_of_lt
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+cut_fits : (p : Src) (v : ℕ) → FitsSource p v → cut p v ≡ v
+cut_fits (gpr r) v h = refl
+cut_fits (vec x) v h = refl
+cut_fits (mem a n) v h = mod-eq_of_lt h
+cut_fits (counted a r) v h = refl
+cut_fits (address_of a) v h = refl
+cut_fits (literal n) v h = refl
+cut_fits (mask k) v h = refl
+cut_fits (whole x n) v h = refl
+cut_fits (spread s) v h = refl
+
+from_tail : (k : ℕ) (ps : List Src) (v : ℕ) (vs : List ℕ)
+    → SourcesFitFrom (suc k) ps (v ∷ vs)
+    → SourcesFitFrom k ps vs
+from_tail k [] v vs h = tt
+from_tail k (p ∷ ps) v vs h = (h.0, from_tail (suc k) ps v vs h.1)
+
+cuts_fit :
+    (ps : List Src) (vs : List ℕ) → length vs ≡ length ps → SourcesFit ps vs → cuts 0 ps vs ≡ vs
+cuts_fit [] [] e h = refl
+cuts_fit [] (v ∷ vs) e h = absurd omega
+cuts_fit (p ∷ ps) [] e h = absurd omega
+cuts_fit (p ∷ ps) (v ∷ vs) e h =
+    ap₂ ◌∷◌ (cut_fits p v h.0)
+      (cuts_shift 0 ps v vs ∙ cuts_fit ps vs omega (from_tail 0 ps v vs h.1))
+
+prefix_same : (ds : List Dst) (vs : List ℕ) → Prefix ds vs vs
+prefix_same [] vs = tt
+prefix_same (d ∷ ds) [] = tt
+prefix_same (d ∷ ds) (v ∷ vs) = (refl, prefix_same ds vs)
+
+Alike-same : (ds : List Dst) (r : Answer) → Alike ds r r
+Alike-same ds none = tt
+Alike-same ds (some x) = (refl, prefix_same ds x.0)
+
+mod _ (F : Layout) (apart : Apart F) where
+  same_by : (o o' : Op)
+      → ReadsAs F (row o).reads (row o').reads
+      → WritesAs F (row o).writes (row o').writes
+      → RunsAs (row o) (row o')
+      → Same F o o'
+  same_by o o' r w runs = Micro-same F apart (row o) (row o') r w (sound o) (sound o') runs
+
+  -- an operation over the processor's registers stands for itself
+  pub real_same : (o : Op)
+      → ReadsAs F (row o).reads (row o).reads
+      → WritesAs F (row o).writes (row o).writes
+      → Same F o o
+  real_same o r w = same_by o o r w λ vs long fit f.
+      rw (cuts_fit (row o).reads vs long fit) (Alike-same (row o).writes ((row o).run vs f))
+
+-- A place that an operation reads, and what stands for it on the processor.
+pub data Read (F : Layout) : Rm → Rm → Type 0 where
+  reg : {r : Reg} → r.n < 32 → Read F (Rm.Reg r) (Rm.Reg r)
+  place : {q : Mem} → RealMem q → Read F (Rm.Mem q) (Rm.Mem q)
+  cell : {r : Reg} {k : ℕ} {z : ℤ}
+      → r.n ≡ 32 + k
+      → k < F.ncells
+      → of_ℤ w64 z ≡ F.cells + 8 * k
+      → Read F (Rm.Reg r) (Rm.Mem (Mem.Base rsp_reg z))
+
+-- a place that is read and written, at 64 bits
+pub data Written (F : Layout) : Rm → Rm → Type 0 where
+  reg : {r : Reg} → r.n < 32 → ¬ (r.n ≡ 4) → Written F (Rm.Reg r) (Rm.Reg r)
+  place : {q : Mem} → RealMem q → Written F (Rm.Mem q) (Rm.Mem q)
+  cell : {r : Reg} {k : ℕ} {z : ℤ}
+      → r.n ≡ 32 + k
+      → k < F.ncells
+      → of_ℤ w64 z ≡ F.cells + 8 * k
+      → Written F (Rm.Reg r) (Rm.Mem (Mem.Base rsp_reg z))
+
+Written-Read : {F : Layout} {p p' : Rm} → Written F p p' → Read F p p'
+Written-Read (Written.reg h o) = Read.reg h
+Written-Read (Written.place h) = Read.place h
+Written-Read (Written.cell e h o) = Read.cell e h o
+
+rm_reads :
+    {F : Layout} {p p' : Rm} (w : W) → bytes w ≤ 8 → Read F p p' → ReadAs F (rm w p) (rm w p')
+rm_reads w b (Read.reg h) = ReadAs.reg h
+rm_reads w b (Read.place h) = ReadAs.bytes h
+rm_reads {F} w b (Read.cell {r} {k} {z} e h o) =
+    subst (λ n. ReadAs F (gpr n) (mem (Mem.Base rsp_reg z) (bytes w))) (sym e) (ReadAs.cell h b o)
+
+rm_writes : {F : Layout} {p p' : Rm} → Written F p p' → WriteAs F (to_rm w64 p) (to_rm w64 p')
+rm_writes (Written.reg h o) = WriteAs.reg h o
+rm_writes (Written.place h) = WriteAs.bytes h
+rm_writes {F} (Written.cell {r} {k} {z} e h o) =
+    subst (λ n. WriteAs F (to_gpr n) (to_mem (Mem.Base rsp_reg z) 8)) (sym e) (WriteAs.cell h o)
+
+low-bytes : (w : W) (v : ℕ) → v < 2 ^ 64 → low_part w (v % 256 ^ bytes w) ≡ low_part w v
+low-bytes w8 v h = omega
+low-bytes w16 v h = omega
+low-bytes w32 v h = omega
+low-bytes w64 v h = omega
+low-bytes w128 v h = mod-eq_of_lt (lt_trans h (lt_of_numerals tt))
+
+-- of a word that Low reads the processor reads enough
+pub low-cut : {F : Layout} {p p' : Rm} (w : W)
+    → Read F p p'
+    → (v : ℕ) → FitsSource (rm w p) v
+    → low_part w (cut (rm w p') v) ≡ low_part w v
+low-cut w (Read.reg h) v fit = refl
+low-cut w (Read.place h) v fit = ap (low_part w) (mod-eq_of_lt fit)
+low-cut w (Read.cell e h o) v fit = low-bytes w v fit
+
+pub data ReadVector (F : Layout) : Xm → Xm → Type 0 where
+  reg : {x : Vreg} → x.n < 32 → ReadVector F (Xm.Xmm x) (Xm.Xmm x)
+  place : {q : Mem} → RealMem q → ReadVector F (Xm.Mem q) (Xm.Mem q)
+  cell : {x : Vreg} {k : ℕ} {z : ℤ}
+      → x.n ≡ 32 + k
+      → k < F.nvectors
+      → of_ℤ w64 z ≡ F.vectors + F.span * k
+      → ReadVector F (Xm.Xmm x) (Xm.Mem (Mem.Base rsp_reg z))
+
+of_Format : (f : Format) → bytes (width_of f) ≤ 16
+of_Format binary32 = omega
+of_Format binary64 = omega
+
+xm_reads : {F : Layout} {p p' : Xm} (f : Format) → ReadVector F p p' → ReadAs F (xm f p) (xm f p')
+xm_reads f (ReadVector.reg h) = ReadAs.vreg h
+xm_reads f (ReadVector.place h) = ReadAs.bytes h
+xm_reads {F} f (ReadVector.cell {x} {k} {z} e h o) =
+    subst (λ n. ReadAs F (vec n) (mem (Mem.Base rsp_reg z) (bytes (width_of f)))) (sym e)
+      (ReadAs.vector h (of_Format f) o)
+
+low_float : (f : Format) (v : ℕ)
+    → v % 256 ^ bytes (width_of f) % 2 ^ bits (width_of f) ≡ v % 2 ^ bits (width_of f)
+low_float binary32 v = omega
+low_float binary64 v = omega
+
+xm-cut : {F : Layout} {p p' : Xm} (f : Format)
+    → ReadVector F p p'
+    → (v : ℕ) → FitsSource (xm f p) v
+    → cut (xm f p') v % 2 ^ bits (width_of f) ≡ v % 2 ^ bits (width_of f)
+xm-cut f (ReadVector.reg h) v fit = refl
+xm-cut f (ReadVector.place h) v fit = ap (λ n. n % 2 ^ bits (width_of f)) (mod-eq_of_lt fit)
+xm-cut f (ReadVector.cell e h o) v fit = low_float f v
+
+abbrev pub Real : Reg → Type 0
+Real r = (r.n < 32) × ¬ (r.n ≡ 4)
+
+-- an operation of Low and its form on the processor, with each cell at its place in the frame
+pub data Placed (F : Layout) : Op → Op → Type 0 where
+  const : {d : Reg} {v k : ℕ} {z i : ℤ}
+      → d.n ≡ 32 + k
+      → k < F.ncells
+      → of_ℤ w64 z ≡ F.cells + 8 * k
+      → imm_val (Imm.I64 i) ≡ v % 2 ^ 64
+      → Placed F (Op.Const d v) (Op.StoreImm (Mem.Base rsp_reg z) (Imm.I64 i))
+  mov : {s : Size} {d : Reg} {p p' : Rm}
+      → Real d
+      → Read F p p'
+      → Placed F (Op.Mov s d p) (Op.Mov s d p')
+  movzx : {n : Narrow} {d : Reg} {p p' : Rm}
+      → Real d
+      → Read F p p'
+      → Placed F (Op.Movzx n d p) (Op.Movzx n d p')
+  movsx : {n : Narrow} {s : Size} {d : Reg} {p p' : Rm}
+      → Real d
+      → Read F p p'
+      → Placed F (Op.Movsx n s d p) (Op.Movsx n s d p')
+  movsxd : {d : Reg} {p p' : Rm} → Real d → Read F p p' → Placed F (Op.Movsxd d p) (Op.Movsxd d p')
+  alu : {op : AluOp} {w : Width} {d : Reg} {p p' : Rm}
+      → Real d
+      → Read F p p'
+      → Placed F (Op.Alu op w d p) (Op.Alu op w d p')
+  compare : {w : Width} {d : Reg} {p p' : Rm}
+      → d.n < 32
+      → Read F p p'
+      → Placed F (Op.Alu AluOp.Cmp w d p) (Op.Alu AluOp.Cmp w d p')
+  compare_to : {w : Width} {r : Reg} {p p' : Rm}
+      → r.n < 32
+      → Read F p p'
+      → Placed F (Op.AluTo AluOp.Cmp w p r) (Op.AluTo AluOp.Cmp w p' r)
+  alu_to : {op : AluOp} {r : Reg} {p p' : Rm}
+      → r.n < 32
+      → Written F p p'
+      → Placed F (Op.AluTo op Width.W64 p r) (Op.AluTo op Width.W64 p' r)
+  compare_imm : {i : Imm} {p p' : Rm}
+      → Read F p p'
+      → Placed F (Op.AluImm AluOp.Cmp p i) (Op.AluImm AluOp.Cmp p' i)
+  alu_imm : {op : AluOp} {z : ℤ} {p p' : Rm}
+      → Written F p p'
+      → Placed F (Op.AluImm op p (Imm.I64 z)) (Op.AluImm op p' (Imm.I64 z))
+  test : {w : Width} {r : Reg} {p p' : Rm}
+      → r.n < 32
+      → Read F p p'
+      → Placed F (Op.Test w p r) (Op.Test w p' r)
+  test_imm : {i : Imm} {p p' : Rm} → Read F p p' → Placed F (Op.TestImm p i) (Op.TestImm p' i)
+  unary : {op : UnaryOp} {p p' : Rm}
+      → Written F p p'
+      → Placed F (Op.Unary op Width.W64 p) (Op.Unary op Width.W64 p')
+  shift : {op : ShiftOp} {n : ℕ} {p p' : Rm}
+      → Written F p p'
+      → Placed F (Op.Shift op Size.S64 p n) (Op.Shift op Size.S64 p' n)
+  shift_cl : {op : ShiftOp} {p p' : Rm}
+      → Written F p p'
+      → Placed F (Op.ShiftCl op Size.S64 p) (Op.ShiftCl op Size.S64 p')
+  imul : {s : Size} {d : Reg} {p p' : Rm}
+      → Real d
+      → Read F p p'
+      → Placed F (Op.Imul s d p) (Op.Imul s d p')
+  imul_imm : {s : Size} {d : Reg} {z : ℤ} {p p' : Rm}
+      → Real d
+      → Read F p p'
+      → Placed F (Op.ImulImm s d p z) (Op.ImulImm s d p' z)
+  wide : {op : WideOp} {s : Size} {p p' : Rm}
+      → Read F p p'
+      → Placed F (Op.Wide op s p) (Op.Wide op s p')
+  of_bits : {op : BitsOp} {s : Size} {d : Reg} {p p' : Rm}
+      → Real d
+      → Read F p p'
+      → Placed F (Op.Bits op s d p) (Op.Bits op s d p')
+  three : {op : ThreeOp} {s : Size} {d b : Reg} {p p' : Rm}
+      → Real d
+      → b.n < 32
+      → Read F p p'
+      → Placed F (Op.Three op s d p b) (Op.Three op s d p' b)
+  rorx : {s : Size} {d : Reg} {n : ℕ} {p p' : Rm}
+      → Real d
+      → Read F p p'
+      → Placed F (Op.Rorx s d p n) (Op.Rorx s d p' n)
+  mulx : {s : Size} {h l : Reg} {p p' : Rm}
+      → Real h
+      → Real l
+      → Read F p p'
+      → Placed F (Op.Mulx s h l p) (Op.Mulx s h l p')
+  cmov : {k : Cond} {s : Size} {d : Reg} {p p' : Rm}
+      → Real d
+      → Read F p p'
+      → Placed F (Op.Cmov k s d p) (Op.Cmov k s d p')
+  float_arith : {op : FloatOp} {t : Float} {d x : Vreg} {p p' : Xm}
+      → d.n < 32
+      → x.n < 32
+      → ReadVector F p p'
+      → Placed F (Op.FloatArith op t d x p) (Op.FloatArith op t d x p')
+  fma : {t : Float} {d x : Vreg} {p p' : Xm}
+      → d.n < 32
+      → x.n < 32
+      → ReadVector F p p'
+      → Placed F (Op.Fma t d x p) (Op.Fma t d x p')
+  ucomis : {t : Float} {a : Vreg} {p p' : Xm}
+      → a.n < 32
+      → ReadVector F p p'
+      → Placed F (Op.Ucomis t a p) (Op.Ucomis t a p')
+  int_to_float : {t : Float} {s : Size} {d x : Vreg} {p p' : Rm}
+      → d.n < 32
+      → x.n < 32
+      → Read F p p'
+      → Placed F (Op.IntToFloat t s d x p) (Op.IntToFloat t s d x p')
+  float_to_int : {t : Float} {s : Size} {d : Reg} {p p' : Xm}
+      → Real d
+      → ReadVector F p p'
+      → Placed F (Op.FloatToInt t s d p) (Op.FloatToInt t s d p')
+  float_to_float : {t : Float} {d x : Vreg} {p p' : Xm}
+      → d.n < 32
+      → x.n < 32
+      → ReadVector F p p'
+      → Placed F (Op.FloatToFloat t d x p) (Op.FloatToFloat t d x p')
+
+of_size : (s : Size) → bytes (size s) ≤ 8
+of_size Size.S32 = omega
+of_size Size.S64 = omega
+
+of_width : (w : Width) → bytes (width w) ≤ 8
+of_width Width.W8 = omega
+of_width Width.W16 = omega
+of_width Width.W32 = omega
+of_width Width.W64 = omega
+
+of_narrow : (n : Narrow) → bytes (narrow n) ≤ 8
+of_narrow Narrow.N8 = omega
+of_narrow Narrow.N16 = omega
+
+of_imm : (i : Imm) → bytes (imm_width i) ≤ 8
+of_imm (Imm.I8 n) = omega
+of_imm (Imm.I16 n) = omega
+of_imm (Imm.I32 n) = omega
+of_imm (Imm.I64 z) = omega
+
+pub alu_writes_lem : {F : Layout} {d d' : Dst} (op : AluOp)
+    → WriteAs F d d'
+    → WritesAs F (alu_writes op d) (alu_writes op d')
+alu_writes_lem AluOp.Add h = WritesAs.one_more h WritesAs.none_left
+alu_writes_lem AluOp.Or h = WritesAs.one_more h WritesAs.none_left
+alu_writes_lem AluOp.And h = WritesAs.one_more h WritesAs.none_left
+alu_writes_lem AluOp.Sub h = WritesAs.one_more h WritesAs.none_left
+alu_writes_lem AluOp.Xor h = WritesAs.one_more h WritesAs.none_left
+alu_writes_lem AluOp.Cmp h = WritesAs.none_left
+alu_writes_lem AluOp.Adc h = WritesAs.one_more h WritesAs.none_left
+alu_writes_lem AluOp.Sbb h = WritesAs.one_more h WritesAs.none_left
+
+wide_high_lem : (F : Layout) (op : WideOp) → ReadAs F (wide_high op) (wide_high op)
+wide_high_lem F WideOp.Mul = ReadAs.reg {r = 0} omega
+wide_high_lem F WideOp.Imul = ReadAs.reg {r = 0} omega
+wide_high_lem F WideOp.Div = ReadAs.reg {r = 2} omega
+wide_high_lem F WideOp.Idiv = ReadAs.reg {r = 2} omega
+
+high_cut : (op : WideOp) (v : ℕ) → cut (wide_high op) v ≡ v
+high_cut WideOp.Mul v = refl
+high_cut WideOp.Imul v = refl
+high_cut WideOp.Div v = refl
+high_cut WideOp.Idiv v = refl
+
+abbrev pub one : {F : Layout} {p p' : Src} → ReadAs F p p' → ReadsAs F [ p ] [ p' ]
+one h = ReadsAs.one_more h ReadsAs.none_left
+
+abbrev pub two :
+    {F : Layout} {p p' q q' : Src} → ReadAs F p p' → ReadAs F q q' → ReadsAs F [ p, q ] [ p', q' ]
+two h k = ReadsAs.one_more h (one k)
+
+abbrev pub to : {F : Layout} {d d' : Dst} → WriteAs F d d' → WritesAs F [ d ] [ d' ]
+to h = WritesAs.one_more h WritesAs.none_left
+
+mod _ (F : Layout) (apart : Apart F) where
+  pub Placed-same : {o o' : Op} → Placed F o o' → Same F o o'
+  unfolding row
+  Placed-same {o} {o'} (Placed.const {d} {v} {k} {z} {i} e l at same) =
+      same_by F apart o o' ReadsAs.none_left
+        (to (
+          subst (λ n. WriteAs F (to_gpr n) (to_mem (Mem.Base rsp_reg z) 8)) (sym e)
+            (WriteAs.cell l at)))
+        λ vs long fit f. (refl, (same, tt))
+  Placed-same {o} {o'} (Placed.mov {s} d h) =
+      same_by F apart o o' (one (rm_reads (size s) (of_size s) h)) (to (WriteAs.reg d.0 d.1))
+        λ vs long fit f. (refl, (low-cut (size s) h _ fit.0, tt))
+  Placed-same {o} {o'} (Placed.movzx {n} d h) =
+      same_by F apart o o' (one (rm_reads (narrow n) (of_narrow n) h)) (to (WriteAs.reg d.0 d.1))
+        λ vs long fit f. (refl, (low-cut (narrow n) h _ fit.0, tt))
+  Placed-same {o} {o'} (Placed.movsx {n} {s} d h) =
+      same_by F apart o o' (one (rm_reads (narrow n) (of_narrow n) h)) (to (WriteAs.reg d.0 d.1))
+        λ vs long fit f.
+          (refl, (ap (extend_val (narrow n) (size s)) (low-cut (narrow n) h _ fit.0), tt))
+  Placed-same {o} {o'} (Placed.movsxd d h) =
+      same_by F apart o o' (one (rm_reads w32 omega h)) (to (WriteAs.reg d.0 d.1))
+        λ vs long fit f. (refl, (ap (extend_val w32 w64) (low-cut w32 h _ fit.0), tt))
+  Placed-same {o} {o'} (Placed.alu {op} {w} d h) =
+      same_by F apart o o' (two (ReadAs.reg d.0) (rm_reads (width w) (of_width w) h))
+        (alu_writes_lem op (WriteAs.reg d.0 d.1))
+        λ vs long fit f.
+          rw (low-cut (width w) h _ fit.1.0) (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.compare {w} d h) =
+      same_by F apart o o' (two (ReadAs.reg d) (rm_reads (width w) (of_width w) h))
+        WritesAs.none_left λ vs long fit f. rw (low-cut (width w) h _ fit.1.0) (refl, tt)
+  Placed-same {o} {o'} (Placed.compare_to {w} r h) =
+      same_by F apart o o' (two (rm_reads (width w) (of_width w) h) (ReadAs.reg r))
+        WritesAs.none_left λ vs long fit f. rw (low-cut (width w) h _ fit.0) (refl, tt)
+  Placed-same {o} {o'} (Placed.alu_to {op} r h) =
+      same_by F apart o o' (two (rm_reads w64 omega (Written-Read h)) (ReadAs.reg r))
+        (alu_writes_lem op (rm_writes h))
+        λ vs long fit f.
+          rw (low-cut w64 (Written-Read h) _ fit.0) (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.compare_imm {i} h) =
+      same_by F apart o o' (one (rm_reads (imm_width i) (of_imm i) h)) WritesAs.none_left
+        λ vs long fit f. rw (low-cut (imm_width i) h _ fit.0) (refl, tt)
+  Placed-same {o} {o'} (Placed.alu_imm {op} h) =
+      same_by F apart o o' (one (rm_reads w64 omega (Written-Read h)))
+        (alu_writes_lem op (rm_writes h))
+        λ vs long fit f.
+          rw (low-cut w64 (Written-Read h) _ fit.0) (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.test {w} r h) =
+      same_by F apart o o' (two (rm_reads (width w) (of_width w) h) (ReadAs.reg r))
+        WritesAs.none_left λ vs long fit f. rw (low-cut (width w) h _ fit.0) (refl, tt)
+  Placed-same {o} {o'} (Placed.test_imm {i} h) =
+      same_by F apart o o' (one (rm_reads (imm_width i) (of_imm i) h)) WritesAs.none_left
+        λ vs long fit f. rw (low-cut (imm_width i) h _ fit.0) (refl, tt)
+  Placed-same {o} {o'} (Placed.unary h) =
+      same_by F apart o o' (one (rm_reads w64 omega (Written-Read h))) (to (rm_writes h))
+        λ vs long fit f.
+          rw (low-cut w64 (Written-Read h) _ fit.0) (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.shift h) =
+      same_by F apart o o' (one (rm_reads w64 omega (Written-Read h))) (to (rm_writes h))
+        λ vs long fit f.
+          rw (low-cut w64 (Written-Read h) _ fit.0) (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.shift_cl h) =
+      same_by F apart o o' (two (rm_reads w64 omega (Written-Read h)) (ReadAs.reg {r = 1} omega))
+        (to (rm_writes h))
+        λ vs long fit f.
+          rw (low-cut w64 (Written-Read h) _ fit.0) (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.imul {s} d h) =
+      same_by F apart o o' (two (ReadAs.reg d.0) (rm_reads (size s) (of_size s) h))
+        (to (WriteAs.reg d.0 d.1))
+        λ vs long fit f.
+          rw (low-cut (size s) h _ fit.1.0) (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.imul_imm {s} d h) =
+      same_by F apart o o' (one (rm_reads (size s) (of_size s) h)) (to (WriteAs.reg d.0 d.1))
+        λ vs long fit f.
+          rw (low-cut (size s) h _ fit.0) (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.wide {op} {s} h) =
+      same_by F apart o o'
+        (ReadsAs.one_more (ReadAs.reg {r = 0} omega)
+          (two (wide_high_lem F op) (rm_reads (size s) (of_size s) h)))
+        (WritesAs.one_more (WriteAs.reg {r = 0} omega λ e. omega)
+          (to (WriteAs.reg {r = 2} omega λ e. omega)))
+        λ vs long fit f.
+          rw (high_cut op _, low-cut (size s) h _ fit.1.1.0)
+            (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.of_bits {op} {s} d h) =
+      same_by F apart o o' (one (rm_reads (size s) (of_size s) h)) (to (WriteAs.reg d.0 d.1))
+        λ vs long fit f.
+          rw (low-cut (size s) h _ fit.0) (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.three {op} {s} d b h) =
+      same_by F apart o o' (two (rm_reads (size s) (of_size s) h) (ReadAs.reg b))
+        (to (WriteAs.reg d.0 d.1))
+        λ vs long fit f.
+          rw (low-cut (size s) h _ fit.0) (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.rorx {s} d h) =
+      same_by F apart o o' (one (rm_reads (size s) (of_size s) h)) (to (WriteAs.reg d.0 d.1))
+        λ vs long fit f.
+          rw (low-cut (size s) h _ fit.0) (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.mulx {s} a b h) =
+      same_by F apart o o' (two (ReadAs.reg {r = 2} omega) (rm_reads (size s) (of_size s) h))
+        (WritesAs.one_more (WriteAs.reg b.0 b.1) (to (WriteAs.reg a.0 a.1)))
+        λ vs long fit f.
+          rw (low-cut (size s) h _ fit.1.0) (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.cmov {k} {s} {d = dest} {p'} d h) =
+      same_by F apart o o' (two (ReadAs.reg d.0) (rm_reads (size s) (of_size s) h))
+        (to (WriteAs.reg d.0 d.1))
+        λ vs long fit f.
+          moves (get_or vs 1 0) (cut (rm (size s) p') (get_or vs 1 0)) (get_or vs 0 0) f (holds k f)
+            (low-cut (size s) h _ fit.1.0)
+    where
+      moves : (v v' a : ℕ) (f : Flags) (o : Option Bool)
+          → low_part (size s) v' ≡ low_part (size s) v
+          → Alike
+              [ to_gpr dest.n ]
+              (o >>= λ t. gives (low_part (size s) (cond t v a)) f)
+              (o >>= λ t. gives (low_part (size s) (cond t v' a)) f)
+      moves v v' a f none e = tt
+      moves v v' a f (some true) e = (refl, (e, tt))
+      moves v v' a f (some false) e = (refl, (refl, tt))
+  Placed-same {o} {o'} (Placed.float_arith {op} {t} d x h) =
+      same_by F apart o o' (two (ReadAs.vreg x) (xm_reads (format t) h)) (to (WriteAs.vec d))
+        λ vs long fit f.
+          rw (xm-cut (format t) h _ fit.1.0) (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.fma {t} d x h) =
+      same_by F apart o o'
+        (ReadsAs.one_more (ReadAs.vreg d) (two (ReadAs.vreg x) (xm_reads (format t) h)))
+        (to (WriteAs.vec d))
+        λ vs long fit f.
+          rw (xm-cut (format t) h _ fit.1.1.0) (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.ucomis {t} a h) =
+      same_by F apart o o' (two (ReadAs.vreg a) (xm_reads (format t) h)) WritesAs.none_left
+        λ vs long fit f. rw (xm-cut (format t) h _ fit.1.0) (refl, tt)
+  Placed-same {o} {o'} (Placed.int_to_float {t} {s} d x h) =
+      same_by F apart o o' (two (ReadAs.vreg x) (rm_reads (size s) (of_size s) h))
+        (to (WriteAs.vec d))
+        λ vs long fit f.
+          rw (low-cut (size s) h _ fit.1.0) (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.float_to_int {t} {s} d h) =
+      same_by F apart o o' (one (xm_reads (format t) h)) (to (WriteAs.reg d.0 d.1)) λ vs long fit f.
+        rw (xm-cut (format t) h _ fit.0) (Alike-same (row o).writes ((row o).run vs f))
+  Placed-same {o} {o'} (Placed.float_to_float {t} d x h) =
+      same_by F apart o o' (two (ReadAs.vreg x) (xm_reads (other_format (format t)) h))
+        (to (WriteAs.vec d))
+        λ vs long fit f.
+          rw (xm-cut (other_format (format t)) h _ fit.1.0)
+            (Alike-same (row o).writes ((row o).run vs f))

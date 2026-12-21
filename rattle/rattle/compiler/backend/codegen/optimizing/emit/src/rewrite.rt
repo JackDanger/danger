@@ -1,0 +1,448 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Copies a function's items, and spells out its stack check, symbols and calls.
+
+ghost { use Rattle.o3_emission.specs.Rewritten as spec };
+ghost { from Rattle.o3_emission.specs.Stances use rises as spec_rises, sinks as spec_sinks };
+ghost { from Rattle.o3_emit.specs.Based use rebase_of };
+ghost {
+  from Rattle.o3_emit.specs.Internal use
+    Adds, CanSpell, HasCode, IsRewritten, WaitsWell, is_atomic, is_pause, line_of, pauses_of,
+    referent_of, spelling
+};
+ghost { from Rattle.o3_emit.specs.Planned use known_of, stance_of };
+ghost { from Rattle.o3_emit.specs.Shifted use shift_of };
+ghost { from Rattle.o3_graph.specs.Meaning use action_of, names_of };
+ghost { from Rattle.x64.types use Rm };
+ghost { from Rattle.x64_layout_theory.specs.Laid use Each };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use crate::base::{Bases, rebase, sets_base};
+use crate::convention::row;
+use crate::line::{Line, Referent};
+use crate::plan::{Mark, Need, Plan, Stance, need, raises_rsp, takes_frame};
+use crate::shift::shifted;
+use ids::FnId;
+use machine::{Reg, Size, Width};
+use o3_graph::{Graph, Target};
+use object::{Runtime, Symbol};
+use x64::{AluOp, Coding, Cond, Inst, Mem, Op, R10, R14, R15, RAX, RDI, RSI, RSP, Rm};
+use x64_asm::Item;
+
+pub fn rewrite(graph: &Graph, items: &[Item], size: u32, plan: &Plan, bases: &Bases) -> Vec<Line>
+    requires can_spell { Each (CanSpell graph.now) items.now }
+    requires is_small { size < 2 ^ 31 × bases.now.base < 2 ^ 31 }
+    requires is_short { length items.now < 2 ^ 30 }
+    ensures { IsRewritten graph.now items.now size plan.now bases.now result }
+{
+    let mut lines = Vec::with_capacity(items.len() + 8);
+
+    let is_late = checks_late(items, size, plan);
+    if plan.is_checked && !is_late {
+        check_stack(&mut lines, size);
+    }
+
+    let top = size.saturating_sub(8);
+    let (opening, rest) = items.split_at(items.len().min(1));
+    spell_all(&mut lines, graph, plan, bases, top, 0, opening);
+    if is_late {
+        abort_below_limit(&mut lines, RSP);
+    }
+    spell_all(&mut lines, graph, plan, bases, top, 1, rest);
+    lines
+}
+
+/// Whether the check follows the first item, which has to be written.
+fn checks_late(items: &[Item], size: u32, plan: &Plan) -> bool
+    ensures { IsTrue result → WaitsWell items.now size plan.now }
+{
+    if !plan.is_checked || matches!(plan.mark(1).stance, Stance::Bare) {
+        return false;
+    }
+    takes_frame(items, size)
+}
+
+/// Aborts if the frame would end below the stack's limit.
+fn check_stack(lines: &mut Vec<Line>, size: u32)
+    requires { size < 2 ^ 31 }
+    ensures { Adds lines.old lines.new (spec.checking true size) }
+{
+    lines.push(operation(Op::Lea {
+        s: Size::S64,
+        dst: RAX,
+        src: above(RSP, -(size as i32)),
+    }));
+    abort_below_limit(lines, RAX);
+}
+
+fn abort_below_limit(lines: &mut Vec<Line>, register: Reg)
+    ensures { Adds lines.old lines.new (spec.abort_below_limit register.n) }
+{
+    lines.push(operation(Op::Alu {
+        op: AluOp::Cmp,
+        w: Width::W64,
+        dst: register,
+        src: Rm::Reg { reg: R15 },
+    }));
+    lines.push(Line::BranchTo(
+        Cond::L,
+        Referent::Symbol(Symbol::Runtime(Runtime::Overflow)),
+    ));
+}
+
+fn spell_all(
+    lines: &mut Vec<Line>,
+    graph: &Graph,
+    plan: &Plan,
+    bases: &Bases,
+    top: u32,
+    first: usize,
+    items: &[Item],
+)
+    requires can_spell { Each (CanSpell graph.now) items.now }
+    requires is_small { top < 2 ^ 31 × first ≤ 1 × bases.now.base < 2 ^ 31 }
+    requires is_short { length items.now < 2 ^ 30 }
+    ensures {
+        Adds lines.old lines.new
+          (spec.spell_all (spelling graph.now top plan.now bases.now) first items.now)
+    }
+{
+    for index in 0..items.len() {
+        let here = plan.mark(first + index);
+        let next = plan.mark(first + index + 1);
+        let place = Place {
+            top,
+            base: bases.base,
+            here,
+            next,
+            is_based: bases.at(first + index),
+            stays_based: bases.at(first + index + 1),
+        };
+        spell(lines, graph, place, &items[index]);
+    }
+}
+
+/// What the spelling of an item depends on.
+#[derive(Clone, Copy)]
+struct Place {
+    top: u32,
+    base: u32,
+    here: Mark,
+    next: Mark,
+    is_based: bool,
+    stays_based: bool,
+}
+
+fn spell(lines: &mut Vec<Line>, graph: &Graph, place: Place, item: &Item)
+    requires can_spell { CanSpell graph.now item.now }
+    requires is_small { place.top < 2 ^ 31 × place.base < 2 ^ 31 }
+    ensures {
+        Adds lines.old lines.new (
+          spec.spell
+            (names_of graph.now)
+            (pauses_of graph.now)
+            place.top
+            (shift_of place.top)
+            place.base
+            (rebase_of place.base)
+            (known_of place.here place.is_based)
+            (known_of place.next place.stays_based)
+            item.now)
+    }
+{
+    match item {
+        Item::Here { .. } => {
+            lines.push(Line::Item(*item));
+            switch(lines, place.top, place.here.stance, place.next.stance);
+        }
+        Item::Call { callee } | Item::CallVia { callee } => call_from(lines, graph, place, *callee),
+        Item::Tail { callee } => call(lines, graph, *callee, true),
+        Item::Address { dst, at } => lines.push(Line::AddressOf(*dst, referent_at(graph, *at))),
+        Item::Inst {
+            inst: Inst::Op { coding, op },
+        } => operate(lines, place, *coding, *op),
+        _ => lines.push(Line::Item(*item)),
+    }
+}
+
+fn switch(lines: &mut Vec<Line>, top: u32, from: Stance, to: Stance)
+    requires { top < 2 ^ 31 }
+    ensures {
+        Adds lines.old lines.new (spec.switching top (stance_of from) (stance_of to))
+    }
+{
+    match (from, to) {
+        (Stance::Framed, Stance::Bare) => lines.push(move_rsp(top as i32)),
+        (Stance::Bare, Stance::Framed) => lines.push(move_rsp(-(top as i32))),
+        _ => {}
+    }
+}
+
+fn move_rsp(distance: i32) -> Line
+    ensures { line_of result ≡ spec.moving_rsp distance }
+{
+    operation(Op::Lea {
+        s: Size::S64,
+        dst: RSP,
+        src: above(RSP, distance),
+    })
+}
+
+fn rises(from: Stance, to: Stance) -> bool
+    ensures { result ≡ spec_rises (stance_of from) (stance_of to) }
+{
+    match (from, to) {
+        (Stance::Framed, Stance::Bare | Stance::Stacking { .. }) => true,
+        (Stance::Stacking { is_popping, .. }, _) => is_popping,
+        _ => false,
+    }
+}
+
+fn sinks(from: Stance, to: Stance) -> bool
+    ensures { result ≡ spec_sinks (stance_of from) (stance_of to) }
+{
+    match (from, to) {
+        (Stance::Bare, Stance::Framed | Stance::Stacking { .. }) => true,
+        (Stance::Stacking { is_popping, .. }, _) => !is_popping,
+        _ => false,
+    }
+}
+
+fn is_load(op: Op) -> bool
+    ensures { result ≡ spec.is_load op }
+{
+    matches!(
+        op,
+        Op::Mov {
+            src: Rm::Mem { .. },
+            ..
+        }
+    )
+}
+
+fn is_store(op: Op) -> bool
+    ensures { result ≡ spec.is_store op }
+{
+    matches!(op, Op::Store { .. })
+}
+
+fn pop(lines: &mut Vec<Line>, here: Stance, op: Op)
+    ensures { Adds lines.old lines.new (spec.popping (stance_of here) op) }
+{
+    let Op::Mov { dst, src, .. } = op else {
+        return;
+    };
+    if let (
+        Stance::Framed,
+        Rm::Mem {
+            mem: Mem::Base { disp, .. },
+        },
+    ) = (here, src)
+    {
+        if disp > 0 {
+            lines.push(move_rsp(disp));
+        }
+    }
+    lines.push(instruction(Inst::Pop { dst }));
+}
+
+fn push(lines: &mut Vec<Line>, next: Stance, op: Op)
+    ensures { Adds lines.old lines.new (spec.pushing (stance_of next) op) }
+{
+    let Op::Store { dst, src, .. } = op else {
+        return;
+    };
+    lines.push(instruction(Inst::Push { src }));
+    if let (Stance::Framed, Mem::Base { disp, .. }) = (next, dst) {
+        if disp > 0 {
+            lines.push(move_rsp(-disp));
+        }
+    }
+}
+
+fn operate(lines: &mut Vec<Line>, place: Place, coding: Coding, op: Op)
+    requires { place.top < 2 ^ 31 × place.base < 2 ^ 31 }
+    ensures {
+        Adds lines.old lines.new (
+          spec.operating
+            (shift_of place.top)
+            (spec.based place.base (rebase_of place.base) place.is_based)
+            (stance_of place.here.stance)
+            (stance_of place.next.stance)
+            coding op)
+    }
+{
+    let (here, next) = (place.here.stance, place.next.stance);
+    if rises(here, next) && is_load(op) {
+        pop(lines, here, op);
+    } else if sinks(here, next) && is_store(op) {
+        push(lines, next, op);
+    } else {
+        write_plainly(lines, place, coding, op);
+    }
+}
+
+fn write_plainly(lines: &mut Vec<Line>, place: Place, coding: Coding, op: Op)
+    requires { place.top < 2 ^ 31 × place.base < 2 ^ 31 }
+    ensures {
+        Adds lines.old lines.new (
+          spec.plainly
+            (shift_of place.top)
+            (spec.based place.base (rebase_of place.base) place.is_based)
+            (stance_of place.here.stance)
+            (stance_of place.next.stance)
+            coding op)
+    }
+{
+    match (place.here.stance, place.next.stance) {
+        (Stance::Bare, _) => {
+            if !raises_rsp(op) {
+                let op = shifted(op, place.top);
+                lines.push(instruction(Inst::Op { coding, op }));
+            }
+        }
+        (Stance::Framed, Stance::Bare) => {}
+        (Stance::Framed, _) if place.is_based && !sets_base(op, place.base) => {
+            let op = rebase(op, place.base);
+            lines.push(instruction(Inst::Op { coding, op }));
+        }
+        _ => lines.push(instruction(Inst::Op { coding, op })),
+    }
+}
+
+fn call_from(lines: &mut Vec<Line>, graph: &Graph, place: Place, id: FnId)
+    requires can_call { HasCode graph.now id.id }
+    requires is_small { place.top < 2 ^ 31 }
+    ensures {
+        Adds lines.old lines.new (
+          spec.calling_from
+            (names_of graph.now)
+            (pauses_of graph.now)
+            place.top
+            (shift_of place.top)
+            place.base
+            (rebase_of place.base)
+            (known_of place.here place.is_based)
+            (known_of place.next place.stays_based)
+            id.id)
+    }
+{
+    let need = need(graph, id);
+    if let Need::Trap = need {
+        transfer(lines, row(graph, id).unwrap().target, false);
+        return;
+    }
+    if !matches!(need, Need::Nothing) && !place.here.is_checked {
+        abort_below_limit(lines, RSP);
+    }
+    call(lines, graph, id, false);
+    switch(lines, place.top, place.here.stance, place.next.stance);
+}
+
+fn call(lines: &mut Vec<Line>, graph: &Graph, id: FnId, is_tail: bool)
+    requires { HasCode graph.now id.id }
+    ensures {
+        Adds lines.old lines.new
+          (spec.calling (names_of graph.now) (pauses_of graph.now) is_tail id.id)
+    }
+{
+    let callee = row(graph, id).unwrap();
+    transfer(lines, callee.target, is_tail);
+}
+
+fn transfer(lines: &mut Vec<Line>, target: Target, is_tail: bool)
+    requires { is_atomic target ≡ false }
+    ensures {
+        Adds lines.old lines.new
+          (spec.transfer is_tail (is_pause target) (action_of target))
+    }
+{
+    match target {
+        Target::Symbol(symbol) => lines.push(if is_tail {
+            Line::JumpTo(Referent::Symbol(symbol))
+        } else {
+            Line::CallTo(Referent::Symbol(symbol))
+        }),
+        Target::Code => lines.push(through(R10, is_tail)),
+        Target::Descriptor => {
+            lines.push(load(RAX, above(R10, DESCRIPTOR_CODE)));
+            lines.push(through(RAX, is_tail));
+        }
+
+        // x86 already orders a store as a release.
+        Target::ReleaseStore(width) => lines.push(operation(Op::Store {
+            w: width,
+            dst: above(RDI, 0),
+            src: RSI,
+        })),
+        Target::ThreadOffset => lines.push(copy(RAX, R14)),
+        Target::Opaque => {}
+        Target::Pause => lines.push(instruction(Inst::Pause)),
+        Target::Atomic(_) => unreachable!("layout writes atomics in line"),
+    }
+}
+
+fn referent_at(graph: &Graph, number: u32) -> Referent
+    requires { number ≤ length graph.now.symbols }
+    ensures { referent_of result ≡ spec.referent_at (names_of graph.now) number }
+{
+    if number == 0 {
+        return Referent::Pool;
+    }
+    Referent::Symbol(graph.symbols[number as usize - 1])
+}
+
+fn through(target: Reg, is_tail: bool) -> Line
+    ensures { line_of result ≡ spec.through is_tail target.n }
+{
+    instruction(if is_tail {
+        Inst::JmpTo { target }
+    } else {
+        Inst::CallTo { target }
+    })
+}
+
+fn copy(dst: Reg, reg: Reg) -> Line
+    ensures { line_of result ≡ spec.move dst.n (Rm.Reg reg) }
+{
+    operation(Op::Mov {
+        s: Size::S64,
+        dst,
+        src: Rm::Reg { reg },
+    })
+}
+
+fn load(dst: Reg, mem: Mem) -> Line
+    ensures { line_of result ≡ spec.move dst.n (Rm.Mem mem) }
+{
+    operation(Op::Mov {
+        s: Size::S64,
+        dst,
+        src: Rm::Mem { mem },
+    })
+}
+
+fn operation(op: Op) -> Line
+    ensures { line_of result ≡ spec.operation op }
+{
+    instruction(Inst::Op {
+        coding: Coding::Plain,
+        op,
+    })
+}
+
+fn instruction(inst: Inst) -> Line
+    ensures { line_of result ≡ spec.instruction inst }
+{
+    Line::Item(Item::Inst { inst })
+}
+
+/// Where a descriptor has its code, as in `tables::CODE`.
+const DESCRIPTOR_CODE: i32 = -8;
+
+fn above(base: Reg, disp: i32) -> Mem
+    ensures { result ≡ spec.above base.n disp }
+{
+    Mem::Base { base, disp }
+}

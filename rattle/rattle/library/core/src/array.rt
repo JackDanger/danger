@@ -1,0 +1,172 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Arrays.
+
+mod cloning;
+mod iter;
+pub(crate) mod steps;
+mod traits;
+mod tuples;
+
+pub(crate) use cloning::clone_each;
+pub use iter::IntoIter;
+pub use traits::TryFromSliceError;
+
+use crate::slice::patterns::split_first_mut;
+use crate::slot::Slot;
+use steps::{Step, step_through};
+
+/// Calls `f` with each index in turn.
+#[inline]
+pub fn from_fn<T, const N: usize, F: FnMut(usize) -> T + Drop>(mut f: F) -> [T; N]
+    requires {
+        (index : ℕ) (made : List T) (state : F) (_ : index < N)
+        (_ : specs.array.StepsTo F-FnMut.post f (specs.array.indices 0 index) made state)
+        → F-FnMut.pre state index
+    }
+    ensures { specs.array.Steps F-FnMut.post f (specs.array.indices 0 N) result }
+{
+    step_through([(); N], Counting::<F, N> { f: &mut f, index: 0 })
+}
+
+#[inline]
+pub fn from_ref<T>(item: &T) -> &[T; 1]
+    ensures { result.now ≡ [ item.now ] }
+{
+    crate::slice::from_ref(item).as_array().unwrap()
+}
+
+#[inline]
+pub fn from_mut<T>(item: &mut T) -> &mut [T; 1] {
+    crate::slice::array_of_one(item)
+}
+
+/// The last element is the value itself.
+#[partial]
+pub fn repeat<T: Clone + Drop, const N: usize>(value: T) -> [T; N] {
+    let mut value = Some(value);
+    from_fn(|index| if index == N.wrapping_sub(1) { value.take().unwrap() } else { value.clone().unwrap() })
+}
+
+struct Counting<'a, F, const N: usize> {
+    f: &'a mut F,
+    index: usize,
+}
+
+impl<'a, T, F: FnMut(usize) -> T, const N: usize> Step<(), T> for Counting<'a, F, N> {
+    ghost is_ready = { λ it _. it.index < N × F-FnMut.pre it.f.old it.index };
+    ghost gives = {
+        λ it _ made after. (after.index ≡ it.index + 1) × F-FnMut.post it.f.old it.index made after.f.old
+    };
+
+    fn step(self, item: ()) -> (T, Self) {
+        let Counting { f, index } = self;
+        ((*f)(index), Counting { f, index: following(index, N) })
+    }
+}
+
+/// A goal knows the range of an argument, but not of a const parameter.
+#[inline]
+fn following(index: usize, end: usize) -> usize
+    requires { index < end }
+    ensures { result ≡ index + 1 }
+{
+    index + 1
+}
+
+impl<T, const N: usize> [T; N] {
+    #[inline]
+    pub fn as_slice(&self) -> &[T]
+        ensures { result.now ≡ self.now }
+    {
+        self
+    }
+
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [T]
+        ensures before { result.old ≡ self.old }
+        ensures after { self.new ≡ result.new }
+    {
+        self
+    }
+
+    pub fn each_ref<'a>(&'a self) -> [&'a T; N]
+        ensures value { specs.array.map (λ it. it.now) result ≡ self.now }
+        ensures each {
+            (index : ℕ) (it : _) → specs.slice.HasAt result index it → specs.slice.HasAt self.now index it.now
+        }
+    {
+        let mut items = self.iter();
+        from_fn(|_: usize| -> &'a T
+            requires { 0 < length items.old }
+            ensures { items.old ≡ result.now ∷ after.items.old }
+        {
+            items.next().unwrap()
+        })
+    }
+
+    pub fn each_mut<'a>(&'a mut self) -> [&'a mut T; N]
+        ensures before { specs.array.map (λ it. it.old) result ≡ self.old }
+        ensures after { self.new ≡ specs.array.map (λ it. it.new) result }
+    {
+        let mut items = self.as_mut_slice().iter_mut();
+        from_fn(|_: usize| -> &'a mut T
+            requires { 0 < length items.old.rest.old }
+            ensures { specs.iter.YieldsFirstMut items.old (Some result) after.items.old }
+        {
+            items.next().unwrap()
+        })
+    }
+
+    #[inline]
+    pub fn map<F: FnMut(T) -> U + Drop, U>(self, mut f: F) -> [U; N]
+        requires {
+            (earlier later : List T) (item : T) (made : List U) (state : F)
+            (_ : self ≡ earlier ++ (item ∷ later))
+            (_ : specs.array.StepsTo F-FnMut.post f earlier made state)
+            → F-FnMut.pre state item
+        }
+        ensures { specs.array.Steps F-FnMut.post f self result }
+    {
+        step_through(self, Mapping { f: &mut f })
+    }
+}
+
+struct Mapping<'a, F> {
+    f: &'a mut F,
+}
+
+impl<'a, T, U, F: FnMut(T) -> U> Step<T, U> for Mapping<'a, F> {
+    ghost is_ready = { λ it item. F-FnMut.pre it.f.old item };
+    ghost gives = { λ it item made after. F-FnMut.post it.f.old item made after.f.old };
+
+    fn step(self, item: T) -> (U, Self) {
+        let Mapping { f } = self;
+        ((*f)(item), Mapping { f })
+    }
+}
+
+pub(crate) fn take_each<T, const N: usize>(slots: &mut [Slot<T>]) -> [T; N]
+    requires full { specs.slot.AreFull slots.old }
+    requires count { length slots.old ≡ N }
+    ensures { result ≡ specs.slot.contents slots.old }
+{
+    step_through([(); N], Emptying { rest: slots })
+}
+
+struct Emptying<'a, T> {
+    rest: &'a mut [Slot<T>],
+}
+
+impl<'a, T> Step<(), T> for Emptying<'a, T> {
+    ghost is_ready = { λ it _. Lift ((item : T) × (others : List (Option T)) × (it.rest.old ≡ Some item ∷ others)) };
+    ghost gives = { λ it _ item after. Lift (it.rest.old ≡ Some item ∷ after.rest.old) };
+
+    #[inline]
+    fn step(self, item: ()) -> (T, Self) {
+        let Emptying { rest } = self;
+        let (first, others) = split_first_mut(rest);
+        (first.take(), Emptying { rest: others })
+    }
+}

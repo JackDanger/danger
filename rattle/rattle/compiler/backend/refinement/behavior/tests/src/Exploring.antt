@@ -1,0 +1,695 @@
+-- Modified by Jack Danger for Danger, 2026
+-- A program that passes `explore` is safe, and allows only behaviors that end with status 0.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌<◌, ◌≤◌
+from RattleBehavior.Behavior use
+    Allows, Behavior, HangingCalls, IsSafe, Shows, Source, Status, deadlocked, exited, has_aborted,
+    has_exited, has_returned, is_deadlocked
+from RattleBehavior.Proofs.Behavior use IsRunning, IsUnfinished, keeps_safety, keeps_termination
+from RattleBehaviorTests.Cells use
+    Cell, Places, all_holding, finds_cell, first_cell, holds_at_first, id_of, no_thread_locals,
+    pointer_of, starts_with_cells, with_cells
+from RattleBehaviorTests.Explorer use
+    Code, Sketch, can_move, each_outcome, each_step, explore, finish, first_sketch, full_fence,
+    has_work, if_zero, is_sleeper, learning, raise, start_thread, wait_if_zero, wake_all
+from RattleBehaviorTests.Next use AfterStep, after_step, at_root, holds_more, is_done
+from RattleBehaviorTests.OneCall use main, success
+from RattleBehaviorTests.Sketches use
+    Passes, Scene, after_load, after_store, after_wait, after_waking, sketch_of, sleepers_of,
+    world_of
+from RattleDenotation.Operations use
+    Call, Invocation, Op, atomic, atomic_load, atomic_store, call, fence, for_frame, on_memory,
+    on_world, reserve, spawn, wait, wake
+from RattleDenotation.Platform use Event, calls_in, spawn_refused
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use digits, number_bytes, read_number
+from RattleLanguage.MemoryOp use find_static
+from RattleLanguage.Options use any, is_some, without
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleLanguage.Syntax use FunctionId, Ty, acquire_release, u8, user_abort
+from RattleLanguage.Target use little_endian
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use Pointer, Value, int, no_provenance
+from RattleMachine.Fairness use IsFair, Run, in_calls, is_runnable, mover
+from RattleMachine.History use after_fence, empty_history, learn
+from RattleMachine.Machine use
+    Deadlocked, Outcome, Starts, State, Step, Steps, aborted, awaken, first_step, halted, has_ended,
+    is_asleep, is_blocked, no_steps, pauses, returned, running, schedules, wakes_up
+from RattleMachine.Thread use Computation, Thread, at_node, new_thread
+from RattleMachine.World use Sleeper, World
+from RattleMemory.Memory use ThreadId
+from RattleTrees.Node use Node, fault, op, ret, ◌⊕◌
+from RattleTrees.Tree use node, pure, root
+from native.Bool use all_below, eqb, of_all_below
+from native.List use get_elem?, get_or, length, length-map, map-set, set
+from std.Bool use Bool, cond, false, false≢true, not, true, ◌&&◌, ◌||◌
+from std.HLevel use ⊥_prop
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ∥∥₁_elim, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## The tree of some code
+
+abbrev cell_of : Code → Cell
+cell_of (raise cell _) = cell
+cell_of (if_zero cell _ _) = cell
+cell_of _ = first_cell
+
+abbrev pub invocation_of : FunctionId → Invocation
+invocation_of id = call (record { id = id; generic_args = [] }) [] (scalar (Ty.int u8))
+
+abbrev by_number : Option ℕ → (on_zero on_other : Computation) → Computation
+by_number (some n) on_zero on_other = cond (eqb n 0) on_zero on_other
+by_number none _ _ = node fault
+
+-- Each operation begins by finding a static.
+abbrev finding :
+    Code → (Pointer → Node (Op ⊕ Call) Value Computation) → Node (Op ⊕ Call) Value Computation
+finding code rest =
+    op (inl (on_memory (find_static (id_of (cell_of code))))) λ pointer. node (rest pointer)
+
+abbrev operation_of : Code → Pointer → Node (Op ⊕ Call) Value Computation
+operation_of (raise _ rest) pointer =
+    op (inl (on_world (atomic acquire_release (atomic_store (digits 1 no_provenance)) pointer 4)))
+      λ _. node (finding rest (operation_of rest))
+operation_of (if_zero _ on_zero on_other) pointer =
+    op (inl (on_world (atomic acquire_release atomic_load pointer 4))) λ old.
+      by_number (read_number little_endian 4 old) (node (finding on_zero (operation_of on_zero)))
+        (node (finding on_other (operation_of on_other)))
+operation_of (full_fence rest) _ =
+    op (inl (on_world fence)) λ _. node (finding rest (operation_of rest))
+operation_of (wait_if_zero rest) pointer =
+    op (inl (on_world (wait pointer 0 false))) λ _. node (finding rest (operation_of rest))
+operation_of (wake_all rest) pointer =
+    op (inl (on_world (wake pointer.address none))) λ _. node (finding rest (operation_of rest))
+operation_of (start_thread id rest) _ = op (inl (spawn (invocation_of id) 0)) λ started.
+    cond started (node (finding rest (operation_of rest)))
+      (node (finding (finish 0) λ _. ret success))
+operation_of (finish status) _ = ret (int u8 (pos status))
+
+abbrev tree_of : Code → Computation
+tree_of code = node (finding code (operation_of code))
+
+-- Function 0 is `main`.
+abbrev pub source_of : (FunctionId → Code) → Source
+source_of code_of = with_cells 0 (λ _. none) λ id. tree_of (code_of id)
+
+-- ## The invariant
+
+data Position : Type 0 where
+  calling entering : FunctionId → Position
+  before ready : Code → Position
+  ended : (status : ℕ) → Position
+
+-- How many steps it may take that the explorer doesn't count.
+abbrev rank : Position → ℕ
+rank (calling _) = 4
+rank (entering _) = 3
+rank (before _) = 2
+rank (ready _) = 1
+rank (ended _) = 0
+
+abbrev ranks : List Position → ℕ
+ranks [] = 0
+ranks (first ∷ rest) = rank first + ranks rest
+
+ranks_set : (positions : List Position) (me : ℕ) (old new : Position)
+    → get_elem? positions me ≡ some old
+    → ranks (set positions me new) + rank old ≡ ranks positions + rank new
+ranks_set [] _ old _ never = absurd (none-ne-some old never)
+ranks_set (first ∷ _) zero old _ found = omega only (ap rank (some-injective first old found))
+ranks_set (_ ∷ rest) (suc me) old new found = omega only (ranks_set rest me old new found)
+
+ranks_append : (positions : List Position) (new : Position)
+    → ranks (positions ++ [ new ]) ≡ ranks positions + rank new
+ranks_append [] _ = omega
+ranks_append (_ ∷ rest) new = omega only (ranks_append rest new)
+
+mod _ {A B : Type 0} (f : A → B) where
+  map_last : (list : List A) (new : A) → map f (list ++ [ new ]) ≡ map f list ++ [ f new ]
+  map_last [] _ = refl
+  map_last (first ∷ rest) new = ap (λ tail. f first ∷ tail) (map_last rest new)
+
+  map_found : (list : List A) (index : ℕ) (b : B)
+      → get_elem? (map f list) index ≡ some b
+      → (a : A) × (get_elem? list index ≡ some a) × (f a ≡ b)
+  map_found [] _ b never = absurd (none-ne-some b never)
+  map_found (first ∷ _) zero b found = (first, refl, some-injective (f first) b found)
+  map_found (_ ∷ rest) (suc index) b found = map_found rest index b found
+
+  map_at : (list : List A) (index : ℕ) (a : A)
+      → get_elem? list index ≡ some a
+      → (get_elem? (map f list) index ≡ some (f a))
+        × ((default : B) → get_or (map f list) index default ≡ f a)
+  map_at [] _ a never = absurd (none-ne-some a never)
+  map_at (first ∷ _) zero a found =
+      let same = ap f (some-injective first a found) in (ap some same, λ _. same)
+  map_at (_ ∷ rest) (suc index) a found = map_at rest index a found
+
+pub both : (a b : Bool) → a && b ≡ true → (a ≡ true) × (b ≡ true)
+both true _ holds = (refl, holds)
+both false _ never = absurd (false≢true never)
+
+either : (a b : Bool) → a || b ≡ true → (a ≡ true) ⊎ (b ≡ true)
+either true _ _ = inl refl
+either false _ holds = inr holds
+
+set_same : {A : Type 0} (list : List A) (index : ℕ) (a : A)
+    → get_elem? list index ≡ some a
+    → set list index a ≡ list
+set_same [] _ _ _ = refl
+set_same (first ∷ rest) zero a found = ap (λ head. head ∷ rest) (sym (some-injective first a found))
+set_same (first ∷ rest) (suc index) a found =
+    ap (λ tail. first ∷ tail) (set_same rest index a found)
+
+has_fuel : (code_of : FunctionId → Code) (fuel : ℕ) (threads : List Code) (now : Sketch)
+    → explore code_of fuel threads now ≡ true
+    → (less : ℕ) × (fuel ≡ suc less) × (explore code_of (suc less) threads now ≡ true)
+has_fuel _ zero _ _ never = absurd (false≢true never)
+has_fuel _ (suc less) _ _ holds = (less, refl, holds)
+
+mod _ (code_of : FunctionId → Code) (then : List Code → Sketch → Bool) (threads : List Code)
+    (now : Sketch) where
+  each_step_parts :
+      each_step code_of then threads now ≡ true
+      → (can_move threads now 0 || can_move threads now 1 ≡ true)
+        × (false ≡ not (is_some now.sleeper) → then threads (record now { sleeper = none }) ≡ true)
+        × ((me : ThreadId)
+            → me < length threads
+            → is_sleeper now.sleeper me ≡ false
+            → each_outcome code_of then threads now me (get_or threads me (finish 0)) ≡ true)
+  each_step_parts holds =
+      let awake = then threads (record now { sleeper = none }) in
+      let outcomes = λ (me : ThreadId).
+        each_outcome code_of then threads now me (get_or threads me (finish 0)) in
+      let each = λ (me : ThreadId). is_sleeper now.sleeper me || outcomes me in
+      let outer =
+        both (can_move threads now 0 || can_move threads now 1)
+          ((not (is_some now.sleeper) || awake) && all_below (length threads) each) holds in
+      let inner =
+        both (not (is_some now.sleeper) || awake) (all_below (length threads) each) outer.1 in
+      (outer.0, λ has_sleeper. ap (λ nobody. nobody || awake) has_sleeper ∙ inner.0,
+        λ me less is_awake.
+          ap (λ asleep. asleep || outcomes me) (sym is_awake)
+          ∙ of_all_below (length threads) each inner.1 me less)
+
+  wait_parts : (me : ThreadId) (rest : Code)
+      → each_outcome code_of then threads now me (wait_if_zero rest) ≡ true
+      → (not (is_some now.sleeper) ≡ true)
+        × (each_outcome code_of then threads (record now { sleeper = none }) me (wait_if_zero rest)
+            ≡ true)
+  wait_parts me rest =
+      both (not (is_some now.sleeper))
+        (each_outcome code_of then threads (record now { sleeper = none }) me (wait_if_zero rest))
+
+same_sleeper : (places : Places) (sleeper : Option ThreadId) (id : ThreadId)
+    → any (λ (it : Sleeper). eqb it.thread id) (sleepers_of places sleeper) ≡ is_sleeper sleeper id
+same_sleeper _ (some _) _ = refl
+same_sleeper _ none _ = refl
+
+only_sleeper : (places : Places) (sleeper : Option ThreadId) (id : ThreadId)
+    → is_sleeper sleeper id ≡ true
+    → (false ≡ not (is_some sleeper))
+      × ([] ≡ without (λ (it : Sleeper). eqb it.thread id) (sleepers_of places sleeper))
+only_sleeper _ none _ never = absurd (false≢true never)
+only_sleeper _ (some own) id asleep =
+    let same : eqb own id ≡ true = grind_qf only asleep in (refl, rw same)
+
+abbrev HasRunnable : List Thread → World → Type 0
+HasRunnable threads world =
+    (id : ThreadId) × (thread : Thread) × (get_elem? threads id ≡ some thread)
+    × (is_asleep world id ≡ false)
+    × (has_ended id thread ≡ false)
+    × ((hangs : HangingCalls) → in_calls hangs thread ≡ false)
+
+mod _ (code_of : FunctionId → Code) where
+  abbrev code_at : Position → Code
+  code_at (calling id) = code_of id
+  code_at (entering id) = code_of id
+  code_at (before code) = code
+  code_at (ready code) = code
+  code_at (ended status) = finish status
+
+abbrev thread_at : (FunctionId → Code) → Places → Position → Thread
+thread_at _ _ (calling id) = new_thread (invocation_of id)
+thread_at code_of _ (entering id) =
+    at_node (root (node (op (inl (reserve for_frame)) λ _. tree_of (code_of id)))) [ pure ]
+thread_at _ _ (before code) = at_node (root (tree_of code)) [ pure ]
+thread_at _ places (ready code) =
+    at_node (root (node (operation_of code (pointer_of places (cell_of code))))) [ pure ]
+thread_at _ _ (ended status) = at_node (root (pure (int u8 (pos status)))) []
+
+mod _ (code_of : FunctionId → Code) (places : Places) where
+  -- The run has fewer than `left` steps to go.
+  abbrev Explored : (left : ℕ) → State → Type 0
+  Explored left (running threads world) =
+      (positions : List Position) × (fuel : ℕ) × (map (thread_at code_of places) positions
+        ≡ threads)
+      × 6 * fuel + ranks positions < left
+      × Passes places (explore code_of fuel (map (code_at code_of) positions)) world
+  Explored _ (halted (returned value) _) = success ≡ value
+  Explored _ (halted (aborted _) _) = Unit
+  Explored _ _ = ⊥
+
+  weaken : (left : ℕ) (state : State) → Explored left state → Explored (suc left) state
+  weaken _ (running _ _) (positions, fuel, same, few, holds) =
+      (positions, fuel, same, omega only few, holds)
+  weaken _ (halted (returned _) _) holds = holds
+  weaken _ _ holds = holds
+
+  is_at_work : (id : ThreadId) (position : Position)
+      → has_work id (some (code_at code_of position)) ≡ true
+      → (has_ended id (thread_at code_of places position) ≡ false)
+        × ((hangs : HangingCalls) → in_calls hangs (thread_at code_of places position) ≡ false)
+  is_at_work id position =
+      let IsBusy : Thread → Type 0 = λ thread.
+        (has_ended id thread ≡ false) × ((hangs : HangingCalls) → in_calls hangs thread ≡ false) in
+      let is_busy : (code : Code) (pointer : Pointer)
+          → IsBusy (at_node (operation_of code pointer) [ pure ]) =
+        elim [ finish _ ↦ λ _. (refl, λ _. refl) | _ ↦ λ _. (refl, λ _. refl) ] in
+      elim position
+        as (λ own.
+          has_work id (some (code_at code_of own)) ≡ true → IsBusy (thread_at code_of places own)) [
+            | calling _ ↦ λ _. (refl, λ _. refl)
+            | entering own ↦ λ _.
+                at_root IsBusy (op (inl (reserve for_frame)) λ _. tree_of (code_of own)) [ pure ]
+                  (refl, λ _. refl)
+            | before code ↦
+                λ _. at_root IsBusy (finding code (operation_of code)) [ pure ] (refl, λ _. refl)
+            | ready code ↦
+                λ _. at_root IsBusy _ [ pure ] (is_busy code (pointer_of places (cell_of code)))
+            | ended status ↦
+                λ is_main. at_root IsBusy (ret (int u8 (pos status))) [] (ap not is_main, λ _. refl)
+          ]
+
+  has_runnable : (left : ℕ) (threads : List Thread) (world : World)
+      → Explored left (running threads world)
+      → HasRunnable threads world
+  has_runnable _ _ _ (_, zero, _, _, (_, _, never)) = absurd (false≢true never)
+  has_runnable _ _ _ (positions, suc fuel, same_threads, _, (scene, same_world, holds)) =
+      let codes = map (code_at code_of) positions in
+      let now = sketch_of places scene in
+      let with_code : (id : ThreadId) (found : Option Code)
+          → get_elem? codes id ≡ found
+          → not (is_sleeper scene.sleeper id) ≡ true
+          → has_work id found ≡ true
+          → HasRunnable (map (thread_at code_of places) positions) (world_of places scene) =
+        λ id. elim [
+          | none ↦ λ _ _ never. absurd (false≢true never)
+          | some code ↦ λ found is_awake works.
+              let (position, is_at, same) = map_found (code_at code_of) positions id code found in
+              let busy = is_at_work id position (ap (λ own. has_work id (some own)) same ∙ works) in
+              let not_asleep : is_sleeper scene.sleeper id ≡ false = grind_qf only is_awake in
+              (id, thread_at code_of places position,
+                (map_at (thread_at code_of places) positions id position is_at).0,
+                same_sleeper places scene.sleeper id ∙ not_asleep, busy.0, busy.1)
+        ] in
+      let with_id = λ (id : ThreadId) (moves : can_move codes now id ≡ true).
+        let parts =
+          both (not (is_sleeper scene.sleeper id)) (has_work id (get_elem? codes id)) moves in
+        with_code id (get_elem? codes id) refl parts.0 parts.1 in
+      subst (λ (pair : List Thread × World). HasRunnable pair.0 pair.1)
+        (λ i. (same_threads i, same_world i))
+        (elim (either (can_move codes now 0) (can_move codes now 1)
+          (each_step_parts code_of (explore code_of fuel) codes now holds).0) [
+            | inl moves ↦ with_id 0 moves
+            | inr moves ↦ with_id 1 moves
+          ])
+
+  mod _ (positions : List Position) (fuel left : ℕ) (scene : Scene places) (me : ThreadId)
+      (few : 6 * suc fuel + ranks positions < suc left) where
+    -- Thread `me` moves to a new position.
+    moves_to : (old new : Position) (rest : ℕ) (world : World)
+        → get_elem? positions me ≡ some old
+        → 6 * rest + rank new < 6 * suc fuel + rank old
+        → Passes places
+            (explore code_of rest (set (map (code_at code_of) positions) me (code_at code_of new)))
+            world
+        → Explored left (
+            running
+              (set (map (thread_at code_of places) positions) me (thread_at code_of places new))
+              world)
+    moves_to old new rest world is_at falls holds = (set positions me new, rest,
+        map-set (thread_at code_of places) positions me new,
+        omega only (few, falls, ranks_set positions me old new is_at),
+        subst⁻¹ (λ codes. Passes places (explore code_of rest codes) world)
+          (map-set (code_at code_of) positions me new) holds)
+
+    abbrev Goes : Thread → Type 0
+    Goes =
+        AfterStep (source_of code_of).program (Explored left)
+          (map (thread_at code_of places) positions) (world_of places scene) me
+
+    mod _
+        (explored : explore code_of
+            (suc fuel)
+            (map (code_at code_of) positions)
+            (sketch_of places scene)
+          ≡ true) where
+      quietly : (old new : Position)
+          → get_elem? positions me ≡ some old
+          → (code_at code_of old ≡ code_at code_of new) × (suc (rank new) ≡ rank old)
+          → Explored left (
+              running
+                (set (map (thread_at code_of places) positions) me (thread_at code_of places new))
+                (world_of places scene))
+      quietly old new is_at (same_code, falls) =
+          moves_to old new (suc fuel) (world_of places scene) is_at (omega only falls) (scene, refl,
+            ap (λ codes. explore code_of (suc fuel) codes (sketch_of places scene))
+                (set_same (map (code_at code_of) positions) me (code_at code_of new)
+                  ((map_at (code_at code_of) positions me old is_at).0 ∙ ap some same_code))
+              ∙ explored)
+
+      operates : (code : Code)
+          → get_elem? positions me ≡ some (ready code)
+          → each_outcome code_of
+              (explore code_of fuel)
+              (map (code_at code_of) positions)
+              (sketch_of places scene)
+              me code
+            ≡ true
+          → Goes (at_node (operation_of code (pointer_of places (cell_of code))) [ pure ])
+      operates code is_at =
+          let codes = map (code_at code_of) positions in
+          let threads = map (thread_at code_of places) positions in
+          let then = λ (rest : Code). explore code_of fuel (set codes me rest) in
+          let Resumed : Computation → World → Type 0 = λ tree world.
+            Explored left (running (set threads me (at_node (root tree) [ pure ])) world) in
+          let goes_on : (rest : Code) (world : World)
+              → Passes places (then rest) world
+              → Resumed (tree_of rest) world =
+            λ rest world. moves_to (ready code) (before rest) fuel world is_at (omega only few) in
+          let branches : (on_zero on_other : Code) (world : World) (is_zero : Bool)
+              → Passes places (then (cond is_zero on_zero on_other)) world
+              → Resumed (cond is_zero (tree_of on_zero) (tree_of on_other)) world =
+            λ on_zero on_other world. elim [
+              | true ↦ goes_on on_zero world
+              | false ↦ goes_on on_other world
+            ] in
+          (elim code
+              as (λ own.
+                code ≡ own
+                → each_outcome code_of (explore code_of fuel) codes (sketch_of places scene) me own
+                  ≡ true
+                → Goes (at_node (operation_of own (pointer_of places (cell_of own))) [ pure ])) [
+                  | raise cell rest ↦ λ _ holds age.
+                      holds_more (after_store places scene me cell (then rest) age holds)
+                        λ result. goes_on rest result.1
+                  | if_zero cell on_zero on_other ↦ λ _ holds age.
+                      holds_more
+                        (after_load places scene me cell
+                          (λ n. then (cond (eqb n 0) on_zero on_other)) age holds)
+                        λ result found.
+                          subst⁻¹
+                            (λ number.
+                              Resumed (by_number number (tree_of on_zero) (tree_of on_other))
+                                result.1)
+                            found.1 (branches on_zero on_other result.1 (eqb found.0 0) found.2)
+                  | full_fence rest ↦ λ _ holds _.
+                      let later = record scene {
+                        history = after_fence me scene.history;
+                        never_races = scene.never_races;
+                      } in
+                      is_done (goes_on rest (world_of places later) (later, refl, holds))
+                  | wait_if_zero rest ↦ λ _ holds age.
+                      let parts =
+                        wait_parts code_of (explore code_of fuel) codes (sketch_of places scene) me
+                          rest holds in
+                      holds_more (after_wait places scene me (then rest) age parts.0 parts.1)
+                        λ result. goes_on rest result.1
+                  | wake_all rest ↦ λ _ holds pick.
+                      holds_more (after_waking places scene me (then rest) pick holds)
+                        λ result. goes_on rest result.1
+                  | start_thread id rest ↦ λ _ holds.
+                      let now = sketch_of places scene in
+                      let parts =
+                        both
+                          (explore code_of fuel (set codes me rest ++ [ code_of id ])
+                            (learning (length codes) (now.views me) now))
+                          (then (finish 0) now) holds in
+                      let moved = set positions me (before rest) in
+                      let refused = record scene { trace = scene.trace ++ [ spawn_refused 0 ] } in
+                      let same_codes =
+                        map_last (code_at code_of) moved (calling id)
+                        ∙ ap (λ list. list ++ [ code_of id ])
+                            (map-set (code_at code_of) positions me (before rest)) in
+                      let same_id =
+                        length-map positions (thread_at code_of places)
+                        ∙ sym (length-map positions (code_at code_of)) in
+                      ((moved ++ [ calling id ], fuel,
+                          map_last (thread_at code_of places) moved (calling id)
+                            ∙ ap (λ list. list ++ [ new_thread (invocation_of id) ])
+                                (map-set (thread_at code_of places) positions me (before rest)),
+                          omega only (few, ranks_append moved (calling id),
+                            ranks_set positions me (ready code) (before rest) is_at),
+                          (record scene {
+                            history = learn (length threads) (scene.history.views me) scene.history;
+                            never_races = scene.never_races;
+                          },
+                          refl,
+                          (λ i.
+                              explore code_of fuel (same_codes i)
+                                (learning (same_id i) (now.views me) now))
+                            ∙ parts.0)),
+                        goes_on (finish 0) (world_of places refused) (refused, refl, parts.1))
+                  | finish status ↦ λ same _. quietly (ready code) (ended status) is_at (same, refl)
+                ])
+            refl
+
+      goes : (position : Position)
+          → get_elem? positions me ≡ some position
+          → each_outcome code_of
+              (explore code_of fuel)
+              (map (code_at code_of) positions)
+              (sketch_of places scene)
+              me
+              (code_at code_of position)
+            ≡ true
+          → Goes (thread_at code_of places position)
+      goes (calling id) is_at _ = quietly (calling id) (entering id) is_at (refl, refl)
+      goes (entering id) is_at _ =
+          at_root Goes (op (inl (reserve for_frame)) λ _. tree_of (code_of id)) [ pure ]
+            (quietly (entering id) (before (code_of id)) is_at (refl, refl))
+      goes (before code) is_at _ = at_root Goes (finding code (operation_of code)) [ pure ] λ _.
+          finds_cell places (world_of places scene) scene.contents me (cell_of code)
+            (quietly (before code) (ready code) is_at (refl, refl))
+      goes (ready code) is_at holds = at_root Goes _ [ pure ] (operates code is_at holds)
+      goes (ended status) _ holds =
+          at_root Goes (ret (int u8 (pos status))) []
+            (λ is_main.
+                let same : 0 ≡ status = grind_qf only (is_main, holds) in
+                ap (λ n. Value.int u8 (pos n)) same,
+              no_thread_locals places scene.contents me)
+
+  -- Every step but a pause leaves fewer to go.
+  after_any_step :
+      {now after : State} (left : ℕ) (step : Step (source_of code_of).program now after)
+      → Explored (suc left) now
+      → ((now ≡ after) × (none ≡ mover step)) ⊎ Explored left after
+  after_any_step _ (pauses _) _ = inl (refl, refl)
+  after_any_step left (wakes_up threads world id asleep)
+        (positions, fuel, same_threads, few, (scene, same_world, holds)) =
+      let (has_sleeper, all_awake) = only_sleeper places scene.sleeper id (
+        sym (same_sleeper places scene.sleeper id)
+        ∙ ap (λ own. is_asleep own id) same_world
+        ∙ asleep) in
+      let (less, is_more, passes_all) =
+        has_fuel code_of fuel (map (code_at code_of) positions) (sketch_of places scene) holds in
+      inr (positions, less, same_threads, omega only (few, is_more),
+        (record scene { sleeper = none },
+        ap (λ sleepers. record (world_of places scene) { sleepers = sleepers }) all_awake
+          ∙ ap (awaken id) same_world,
+        (each_step_parts code_of (explore code_of less) (map (code_at code_of) positions)
+            (sketch_of places scene) passes_all).1
+          has_sleeper))
+  after_any_step left (schedules threads world me thread found is_awake step)
+        (positions, fuel, same_threads, few, (scene, same_world, holds)) =
+      let codes = map (code_at code_of) positions in
+      let now = sketch_of places scene in
+      let (less, is_more, passes_all) = has_fuel code_of fuel codes now holds in
+      let (position, is_at, same_thread) =
+        map_found (thread_at code_of places) positions me thread
+          (ap (λ list. get_elem? list me) same_threads ∙ found) in
+      let has_code = map_at (code_at code_of) positions me position is_at in
+      let outcomes =
+        (each_step_parts code_of (explore code_of less) codes now passes_all).2 me
+          (index_in_bounds codes me (code_at code_of position) has_code.0)
+          (sym (same_sleeper places scene.sleeper me)
+            ∙ ap (λ own. is_asleep own me) same_world
+            ∙ is_awake) in
+      inr (
+        after_step (source_of code_of).program (Explored left) threads world me step
+          (subst
+            (λ (it : List Thread × World × Thread).
+              AfterStep (source_of code_of).program (Explored left) it.0 it.1 me it.2)
+            (λ i. (same_threads i, same_world i, same_thread i))
+            (goes positions less left scene me (omega only (few, is_more)) passes_all position is_at
+              (ap (each_outcome code_of (explore code_of less) codes now me)
+                  (sym (has_code.1 (finish 0)))
+                ∙ outcomes)))
+          λ _. tt)
+
+  stays_explored : {now after : State} (left : ℕ)
+      → Steps (source_of code_of).program now after
+      → Explored (suc left) now
+      → Explored (suc left) after
+  stays_explored _ (no_steps _) holds = holds
+  stays_explored left (first_step {b = middle} step rest) holds =
+      stays_explored left rest (elim (after_any_step left step holds) [
+        | inl (same, _) ↦ subst (Explored (suc left)) same holds
+        | inr fewer ↦ weaken left middle fewer
+      ])
+
+  mod _ (hangs : HangingCalls) (run : Run (source_of code_of).program)
+      (is_fair : IsFair (in_calls hangs) run)
+      (endless : (time : ℕ) → IsRunning (run.state time)) where
+    since : (left now : ℕ)
+        → Explored (suc left) (run.state now)
+        → (later : ℕ) → now ≤ later
+        → (run.state now ≡ run.state later) ⊎ ((time : ℕ) × Explored left (run.state time))
+    since _ now _ zero order = let same : now ≡ 0 = omega only order in inl (ap run.state same)
+    since left now holds (suc later) order =
+        let cases : (now ≡ suc later) ⊎ (now ≤ later) = omega only order in
+        elim cases [
+          | inl same ↦ inl (ap run.state same)
+          | inr earlier ↦ elim (since left now holds later earlier) [
+            | inr fewer ↦ inr fewer
+            | inl same ↦
+                elim (after_any_step left (run.step later)
+                  (subst (Explored (suc left)) same holds)) [
+                    | inl (still, _) ↦ inl (same ∙ still)
+                    | inr fewer ↦ inr (suc later, fewer)
+                  ]
+          ]
+        ]
+
+    someone_can_run : (left : ℕ) (state : State)
+        → IsRunning state
+        → Explored left state
+        → 0 < left × (id : ThreadId) × (is_runnable (in_calls hangs) state id ≡ true)
+    someone_can_run _ (halted _ _) never _ = absurd never
+    someone_can_run left (running threads world) _ holds =
+        let (id, thread, found, is_awake, is_live, never_hangs) =
+          has_runnable left threads world holds in
+        let runnable : not (
+              cond (is_asleep world id) (is_blocked world id)
+                (in_calls hangs thread || has_ended id thread))
+            ≡ true =
+          λ i. not (cond (is_awake i) (is_blocked world id) (never_hangs hangs i || is_live i)) in
+        (omega only holds.3, id, rw found runnable)
+
+    has_to_end : (left now : ℕ) → ¬ (Explored left (run.state now))
+    has_to_end zero now holds =
+        grind_qf only (someone_can_run 0 (run.state now) (endless now) holds).0
+    has_to_end (suc left) now holds =
+        let (_, id, runnable) = someone_can_run (suc left) (run.state now) (endless now) holds in
+        let (later, order, turn) = is_fair.to_threads id now in
+        elim (since left now holds later order) [
+          | inr (time, fewer) ↦ has_to_end left time fewer
+          | inl same ↦
+              elim (after_any_step left (run.step later) (subst (Explored (suc left)) same holds)) [
+                | inr fewer ↦ has_to_end left (suc later) fewer
+                | inl (still, is_pause) ↦
+                    let moved =
+                      turn (
+                        ap (λ state. is_runnable (in_calls hangs) state id) (sym same)
+                        ∙ runnable) in
+                    none-ne-some (id, moved.0) (is_pause ∙ moved.1)
+              ]
+        ]
+
+  is_not_deadlocked : (left : ℕ) (state : State) → Explored left state → ¬ (Deadlocked state)
+  is_not_deadlocked _ (halted _ _) _ never = never
+  is_not_deadlocked left (running threads world) holds stuck =
+      let (id, thread, found, is_awake, is_live, _) = has_runnable left threads world holds in
+      false≢true
+        (sym (λ i. cond (is_awake i) (is_blocked world id) (is_live i)) ∙ stuck id thread found)
+
+  abbrev IsFine : Status → Type 0
+  IsFine (exited status) = 0 ≡ status
+  IsFine deadlocked = ⊥
+  IsFine _ = Unit
+
+  shows_fine : {state : State} {status : Status} {trace : List Event} (left : ℕ)
+      → Shows state status trace
+      → Explored left state
+      → IsFine status
+  shows_fine {state} left (is_deadlocked stuck) holds = is_not_deadlocked left state holds stuck
+  shows_fine _ has_returned same = grind_qf only same
+  shows_fine _ (has_exited _ _ _ _ _) never = absurd never
+  shows_fine _ (has_aborted {kind = user_abort}) _ = tt
+  shows_fine _ _ _ = tt
+
+  is_shown : (left : ℕ) (outcome : Outcome) (trace : List Event)
+      → Explored left (halted outcome trace)
+      → (status : Status) × (shown : List Event) × Shows (halted outcome trace) status shown
+  is_shown _ (returned _) trace same = (exited 0, calls_in trace,
+      subst (λ value. Shows (halted (returned value) trace) (exited 0) (calls_in trace)) same
+        has_returned)
+  is_shown _ (aborted _) _ _ = (_, _, has_aborted)
+  is_shown _ _ _ never = absurd never
+
+-- ## What follows
+
+mod _ (code_of : FunctionId → Code) (fuel : ℕ)
+    (explored : explore code_of fuel [ code_of 0 ] first_sketch ≡ true) where
+  always : {first last : State}
+      → Starts (source_of code_of).program main first
+      → Steps (source_of code_of).program first last
+      → (places : Places) × Explored code_of places (suc (6 * fuel + 4)) last
+  always {first} starts steps =
+      let zeros = number_bytes little_endian 4 0 no_provenance in
+      let (places, same) =
+        starts_with_cells (λ cell. starts.0.of_static (id_of cell)) zeros first starts.1 in
+      let scene : Scene places = record {
+        contents = all_holding places zeros;
+        history = empty_history;
+        sleeper = none;
+        trace = [];
+        never_races = λ _ _ _. refl;
+      } in
+      (places,
+        stays_explored code_of places (6 * fuel + 4) steps (
+          subst (Explored code_of places (suc (6 * fuel + 4))) same ([ calling 0 ], fuel, refl,
+            omega, (scene, refl,
+            (λ i. explore code_of fuel [ code_of 0 ] (record first_sketch {
+              messages = λ cell. [
+                record {
+                  access = 0;
+                  bytes = holds_at_first places zeros cell i;
+                  view = λ _. false;
+                  is_update = false;
+                },
+              ];
+            }))
+              ∙ explored))))
+
+  pub explored_is_safe : IsSafe (source_of code_of)
+  explored_is_safe outcome trace (_, starts, steps) =
+      let (places, holds) = always starts steps in
+      ∣ is_shown code_of places (suc (6 * fuel + 4)) outcome trace holds ∣₁
+
+  mod _ (hangs : HangingCalls) (behavior : Behavior)
+      (allowed : Allows (source_of code_of) hangs behavior) where
+    is_refused : (time : ℕ) (status : Status)
+        → ((places : Places) → ¬ (IsFine code_of places status))
+        → ¬ ((behavior time).status ≡ status)
+    is_refused time _ is_wrong same = ∥∥₁_elim allowed ⊥_prop λ it.
+        let (_, _, starts, steps, shows) = keeps_safety it time in
+        let (places, holds) = always starts steps in
+        is_wrong places (
+          subst (IsFine code_of places) same
+            (shows_fine code_of places (suc (6 * fuel + 4)) shows holds))
+
+    pub may_not_deadlock : (time : ℕ) → ¬ ((behavior time).status ≡ deadlocked)
+    may_not_deadlock time = is_refused time deadlocked λ _ never. never
+
+    pub may_not_fail : (time : ℕ) → ¬ ((behavior time).status ≡ exited 1)
+    may_not_fail time = is_refused time (exited 1) λ _ never. grind_qf only never
+
+    pub may_not_run_forever : ¬ ((time : ℕ) → IsUnfinished (behavior time).status)
+    may_not_run_forever endless = ∥∥₁_elim allowed ⊥_prop λ it.
+        let (places, holds) = always it.starts (no_steps (it.run.state 0)) in
+        has_to_end code_of places hangs it.run it.is_fair (keeps_termination it endless)
+          (suc (6 * fuel + 4)) 0 holds

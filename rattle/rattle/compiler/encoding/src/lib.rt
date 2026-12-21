@@ -1,0 +1,248 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The encoding of everything that the compiler writes to disk for itself.
+
+#![targets("x86_64-linux")]
+#![total]
+
+ghost { from Rattle.encoding.specs.Format use Format, Reads, Writes };
+ghost { from Rattle.encoding.specs.Formats.Bool use format as format_of_bool };
+ghost { from Rattle.encoding.specs.Formats.Boxed use format as format_of_Boxed };
+ghost {
+  from Rattle.encoding.specs.Formats.ConfigCompilationConfig use
+    format as format_of_CompilationConfig
+};
+ghost { from Rattle.encoding.specs.Formats.IdIdVec use format as format_of_IdVec };
+ghost { from Rattle.encoding.specs.Formats.ItemItemId use format as format_of_ItemId };
+ghost { from Rattle.encoding.specs.Formats.ItemItemPath use format as format_of_ItemPath };
+ghost { from Rattle.encoding.specs.Formats.Name use format as format_of_Name };
+ghost { from Rattle.encoding.specs.Formats.Option use format as format_of_Option };
+ghost { from Rattle.encoding.specs.Formats.Pair use format as format_of_Pair };
+ghost { from Rattle.encoding.specs.Formats.U32 use format as format_of_u32 };
+ghost { from Rattle.encoding.specs.Formats.U64 use format as format_of_u64 };
+ghost { from Rattle.encoding.specs.Formats.U8 use format as format_of_u8 };
+ghost { from RattleLemmas.Results use result_ok };
+
+pub mod catalog;
+mod checksum;
+pub mod compact;
+mod decoder;
+mod encoder;
+mod error;
+mod file;
+pub mod keys;
+pub mod numbers;
+pub mod paged;
+mod shared;
+mod spliced;
+mod words;
+
+pub use compact::Compact;
+pub use decoder::Decoder;
+pub use encoder::Encoder;
+pub use error::{DecodeError, DecodeErrorKind};
+pub use file::{
+    checksum as checksum_of, from_bytes, from_payload, from_shared_bytes, from_shared_payload,
+    list_from_bytes, list_to_bytes, stored_checksum, strip_checksum, to_bytes, to_payload,
+    with_checksum,
+};
+pub use keys::Keys;
+pub use numbers::Numbers;
+pub use shared::{SharedBytes, SharedText};
+pub use spliced::{Splicer, unsplice};
+pub use words::Words;
+use base::{Boxed, IdVec, ItemId, ItemPath, Name};
+use limits::CompilationConfig;
+
+/// A type that can be written to disk and read back. `tests/src/example.rt` shows two impls.
+///
+/// What is read back has to be identical to what was written. For a list or a string,
+/// use [`Encoder::write_list`] and [`Encoder::write_str`].
+///
+/// `Drop<()>`, a drop with no effects, lets a decoder that fails discard what it has read.
+pub trait Encode: Drop {
+    /// The reference decoder.
+    ghost format: { Format Self };
+
+    fn encode(&self, out: &mut Encoder)
+        ensures { Writes format self.now out.old out.new };
+
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError>
+        ensures { Reads format (result_ok result) input.old input.new };
+}
+
+impl Encode for u8 {
+    ghost format = { format_of_u8 };
+
+    #[inline]
+    fn encode(&self, out: &mut Encoder) {
+        let [byte] = self.to_le_bytes();
+        out.write_byte(byte);
+    }
+
+    #[inline]
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(u8::from_le_bytes(input.read_array()?))
+    }
+}
+
+impl Encode for u32 {
+    ghost format = { format_of_u32 };
+
+    #[inline]
+    fn encode(&self, out: &mut Encoder) {
+        out.write_raw(&self.to_le_bytes());
+    }
+
+    #[inline]
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(u32::from_le_bytes(input.read_array()?))
+    }
+}
+
+impl Encode for u64 {
+    ghost format = { format_of_u64 };
+
+    #[inline]
+    fn encode(&self, out: &mut Encoder) {
+        out.write_raw(&self.to_le_bytes());
+    }
+
+    #[inline]
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(u64::from_le_bytes(input.read_array()?))
+    }
+}
+
+impl Encode for bool {
+    ghost format = { format_of_bool };
+
+    fn encode(&self, out: &mut Encoder) {
+        (*self as u8).encode(out);
+    }
+
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match u8::decode(input)? {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(input.error(DecodeErrorKind::InvalidValue)),
+        }
+    }
+}
+
+impl Encode for Name {
+    ghost format = { format_of_Name };
+
+    fn encode(&self, out: &mut Encoder) {
+        out.write_str(self.as_str());
+    }
+
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(Name::new(input.read_str()?))
+    }
+}
+
+impl Encode for ItemId {
+    ghost format = { format_of_ItemId };
+
+    #[inline]
+    fn encode(&self, out: &mut Encoder) {
+        self.to_bits().encode(out);
+    }
+
+    #[inline]
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(ItemId::from_bits(u64::decode(input)?))
+    }
+}
+
+impl Encode for ItemPath {
+    ghost format = { format_of_ItemPath };
+
+    fn encode(&self, out: &mut Encoder) {
+        out.write_list(self.names());
+    }
+
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(ItemPath::new(input.read_list()?))
+    }
+}
+
+impl Encode for CompilationConfig {
+    ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
+
+    ghost format = { format_of_CompilationConfig };
+
+    fn encode(&self, out: &mut Encoder) {
+        self.max_type_depth().encode(out);
+    }
+
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        let depth = u32::decode(input)?;
+        Ok(CompilationConfig::new(depth))
+    }
+}
+
+impl<K, V: Encode> Encode for IdVec<K, V> {
+    ghost format = { format_of_IdVec {K = K} V-Encode.format };
+
+    fn encode(&self, out: &mut Encoder) {
+        out.write_list(self.as_slice());
+    }
+
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(IdVec::from_vec(input.read_list()?))
+    }
+}
+
+impl<T: Encode> Encode for Option<T> {
+    ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
+
+    ghost format = { format_of_Option T-Encode.format };
+
+    fn encode(&self, out: &mut Encoder) {
+        match self {
+            None => 0u8.encode(out),
+            Some(value) => {
+                1u8.encode(out);
+                value.encode(out);
+            }
+        }
+    }
+
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        match u8::decode(input)? {
+            0 => Ok(None),
+            1 => Ok(Some(T::decode(input)?)),
+            _ => Err(input.error(DecodeErrorKind::InvalidValue)),
+        }
+    }
+}
+
+impl<T: Encode> Encode for Boxed<T> {
+    ghost format = { format_of_Boxed T-Encode.format };
+
+    fn encode(&self, out: &mut Encoder) {
+        self.get().encode(out);
+    }
+
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok(Boxed::new(T::decode(input)?))
+    }
+}
+
+impl<A: Encode, B: Encode> Encode for (A, B) {
+    ghost { from Rattle.encoding.specs.Format use ◌>>=◌ };
+
+    ghost format = { format_of_Pair A-Encode.format B-Encode.format };
+
+    fn encode(&self, out: &mut Encoder) {
+        self.0.encode(out);
+        self.1.encode(out);
+    }
+
+    fn decode(input: &mut Decoder<'_>) -> Result<Self, DecodeError> {
+        Ok((A::decode(input)?, B::decode(input)?))
+    }
+}

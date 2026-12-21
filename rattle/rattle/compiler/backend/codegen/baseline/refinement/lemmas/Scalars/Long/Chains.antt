@@ -1,0 +1,234 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Adding, subtracting or mixing numbers in memory, a word at a time.
+
+from Prim.Native.Nat use bit_xor, suc, zero, ℕ, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use ForEach, Is, Placement
+from Rattle.assembler.specs.Lemmas.Bytes use load_unchanged, stored_writes
+from Rattle.assembler.specs.Machine use Core, Flags, is_known, load, set_flags, set_register, test
+from Rattle.x64_refinement.specs.Instructions use
+    Adc, Add, Address, Alu, AluOp, Below, Mem, Rax, Rbp, Sbb, Sub, Xor
+from Rattle.x64_refinement.specs.Internal.Long use OnWord
+from Rattle.x64_refinement.specs.Lemmas.Activation use Activation, Aim, At, Heap, at_address
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Long.Slots use
+    HasSlots, Place, Stores, part_of, run_load, run_on_slot, run_store, same_rbp, still_has,
+    then_stores, with_slot
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Digits use word-lt
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Fitting use word
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Wide.Sums use
+    add_nothing, added, borrow_from, borrow_next, borrows, carries, carry_into, carry_next,
+    subtract_nothing, taken, word_of_difference, word_of_sum
+from RattleIntegers.Integer use pos, ℤ, ◌+ℤ◌, ◌-ℤ◌
+from RattleMachine.Thread use Computation
+from native.Bits use bit_xor-div-two-pow, bit_xor-mod-two-pow
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+pub data Chain : Type 0 where
+  adding : Chain
+  subtracting : Chain
+  mixing : Chain
+
+abbrev pub first_of : Chain → AluOp
+first_of adding = Add
+first_of subtracting = Sub
+first_of mixing = Xor
+
+abbrev pub rest_of : Chain → AluOp
+rest_of adding = Adc
+rest_of subtracting = Sbb
+rest_of mixing = Xor
+
+abbrev combined : Chain → (x y : ℕ) (carry : Bool) → ℕ
+combined adding = added (2 ^ 64)
+combined subtracting = taken (2 ^ 64)
+combined mixing = λ x y _. bit_xor x y
+
+abbrev passed : Chain → (x y : ℕ) (carry : Bool) → Bool
+passed adding = carries (2 ^ 64)
+passed subtracting = borrows (2 ^ 64)
+passed mixing = λ _ _ _. false
+
+abbrev HasCarry : Chain → Flags → Type 0
+HasCarry mixing _ = Unit
+HasCarry _ flags = is_known Below flags ≡ true
+
+-- The words `z` come from `x` and `y`.
+pub record Chained (chain : Chain) (x y z : ℕ → ℕ) : Type 0 where
+  pub carry : ℕ → Bool
+  pub starts : carry 0 ≡ false
+  pub next : (i : ℕ) → carry (suc i) ≡ passed chain (x i) (y i) (carry i)
+  pub each : (i : ℕ) → z i ≡ combined chain (x i) (y i) (carry i)
+  pub are_words : (i : ℕ) → z i < 2 ^ 64
+
+pub chained_sum : (a b : ℤ) → Chained adding (word a) (word b) (word (a +ℤ b))
+chained_sum a b = record {
+  carry = carry_into (2 ^ 64) a b false;
+  starts = refl;
+  next = carry_next (2 ^ 64) a b false;
+  each = λ i.
+      ap (λ it. word it i) (sym (add_nothing (a +ℤ b)))
+      ∙ word_of_sum (2 ^ 64) (omega only) a b false i;
+  are_words = word-lt (2 ^ 64) (omega only) (a +ℤ b);
+}
+
+pub chained_difference : (a b : ℤ) → Chained subtracting (word a) (word b) (word (a -ℤ b))
+chained_difference a b = record {
+  carry = borrow_from (2 ^ 64) a b false;
+  starts = refl;
+  next = borrow_next (2 ^ 64) a b false;
+  each = λ i.
+      ap (λ it. word it i) (sym (subtract_nothing (a -ℤ b)))
+      ∙ word_of_difference (2 ^ 64) (omega only) a b false i;
+  are_words = word-lt (2 ^ 64) (omega only) (a -ℤ b);
+}
+
+mixed_word : (m n i : ℕ) → word (pos (bit_xor m n)) i ≡ bit_xor (word (pos m) i) (word (pos n) i)
+mixed_word m n zero = bit_xor-mod-two-pow 64 m n
+mixed_word m n (suc i) =
+    ap (λ it. word (pos it) i) (bit_xor-div-two-pow 64 m n) ∙ mixed_word (m / 2 ^ 64) (n / 2 ^ 64) i
+
+pub chained_mix :
+    (m n : ℕ) → Chained mixing (word (pos m)) (word (pos n)) (word (pos (bit_xor m n)))
+chained_mix m n = record {
+  carry = λ _. false;
+  starts = refl;
+  next = λ _. refl;
+  each = mixed_word m n;
+  are_words = word-lt (2 ^ 64) (omega only) (pos (bit_xor m n));
+}
+
+pub same_chain : {chain : Chain} {x y z : ℕ → ℕ} (first result : ℕ → ℕ)
+    → ((i : ℕ) → first i ≡ x i)
+    → ((i : ℕ) → result i ≡ z i)
+    → Chained chain x y z
+    → Chained chain first y result
+same_chain {chain} {y} _ _ same_first same_result chained = record {
+  carry = chained.carry;
+  starts = chained.starts;
+  next =
+      λ i. chained.next i ∙ ap (λ it. passed chain it (y i) (chained.carry i)) (sym (same_first i));
+  each = λ i.
+      same_result i
+      ∙ chained.each i
+      ∙ ap (λ it. combined chain it (y i) (chained.carry i)) (sym (same_first i));
+  are_words = λ i. omega only (same_result i, chained.are_words i);
+}
+
+abbrev carry_in : (is_first : Bool) → Core → Bool
+carry_in is_first s = cond is_first false (test Below s.flags)
+
+mod _ {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} {s : Core} {value : ℕ} {address : Address} {start : ℕ}
+    (place : Place this h Rbp value address start 8) (has_base : s.register Rbp ≡ value) (y : ℕ)
+    (loads : load 8 start s.bytes ≡ y) where
+  run_link : (chain : Chain) (is_first : Bool)
+      → Is (Alu (cond is_first (first_of chain) (rest_of chain)) Rax (Mem address)) at from to
+      → (is_first ≡ false → HasCarry chain s.flags)
+      → ((flags : Flags)
+          → HasCarry chain flags
+          → test Below flags ≡ passed chain (s.register Rax) y (carry_in is_first s)
+          → At aim tree h to (
+              set_flags flags
+                (set_register Rax (combined chain (s.register Rax) y (carry_in is_first s)) s)))
+      → At aim tree h from s
+  run_link mixing true code _ rest =
+      run_on_slot place has_base y code (omega only) loads tt (rest _ tt refl)
+  run_link mixing false code _ rest =
+      run_on_slot place has_base y code (omega only) loads tt (rest _ tt refl)
+  run_link adding true code _ rest =
+      run_on_slot place has_base y code (omega only) loads tt (rest _ refl refl)
+  run_link subtracting true code _ rest =
+      run_on_slot place has_base y code (omega only) loads tt (rest _ refl refl)
+  run_link adding false code known rest =
+      run_on_slot place has_base y code (omega only) loads (known refl) (rest _ refl refl)
+  run_link subtracting false code known rest =
+      run_on_slot place has_base y code (omega only) loads (known refl) (rest _ refl refl)
+
+record Progress (p total : ℕ) (chain : Chain) (x z : ℕ → ℕ) (into : ℕ → Bool) (count : ℕ)
+    (s t : Core) : Type 0 where
+  stores : Stores p (8 * total) [ Rax ] s t
+  done : HasSlots p count z t.bytes
+  left : (i : ℕ) → count ≤ i → i < total → load 8 (p + 8 * i) t.bytes ≡ x i
+  is_set : eqb count 0 ≡ false → HasCarry chain t.flags
+  carry : carry_in (eqb count 0) t ≡ into count
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {s : Core} {value : ℕ} {target source : Address} {p q size other : ℕ}
+    (into : Place this h Rbp value target p size) (out_of : Place this h Rbp value source q other)
+    (has_base : s.register Rbp ≡ value) (total : ℕ)
+    (has_room : (8 * total ≤ size) × (8 * total ≤ other))
+    (are_apart : (q + 8 * total ≤ p) ⊎ (p + 8 * total ≤ q)) {chain : Chain} {x y z : ℕ → ℕ}
+    (chained : Chained chain x y z) (has_x : HasSlots p total x s.bytes)
+    (has_y : HasSlots q total y s.bytes) where
+  run_links : (count from to : ℕ)
+      → ForEach count (OnWord (first_of chain) (rest_of chain) target source) at from to
+      → count ≤ total
+      → ((t : Core) → Progress p total chain x z chained.carry count s t → At aim tree h to t)
+      → At aim tree h from s
+  run_links zero _ _ code _ rest = at_address code (
+      rest s (record {
+        stores = record {
+          keeps = refl;
+          others = λ _ _. refl;
+          writes = record { keeps = λ _ _. refl };
+        };
+        done = record { each = λ _ never. absurd (omega only never) };
+        left = λ i _ is_inside. has_x.each i is_inside;
+        is_set = λ never. absurd (cc only never);
+        carry = sym chained.starts;
+      }))
+  run_links (suc i) from to code is_within rest =
+      run_links i from _ code.first (omega only is_within) λ t progress.
+        let still_base = same_rbp progress.stores ∙ has_base in
+        let address = p + 8 * i in
+        let slot = part_of into (i * 8) address 8 (omega only (is_within, has_room)) in
+        let result = combined chain (x i) (y i) (carry_in (eqb i 0) t) in
+        let is_result : result ≡ z i =
+          ap (combined chain (x i) (y i)) progress.carry ∙ sym (chained.each i) in
+        let writes = stored_writes 8 address result t.bytes in
+        run_load slot still_base (x i) code.rest.first (omega only)
+          (progress.left i (omega only) (omega only is_within))
+          (run_link (part_of out_of (i * 8) (q + 8 * i) 8 (omega only (is_within, has_room)))
+            still_base (y i)
+            ((still_has progress.stores.writes are_apart has_y).each i (omega only is_within)) chain
+            (eqb i 0) code.rest.rest.first progress.is_set
+            λ flags is_set passes. run_store slot still_base code.rest.rest.rest (omega only) (
+              rest _ (record {
+                stores =
+                    then_stores {second = [ Rax ]} p (8 * total) [ Rax ] progress.stores
+                      (record {
+                        keeps = refl;
+                        others = λ _ is_other. grind_qf only is_other;
+                        writes = writes;
+                      })
+                      (omega only is_within) λ _ is_other. (is_other, is_other);
+                done =
+                    with_slot p (suc i) i address result z t.bytes
+                      (refl, is_result, omega only (is_result, chained.are_words i))
+                      λ it is_inside differs.
+                        progress.done.each it (omega only (is_inside, differs));
+                left = λ it is_later is_inside.
+                    load_unchanged 8 (p + 8 * it) writes (omega only is_later)
+                    ∙ progress.left it (omega only is_later) is_inside;
+                is_set = λ _. is_set;
+                carry =
+                    ap (λ it. cond it false (test Below flags)) {y = false} (grind_qf only)
+                    ∙ passes
+                    ∙ ap (passed chain (x i) (y i)) progress.carry
+                    ∙ sym (chained.next i);
+              })))
+
+  pub run_chain : {from to : ℕ}
+      → ForEach total (OnWord (first_of chain) (rest_of chain) target source) at from to
+      → ((t : Core)
+          → Stores p (8 * total) [ Rax ] s t
+          → HasSlots p total z t.bytes
+          → At aim tree h to t)
+      → At aim tree h from s
+  run_chain code rest =
+      run_links total _ _ code (omega only) λ t progress. rest t progress.stores progress.done

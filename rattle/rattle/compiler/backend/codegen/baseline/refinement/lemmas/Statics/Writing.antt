@@ -1,0 +1,255 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A static's bytes, once its references are filled in.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Machine use stored
+from Rattle.object.types use symbol-Symbol as Symbol
+from Rattle.x64_refinement.specs.Convention use word_bytes
+from Rattle.x64_refinement.specs.Internal.Statics use
+    Reference, Written, is_table, nothing_written, tables_among, tables_in, with_words,
+    write_number, write_reference
+from Rattle.x64_refinement.specs.Lemmas.Places.Digits use HasDigits
+from Rattle.x64_refinement.specs.Lemmas.Values use word_bytes-stored
+from native.Bool use eqb
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (address : Symbol → ℕ) where
+  abbrev pub with_references : List Reference → (bytes : ℕ → ℕ) → ℕ → ℕ
+  with_references [] bytes = bytes
+  with_references (latest ∷ earlier) bytes =
+      stored 8 latest.offset (address latest.target + latest.addend) (with_references earlier bytes)
+
+  abbrev pub loaded_byte : Written → (offset : ℕ) → ℕ
+  loaded_byte it offset = with_references it.references it.bytes offset % 256
+
+  pub stored_alike : (count place word : ℕ) (old new : ℕ → ℕ) (i : ℕ)
+      → new i ≡ old i
+      → stored count place word new i ≡ stored count place word old i
+  unfolding stored
+  stored_alike zero _ _ _ _ _ same = same
+  stored_alike (suc count) place word old new i same =
+      ap (cond (eqb i place) (word % 256))
+        (stored_alike count (place + 1) (word / 256) old new i same)
+
+  pub filled_alike : (references : List Reference) (old new : ℕ → ℕ) (i : ℕ)
+      → new i ≡ old i
+      → with_references references new i ≡ with_references references old i
+  filled_alike [] _ _ _ same = same
+  filled_alike (latest ∷ earlier) old new i same =
+      stored_alike 8 latest.offset _ (with_references earlier old) (with_references earlier new) i
+        (filled_alike earlier old new i same)
+
+  -- The start code then stores each table's address.
+  abbrev pub filled_byte : (word : (addend : ℕ) → ℕ) → Written → (offset : ℕ) → ℕ
+  filled_byte word it = with_words word (tables_in it) (loaded_byte it)
+
+stored_is_byte :
+    (count place word : ℕ) (old : ℕ → ℕ) (i : ℕ) → old i < 256 → stored count place word old i < 256
+unfolding stored
+stored_is_byte zero _ _ _ _ is_byte = is_byte
+stored_is_byte (suc count) place word old i is_byte =
+    grind_qf only (stored_is_byte count (place + 1) (word / 256) old i is_byte)
+
+pub record Filler : Type 0 where
+  pub address : Symbol → ℕ
+  pub word : (addend : ℕ) → ℕ  -- what a slot holds
+
+mod _ (filler : Filler) where
+  abbrev pub store_if : Bool → Reference → (bytes : ℕ → ℕ) → ℕ → ℕ
+  store_if true it bytes = stored 8 it.offset (filler.word it.addend) bytes
+  store_if false _ bytes = bytes
+
+  abbrev pub with_tables : List Reference → (bytes : ℕ → ℕ) → ℕ → ℕ
+  with_tables [] bytes = bytes
+  with_tables (latest ∷ earlier) bytes =
+      store_if (is_table latest.target) latest (with_tables earlier bytes)
+
+  -- `filled_byte`, by recursion on the latest reference.
+  abbrev pub final_byte : Written → (offset : ℕ) → ℕ
+  final_byte it offset = with_tables it.references (loaded_byte filler.address it) offset % 256
+
+  in_turn : (references : List Reference) (later : List (ℕ × ℕ)) (bytes : ℕ → ℕ)
+      → with_words filler.word (tables_among references later) bytes
+        ≡ with_words filler.word later (with_tables references bytes)
+  in_turn [] _ _ = refl
+  in_turn (latest ∷ earlier) later bytes =
+      let under = with_tables earlier bytes in
+      in_turn earlier (cond (is_table latest.target) ((latest.offset, latest.addend) ∷ later) later)
+        bytes
+      ∙ (elim (is_table latest.target)
+          as (λ it.
+            with_words filler.word (cond it ((latest.offset, latest.addend) ∷ later) later) under
+            ≡ with_words filler.word later (store_if it latest under)) [
+              | true ↦ refl
+              | false ↦ refl
+            ])
+
+  tables_give_bytes : (references : List Reference) (bytes : ℕ → ℕ) (i : ℕ)
+      → bytes i < 256
+      → with_tables references bytes i < 256
+  tables_give_bytes [] _ _ is_byte = is_byte
+  tables_give_bytes (latest ∷ earlier) bytes i is_byte =
+      let under = with_tables earlier bytes in
+      let was_byte = tables_give_bytes earlier bytes i is_byte in
+      elim (is_table latest.target) as (λ it. store_if it latest under i < 256) [
+        | true ↦ stored_is_byte 8 latest.offset (filler.word latest.addend) under i was_byte
+        | false ↦ was_byte
+      ]
+
+  pub filled_is_final :
+      (it : Written) (i : ℕ) → filled_byte filler.address filler.word it i ≡ final_byte it i
+  filled_is_final it i =
+      let loaded = loaded_byte filler.address it in
+      omega only (ap (λ (bytes : ℕ → ℕ). bytes i) (in_turn it.references [] loaded),
+        tables_give_bytes it.references loaded i (omega only))
+
+  tables_alike : (references : List Reference) (old new : ℕ → ℕ) (i : ℕ)
+      → new i ≡ old i
+      → with_tables references new i ≡ with_tables references old i
+  tables_alike [] _ _ _ same = same
+  tables_alike (latest ∷ earlier) old new i same =
+      let under = tables_alike earlier old new i same in
+      elim (is_table latest.target)
+        as (λ it.
+          store_if it latest (with_tables earlier new) i
+          ≡ store_if it latest (with_tables earlier old) i) [
+            | true ↦
+                stored_alike filler.address 8 latest.offset _ (with_tables earlier old)
+                  (with_tables earlier new) i under
+            | false ↦ under
+          ]
+
+  -- Nothing was written at this offset in between.
+  pub record SameAt (before after : Written) (i : ℕ) : Type 0 where
+    pub bytes : after.bytes i ≡ before.bytes i
+    pub references : (under : ℕ → ℕ)
+        → with_references filler.address after.references under i
+          ≡ with_references filler.address before.references under i
+    pub tables : (under : ℕ → ℕ)
+        → with_tables after.references under i ≡ with_tables before.references under i
+
+  pub same_at_once : (it : Written) (i : ℕ) → SameAt it it i
+  same_at_once _ _ = record { bytes = refl; references = λ _. refl; tables = λ _. refl }
+
+  pub same_at_both : {a b c : Written} {i : ℕ} → SameAt a b i → SameAt b c i → SameAt a c i
+  same_at_both first second = record {
+    bytes = second.bytes ∙ first.bytes;
+    references = λ under. second.references under ∙ first.references under;
+    tables = λ under. second.tables under ∙ first.tables under;
+  }
+
+  pub loads_alike : {before after : Written} {i : ℕ}
+      → SameAt before after i
+      → final_byte after i ≡ final_byte before i
+  loads_alike {before} {after} {i} same =
+      let loaded =
+        ap (λ n. n % 256)
+          (same.references after.bytes
+            ∙ filled_alike filler.address before.references before.bytes after.bytes i
+                same.bytes) in
+      ap (λ n. n % 256)
+        (same.tables (loaded_byte filler.address after)
+          ∙ tables_alike before.references (loaded_byte filler.address before)
+              (loaded_byte filler.address after) i loaded)
+
+  abbrev pub IsBlank : Written → (offset size : ℕ) → Type 0
+  IsBlank it offset size =
+      (i : ℕ) → (offset ≤ i) × (i < offset + size) → SameAt nothing_written it i
+
+  abbrev pub SameOutside : (before after : Written) (offset size : ℕ) → Type 0
+  SameOutside before after offset size =
+      (i : ℕ) → (i < offset) ⊎ (offset + size ≤ i) → SameAt before after i
+
+  pub number_stays_inside : (offset size : ℕ) (number : Option ℕ) (before : Written)
+      → SameOutside before (write_number offset size number before) offset size
+  number_stays_inside _ _ none before i _ = same_at_once before i
+  number_stays_inside offset size (some n) before i outside = record {
+    bytes = (stored_writes size offset n before.bytes).keeps i outside;
+    references = λ _. refl;
+    tables = λ _. refl;
+  }
+
+  pub number_is_there : (offset size n : ℕ) (before : Written)
+      → IsBlank before offset size
+      → HasDigits size n λ i. final_byte (write_number offset size (some n) before) (offset + i)
+  number_is_there offset size n before blank i inside =
+      omega only
+        ((blank (offset + i) (omega only inside)).tables
+            (loaded_byte filler.address (write_number offset size (some n) before)),
+          (blank (offset + i) (omega only inside)).references (stored size offset n before.bytes)
+            ∙ word_bytes-stored size offset n i before.bytes inside)
+
+  pub zero_is_there : (offset size : ℕ) (it : Written)
+      → IsBlank it offset size
+      → HasDigits size 0 λ i. final_byte it (offset + i)
+  zero_is_there offset _ _ blank i inside =
+      ap (λ n. n % 256) (native.Nat.zero-div (256 ^ i))
+      ∙ sym (loads_alike (blank (offset + i) (omega only inside)))
+
+  stored_zero : (count place : ℕ) (old : ℕ → ℕ) (i : ℕ) → old i ≡ 0 → stored count place 0 old i ≡ 0
+  unfolding stored
+  stored_zero zero _ _ _ blank = blank
+  stored_zero (suc count) place old i blank =
+      grind_qf only (stored_zero count (place + 1) old i blank)
+
+  pub zero_changes_nothing : (offset size : ℕ) (number : Option ℕ) (it : Written) (i : ℕ)
+      → ((n : ℕ) → number ≡ some n → n ≡ 0)
+      → SameAt nothing_written it i
+      → SameAt (write_number offset size number it) it i
+  zero_changes_nothing _ _ none it i _ _ = same_at_once it i
+  zero_changes_nothing offset size (some n) it i is_zero blank = record {
+    bytes =
+        subst⁻¹ (λ m. it.bytes i ≡ stored size offset m it.bytes i) (is_zero n refl)
+          (blank.bytes ∙ sym (stored_zero size offset it.bytes i blank.bytes));
+    references = λ _. refl;
+    tables = λ _. refl;
+  }
+
+  mod _ (offset : ℕ) (target : Symbol) (addend : ℕ) (before : Written) where
+    pub reference_stays_inside :
+        SameOutside before (write_reference offset target addend before) offset 8
+    reference_stays_inside i outside = record {
+      bytes = refl;
+      references = λ under.
+          (stored_writes 8 offset (filler.address target + addend)
+              (with_references filler.address before.references under)).keeps
+            i outside;
+      tables = λ under.
+          let earlier = with_tables before.references under in
+          elim (is_table target)
+            as (λ it.
+              store_if it (record { offset = offset; target = target; addend = addend }) earlier i
+              ≡ earlier i) [
+                | true ↦ (stored_writes 8 offset (filler.word addend) earlier).keeps i outside
+                | false ↦ refl
+              ];
+    }
+
+    pub reference_is_there :
+        IsBlank before offset 8
+        → HasDigits 8
+            (cond (is_table target) (filler.word addend) (filler.address target + addend))
+            λ i. final_byte (write_reference offset target addend before) (offset + i)
+    reference_is_there blank i inside =
+        let plain = filler.address target + addend in
+        let loaded = loaded_byte filler.address (write_reference offset target addend before) in
+        let earlier = with_tables before.references loaded in
+        elim (is_table target)
+          as (λ it.
+            word_bytes (cond it (filler.word addend) plain) i
+            ≡ store_if it (record { offset = offset; target = target; addend = addend }) earlier
+                (offset + i)
+              % 256) [
+                | true ↦
+                    omega only (word_bytes-stored 8 offset (filler.word addend) i earlier inside)
+                | false ↦ omega only ((blank (offset + i) (omega only inside)).tables loaded,
+                    word_bytes-stored 8 offset plain i
+                      (with_references filler.address before.references before.bytes) inside)
+              ]

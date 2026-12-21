@@ -1,0 +1,394 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each argument is a word, or has an address in the frame.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Running use assume_valid
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core
+from Rattle.assembler.specs.Running use From, Goal
+from Rattle.x64_refinement.specs.Convention use padded, type_of
+from Rattle.x64_refinement.specs.Lemmas.Values use holds_moves, value_size
+from RattleDenotation.Context use concrete, has_type
+from RattleDenotation.Expressions use Locals, read
+from RattleFunction.Agreement use IsWellFormed
+use RattleFunction.Frames as Stack
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Options use bind, only_if, traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Syntax use Operand, constant, copy
+from RattleLanguage.Value use Value
+from RattleMachine.Thread use Thread
+from RattleMemory.Memory use Memory
+from RattleMini.Commands use command_code
+from RattleMini.Objects use object, size
+from RattleMini.Operands use write
+from RattleMini.Statements.Calls use
+    Laid, Passed, a_number, address_at, as_word, is_word, lay, word_at
+from RattleMini.Words use below, ◌⨾◌
+from RattleMiniProof.Activation.Assigning use View
+from RattleMiniProof.Activation.Changes use
+    IsOwn, IsScratch, frame_is_writable, home_facts, home_is_readable, is_ordered, same_load,
+    value_is_of, with_scratch
+from RattleMiniProof.Activation.Trees use world_on
+from RattleMiniProof.Control.Claims use IsAt
+from RattleMiniProof.Control.Passing use IsInWord, IsInside, same_kind, word_for, word_found
+from RattleMiniProof.Control.Running use run_command
+from RattleMiniProof.Host use runner_of
+from RattleMiniProof.Invariant use
+    Activation, Heap, HoldsAt, IsFrame, Ready, Scope, frame_pointer, is_temporary, rights_in,
+    the_frame
+from RattleMiniProof.Machine.Meaning use CanCompute, CanRun, after, value as value_of
+from RattleMiniProof.Machine.Placed use past
+from RattleMiniProof.Objects.Typing use is_of_type, size_of_value
+from RattleMiniProof.Operands.Reading use write_writes
+from native.Bool use leb
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use refl, subst, sym, ◌∙◌, ◌≡◌
+
+by_option : {A B : Type 0} (it : Option A) → (it ≡ none → B) → ((a : A) → it ≡ some a → B) → B
+by_option none if_none _ = if_none refl
+by_option (some a) _ if_some = if_some a refl
+
+fails : {A : Type 0} (test : Bool) (it : A) → only_if test it ≡ none → test ≡ false
+fails true _ never = absurd (cc only never)
+fails false _ _ = refl
+
+mod _ {linked : Linked} (this : Activation linked) where
+  -- Above the arguments that go on the stack.
+  abbrev pub SameAbove : (new old : ℕ → ℕ) → Type 0
+  SameAbove new old =
+      (address : ℕ) → frame_pointer this ≤ address + this.plan.limit → new address ≡ old address
+
+  pub same_word : {new old : ℕ → ℕ} (it : Passed)
+      → IsInside this it
+      → SameAbove new old
+      → word_for this new it ≡ word_for this old it
+  same_word {new} {old} (word_at _) inside same =
+      same_load 8 _ new old λ a low _. same a (omega only (low, inside, (is_ordered this).has_plan))
+  same_word (address_at _) _ _ = refl
+  same_word (a_number _) _ _ = refl
+
+mod _ {linked : Linked} (this : Activation linked) (scope : Scope this) (memory : Memory) where
+  pub record IsBehind (bytes : ℕ → ℕ) (value : Value) (address : ℕ) : Type 0 where
+    pub is_inside :
+        (frame_pointer this ≤ address + this.plan.limit)
+        × (address + padded (value_size this.context.declarations value) ≤ frame_pointer this)
+    pub is_ours : (a : ℕ)
+        → address ≤ a
+        → a < address + padded (value_size this.context.declarations value)
+        → IsOwn this a ⊎ IsScratch this scope a
+    pub holds : HoldsAt this memory bytes address value
+
+  abbrev pub StandsBy : (in_word : Bool) (bytes : ℕ → ℕ) → Value → (word : ℕ) → Type 0
+  StandsBy true _ value word = IsInWord this memory value word
+  StandsBy false bytes value word = IsBehind bytes value word
+
+  -- The word is what the convention passes for the value.
+  abbrev pub StandsFor : (bytes : ℕ → ℕ) → Value → (word : ℕ) → Type 0
+  StandsFor bytes value = StandsBy (is_word (type_of value)) bytes value
+
+  abbrev pub ArePassed : (bytes : ℕ → ℕ) → List Value → List Passed → Type 0
+  ArePassed _ [] [] = Unit
+  ArePassed bytes (value ∷ values) (it ∷ rest) =
+      (IsInside this it × StandsFor bytes value (word_for this bytes it))
+      × ArePassed bytes values rest
+  ArePassed _ _ _ = ⊥
+
+  pub still_stands : {new old : ℕ → ℕ} (in_word : Bool) (value : Value) (word : ℕ)
+      → SameAbove this new old
+      → StandsBy in_word old value word
+      → StandsBy in_word new value word
+  still_stands true _ _ _ it = it
+  still_stands false _ _ same it = record {
+    is_inside = it.is_inside;
+    is_ours = it.is_ours;
+    holds = holds_moves _ it.holds λ _ _. same _ (omega only it.is_inside);
+  }
+
+  pub still_passed : {new old : ℕ → ℕ} (values : List Value) (passed : List Passed)
+      → SameAbove this new old
+      → ArePassed old values passed
+      → ArePassed new values passed
+  still_passed [] [] _ _ = tt
+  still_passed (value ∷ values) (it ∷ rest) same ((inside, stands), others) = ((inside,
+        rw (same_word this it inside same) (still_stands _ value _ same stands)),
+      still_passed values rest same others)
+  still_passed [] (_ ∷ _) _ never = absurd never
+  still_passed (_ ∷ _) [] _ never = absurd never
+
+  pub passed_then : {bytes : ℕ → ℕ} (values more : List Value) (passed later : List Passed)
+      → ArePassed bytes values passed
+      → ArePassed bytes more later
+      → ArePassed bytes (values ++ more) (passed ++ later)
+  passed_then [] _ [] _ _ others = others
+  passed_then (_ ∷ values) more (_ ∷ rest) later (first, each) others =
+      (first, passed_then values more rest later each others)
+  passed_then [] _ (_ ∷ _) _ never _ = absurd never
+  passed_then (_ ∷ _) _ [] _ never _ = absurd never
+
+mod _ {linked : Linked} {this : Activation linked} {scope : Scope this} {locals : Locals} (h : Heap)
+    {other : ℕ → ℕ} (well_formed : IsWellFormed this.host.setting h.memory other) where
+  record IsLaid (laid : Laid) (values : List Value) (top : ℕ) (bytes : ℕ → ℕ) : Type 0 where
+    can_run : CanRun (the_frame this) (rights_in this h) bytes laid.command
+    keeps : (address : ℕ)
+        → frame_pointer this ≤ address + top
+        → after (the_frame this) laid.command bytes address ≡ bytes address
+    are_bytes : (address : ℕ) → after (the_frame this) laid.command bytes address < 256
+    frame : IsFrame this scope locals h.memory (after (the_frame this) laid.command bytes)
+    passed :
+        ArePassed this scope h.memory (after (the_frame this) laid.command bytes) values laid.passed
+
+  abbrev laid_by : Operand → (rest : List Operand) (top : ℕ) → Option Passed → Option Laid
+  laid_by _ rest top (some it) =
+      bind (lay this.context this.plan this.host.places rest top)
+        λ later. some (record later { passed = it ∷ later.passed })
+  laid_by (copy local) rest top none = bind (this.plan.home local) λ home.
+      bind (lay this.context this.plan this.host.places rest top)
+        λ later. some (record later { passed = address_at home.depth ∷ later.passed })
+  laid_by (constant ty bits) rest top none = bind (concrete this.context ty) λ own.
+      bind (size this.context.declarations own) λ bytes.
+        bind (only_if (leb (top + padded bytes) this.plan.limit) (top + padded bytes)) λ depth.
+          bind
+            (write this.context this.plan this.host.places (constant ty bits)
+              (object (below depth) own))
+            λ writes. bind (lay this.context this.plan this.host.places rest depth) λ later.
+              some (record {
+                command = writes ⨾ later.command;
+                passed = address_at depth ∷ later.passed;
+              })
+
+  unfolds : (first : Operand) (rest : List Operand) (top : ℕ)
+      → lay this.context this.plan this.host.places (first ∷ rest) top
+        ≡ laid_by first rest top (as_word this.context this.plan first)
+  unfolding lay
+  unfolds (copy local) rest top =
+      by_option (as_word this.context this.plan (copy local)) (λ same. rw same) λ _ same. rw same
+  unfolds (constant ty bits) rest top =
+      by_option (as_word this.context this.plan (constant ty bits)) (λ same. rw same)
+        λ _ same. rw same
+
+  lays : (operands : List Operand) (top : ℕ) (laid : Laid) (values : List Value) (bytes : ℕ → ℕ)
+      → lay this.context this.plan this.host.places operands top ≡ some laid
+      → scope.top ≤ top
+      → traverse (read this.context locals) operands ≡ some values
+      → IsFrame this scope locals h.memory bytes
+      → ((address : ℕ) → bytes address < 256)
+      → IsLaid laid values top bytes
+  unfolding lay as_word CanRun after CanCompute value_of
+  lays [] _ _ _ _ found _ are_read frame are_bytes =
+      rw (← some-injective _ _ found, ← some-injective _ _ are_read)
+        (record {
+          can_run = tt;
+          keeps = λ _ _. refl;
+          are_bytes = are_bytes;
+          frame = frame;
+          passed = tt;
+        })
+  lays (first ∷ rest) top laid values bytes found is_deep are_read frame are_bytes =
+      let (value, is_read, later) = bind_found (read this.context locals first) _ are_read in
+      let (others, others_read, is_all) =
+        bind_found (traverse (read this.context locals) rest)
+          (λ (it : List Value). some (value ∷ it)) later in
+      subst (λ it. IsLaid laid it top bytes) (some-injective (value ∷ others) values is_all)
+        (by_kind (lays rest) first value others is_read others_read
+          (as_word this.context this.plan first) refl (sym (unfolds first rest top) ∙ found))
+    where
+      with_first : (it : Passed) (value : Value) (others : List Value) (later : Laid)
+          → IsLaid later others top bytes
+          → ((now : ℕ → ℕ)
+              → IsFrame this scope locals h.memory now
+              → ((address : ℕ) → now address < 256)
+              → IsInside this it × StandsFor this scope h.memory now value (word_for this now it))
+          → IsLaid (record later { passed = it ∷ later.passed }) (value ∷ others) top bytes
+      with_first _ _ _ _ it own = record {
+        can_run = it.can_run;
+        keeps = it.keeps;
+        are_bytes = it.are_bytes;
+        frame = it.frame;
+        passed = (own _ it.frame it.are_bytes, it.passed);
+      }
+
+      by_kind :
+          ((deeper : ℕ) (later : Laid) (others : List Value) (now : ℕ → ℕ)
+            → lay this.context this.plan this.host.places rest deeper ≡ some later
+            → scope.top ≤ deeper
+            → traverse (read this.context locals) rest ≡ some others
+            → IsFrame this scope locals h.memory now
+            → ((address : ℕ) → now address < 256)
+            → IsLaid later others deeper now)
+          → (a : Operand) (value : Value) (others : List Value)
+          → read this.context locals a ≡ some value
+          → traverse (read this.context locals) rest ≡ some others
+          → (word : Option Passed) → as_word this.context this.plan a ≡ word
+          → laid_by a rest top word ≡ some laid
+          → IsLaid laid (value ∷ others) top bytes
+      by_kind again a value others is_read others_read (some it) is_it made =
+          let (later, is_later, same) = bind_found _ _ made in
+          subst (λ it. IsLaid it (value ∷ others) top bytes) (some-injective _ laid same)
+            (with_first it value others later
+              (again top later others bytes is_later is_deep others_read frame are_bytes)
+              λ now still now_bytes.
+                let (inside, holds, fits) =
+                  word_found this a it value is_it is_read still now_bytes in
+                (inside, rw fits holds))
+      by_kind again (copy local) value others is_read others_read none missing made =
+          let (home, is_home, more) = bind_found (this.plan.home local) _ made in
+          let (later, is_later, same) =
+            bind_found (lay this.context this.plan this.host.places rest top)
+              (λ (it : Laid). some (record it { passed = address_at home.depth ∷ it.passed }))
+              more in
+          let order = is_ordered this in
+          let facts = home_facts this local home is_home in
+          subst (λ it. IsLaid it (value ∷ others) top bytes) (some-injective _ laid same)
+            (with_first (address_at home.depth) value others later
+              (again top later others bytes is_later is_deep others_read frame are_bytes)
+              λ now still _.
+                let has = still.has_values local value is_read in
+                let is_same : has.home ≡ home = some-injective _ _ (sym has.is_home ∙ is_home) in
+                let is_typed = rw is_same at (value_is_of this has) in
+                let sized =
+                  size_of_value this.context.declarations value _ _ is_typed facts.has_size in
+                let is_not : is_word (type_of value) ≡ false =
+                  same_kind this.context.declarations value _ is_typed
+                  ∙ fails _ _ (rw is_home at missing) in
+                (omega only (facts.is_inside, order.has_plan),
+                  rw is_not (record {
+                    is_inside = omega only (facts.is_inside, order.has_plan, sized);
+                    is_ours =
+                        λ _ low high. inl (inl (omega only (facts.is_inside, sized, low, high)));
+                    holds = rw is_same at has.holds;
+                  })))
+      by_kind again (constant ty bits) value others is_read others_read none missing made =
+          let (own, is_own, second) = bind_found (concrete this.context ty) _ made in
+          let (room, has_room, third) = bind_found (size this.context.declarations own) _ second in
+          let (depth, is_depth, fourth) =
+            bind_found (only_if (leb (top + padded room) this.plan.limit) (top + padded room)) _
+              third in
+          let (writes, is_write, fifth) =
+            bind_found
+              (write this.context this.plan this.host.places (constant ty bits)
+                (object (below depth) own))
+              _ fourth in
+          let (later, is_later, same) =
+            bind_found (lay this.context this.plan this.host.places rest depth)
+              (λ (it : Laid).
+                some
+                  (record { command = writes ⨾ it.command; passed = address_at depth ∷ it.passed }))
+              fifth in
+          let order = is_ordered this in
+          let (fits, at_depth) = only_if_found _ _ is_depth in
+          let bounds : (top + padded room ≡ depth) × (depth ≤ this.plan.limit) =
+            (at_depth, grind_qf only (fits, at_depth)) in
+          let address = frame_pointer this - depth in
+          let (made_value, _, passes) =
+            bind_found _ (λ it. only_if (has_type this.context it ty) it) is_read in
+          let (typed, is_value) = only_if_found (has_type this.context made_value ty) _ passes in
+          let is_typed = is_of_type this.context value ty own is_own (rw (← is_value) typed) in
+          let sized = size_of_value this.context.declarations value _ _ is_typed has_room in
+          let is_ours : (a : ℕ) → address ≤ a → a < address + padded room → IsScratch this scope a =
+            λ _ low high. inl (
+              omega only
+                (low, high, bounds, is_deep, order.has_reserve, order.has_frame, order.has_plan)) in
+          let view : View this = record {
+            h = h;
+            bytes = bytes;
+            are_bytes = are_bytes;
+            locals = locals;
+            has_values = frame.has_values;
+            can_read = home_is_readable frame.is_laid_out well_formed h refl;
+          } in
+          let written =
+            write_writes view (constant ty bits) (object (below depth) own) writes address room
+              value is_write is_read is_typed has_room
+              (record {
+                can_compute = omega only (bounds, order.has_frame, order.has_plan);
+                has_value = refl;
+              })
+              (frame_is_writable frame.is_laid_out well_formed h refl address room
+                (omega only (bounds, order.has_frame, order.has_plan))
+                (inl (omega only (bounds, is_deep, scope.has_top, order.has_frame, order.has_plan)))
+                λ a low high. inr (is_ours a low (omega only high)))
+              λ _ _ never. absurd (cc only never) in
+          let middle = after (the_frame this) writes bytes in
+          let cases : (a : ℕ) → (middle a ≡ bytes a) ⊎ ((address ≤ a) × (a < address + room)) = λ a.
+            let order : ((a < address) ⊎ (address + room ≤ a))
+                ⊎ ((address ≤ a) × (a < address + room)) =
+              omega in
+            elim order [
+              | inl apart ↦ inl (written.changes.only a apart)
+              | inr inside ↦ inr inside
+            ] in
+          let it =
+            again depth later others middle is_later (omega only (is_deep, bounds)) others_read
+              (with_scratch frame well_formed middle λ a. elim (cases a) [
+                | inl kept ↦ inl kept
+                | inr inside ↦ inr (is_ours a inside.0 (omega only inside))
+              ])
+              written.changes.are_bytes in
+          let is_not : is_word (type_of value) ≡ false =
+            same_kind this.context.declarations value _ is_typed
+            ∙ fails _ _ (rw is_own at missing) in
+          subst (λ it. IsLaid it (value ∷ others) top bytes) (some-injective _ laid same)
+            (record {
+              can_run = (written.changes.can_run, it.can_run);
+              keeps = λ a above. it.keeps a (omega only (above, bounds)) ∙ elim (cases a) [
+                | inl kept ↦ kept
+                | inr inside ↦
+                    absurd (omega only (inside, above, bounds, order.has_frame, order.has_plan))
+              ];
+              are_bytes = it.are_bytes;
+              frame = it.frame;
+              passed = ((bounds.1,
+                    rw is_not (record {
+                      is_inside = omega only (bounds, sized, order.has_frame, order.has_plan);
+                      is_ours = λ a low high. inr (is_ours a low (omega only (high, sized)));
+                      holds = holds_moves _ written.holds λ _ _. it.keeps _ (omega only bounds);
+                    })),
+                  it.passed);
+            })
+
+mod _ {linked : Linked} {this : Activation linked} {goal : Goal (runner_of this.host)}
+    {frames : List Stack.Frame} {thread : Thread} {h : Heap} {scope : Scope this} {locals : Locals}
+    {from : ℕ} {s : Core} where
+  pub lay_runs : (operands : List Operand) (top : ℕ) (laid : Laid) (values : List Value)
+      → lay this.context this.plan this.host.places operands top ≡ some laid
+      → scope.top ≤ top
+      → traverse (read this.context locals) operands ≡ some values
+      → IsAt this (command_code this.host.places laid.command) from
+      → Ready this scope locals h.memory s
+      → ((t : Core)
+          → Ready this scope locals h.memory t
+          → ArePassed this scope h.memory t.bytes values laid.passed
+          → From goal
+              (world_on this frames thread h)
+              (past (command_code this.host.places laid.command) from)
+              t)
+      → From goal (world_on this frames thread h) from s
+  lay_runs operands top laid values found is_deep are_read code ready rest = assume_valid λ valid.
+      let order = is_ordered this in
+      let it =
+        lays h valid.well_formed operands top laid values s.bytes found is_deep are_read ready.frame
+          valid.well_formed.has_bytes in
+      run_command laid.command ready.frame.is_laid_out code ready.registers
+        ready.frame.is_laid_out.has_image it.can_run
+        λ t has same.
+          rest t
+            (record {
+              registers = has;
+              frame = with_scratch it.frame valid.well_formed t.bytes λ address.
+                  by_test (is_temporary this address)
+                    (λ is. inr (inl (
+                        grind_qf only
+                          (is, order.has_reserve, order.has_frame, order.has_plan, scope.has_top))))
+                    λ is_not. inl (same address is_not);
+            })
+            (still_passed this scope h.memory values laid.passed
+              (λ address above.
+                same address
+                  (grind_qf only (above, order.has_reserve, order.has_frame, order.has_plan)))
+              it.passed)

@@ -1,0 +1,341 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The modules that the compiler generates.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+ghost { from Rattle.antt.specs.Project use definition_of, definitions_of };
+ghost { from Rattle.antt.specs.Term use term_of };
+ghost { from std.List use map };
+
+use crate::import::Import;
+use crate::send::{Locations, Sent, add_imports, raw_module, without_definitions};
+use crate::{Location, Signature, SubtermsMut, Term, facade};
+use base::{ItemPath, Name};
+use limits::DEFINITIONS_PER_TASK;
+use parallel::{Job, concat, run_all};
+use pool::Pool;
+use std::collections::BTreeSet;
+
+/// A set of public definitions, in any order. Only data types, or functions by cases, may cite each other in a cycle. It
+/// imports whichever modules its terms cite.
+#[derive(Drop)]
+pub struct Module {
+    has_level: bool,
+    instance: Option<(ItemPath, Name)>,
+    opened: Vec<ItemPath>,
+    used: Vec<ItemPath>,
+    passed_on: Vec<(ItemPath, Name)>,
+    unfolded: Vec<(ItemPath, Name)>,
+    signature: Signature,
+    definitions: Vec<Definition>,
+}
+
+#[derive(Drop)]
+pub struct Definition {
+    pub name: Name,
+    pub ty: Term,
+    pub body: Term,
+    pub is_opaque: bool,
+    pub location: Option<Location>,
+    pub signature: Signature,
+}
+
+impl Definition {
+    /// Cites these items of `from` in `to` instead.
+    #[partial]
+    #[never_panics]
+    pub fn follow_moves(&mut self, from: &ItemPath, to: &ItemPath, moved: &BTreeSet<Name>) {
+        follow_moves(&mut self.ty, from, to, moved);
+        follow_moves(&mut self.body, from, to, moved);
+    }
+}
+
+/// Some of a module's definitions, for one thread to change.
+#[derive(Drop)]
+struct Following<'a> {
+    definitions: Vec<Definition>,
+    from: &'a ItemPath,
+    to: &'a ItemPath,
+    moved: &'a BTreeSet<Name>,
+}
+
+impl<'a> Job for Following<'a> {
+    type Output = Vec<Definition>;
+
+    #[partial]
+    #[never_panics]
+    fn run(self) -> Vec<Definition> {
+        let Following {
+            mut definitions,
+            from,
+            to,
+            moved,
+        } = self;
+        for definition in &mut definitions {
+            definition.follow_moves(from, to, moved);
+        }
+        definitions
+    }
+}
+
+#[partial]
+#[never_panics]
+fn follow_moves(term: &mut Term, from: &ItemPath, to: &ItemPath, moved: &BTreeSet<Name>) {
+    let mut subterms = SubtermsMut::of(term);
+    while let Some(subterm) = subterms.next() {
+        if let Some((path, name)) = cited(subterm)
+            && *path == *from
+            && moved.contains(name)
+        {
+            *path = to.clone();
+        }
+        subterms.enter(subterm);
+    }
+}
+
+fn cited(term: &mut Term) -> Option<(&mut ItemPath, &Name)> {
+    match term {
+        Term::Global(path, name) => Some((path, &*name)),
+        Term::GlobalAt(path, name, _) => Some((path, &*name)),
+        _ => None,
+    }
+}
+
+fn words_of(mut raw: facade::Module, mut locations: Locations, imports: &[Import]) -> Vec<u64>
+    total_if { bounds-end }
+    panics_only_if { AnttMayPanic }
+{
+    add_imports(&mut raw, &mut locations, 0, imports);
+
+    let fingerprint = facade::fingerprint(&raw);
+    let mut words = Vec::new();
+    for index in 0..4 {
+        words.push(facade::fingerprint_word(&fingerprint, index));
+    }
+    words
+}
+
+impl Module {
+    pub fn new<level l>() -> Self
+        logic l
+        ensures { (definitions_of {l}) result ≡ [] }
+    {
+        Module {
+            has_level: false,
+            instance: None,
+            opened: Vec::new(),
+            used: Vec::new(),
+            passed_on: Vec::new(),
+            unfolded: Vec::new(),
+            signature: Signature::plain(),
+            definitions: Vec::new(),
+        }
+    }
+
+    /// Gives the module a level parameter `𝓁`. Built terms pass it on, and snippets have to write it.
+    pub fn take_level<level l>(&mut self)
+        logic l
+        ensures { (definitions_of {l}) self.new ≡ (definitions_of {l}) self.old }
+    {
+        self.has_level = true;
+    }
+
+    /// Gives each definition that takes the level an instance of this type too, unless its signature
+    /// leaves that out. antt passes it on, in built terms and in snippets.
+    pub fn take_instance<level l>(&mut self, module: ItemPath, item: &str)
+        logic l
+        ensures { (definitions_of {l}) self.new ≡ (definitions_of {l}) self.old }
+    {
+        self.instance = Some((module, Name::new(item)));
+    }
+
+    /// Puts the items that `module` exports in scope in every snippet. The module has to be trusted,
+    /// since a name in scope can change how any text is read.
+    pub fn open<level l>(&mut self, module: ItemPath)
+        logic l
+        ensures { (definitions_of {l}) self.new ≡ (definitions_of {l}) self.old }
+    {
+        self.opened.push(module);
+    }
+
+    /// Lets every snippet write `c.item` for an item of the module `a.b.c`. No item comes into scope.
+    ///
+    /// So in a pattern, an item without its `c.` is a variable and matches anything. That is usually
+    /// refused for a constructor or a `pattern abbrev`, but not for a renamed constructor or a
+    /// plain definition.
+    pub fn use_module<level l>(&mut self, module: ItemPath)
+        logic l
+        ensures { (definitions_of {l}) self.new ≡ (definitions_of {l}) self.old }
+    {
+        self.used.push(module);
+    }
+
+    /// Exports another module's item too, so that an interface with this module also has that item.
+    /// It can't define that name too. If it has a level, it passes the item on at that level.
+    pub fn pass_on<level l>(&mut self, module: &ItemPath, item: &Name)
+        logic l
+        ensures { (definitions_of {l}) self.new ≡ (definitions_of {l}) self.old }
+    {
+        self.passed_on.push((module.clone(), item.clone()));
+    }
+
+    /// Lets each of its bodies see through another module's `unfoldable` item.
+    pub fn unfold<level l>(&mut self, module: ItemPath, item: &str)
+        logic l
+        ensures { (definitions_of {l}) self.new ≡ (definitions_of {l}) self.old }
+    {
+        self.unfolded.push((module, Name::new(item)));
+    }
+
+    /// The definitions that follow take these levels.
+    pub fn set_signature<level l>(&mut self, signature: Signature)
+        logic l
+        ensures { (definitions_of {l}) self.new ≡ (definitions_of {l}) self.old }
+    {
+        self.signature = signature;
+    }
+
+    /// Adds `name : ty = body`, which unfolds everywhere. Errors in it are reported at `location`.
+    pub fn define<level l>(&mut self, name: &str, ty: Term, body: Term, location: Option<Location>)
+        logic l
+        ensures {
+            (definitions_of {l}) self.new
+            ≡ (definitions_of {l}) self.old
+              ++ [ record { name = name.now; type = term_of ty; body = term_of body } ]
+        }
+    {
+        let name = Name::new(name);
+        self.definitions.push(Definition {
+            name,
+            ty,
+            body,
+            is_opaque: false,
+            location,
+            signature: self.signature.clone(),
+        });
+    }
+
+    /// Adds a definition that never unfolds, so an interface leaves its body out.
+    pub fn define_opaque<level l>(
+        &mut self,
+        name: &str,
+        ty: Term,
+        body: Term,
+        location: Option<Location>,
+    )
+        logic l
+        ensures {
+            (definitions_of {l}) self.new
+            ≡ (definitions_of {l}) self.old
+              ++ [ record { name = name.now; type = term_of ty; body = term_of body } ]
+        }
+    {
+        let name = Name::new(name);
+        self.definitions.push(Definition {
+            name,
+            ty,
+            body,
+            is_opaque: true,
+            location,
+            signature: self.signature.clone(),
+        });
+    }
+
+    /// The SHA-256 of all but its locations, and of the imports that serve it, as four words.
+    pub fn fingerprint(&self, imports: &[Import]) -> Vec<u64>
+        total_if { bounds-end }
+        panics_only_if { AnttMayPanic }
+    {
+        let mut locations = Locations::new(0);
+        let raw = raw_module(&mut locations, self);
+        words_of(raw, locations, imports)
+    }
+
+    /// The same words, which the pool helps to compute.
+    #[partial]
+    pub fn fingerprint_on(&self, imports: &[Import], pool: &Pool) -> Vec<u64>
+        panics_only_if { AnttMayPanic }
+    {
+        let (mut locations, mut raw) = (Locations::new(0), without_definitions(self));
+        let sent = Sent::new(&raw, self.definitions(), pool);
+        sent.add_to(&mut raw, &mut locations);
+        words_of(raw, locations, imports)
+    }
+
+    /// [`Definition::follow_moves`] for each definition.
+    #[partial]
+    #[never_panics]
+    pub fn follow_moves(
+        &mut self,
+        from: &ItemPath,
+        to: &ItemPath,
+        moved: &BTreeSet<Name>,
+        pool: &Pool,
+    ) {
+        let (mut jobs, mut definitions) = (Vec::new(), Vec::new());
+        for definition in self.take_definitions() {
+            definitions.push(definition);
+            if definitions.len() == DEFINITIONS_PER_TASK {
+                jobs.push(Following {
+                    definitions: std::mem::replace(&mut definitions, Vec::new()),
+                    from,
+                    to,
+                    moved,
+                });
+            }
+        }
+        jobs.push(Following {
+            definitions,
+            from,
+            to,
+            moved,
+        });
+        self.definitions = concat(run_all(pool, jobs));
+    }
+
+    pub fn add<level l>(&mut self, definition: Definition)
+        logic l
+        ensures {
+            (definitions_of {l}) self.new ≡ (definitions_of {l}) self.old ++ [ (definition_of {l}) definition ]
+        }
+    {
+        self.definitions.push(definition);
+    }
+
+    pub fn take_definitions<level l>(&mut self) -> Vec<Definition>
+        logic l
+        ensures all { map (definition_of {l}) result ≡ (definitions_of {l}) self.old }
+        ensures none_left { (definitions_of {l}) self.new ≡ [] }
+    {
+        std::mem::replace(&mut self.definitions, Vec::new())
+    }
+
+    pub(crate) fn instance(&self) -> &Option<(ItemPath, Name)> {
+        &self.instance
+    }
+
+    pub(crate) fn has_level(&self) -> bool {
+        self.has_level
+    }
+
+    pub(crate) fn opened(&self) -> &[ItemPath] {
+        self.opened.as_slice()
+    }
+
+    pub(crate) fn used(&self) -> &[ItemPath] {
+        self.used.as_slice()
+    }
+
+    pub(crate) fn unfolded(&self) -> &[(ItemPath, Name)] {
+        self.unfolded.as_slice()
+    }
+
+    pub(crate) fn passed_on(&self) -> &[(ItemPath, Name)] {
+        self.passed_on.as_slice()
+    }
+
+    pub(crate) fn definitions(&self) -> &[Definition] {
+        self.definitions.as_slice()
+    }
+}

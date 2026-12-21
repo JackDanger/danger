@@ -1,0 +1,374 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- A small library whose drops can be watched. A program's log is a number, with a digit for each event.
+--
+--   struct Loud(u8);                          // dropping it logs its digit
+--   struct Pair(Loud, Loud);
+--   enum Either { Neither, Both(Loud, Loud) }
+--   struct Guard(Loud);                        // dropping it logs 7, and then drops the field
+--
+-- Allocating a box logs 8, and freeing one logs 9.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌
+from Rattle.body.specs.Erasure use LangItems
+from Rattle.body.specs.Intrinsics use Intrinsic, atomic, drop_from, drop_in_place, store
+from Rattle.body.specs.Lowering use lower_function
+from Rattle.body.specs.Syntax use
+    Callee, Declaration, Function, Home, Place, Rvalue, Statement, Variable, call, constant,
+    construct, deref, drop, function, move, on_stack, operand, payload, read, return, switch, take,
+    unpack, variable, write
+from Rattle.body.specs.Types use
+    Access, Definition, Impl, Items, Signature, Table, Term, Ty, Witness, dyn_table, impl, inferred,
+    named, number, owning, reference, scalar, term_at, type_parameter, witness_parameter
+from Rattle.body_tests.specs.Build use
+    arms, enum, given, impl_of, meets, mutable, signature, steps, struct, table_of, temporary,
+    variant, with, with_drop, ◌⇐◌
+from Rattle.body_tests.specs.Typing use is_valid
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program
+from RattleIntegers.Integer use pos
+from RattleLanguage.Options use bind
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use ◌⨾◌
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Value use Value
+from RattleMachine.Machine use Outcome, returned
+from RattleMachineTests.Build use
+    first_call, fn, generic_fn, over, program as mir_program, word, ◌≔◌
+from RattleMachineTests.Run use ending_from, first_memory
+from RattleMachineTests.Script use no_scripts
+from native.Bool use eqb, ltb
+from native.List use get_elem?, get_or, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌≡◌
+
+-- Every table starts with these entries.
+
+abbrev pub u8 : Ty
+u8 = 0
+
+abbrev pub bool : Ty
+bool = 1
+
+abbrev pub unit : Ty
+unit = 2
+
+abbrev pub Loud : Ty
+Loud = 3
+
+abbrev pub Pair : Ty
+Pair = 4
+
+abbrev pub Either : Ty
+Either = 5
+
+abbrev pub Guard : Ty
+Guard = 6
+
+abbrev pub loud_drops : Witness
+loud_drops = 7
+
+abbrev pub either_drops : Witness
+either_drops = 8
+
+abbrev pub guard_drops : Witness
+guard_drops = 9
+
+abbrev pub table : (more : List Term) → Table
+table more = table_of [] [] (
+    [ scalar (Mir.int Mir.u8), scalar Mir.bool, scalar Mir.unit ]
+    ++ map (λ id. named id (given [] [])) [ 0, 1, 2, 3 ]
+    ++ map (λ id. impl id (given [] [])) [ 0, 1, 2 ]
+    ++ more)
+
+-- A function has one parameter, the four variables below, and two temporaries of each type.
+
+abbrev pub argument : Variable
+argument = 0
+
+abbrev pub a : Place
+a = variable 1
+
+abbrev pub b : Place
+b = variable 2
+
+abbrev pub c : Place
+c = variable 3
+
+abbrev pub d : Place
+d = variable 4
+
+abbrev pub first : Ty → Variable
+first ty = 5 + ty + ty
+
+abbrev pub second : Ty → Variable
+second ty = first ty + 1
+
+abbrev temporaries : Table → Ty → (count : ℕ) → List Declaration
+temporaries _ _ zero = []
+temporaries types ty (suc count) =
+    let it = temporary (elim (term_at types ty) [
+      | some (impl _ _) ↦ unit
+      | some (dyn_table _ _ _) ↦ unit
+      | some (number _) ↦ unit
+      | _ ↦ ty
+    ]) in
+    it ∷ it ∷ temporaries types (ty + 1) count
+
+abbrev pub typed :
+    (more : List Term) (parameter result : Ty) (lets : List (Home × Ty)) (flagged : List Place)
+    → List Statement
+    → Function
+typed more parameter result lets flagged body =
+    let declared : ℕ → Declaration = λ index. elim (get_elem? lets index) [
+      | some it ↦ mutable it.0 "" it.1
+      | none ↦ temporary unit
+    ] in
+    let variables =
+      temporary parameter ∷ map declared [ 0, 1, 2, 3 ]
+      ++ temporaries (table more) 0 (length (table more).terms) in
+    record {
+      table = table more;
+      parameter_count = 1;
+      result = result;
+      variables = variables;
+      flagged = flagged;
+      must_move = [];
+      body = steps body;
+    }
+
+abbrev pub done : Statement
+done = return (constant unit 0)
+
+-- Its variables are on the stack, and it returns `()`.
+abbrev pub procedure : (more : List Term) (parameter : Ty) (lets : List Ty) (flagged : List Place)
+    → List Statement
+    → Function
+procedure more parameter lets flagged body =
+    typed more parameter unit (map (λ ty. (on_stack, ty)) lets) flagged (body ++ [ done ])
+
+-- `place = value`, where the place is empty.
+abbrev pub put : Place → Ty → Rvalue → Statement
+put place ty value = with [ first ty ] [ first ty ⇐ value, write place (move (first ty)) ]
+
+-- `callee(value)`
+abbrev pub pass : Callee → Ty → Rvalue → Statement
+pass callee ty value =
+    with [ first ty, second unit ]
+      [ first ty ⇐ value, call (second unit) callee [ move (first ty) ] ]
+
+abbrev pub loud : (digit : ℕ) → Rvalue
+loud digit = construct 0 [ constant u8 digit ]
+
+abbrev pub put_two : Place → Ty → (variant left right : ℕ) → Statement
+put_two place ty which left right =
+    with [ first Loud, second Loud ] [ first Loud ⇐ loud left, second Loud ⇐ loud right,
+        put place ty (construct which [ move (first Loud), move (second Loud) ]) ]
+
+abbrev pub log : Rvalue → Statement
+log = pass (function 2 (given [] [])) u8
+
+abbrev pub say : (digit : ℕ) → Statement
+say digit = log (operand (constant u8 digit))
+
+-- `drop(place)`, as a call that takes a `Loud` by value.
+abbrev pub consume : Place → Statement
+consume place = pass (function 3 (given [] [])) Loud (take place)
+
+abbrev pub left_of : Place → Place
+left_of either = payload either 1 0 Loud
+
+abbrev pub right_of : Place → Place
+right_of either = payload either 1 1 Loud
+
+abbrev pub guarded : Place → Place
+guarded guard = payload guard 0 0 Loud
+
+-- A drop method, whose body is given the place that it owns.
+abbrev drop_method : Ty → (Place → List Place) → (Place → List Statement) → Function
+drop_method ty flagged body =
+    let it = deref (variable argument) ty in
+    procedure [ reference inferred owning ty ] 10 [] (flagged it) (body it)
+
+abbrev library : List Function
+library =
+    [ procedure [] Loud [ Loud ] [ a ]
+        [ with [ 1 ] [ write a (move argument), drop a loud_drops ] ],
+      drop_method Loud (λ _. []) λ it. [ log (read (payload it 0 0 u8)) ],
+      drop_method Either (λ it. [ left_of it, right_of it ])
+        λ it.
+          [ switch it (
+              arms [ [], [ unpack it 1, drop (left_of it) loud_drops,
+                drop (right_of it) loud_drops ] ]) ],
+      drop_method Guard (λ it. [ it, guarded it ])
+        λ it. [ say 7, unpack it 0, drop (guarded it) loud_drops ] ]
+
+abbrev pub taking : Ty → Signature
+taking ty = signature (table []) [ ty ] unit
+
+-- Each trait has one method, which takes only a reference to `Self`.
+abbrev pub method_of : (trait : ℕ) → Access → Signature
+method_of trait access =
+    signature
+      (table_of [] [ type_parameter "Self", witness_parameter (meets trait [ 0 ]) ]
+        [ reference inferred access 0, scalar Mir.unit ])
+      [ 2 ] 3
+
+abbrev pub two_words : (second : Mir.Ty) → Definition
+two_words second =
+    struct (table_of [] [ type_parameter "T" ] [ scalar Mir.non_null, scalar second ]) []
+      [ ("", 1), ("", 2) ]
+
+-- A test's own types start at 6, its impls at 3 and its functions at 9.
+abbrev pub items : List Definition → List Impl → (functions methods : List Signature) → Items
+items types impls functions methods = record {
+  types = get_elem? (
+      [ with_drop (struct (table []) [] [ ("", u8) ]),
+        struct (table []) [] [ ("", Loud), ("", Loud) ],
+        enum (table []) [] [ variant "Neither" [], variant "Both" [ ("", Loud), ("", Loud) ] ],
+        with_drop (struct (table []) [] [ ("", Loud) ]), two_words Mir.usize, two_words Mir.usize ]
+      ++ types);
+  traits = λ _. none;
+  impls =
+      get_elem? (map (λ ty. impl_of (table []) (meets 0 [ ty ])) [ Loud, Either, Guard ] ++ impls);
+  functions =
+      get_elem? (map taking [ unit, bool, u8, Loud, unit, unit, unit, unit, unit ] ++ functions);
+  methods = λ trait _. get_elem? (method_of 0 owning ∷ methods) trait;
+}
+
+abbrev intrinsics : Mir.FunctionId → Option Intrinsic
+intrinsics id = cond (eqb id 18) (some drop_from) (
+    cond (ltb id 12) none (
+      get_elem? [ store, atomic (Mir.fetch (Mir.add Mir.wrapping) Mir.seq_cst), drop_in_place ]
+        (id - 12)))
+
+abbrev pub lang : LangItems
+lang = record {
+  drop = 0;
+  future = 1;
+  ref_slice = 4;
+  mut_slice = 5;
+  ref_dyn = 7;
+  mut_dyn = 8;
+  box_dyn = 9;
+  bare_pointers = [ 10 ];
+  vectors = [];
+  is_packed = λ _. false;
+  free_dyn = 15;
+  own_method = λ id _. cond (eqb id 0) (some 4) none;  -- so that only a `Loud`'s drop is direct
+  intrinsics = intrinsics;
+}
+
+library_is_valid :
+    map (λ f. is_valid (items [] [] [] []) lang f false) library ≡ [ true, true, true, true ]
+library_is_valid = refl
+
+abbrev byte : Mir.Ty
+byte = Mir.int Mir.u8
+
+abbrev returns_unit : Mir.Body
+returns_unit = Mir.return (Mir.constant Mir.unit 0) ⨾ Mir.skip
+
+abbrev main : Mir.Function
+main =
+    fn [ Mir.bool ] Mir.unit [ Mir.unit ]
+      λ flag nothing. Mir.call nothing (Mir.function 1 []) [ Mir.copy flag ] ⨾ returns_unit
+
+-- A digit is logged by a system call that takes it.
+abbrev append_digit : Mir.Function
+append_digit = fn [ byte ] Mir.unit [ Mir.isize ] λ digit status.
+    status ≔ Mir.intrinsic (Mir.system_call "close") [ Mir.copy digit ] ⨾ returns_unit
+
+abbrev pub allocate_id : Mir.FunctionId
+allocate_id = 7
+
+abbrev pub free_id : Mir.FunctionId
+free_id = 8
+
+abbrev allocate : Mir.Function
+allocate = generic_fn (over 1 []) [] Mir.non_null [ Mir.unit, Mir.raw_pointer ] λ nothing page.
+    Mir.call nothing (Mir.function 2 []) [ Mir.constant byte 8 ]
+    ⨾ page ≔ Mir.intrinsic Mir.map_pages [ word 4096 ]
+    ⨾ Mir.return (Mir.copy page)
+    ⨾ Mir.skip
+
+abbrev free : Mir.Function
+free = generic_fn (over 1 []) [ Mir.raw_pointer ] Mir.unit [ Mir.unit ] λ page nothing.
+    Mir.call nothing (Mir.function 2 []) [ Mir.constant byte 9 ]
+    ⨾ nothing ≔ Mir.intrinsic Mir.unmap_pages [ Mir.copy page, word 4096 ]
+    ⨾ returns_unit
+
+abbrev pub mir_type : List (List Mir.Ty) → Mir.TypeDefinition
+mir_type variants = record {
+  generics = over 0 [];
+  variants = variants;
+  hides_niche = false;
+  repr = Mir.default_repr;
+}
+
+abbrev pub mir_two_words : (second : Mir.Ty) → Mir.TypeDefinition
+mir_two_words second = record (mir_type [ [ Mir.non_null, second ] ]) { generics = over 1 [] }
+
+abbrev pub mir_impl : (trait : ℕ) (its_method : Mir.FunctionId) → Mir.Impl
+mir_impl trait its_method = record {
+  trait = trait;
+  generics = over 0 [];
+  parts = [];
+  methods = [ (its_method, []) ];
+  constants = [];
+}
+
+abbrev pub program :
+    List Mir.TypeDefinition
+    → List Mir.Impl
+    → List (Option Mir.Function)
+    → (test : Function) → Program
+program types impls functions test =
+    let one = Mir.named 0 in
+    let known =
+      map mir_type [ [ [ byte ] ], [ [ one, one ] ], [ [], [ one, one ] ], [ [ one ] ] ]
+      ++ map mir_two_words [ Mir.usize, Mir.usize ] in
+    let plain = mir_program x86_64 (known ++ types) [] in
+    record plain {
+      declarations = record plain.declarations {
+        impls = get_elem? (map (mir_impl 0) [ 4, 5, 6 ] ++ impls);
+      };
+      functions = λ id.
+          bind
+            (get_elem?
+              ([ some main, lower_function lang test, some append_digit ]
+                ++ map (lower_function lang) library
+                ++ [ some allocate, some free ]
+                ++ functions)
+              id)
+            λ found. found;
+    }
+
+abbrev pub logged : ℕ → Outcome
+logged digits = returned (Value.int Mir.u64 (pos digits))
+
+abbrev digits_of : (so_far : ℕ) → List Event → ℕ
+digits_of so_far [] = so_far
+digits_of so_far (Event.requested _ it ∷ rest) =
+    digits_of (10 * so_far + get_or it.arguments 0 0) rest
+digits_of so_far (_ ∷ rest) = digits_of so_far rest
+
+-- The machine's runner ends in this way. If the program returns, its log stands in for the result.
+abbrev pub Ends : Program → (arguments : List Value) → Outcome → Type 0
+Ends whole arguments outcome =
+    let ending =
+      ending_from whole (no_scripts whole) (first_call whole arguments) []
+        (first_memory whole (no_scripts whole)) in
+    bind ending
+      (λ (how, trace). some (elim how [ returned _ ↦ logged (digits_of 0 trace) | other ↦ other ]))
+    ≡ some outcome
+
+-- The test is well formed, and `test(flag)` may end in this way.
+abbrev pub Does : (test : Function) (flag : Bool) → Outcome → Type 0
+Does test flag outcome =
+    (is_valid (items [] [] [] []) lang test false ≡ true)
+    × Ends (program [] [] [] test) [ Value.bool flag ] outcome

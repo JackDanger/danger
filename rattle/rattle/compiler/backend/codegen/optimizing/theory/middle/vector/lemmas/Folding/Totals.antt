@@ -1,0 +1,205 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps that bring a sum's lanes together: lanes that do not overflow, shifts within a word,
+-- and pairs of lanes of 16 bits.
+from Prim.Native.Nat use bit_and, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.lanes_theory.specs.Lane use lane, per, result, units
+from Rattle.lanes_theory.specs.Lemmas.Each use lane-Each, lane-shr
+from Rattle.lanes_theory.specs.Lemmas.Words use
+    cut-cut, lane-cut, lane-lt, lane_field, lane_splat, lane_whole
+from Rattle.machine.specs.Sizes use size, width
+from Rattle.machine.types use Size, Width
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mid.specs.Ops use bin
+from Rattle.mid.types use BinOp, LaneOp, VectorOp
+from Rattle.vector_theory.specs.Carries use Group, word_of
+from Rattle.vector_theory.specs.Lemmas.Folding.Sums use
+    gather-lt, gather_append, gather_cong, gather_ext, gather_pairs, lane-Owes, lane-or-Owes,
+    lane-xor-Owes, products_word
+from Rattle.vector_theory.specs.Picks use Lanewise
+from Rattle.vector_theory.specs.Sums use Gathers, Owes, gather, held
+from Rattle.wide_run.specs.Run use Floats
+from RattleLemmas.Proofs.Bits.Masks use bit_and-lt-two-pow
+from RattleLemmas.Proofs.Numbers use div-two-pow-div
+from RattleLemmas.Widths use bits, w16, w64
+from RattleLemmas.Words use shift_right, truncate
+from native.Nat use
+    add-mod, add-mul, div-le_self, div-one, lt_of_le_of_lt, mod-eq_of_lt, mod-lt, mod-mod, mul-one,
+    pow-zero, zero-mul
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- a lane loses nothing of a sum if it is as wide as the sum or if this lane's sum does not
+-- overflow, and nothing of bits
+abbrev pub Room : BinOp → Size → Width → ℕ → ℕ → Type 0
+Room op s w x y =
+    (op ≡ BinOp.Add → (bits (size s) ≤ bits (width w)) ⊎ (x + y < 2 ^ bits (width w)))
+    × (op ≡ BinOp.Mul → bits (size s) ≤ bits (width w))
+
+pub lane-Room : (op : BinOp) (s : Size) (φ : Floats) (w : Width) (a b i : ℕ)
+    → Gathers op
+    → Room op s w (lane w a i) (lane w b i)
+    → i < per w
+    → Owes op (size s) (lane w (result φ (LaneOp.Each op) w a b) i) (lane w a i) (lane w b i)
+unfolding bin
+lane-Room op s φ w a b i Gathers.adds room h = elim (room.0 refl) [
+  | inl fit ↦ lane-Owes BinOp.Add s φ w a b i Gathers.adds (inl fit) h
+  | inr small ↦
+      let x = lane w a i in
+      let y = lane w b i in
+      let B = 2 ^ bits (width w) in
+      ap (truncate (size s))
+        (lane-Each φ BinOp.Add w a b i h ∙ mod-mod (x + y) B ∙ mod-eq_of_lt small)
+      ∙ add-mod x y (2 ^ bits (size s))
+]
+lane-Room op s φ w a b i Gathers.ors room h = lane-or-Owes s φ w a b i h
+lane-Room op s φ w a b i Gathers.xors room h = lane-xor-Owes s φ w a b i h
+lane-Room op s φ w a b i Gathers.muls room h =
+    lane-Owes BinOp.Mul s φ w a b i Gathers.muls (inl (room.1 refl)) h
+
+pub word_room : (op : BinOp) (s : Size) (φ : Floats) (w : Width) (a b : ℕ)
+    → Gathers op
+    → ((i : ℕ) → i < per w → Room op s w (lane w a i) (lane w b i))
+    → Owes op
+        (size s)
+        (gather op (per w) (lane w (result φ (LaneOp.Each op) w a b)))
+        (gather op (per w) (lane w a))
+        (gather op (per w) (lane w b))
+word_room op s φ w a b g room =
+    gather_pairs op s (per w) (lane w a) (lane w b) (lane w (result φ (LaneOp.Each op) w a b)) g
+      λ i h. lane-Room op s φ w a b i g (room i h) h
+
+pub held_halved_Room : (op : BinOp) (s : Size) (φ : Floats) (ρ ρ' : Regs) (g h : Group) (words : ℕ)
+    → Gathers op
+    → h.w ≡ g.w
+    → ((q i : ℕ)
+        → q < words
+        → i < per g.w
+        → Room op s g.w (lane g.w (ρ (word_of g q)) i) (lane g.w (ρ (word_of g (words + q))) i))
+    → ((q : ℕ)
+        → q < words
+        → ρ' (word_of h q)
+          ≡ result φ (LaneOp.Each op) g.w (ρ (word_of g q)) (ρ (word_of g (words + q))))
+    → truncate (size s) (held op ρ' h words) ≡ truncate (size s) (held op ρ g (2 * words))
+held_halved_Room op s φ ρ ρ' g h words gathers same_width_lem room same =
+    let w = g.w in
+    let inner = λ (q : ℕ). gather op (per w) (lane w (ρ (word_of g q))) in
+    let upper = λ (q : ℕ). inner (words + q) in
+    let outer = λ (q : ℕ). gather op (per w) (lane w (ρ' (word_of h q))) in
+    let twice : words + words ≡ 2 * words = omega in
+    rw same_width_lem (
+      gather_pairs op s words inner upper outer gathers (λ q l. rw (same q l) (
+        word_room op s φ w (ρ (word_of g q)) (ρ (word_of g (words + q))) gathers
+          λ i k. room q i l k))
+      ∙ sym (gather_append op s words words inner gathers)
+      ∙ ap (λ (m : ℕ). truncate (size s) (gather op m inner)) twice)
+
+shift_small : (w : Width) (n : ℕ) → n < per w → n * bits (width w) < 2 ^ 64
+shift_small Width.W8 n h = omega
+shift_small Width.W16 n h = omega
+shift_small Width.W32 n h = omega
+shift_small Width.W64 n h = omega
+
+-- a shift of the whole word by n lanes
+pub Shr-lane : (φ : Floats) (w : Width) (v n i : ℕ)
+    → n + i < per w
+    → lane w (result φ (LaneOp.Vector VectorOp.Shr) Width.W64 v (n * bits (width w))) i
+      ≡ lane w v (n + i)
+Shr-lane φ w v n i h =
+    let B = bits (width w) in
+    let c = n * B in
+    let x = truncate w64 v in
+    let r = result φ (LaneOp.Vector VectorOp.Shr) Width.W64 v c in
+    let small : c < 2 ^ 64 = shift_small w n omega in
+    let count : truncate w64 c ≡ c = mod-eq_of_lt small in
+    let under : x / 2 ^ c < 2 ^ 64 = lt_of_le_of_lt (div-le_self x (2 ^ c)) (mod-lt v omega) in
+    let is_r : r ≡ x / 2 ^ c =
+      sym (mod-mod _ (2 ^ 64))
+      ∙ sym (lane_whole r)
+      ∙ lane-shr φ Width.W64 v c 0 omega
+      ∙ ap (λ (a : ℕ). truncate w64 (shift_right w64 a (truncate w64 c))) (lane_whole v)
+      ∙ ap (λ (k : ℕ). truncate w64 (x / 2 ^ k)) count
+      ∙ mod-eq_of_lt under in
+    let moved : (n + i) * B ≡ c + i * B = add-mul n i B in
+    rw (is_r, lane_field w (x / 2 ^ c) i, div-two-pow-div x c (i * B), sym moved)
+      (sym (lane_field w x (n + i)) ∙ lane-cut w v (n + i) h)
+
+-- within a word: lanes n up brought into the n below them, by a shift and a lane operation
+pub word_total : (op : BinOp) (s : Size) (φ : Floats) (w : Width) (v n : ℕ)
+    → Gathers op
+    → 2 * n ≤ per w
+    → ((i : ℕ) → i < n → Room op s w (lane w v i) (lane w v (n + i)))
+    → truncate (size s) (
+        gather op n (
+          lane w (
+            result φ
+              (LaneOp.Each op)
+              w v
+              (result φ (LaneOp.Vector VectorOp.Shr) Width.W64 v (n * bits (width w))))))
+      ≡ truncate (size s) (gather op (2 * n) (lane w v))
+word_total op s φ w v n gathers few room =
+    let u = result φ (LaneOp.Vector VectorOp.Shr) Width.W64 v (n * bits (width w)) in
+    let twice : n + n ≡ 2 * n = omega in
+    gather_pairs op s n (lane w v) (λ i. lane w v (n + i))
+      (lane w (result φ (LaneOp.Each op) w v u)) gathers
+      (λ i l.
+        let upper = Shr-lane φ w v n i omega in
+        rw (sym upper) (lane-Room op s φ w v u i gathers (rw upper (room i l)) omega))
+    ∙ sym (gather_append op s n n (lane w v) gathers)
+    ∙ ap (λ (m : ℕ). truncate (size s) (gather op m (lane w v))) twice
+
+-- what the low bits of the word are: those of its first lane
+pub first_lane : (w s : Width) (v : ℕ)
+    → bits (width s) ≤ bits (width w)
+    → truncate (width s) v ≡ truncate (width s) (lane w v 0)
+first_lane w s v fit =
+    let B = bits (width w) in
+    let at : lane w v 0 ≡ v % 2 ^ B = rw (lane_field w v 0, zero-mul B, pow-zero 2, div-one v) in
+    sym (cut-cut v B (bits (width s)) fit) ∙ ap (truncate (width s)) (sym at)
+
+-- `and` of two words, lane by lane
+pub Lanewise-and : (φ : Floats) (w : Width) (a b : ℕ)
+    → Lanewise bit_and w a b (result φ (LaneOp.Each BinOp.And) w a b)
+unfolding bin
+Lanewise-and φ w a b i h =
+    lane-Each φ BinOp.And w a b i h
+    ∙ mod-eq_of_lt (
+        bit_and-lt-two-pow (bits (width w)) (lane w a i) (lane w b i) (lane-lt w a i)
+          (lane-lt w b i))
+
+gather_ones : (x : ℕ)
+    → gather BinOp.Add 4 (λ i. lane Width.W16 x i * 1) ≡ gather BinOp.Add 4 (lane Width.W16 x)
+gather_ones x =
+    gather_ext BinOp.Add 4 (λ i. lane Width.W16 x i * 1) (lane Width.W16 x)
+      λ i l. mul-one (lane Width.W16 x i)
+
+-- the word with 1 in each lane of 16 bits
+abbrev pub ones : ℕ
+ones = truncate w64 (truncate w16 1 * units Width.W16)
+
+-- Lanes of 16 bits added two by two, by MulAdd with ones.
+pub held-ones : (φ : Floats) (ρ ρ' : Regs) (a h : Group) (words : ℕ)
+    → a.w ≡ Width.W16
+    → h.w ≡ Width.W32
+    → ((q i : ℕ) → q < words → i < 4 → lane Width.W16 (ρ (word_of a q)) i < 2 ^ 15)
+    → ((q : ℕ)
+        → q < words
+        → ρ' (word_of h q)
+          ≡ result φ (LaneOp.Vector VectorOp.MulAdd) Width.W16 (ρ (word_of a q)) ones)
+    → held BinOp.Add ρ' h words ≡ held BinOp.Add ρ a words
+held-ones φ ρ ρ' a h words is_a is_h small same =
+    let inner = λ (q : ℕ). gather BinOp.Add 2 (lane Width.W32 (ρ' (word_of h q))) in
+    let each = λ (q : ℕ). gather BinOp.Add 4 (lane Width.W16 (ρ (word_of a q))) in
+    let ones_lane : (i : ℕ) → i < 4 → lane Width.W16 ones i ≡ 1 =
+      λ i l. lane_splat Width.W16 1 i l in
+    let per_word : (q : ℕ) → q < words → truncate w64 (inner q) ≡ truncate w64 (each q) = λ q l.
+      let x = ρ (word_of a q) in
+      rw (same q l) (
+        products_word φ x ones (lane Width.W16 x) (λ i. 1) (λ i h. refl) ones_lane
+          (λ i k. (small q i l k, omega))
+        ∙ ap (truncate w64) (gather_ones x)) in
+    rw (is_a, is_h)
+      (sym (mod-eq_of_lt (gather-lt BinOp.Add words inner Gathers.adds))
+        ∙ gather_cong BinOp.Add Size.S64 words inner each Gathers.adds per_word
+        ∙ mod-eq_of_lt (gather-lt BinOp.Add words each Gathers.adds))

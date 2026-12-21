@@ -1,0 +1,397 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! `format_args!`. For `"a{}b{y:>4?}", x` it writes:
+//!
+//! ```text
+//! match (&(x),) {
+//!     (__argument_0,) => fmt::Arguments::new("a")
+//!         .display(__argument_0, "b")
+//!         .align(' ', fmt::Alignment::Right).width(4).debug(&y, "")
+//! }
+//! ```
+//!
+//! Every argument is evaluated before any is shown. Where nothing could tell, each is written at its hole,
+//! which is less to check and compile.
+
+use super::template::{self, Argument, Count, Hole};
+use super::{BuiltIn, push_string};
+use crate::Error;
+use crate::fragment::Value;
+use crate::token::push_one;
+use crate::trace::Traces;
+use syntax::{Kind, Origin, Token, TokenBuf, TokenKind, Trace, escapes};
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Plain,
+    /// With a line break at the end.
+    Line,
+    /// With no hole it calls nothing, so that a borrow of it can last for the whole program.
+    Value,
+    /// The calls pass along a reference to a temporary, so they have to end inside the `match`.
+    Print,
+    /// The same, with a line break at the end.
+    PrintLine,
+    /// It only evaluates the arguments.
+    Silent,
+}
+
+impl Mode {
+    pub(super) fn named(built_in: &str) -> Option<Mode> {
+        match built_in {
+            "format_args" => Some(Mode::Plain),
+            "format_value" => Some(Mode::Value),
+            "format_args_nl" => Some(Mode::Line),
+            "print" => Some(Mode::Print),
+            "print_nl" => Some(Mode::PrintLine),
+            "check_format" => Some(Mode::Silent),
+            _ => None,
+        }
+    }
+}
+
+pub(super) fn write(
+    built_in: BuiltIn<'_>,
+    mode: Mode,
+    literal: Value<'_>,
+    values: &[Value<'_>],
+    mark: u32,
+    is_in_rs: bool,
+    traces: &mut Traces,
+) -> Result<TokenBuf, Error> {
+    let mut text = text_of(literal).ok_or(Error::FormatIsNoLiteral)?;
+    if mode == Mode::Line || mode == Mode::PrintLine {
+        text.push('\n');
+    }
+    let template = template::read(&text, is_in_rs)?;
+
+    let mut writer = Writer {
+        built_in,
+        mark,
+        captured: literal.tokens.origin(literal.first.index),
+        literal: literal.trace(traces),
+        given: given(values, traces)?,
+        written: values.len(),
+        repeats_name: template.repeats_name(),
+        is_in_place: false,
+        out: TokenBuf::new(),
+    };
+    // A proof names the steps of its function, so those stay as they are.
+    writer.is_in_place = is_in_rs
+        && mode != Mode::Silent
+        && writer.may_be_in_place(&template.holes);
+    let is_print = mode == Mode::Print || mode == Mode::PrintLine;
+    if is_print {
+        writer.start("$::Arguments::begin(&mut $::Option::None,", &template.start)?;
+    } else if mode == Mode::Value && template.holes.is_empty() {
+        writer.whole(&template.start)?;
+    } else {
+        writer.start("$::Arguments::new(", &template.start)?;
+    }
+    for (hole, after) in &template.holes {
+        writer.hole(hole, after)?;
+    }
+    if is_print {
+        writer.quote(".print()")?;
+    }
+    if mode == Mode::Silent {
+        writer.silence()?;
+    }
+    writer.finish()
+}
+
+fn text_of(literal: Value<'_>) -> Option<String> {
+    if !literal.is_one_token() {
+        return None;
+    }
+    escapes::string_of(literal.tokens.spelling(literal.first.index))
+}
+
+/// An argument that follows the format string.
+#[derive(Drop)]
+struct Given {
+    /// It is empty for a positional one.
+    name: String,
+    expression: TokenBuf,
+    trace: Trace,
+    /// A name or a literal, so that borrowing it runs nothing.
+    is_inert: bool,
+    is_used: bool,
+}
+
+impl Given {
+    fn new(value: Value<'_>, trace: Trace) -> Result<Given, Error> {
+        let (tokens, first) = (value.tokens, value.first.index);
+        let is_named = !value.is_passed_on
+            && tokens.is(first, TokenKind::Identifier)
+            && tokens.is(first + 1, TokenKind::Eq);
+        let (name, first) = if is_named {
+            (tokens.spelling(first), tokens.at(first + 2))
+        } else {
+            ("", value.first)
+        };
+
+        let mut expression = TokenBuf::new();
+        value.starting_at(first).write(&mut expression)?;
+        Ok(Given {
+            name: String::from(name),
+            expression,
+            trace,
+            is_inert: is_name_or_literal(value.starting_at(first)),
+            is_used: false,
+        })
+    }
+}
+
+fn is_name_or_literal(value: Value<'_>) -> bool {
+    value.is_one_token()
+        && matches!(
+            value.first.kind,
+            Kind::Plain(
+                TokenKind::Identifier
+                    | TokenKind::SelfValue
+                    | TokenKind::Number
+                    | TokenKind::Quoted
+                    | TokenKind::True
+                    | TokenKind::False
+            )
+        )
+}
+
+impl Given {
+    /// The holes before it would be held meanwhile. A macro may write the word.
+    fn may_await(&self) -> bool {
+        let text = self.expression.input().as_str();
+        text.contains("await") || text.contains('!')
+    }
+}
+
+fn given(values: &[Value<'_>], traces: &mut Traces) -> Result<Vec<Given>, Error> {
+    let mut all: Vec<Given> = Vec::new();
+    for value in values {
+        let next = Given::new(*value, value.trace(traces))?;
+        for earlier in &all {
+            if !earlier.name.is_empty() && (next.name.is_empty() || earlier.name == next.name) {
+                return Err(Error::MisplacedFormatArgument);
+            }
+        }
+        all.push(next);
+    }
+    Ok(all)
+}
+
+#[derive(Drop)]
+struct Writer<'a> {
+    built_in: BuiltIn<'a>,
+    mark: u32,
+    /// A name in the format string means what it would where that string was written.
+    captured: Origin,
+    literal: Trace,
+    given: Vec<Given>,
+    /// How many of those the call wrote. The others are captured, and have no position.
+    written: usize,
+    repeats_name: bool,
+    is_in_place: bool,
+    out: TokenBuf,
+}
+
+impl Writer<'_> {
+    fn quote(&mut self, code: &str) -> Result<(), Error> {
+        self.built_in.quote(code, &mut self.out)
+    }
+
+    /// The holes have to take the arguments in order, each once, and captured names last, since a constant's
+    /// temporary may have a drop. One that runs code has to run before anything is shown or read. All are
+    /// borrowed at once, which forms that show one hole at a time wouldn't check.
+    fn may_be_in_place(&self, holes: &[(Hole, String)]) -> bool {
+        let module = self.built_in.module();
+        let only_borrows = module == "pieces" || module == "eager";
+        if module != "pieces" && holes.len() > 1 {
+            return false;
+        }
+        let mut next = 0;
+        for (hole, _) in holes {
+            if hole.reads_count() {
+                return false;
+            }
+            let position = match &hole.argument {
+                Argument::Position(position) => Some(*position),
+                Argument::Name(name) => self.position_of(name),
+            };
+            match (position, self.given.get(next)) {
+                (None, None) => {}
+                (Some(it), Some(given))
+                    if it == next && (given.is_inert || (only_borrows && !given.may_await())) => {
+                    next += 1
+                }
+                _ => return false,
+            }
+        }
+        next == self.given.len() && !self.repeats_name
+    }
+
+    fn start(&mut self, call: &str, text: &str) -> Result<(), Error> {
+        self.quote(call)?;
+        push_string(text, &mut self.out)?;
+        self.quote(")")
+    }
+
+    fn whole(&mut self, text: &str) -> Result<(), Error> {
+        self.quote("$::Arguments { pieces: $::Start { text:")?;
+        push_string(text, &mut self.out)?;
+        self.quote("}, options: () }")
+    }
+
+    fn silence(&mut self) -> Result<(), Error> {
+        self.out = TokenBuf::new();
+        self.quote("()")
+    }
+
+    fn hole(&mut self, hole: &Hole, after: &str) -> Result<(), Error> {
+        if let Some((fill, side)) = hole.alignment {
+            self.quote(&format!(".align({fill:?}, $::Alignment::{side})"))?;
+        }
+        if hole.has_plus || hole.is_alternate || hole.has_zero {
+            self.quote(&format!(
+                ".flags({}, {}, {})",
+                hole.has_plus, hole.is_alternate, hole.has_zero
+            ))?;
+        }
+        self.count("width", &hole.width)?;
+        self.count("precision", &hole.precision)?;
+
+        // An argument that can't be shown is an error at the method, so that stands for the argument.
+        let showing = BuiltIn {
+            trace: self.trace_of(&hole.argument),
+            ..self.built_in
+        };
+        showing.quote(&format!(".{}(", hole.method), &mut self.out)?;
+        self.reference(&hole.argument)?;
+        self.quote(",")?;
+        push_string(after, &mut self.out)?;
+        self.quote(")")
+    }
+
+    fn count(&mut self, method: &str, count: &Option<Count>) -> Result<(), Error> {
+        match count {
+            Some(Count::Written(count)) => self.quote(&format!(".{method}({count})")),
+            Some(Count::From(argument)) => {
+                self.quote(&format!(".{method}_from("))?;
+                self.reference(argument)?;
+                self.quote(")")
+            }
+            None => Ok(()),
+        }
+    }
+
+    /// Writes an expression for a reference to the argument.
+    fn reference(&mut self, argument: &Argument) -> Result<(), Error> {
+        let position = match argument {
+            Argument::Position(position) if *position < self.written => *position,
+            Argument::Position(_) => return Err(Error::MissingFormatArgument),
+            Argument::Name(name) => match self.position_of(name) {
+                Some(position) => position,
+                None => return self.capture(name),
+            },
+        };
+        let given = self
+            .given
+            .get_mut(position)
+            .ok_or(Error::MissingFormatArgument)?;
+        given.is_used = true;
+        if !self.is_in_place {
+            return push_variable(position, self.mark, &mut self.out);
+        }
+        self.built_in.quote("&(", &mut self.out)?;
+        self.out.append(given.expression.input());
+        self.built_in.quote(")", &mut self.out)
+    }
+
+    fn position_of(&self, name: &str) -> Option<usize> {
+        self.given.iter().position(|it| it.name.as_str() == name)
+    }
+
+    fn trace_of(&self, argument: &Argument) -> Trace {
+        let position = match argument {
+            Argument::Position(position) => *position,
+            Argument::Name(name) => self.position_of(name).unwrap_or(self.given.len()),
+        };
+        match self.given.get(position) {
+            Some(given) => given.trace,
+            None => self.literal,
+        }
+    }
+
+    fn capture(&mut self, name: &str) -> Result<(), Error> {
+        let token = Token::first(name)
+            .ok_or(Error::MalformedFormat)?
+            .into_name();
+        if !matches!(
+            token.kind(),
+            Kind::Plain(TokenKind::Identifier | TokenKind::SelfValue)
+        ) || token.spelling() != name
+        {
+            return Err(Error::MalformedFormat);
+        }
+
+        let mut expression = TokenBuf::new();
+        expression.push_with(&token.with_trace(self.literal), self.captured, false);
+        if self.is_in_place || (self.given.is_empty() && !self.repeats_name) {
+            self.quote("&")?;
+            self.out.append(expression.input());
+            return Ok(());
+        }
+
+        // A constant needs a temporary, which in the arm would end too early. Its uses share one.
+        let position = self.given.len();
+        self.given.push(Given {
+            name: String::from(name),
+            expression,
+            trace: self.literal,
+            is_inert: true,
+            is_used: true,
+        });
+        push_variable(position, self.mark, &mut self.out)
+    }
+
+    fn finish(self) -> Result<TokenBuf, Error> {
+        let Writer {
+            built_in,
+            mark,
+            given,
+            is_in_place,
+            out: arguments,
+            ..
+        } = self;
+        if given.is_empty() || is_in_place {
+            return Ok(arguments);
+        }
+
+        let mut out = TokenBuf::new();
+        built_in.quote("(match (", &mut out)?;
+        for argument in &given {
+            if !argument.is_used {
+                return Err(Error::UnusedFormatArgument);
+            }
+            built_in.quote("&(", &mut out)?;
+            out.append(argument.expression.input());
+            built_in.quote("),", &mut out)?;
+        }
+
+        built_in.quote(") { (", &mut out)?;
+        for position in 0..given.len() {
+            push_variable(position, mark, &mut out)?;
+            built_in.quote(",", &mut out)?;
+        }
+
+        built_in.quote(") =>", &mut out)?;
+        out.append(arguments.input());
+        built_in.quote("})", &mut out)?;
+        Ok(out)
+    }
+}
+
+fn push_variable(position: usize, mark: u32, out: &mut TokenBuf) -> Result<(), Error> {
+    push_one(&format!("__argument_{position}"), Origin::Mark(mark), out)
+}

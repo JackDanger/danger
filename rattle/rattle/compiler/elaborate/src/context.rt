@@ -1,0 +1,421 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What elaboration knows while it works on one item.
+
+pub(crate) mod answers;
+mod erasing;
+pub(crate) mod fields;
+mod generics;
+mod holding;
+pub(crate) mod known;
+pub(crate) mod lang;
+pub(crate) mod own;
+pub(crate) mod questions;
+mod shapes;
+mod witnesses;
+
+ghost { from Rattle.elaborate.specs.Internal.Trees use Agree };
+ghost {
+  from Rattle.elaborate.specs.Internal.Typing use Extends, HasItem, HasLang, HasTy, HasTys, InTable
+};
+ghost { from Rattle.typeck.specs.Ids use HasExpr };
+ghost { from Rattle.types.specs.Closure.Closed use Knows };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Quantifiers use All };
+
+use crate::context::known::Known;
+use crate::context::questions::Answer;
+use crate::scratch::Memory;
+use crate::writer::openings::{Opened, Openings};
+use crate::{Error, Flaw};
+use base::{Diagnostics, ItemId, SmallVec, Span};
+pub(crate) use erasing::{erased_whole, is_bare};
+use typeck::{ClosedTree, Expr, ExprKind};
+use types::{Head, Inference, Item, ItemKind, LangItem, Ty};
+use walk::{Preorder, Seen};
+
+/// Whether a type is `Copy`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Copying {
+    Always,
+    By(Ty),
+    Never,
+}
+
+/// How far `is_trivial` has got with a type.
+#[derive(Clone, Copy)]
+enum Check {
+    Unseen { depth: u32 },
+    /// All that comes before this field is trivial.
+    UpTo(FieldAt),
+}
+
+#[derive(Clone, Copy)]
+struct FieldAt {
+    variant: usize,
+    index: usize,
+    depth: u32,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Found {
+    Answer(Option<Ty>),
+    /// A witness that holds only if the closures in it allow it.
+    Candidate(Ty),
+}
+
+/// A trait that the compiler knows.
+#[derive(Clone, Copy)]
+pub(crate) struct Wanted {
+    lang: LangItem,
+    trait_id: ItemId,
+}
+
+/// The solver lets a closure meet any bound, since its captures weren't known. So its witness
+/// holds only once those are checked.
+#[derive(Drop)]
+pub(crate) struct Candidate {
+    pub(crate) wanted: Wanted,
+    pub(crate) ty: Ty,
+    pub(crate) witness: Ty,
+    pub(crate) unchecked: Preorder<Ty>,
+    pub(crate) seen: Seen<Ty>,
+}
+
+/// The witnesses found so far for a closure's captures.
+#[derive(Drop)]
+pub(crate) struct Evidence {
+    wanted: Wanted,
+    captured: SmallVec<Ty>,
+    found: Vec<Ty>,
+}
+
+#[derive(Drop)]
+pub(crate) struct Context<'a> {
+    pub(crate) types: Known<'a>,
+    /// The function whose body this is.
+    pub(crate) item: ItemId,
+    /// What the tree's spans index.
+    pub(crate) source: syntax::Input<'a>,
+    /// The trait of the impl that this function is in, if the compiler knows it.
+    implemented: Option<LangItem>,
+    /// Whether this is an `async fn` that can't be canceled.
+    pub(crate) is_linear_future: bool,
+    /// The shape of the output, while an `async` block's body is emitted.
+    pub(crate) block_output: Option<Ty>,
+    pub(crate) openings: Openings,
+    pub(crate) errors: Diagnostics<Error>,
+    /// The index of the last capture that was found to lack a trait.
+    pub(crate) unfit_capture: usize,
+    pub(crate) memory: Box<Memory>,
+}
+
+impl<'a> Context<'a> {
+    /// It borrows the memory until `give_back`, and starts the table of the item's body.
+    pub fn new(lent: &mut Option<Box<Memory>>, types: Known<'a>, source: syntax::Input<'a>) -> Self
+        ensures { result.types ≡ types }
+    {
+        let mut memory = match lent.take() {
+            Some(memory) => memory,
+            None => Box::new(Memory::new()),
+        };
+        memory.forget_types();
+        memory.writer.opened = Opened::none();
+        memory
+            .writer
+            .start(types.header().generics().parameters().len());
+        if types.has_closures() {
+            memory.writer.start_shapes();
+        }
+
+        Context {
+            item: types.header().id(),
+            implemented: types.owner().and_then(|it| it.lang),
+            types,
+            source,
+            is_linear_future: false,
+            block_output: None,
+            openings: Openings::new(),
+            errors: Diagnostics::new(),
+            unfit_capture: 0,
+            memory,
+        }
+    }
+
+    pub fn give_back(
+        mut self,
+        lent: &mut Option<Box<Memory>>,
+        inferred: &mut Inference,
+    ) -> Diagnostics<Error>
+        ensures { Knows self.types.items inferred.new.inner.table }
+    {
+        if self.memory.writer.take_flaw() {
+            self.wrong_shape();
+        }
+        if let Some(limit) = self.types.limit_reached()
+            && !self.errors.as_slice().iter().any(|it| it.1.is_at_limit())
+        {
+            self.report(Span::new(0, 0), Error::Reached(limit));
+        }
+        let Context {
+            types,
+            errors,
+            memory,
+            ..
+        } = self;
+        *lent = Some(memory);
+        types.give_back(inferred);
+        errors
+    }
+
+    pub fn report(&mut self, span: Span, error: Error)
+        ensures typed { Extends self.old.types self.new.types }
+    {
+        self.errors.report(span, error);
+    }
+
+    /// Refuses the body. What is built after this is only there to let the pass end.
+    #[cold]
+    pub fn flaw(&mut self, span: Span, flaw: Flaw)
+        ensures typed { Extends self.old.types self.new.types }
+    {
+        self.report(span, Error::Internal(flaw));
+    }
+
+    #[cold]
+    pub fn wrong_shape(&mut self)
+        ensures typed { Extends self.old.types self.new.types }
+    {
+        self.flaw(Span::new(0, 0), Flaw::WrongShape);
+    }
+
+    pub fn text(&self, span: Span) -> &'a str {
+        let (start, length) = (span.start() as usize, span.len() as usize);
+        if let Some(text) = self.source.as_str().get(start..start + length) {
+            return text;
+        }
+
+        // A derived method has no source, and its variables have no names.
+        if length > 0 {
+            self.types.note_flaw();
+        }
+        ""
+    }
+
+    /// The first should be at least the second.
+    pub fn difference(&self, larger: usize, smaller: usize) -> usize {
+        if larger < smaller {
+            self.types.note_flaw();
+            return 0;
+        }
+        larger - smaller
+    }
+
+    #[inline]
+    pub fn is_from_macro(&self, name: Span) -> bool {
+        self.source.origin_at(name.start()) != syntax::Origin::Source
+    }
+
+    /// A macro's `x` is `x!`, so that no clause can mistake it for the caller's. It is `x!2` if one
+    /// earlier name is `x!` too.
+    pub fn name_from_macro(&self, name: Span, namesakes: usize) -> String {
+        let text = self.text(name);
+        if namesakes == 0 {
+            format!("{text}!")
+        } else {
+            format!("{text}!{}", namesakes.saturating_add(1))
+        }
+    }
+
+    /// Whether a macro gave another variable the same name.
+    pub fn is_namesake(&self, name: Span, other: Span) -> bool {
+        other != name && self.text(other) == self.text(name) && self.is_from_macro(other)
+    }
+
+    pub fn header(&self) -> &'a Item
+        ensures typed { HasItem self.now.types result.now }
+    {
+        self.types.header()
+    }
+
+    /// This item, and the result and the parameters that its signature has.
+    pub fn signature_parts(&self) -> (&'a Item, &'a [Ty])
+        ensures typed {
+            HasItem self.now.types result.0.now × All (InTable result.0.now.table) result.1.now
+        }
+    {
+        let item = self.header();
+        match item.kind() {
+            ItemKind::Function(it) => (item, item.table().children_at(it.ty())),
+            _ => (item, &[]),
+        }
+    }
+
+    pub fn is_async(&self) -> bool {
+        matches!(self.header().kind(), ItemKind::Function(it) if it.is_async())
+    }
+
+    /// The head of a function's type.
+    pub fn function_head(&self, id: ItemId) -> Option<Head> {
+        let item = self.types.find(id)?;
+        match item.kind() {
+            ItemKind::Function(it) => Some(item.table().head_at(it.ty())),
+            _ => None,
+        }
+    }
+
+    /// For an id that isn't proved to be known.
+    pub fn needed_item(&mut self, span: Span, id: ItemId) -> Option<&'a Item>
+        ensures typed {
+            Extends self.old.types self.new.types
+            × IfSome result (λ it. HasItem self.new.types it.now)
+        }
+    {
+        let found = self.types.find(id);
+        if found.is_none() {
+            self.flaw(span, Flaw::MissingItem);
+        }
+        found
+    }
+
+    /// The crate that defines a lang item.
+    pub fn crate_of(&self, lang: LangItem) -> Option<&'a str> {
+        Some(self.types.item(self.types.lang(lang)?).krate())
+    }
+
+    /// Reports an error if no crate defines it.
+    pub fn required(&mut self, span: Span, lang: LangItem) -> Option<ItemId>
+        ensures typed {
+            Extends self.old.types self.new.types × IfSome result (HasLang self.new.types lang)
+        }
+    {
+        let found = self.types.lang(lang);
+        if found.is_none() {
+            self.report(span, Error::MissingLangItem(lang));
+        }
+        found
+    }
+
+    pub fn has_all(&mut self, span: Span, all: &[LangItem]) -> bool
+        ensures typed { Extends self.old.types self.new.types }
+    {
+        for &lang in all {
+            if self.required(span, lang).is_none() {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn is_drop(&self, trait_id: ItemId) -> bool {
+        self.types.lang(LangItem::Drop) == Some(trait_id)
+    }
+
+    pub fn is_function(&self) -> bool {
+        matches!(self.header().kind(), ItemKind::Function(_)) && self.header().constant().is_none()
+    }
+
+    /// Whether this is a static or a scalar constant. Another constant's body may run at each use.
+    pub fn is_computed_once(&self) -> bool {
+        let item = self.header();
+        match item.constant_ty() {
+            Some(ty) => matches!(item.own_table().head_at(ty), Head::Scalar(_)),
+            None => matches!(item.kind(), ItemKind::Static(_)),
+        }
+    }
+
+    pub fn is_drop_method(&self) -> bool {
+        self.implemented_trait() == Some(LangItem::Drop)
+    }
+
+    pub fn implemented_trait(&self) -> Option<LangItem> {
+        self.implemented
+    }
+
+    /// Counts its nodes, with the captures of each closure in it. It stops soon after `max_type_size`.
+    pub fn add_size(&self, so_far: u32, ty: Ty) -> u32
+        requires known { HasTy self.now.types ty }
+    {
+        let (mut total, mut walk) = (so_far, Preorder::new(ty));
+        while let Some(part) = walk.next() {
+            if let Head::Closure(index) = self.types.head(part)
+                && let Some(captures) = self.types.captures(index)
+            {
+                total = total.saturating_add(captures.size);
+            } else {
+                total = total.saturating_add(1);
+                walk.enter(self.types.children(part));
+            }
+            if total > self.types.limits().max_type_size() {
+                break;
+            }
+        }
+        total
+    }
+
+    /// Other than behind a reference. A type with hidden fields is taken to hold one.
+    pub fn may_hold_raw_pointer(&mut self, whole: Ty) -> bool
+        requires known { HasTy self.old.types whole }
+        ensures typed { Extends self.old.types self.new.types }
+    {
+        let mut pending = vec![whole];
+        for _ in 0..self.types.limits().max_type_size() {
+            let Some(ty) = pending.pop() else {
+                return false;
+            };
+            let Some(parts) = self.parts_but_pointers(ty) else {
+                return true;
+            };
+            pending.extend_from_slice(&parts);
+        }
+        self.types.give_up();
+        false
+    }
+
+    /// The types that one holds directly, unless it is taken for a raw pointer.
+    fn parts_but_pointers(&mut self, ty: Ty) -> Option<Vec<Ty>>
+        requires known { HasTy self.old.types ty }
+        ensures typed {
+            Extends self.old.types self.new.types
+            × IfSome result (λ it. HasTys self.new.types it)
+        }
+    {
+        match self.types.head(ty) {
+            Head::Scalar(_)
+            | Head::Reference(_)
+            | Head::Function { .. }
+            | Head::Never
+            | Head::Number(_) => return Some(Vec::new()),
+            Head::Array | Head::MaybeUninit | Head::Tuple => {
+                return Some(self.types.children(ty).to_vec());
+            }
+            Head::Named(_) => {}
+            _ => return None,
+        }
+        match self.lang_of(ty) {
+            Some(LangItem::RefSlice | LangItem::RefDyn) => return Some(Vec::new()),
+            Some(LangItem::NonNull) => return None,
+            _ => {}
+        }
+
+        // Only a call can put a pointer in a hidden field, and then computing the value finds it.
+        let mut parts = Vec::new();
+        for variant in 0..self.variant_count(ty) {
+            parts.extend_from_slice(self.fields(ty, variant).as_slice());
+        }
+        Some(parts)
+    }
+
+    /// A literal's bits, or those of a constant that is one.
+    #[inline]
+    pub fn bits_of(&self, tree: &ClosedTree<'_>, expr: Expr) -> Option<u64>
+        requires known { Agree self.now.types tree.now × HasExpr tree.now expr }
+    {
+        match tree.kind(expr) {
+            ExprKind::Constant(bits) => Some(bits),
+            ExprKind::Const(id, _) => self.types.literal(id),
+            _ => None,
+        }
+    }
+}

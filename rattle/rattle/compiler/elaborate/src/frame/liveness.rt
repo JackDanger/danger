@@ -1,0 +1,368 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Which variables are still needed after each `await`.
+//!
+//! A variable is live from its first mention to its last, and through each loop that it enters, unless no
+//! later mention can be reached. The borrow checker refuses a use of one that wasn't kept.
+
+use crate::draft::Draft;
+use crate::draft::balance::{Mark, mark};
+use crate::frame::copies::not_worth_copying;
+use crate::frame::unreached::unreached;
+use crate::op::Op;
+use crate::place::{Place, Use};
+use limits::{FEW_AWAITS, MAX_COPIES_AT_AWAITS, MAX_MENTIONS_IN_LOOP_TEST};
+use std::collections::{HashMap, HashSet};
+use std::ops::Range;
+
+/// Between two positions in the draft.
+#[derive(Clone, Copy)]
+struct Life {
+    first: usize,
+    last: usize,
+}
+
+/// A loop that isn't closed yet.
+#[derive(Drop)]
+struct Loop {
+    start: usize,
+    /// The variables from before it that it mentions, but for those that an outer loop has.
+    entering: Vec<Place>,
+    /// All that it mentions outside its inner loops.
+    mentioned: Vec<Place>,
+    /// How many of those its test has.
+    tested: usize,
+}
+
+#[derive(Drop)]
+pub(crate) struct Liveness {
+    /// By place.
+    lives: Vec<Option<Life>>,
+    /// By place, in order.
+    mentions: Vec<Vec<usize>>,
+    proofs: Vec<usize>,
+    awaits: Vec<usize>,
+    /// A `prove!` may name any variable in scope.
+    last_proof: usize,
+    /// By where each loop ends.
+    loop_starts: HashMap<usize, usize>,
+    unreached: HashSet<(usize, usize)>,
+    /// Whether copying every variable at each `await` that it crosses would take too much code.
+    is_crowded: bool,
+    hot: HashSet<usize>,
+    /// The outermost statements that have a body but no `await`, in order.
+    stretches: Vec<Life>,
+    tested: HashSet<usize>,
+    /// Those that a loop with an `await` tests.
+    counters: HashSet<usize>,
+    /// What is assigned after its first mention.
+    reassigned: HashSet<usize>,
+    not_worth_copying: HashSet<usize>,
+}
+
+impl Liveness {
+    pub fn new() -> Self {
+        Liveness {
+            lives: Vec::new(),
+            mentions: Vec::new(),
+            proofs: Vec::new(),
+            awaits: Vec::new(),
+            last_proof: 0,
+            loop_starts: HashMap::new(),
+            unreached: HashSet::new(),
+            is_crowded: false,
+            hot: HashSet::new(),
+            stretches: Vec::new(),
+            tested: HashSet::new(),
+            counters: HashSet::new(),
+            reassigned: HashSet::new(),
+            not_worth_copying: HashSet::new(),
+        }
+    }
+
+    /// The draft's drops have been planned.
+    pub fn of(draft: &Draft) -> Self {
+        let mut it = Liveness::new();
+        if !draft.has_await(draft.outermost_scope()) {
+            return it;
+        }
+        it.lives.resize(draft.places().len() as usize, None);
+        it.mentions
+            .resize(draft.places().len() as usize, Vec::new());
+        for parameter in draft.parameters() {
+            it.mention(parameter.place, 0);
+        }
+
+        let (mut position, mut starts, mut loops) = (0, Vec::new(), Vec::new());
+        while let Some((op, _, _)) = draft.op(position) {
+            it.mention_all(&mentioned_at(draft, position), position, &mut loops);
+            it.note(op, position, &mut loops);
+            match mark(op) {
+                Mark::Opens(_) => starts.push(position),
+                Mark::Close => it.close(starts.pop(), position, &mut loops),
+                _ => {}
+            }
+            position += 1;
+        }
+        it.unreached = unreached(draft, &it, position);
+        it.is_crowded = it.crossings() > MAX_COPIES_AT_AWAITS;
+        it.not_worth_copying = not_worth_copying(draft, &it);
+        it
+    }
+
+    pub fn has_awaits(&self) -> bool {
+        !self.awaits.is_empty()
+    }
+
+    pub fn is_live(&self, variable: Place, position: usize) -> bool {
+        matches!(self.life(variable), Some(it) if it.first < position && position <= it.last)
+            && !self.unreached.contains(&(position, variable.index()))
+    }
+
+    pub(super) fn start_of_loop(&self, end: usize) -> Option<usize> {
+        self.loop_starts.get(&end).copied()
+    }
+
+    pub fn has_begun(&self, variable: Place, position: usize) -> bool {
+        self.has_begun_at_index(variable.index(), position)
+    }
+
+    pub(super) fn has_begun_at_index(&self, index: usize, position: usize) -> bool {
+        matches!(self.lives.get(index), Some(Some(it)) if it.first < position)
+    }
+
+    pub(super) fn may_be_named_in(&self, variable: Place, start: usize, end: usize) -> bool {
+        has_within(&self.proofs, start, end)
+            || matches!(self.mentions.get(variable.index()), Some(it) if has_within(it, start, end))
+    }
+
+    /// Whether a loop around this position mentions it before the loop ends.
+    pub fn begins_in_loop_around(&self, variable: Place, position: usize) -> bool {
+        let Some(life) = self.life(variable) else {
+            return false;
+        };
+        self.loop_starts.iter().any(|(&end, &start)| start < position
+            && position < end
+            && life.first < end)
+    }
+
+    pub fn crosses_an_await(&self, variable: Place) -> bool {
+        !self.awaits_crossed(variable).is_empty()
+    }
+
+    pub fn is_worth_copying(&self, variable: Place) -> bool {
+        !self.not_worth_copying.contains(&variable.index())
+    }
+
+    /// The variables whose addresses a coroutine makes before this statement, if they are in its frame.
+    ///
+    /// It makes none inside a statement with no `await`, which may be a tight loop or be proved by hand.
+    pub fn found_at(&self, draft: &Draft, position: usize) -> Vec<Place> {
+        let earlier = self.stretches.partition_point(|it| it.last < position);
+        let last = match self.stretches.get(earlier) {
+            Some(it) if it.first < position => return Vec::new(),
+            Some(it) if it.first == position => it.last,
+            _ => position,
+        };
+        let mut found = mentioned_at(draft, last);
+        for inner in position..last {
+            found.extend_from_slice(&mentioned_at(draft, inner));
+        }
+        found.sort_unstable_by_key(|it| it.index());
+        found.dedup();
+        found
+    }
+
+    /// Their positions.
+    pub(super) fn awaits(&self) -> &[usize] {
+        &self.awaits
+    }
+
+    /// As indices of those.
+    pub(super) fn awaits_crossed(&self, variable: Place) -> Range<usize> {
+        match self.life(variable) {
+            Some(life) => self.awaits_through(life.first)..self.awaits_through(life.last),
+            None => 0..0,
+        }
+    }
+
+    /// Whether a loop with no `await` mentions it.
+    pub(super) fn is_hot(&self, variable: Place) -> bool {
+        self.hot.contains(&variable.index())
+    }
+
+    /// Whether a loop starts by comparing it.
+    pub(super) fn is_tested(&self, variable: Place) -> bool {
+        self.tested.contains(&variable.index())
+    }
+
+    fn note_test(&mut self, loops: &mut Vec<Loop>) {
+        if let Some(innermost) = loops.last_mut()
+            && innermost.mentioned.len() <= MAX_MENTIONS_IN_LOOP_TEST
+        {
+            innermost.tested = innermost.mentioned.len();
+            for variable in &innermost.mentioned {
+                self.tested.insert(variable.index());
+            }
+        }
+    }
+
+    fn has_no_await_from(&self, first: usize) -> bool {
+        !matches!(self.awaits.last(), Some(&latest) if first <= latest)
+    }
+
+    fn awaits_through(&self, last: usize) -> usize {
+        self.awaits.partition_point(|&position| position <= last)
+    }
+
+    /// Whether it crosses many, in a function where many variables do. What counts the turns of a loop
+    /// that awaits has to stay in a local, for proofs.
+    pub fn crosses_too_many(&self, variable: Place) -> bool {
+        self.is_crowded
+            && !self.counters.contains(&variable.index())
+            && matches!(self.life(variable), Some(it) if self.crossed_in(it) > FEW_AWAITS)
+    }
+
+    fn crossings(&self) -> usize {
+        let mut sum = 0usize;
+        for life in &self.lives {
+            if let Some(it) = *life {
+                sum = sum.saturating_add(self.crossed_in(it));
+            }
+        }
+        sum
+    }
+
+    fn crossed_in(&self, life: Life) -> usize {
+        let before = self
+            .awaits
+            .partition_point(|&position| position <= life.first);
+        let until = self
+            .awaits
+            .partition_point(|&position| position <= life.last);
+        until.saturating_sub(before)
+    }
+
+    fn life(&self, variable: Place) -> Option<Life> {
+        let life = (*self.lives.get(variable.index())?)?;
+        Some(Life {
+            first: life.first,
+            last: life.last.max(self.last_proof),
+        })
+    }
+
+    fn note(&mut self, op: Op, position: usize, loops: &mut Vec<Loop>) {
+        match op {
+            Op::Await { destination, .. } => {
+                self.awaits.push(position);
+                self.note_write(destination, position);
+            }
+            Op::Assign(place, _) | Op::Call(place, ..) | Op::Store(place, _) => {
+                self.note_write(place, position);
+            }
+            Op::Prove(_) => {
+                self.last_proof = position;
+                self.proofs.push(position);
+            }
+            Op::Branch(_) => self.note_test(loops),
+            Op::Loop => loops.push(Loop {
+                start: position,
+                entering: Vec::new(),
+                mentioned: Vec::new(),
+                tested: 0,
+            }),
+            _ => {}
+        }
+    }
+
+    fn note_write(&mut self, place: Place, position: usize) {
+        if self.has_begun(place, position) {
+            self.reassigned.insert(place.index());
+        }
+    }
+
+    pub fn is_reassigned(&self, variable: Place) -> bool {
+        self.reassigned.contains(&variable.index())
+    }
+
+    fn close(&mut self, start: Option<usize>, position: usize, loops: &mut Vec<Loop>) {
+        if let Some(first) = start
+            && self.has_no_await_from(first)
+        {
+            let earlier = self.stretches.partition_point(|it| it.first < first);
+            self.stretches.truncate(earlier);
+            self.stretches.push(Life {
+                first,
+                last: position,
+            });
+        }
+        if matches!(loops.last(), Some(it) if Some(it.start) == start)
+            && let Some(closed) = loops.pop()
+        {
+            self.loop_starts.insert(position, closed.start);
+            for &variable in &closed.entering {
+                self.mention(variable, position);
+            }
+            if self.has_no_await_from(closed.start) {
+                for variable in &closed.mentioned {
+                    self.hot.insert(variable.index());
+                }
+            } else {
+                for variable in closed.mentioned.iter().take(closed.tested) {
+                    self.counters.insert(variable.index());
+                }
+            }
+            if closed.start < self.last_proof {
+                self.last_proof = position;
+            }
+        }
+    }
+
+    fn mention_all(&mut self, variables: &[Place], position: usize, loops: &mut Vec<Loop>) {
+        if let Some(innermost) = loops.last_mut() {
+            innermost.mentioned.extend_from_slice(variables);
+        }
+        for &variable in variables {
+            if let Some(positions) = self.mentions.get_mut(variable.index()) {
+                positions.push(position);
+            }
+            let previous = self.mention(variable, position);
+            let older = loops.partition_point(|it| it.start < previous);
+            if let Some(outermost) = loops.get_mut(older) {
+                outermost.entering.push(variable);
+            }
+        }
+    }
+
+    /// Gives the position of its previous mention, or else this one.
+    fn mention(&mut self, variable: Place, position: usize) -> usize {
+        let mut before = Life {
+            first: position,
+            last: position,
+        };
+        if let Some(life) = self.lives.get_mut(variable.index()) {
+            before = life.unwrap_or(before);
+            *life = Some(Life {
+                first: before.first,
+                last: position,
+            });
+        }
+        before.last
+    }
+}
+
+fn has_within(positions: &[usize], start: usize, end: usize) -> bool {
+    let first = positions.partition_point(|&it| it < start);
+    matches!(positions.get(first), Some(&it) if it <= end)
+}
+
+/// Releasing a variable that nothing is dropped from doesn't count.
+pub(super) fn mentioned_at(draft: &Draft, position: usize) -> Vec<Place> {
+    let places = draft.places();
+    match draft.op(position) {
+        Some((Op::Release(place), _, _)) if !places.is(places.root(place), Use::DroppedFrom) =>
+            Vec::new(),
+        _ => draft.variables_at(position),
+    }
+}

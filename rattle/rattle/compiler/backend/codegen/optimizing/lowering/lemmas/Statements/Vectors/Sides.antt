@@ -1,0 +1,308 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- An operand's lanes have numbers, and the code finds them where the operand is kept.
+
+from Prim.Native.Nat use ℕ, ◌*◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.machine.types use Float, Width
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir.types use rvalue-Operand as Operand
+from Rattle.o3_graph.types use Graph
+from Rattle.o3_interface.specs.Lowered use MirState
+use Rattle.o3_lanes.specs.Lanes
+from Rattle.o3_lanes.specs.Lanes use IsOfScalars, IsVectorOf
+from Rattle.o3_lanes.specs.Lemmas.Images use to_values-from_values
+from Rattle.o3_lanes.specs.Lemmas.Moving use shows_scalar, shows_vector
+from Rattle.o3_rules.specs.Lemmas.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Values.Computing use word_of_operand
+from Rattle.o3_rules.specs.Lemmas.Values.Evaluating use IsValid, IsWordOf, has_word
+from Rattle.o3_rules.specs.Lemmas.Values.Giving use scalar_of_number
+from Rattle.o3_rules.specs.Lemmas.Values.Operands use is_read, typed_size
+from Rattle.o3_rules.specs.Lemmas.Values.Vectors use lanes_of_image
+from Rattle.o3_tracking.specs.Activation use Stands, setting
+from Rattle.o3_tracking.specs.Admitting use is_closed
+from Rattle.o3_tracking.specs.Homes use IsSpelled
+use Rattle.o3_tracking.specs.Known as Tracking
+from Rattle.o3_tracking.specs.Known use IsSettled, Known, Run, Scope, this
+from Rattle.o3_tracking.specs.Numbers use IsNumberOf, provenance_of
+from Rattle.o3_tracking.specs.Operations use bytes_in
+from Rattle.o3_tracking.specs.Statements use ground_at
+from Rattle.to_mid.specs.Internal.Code use IsStart
+from Rattle.to_mid.specs.Internal.Moves use byte_of, world_at
+from Rattle.to_mid.specs.Internal.Statements use Fits, IsReady
+from Rattle.to_mid.specs.Internal.Temporaries use World
+from Rattle.to_mid.specs.Internal.Words.Vectors use
+    Bits, Counts, Inputs, IsSideFor, IsSideOf, Shows, width_in, width_of
+from Rattle.to_mid.specs.Lemmas.Statements.Admitted use is_word_for
+from Rattle.to_mid.specs.Lemmas.Statements.Evaluated use operand_kind, typed_operand
+from Rattle.to_mid.specs.Lemmas.Statements.Vectors.Types use
+    is_plain, plain_value, vector_size, vector_type
+from Rattle.to_mid.specs.Lemmas.Values.Denoting use denoted
+from Rattle.to_mid.specs.Lemmas.Values.Words.Scalars use IsOfKind, IsTypeOf, of_own_type
+from Rattle.to_mid.types use
+    function-Lowering as Lowering, scalar-Scalar as Scalar, value-Piece as Piece,
+    vector-Side as Side
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use type_of, word_bytes
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Vectors.Shapes use
+    encoded_vector, later_is_higher, vector_of, whole_layout
+from Rattle.x64_refinement.specs.Lemmas.Places.Parts use the_value
+from Rattle.x64_refinement.specs.Lemmas.Values use value_size
+from RattleDenotation.Context use Context, has_type
+from RattleDenotation.Expressions use Locals, read
+from RattleFunction.Agreement use IsWellFormed
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Value, aggregate, byte, from_values, no_provenance
+from RattleLists.Elements use at_below
+from native.List use get_elem?
+from std.Bool use true
+from std.List use List
+from std.Option use Option, none, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub record IsWordIn (kind : Scalar) (n : ℕ) (value : Value) : Type 0 where
+  pub is_number : IsNumberOf n value
+  pub is_valid : IsValid value
+  pub is_kind : IsOfKind kind value
+  pub is_small : n < 2 ^ 64
+  pub fits : (w : Width) → width_of kind ≡ Some w → n < 256 ^ bytes_in w
+
+pub word_of : {kind : Scalar} {n : ℕ} {value : Value} → IsWordIn kind n value → IsWordOf n value
+word_of {n = n} it = record {
+  number = n;
+  is_number = it.is_number;
+  is_valid = it.is_valid;
+  is_low = refl;
+  is_all = λ _. refl;
+}
+
+abbrev pub IsWordAt : Width → (n : ℕ) → Value → Type 0
+IsWordAt w n value = (kind : Scalar) × (width_of kind ≡ Some w) × IsWordIn kind n value
+
+abbrev pub IsPlainIn : Scalar → (n : ℕ) → Value → Type 0
+IsPlainIn kind n value = IsWordIn kind n value × (provenance_of value ≡ no_provenance)
+
+abbrev pub IsVectorIn : Scalar → (total : ℕ) → Bits → Value → Type 0
+IsVectorIn kind total bits value =
+    (lane : Mir.Ty) × (IsTypeOf kind lane × is_plain lane)
+    × IsVectorOf lane total (IsPlainIn kind) bits value
+
+abbrev pub IsSeen : Side → Bits → Value → Type 0
+IsSeen (Side.Lanes _ lanes) bits value =
+    (width_of lanes.kind ≡ Some lanes.width) × IsVectorIn lanes.kind lanes.count bits value
+IsSeen (Side.Scalar _ width) bits value =
+    (kind : Scalar) × (width_of kind ≡ Some width)
+    × ((index : ℕ) → IsWordIn kind (bits index) value)
+
+-- In each state that shows what is known.
+abbrev pub IsShown : Lowering → Run → Graph → Known → Side → Bits → Type 0
+IsShown pass it graph known side bits =
+    (scope : Scope) (now : MirState) (any_bytes : Bytes) (pieces : List Piece) (regs : Regs)
+    (bytes : Bytes)
+    → IsSettled it scope known now
+    → IsWellFormed (setting it.call) now.memory any_bytes
+    → IsStart pass.out.pieces pieces
+    → Tracking.Shows it known now regs bytes
+    → Shows (world_at graph (ground_at it now) pieces bytes) regs side bits
+
+pub fits_word : (w : Width) (n : ℕ) → n < 256 ^ bytes_in w → n < 2 ^ 64
+fits_word Width.W8 _ small = omega only small
+fits_word _ _ small = omega only small
+
+fits_width : (kind : Scalar) (w : Width) (n : ℕ)
+    → width_of kind ≡ Some w
+    → n < 256 ^ bytes_in w
+    → (other : Width) → width_of kind ≡ Some other
+    → n < 256 ^ bytes_in other
+fits_width _ w _ first small other second =
+    let same : w ≡ other = cc only (first, second) in rw (← same) small
+
+size_of_kind : (program : Declarations) (kind : Scalar) (w : Width) (value : Value)
+    → program.target ≡ x86_64
+    → width_of kind ≡ Some w
+    → IsOfKind kind value
+    → (value_size program value ≡ bytes_in w) × (has_word value ≡ true)
+size_of_kind _ Scalar.Bool _ (Value.bool _) _ width _ = (grind_qf only width, refl)
+size_of_kind _ (Scalar.Int _) _ (Value.int _ _) _ width kind = (grind_qf only (width, kind), refl)
+size_of_kind _ (Scalar.Int _) _ (Value.ptr _) for_x86 width kind =
+    (rw for_x86 (grind_qf only (width, kind)), refl)
+size_of_kind _ (Scalar.Float Float.F32) _ (Value.float _ _) _ width kind =
+    (grind_qf only (width, kind), refl)
+size_of_kind _ (Scalar.Float Float.F64) _ (Value.float _ _) _ width kind =
+    (grind_qf only (width, kind), refl)
+size_of_kind _ (Scalar.Float Float.F32) _ (Value.maybe_nan _ _) _ width kind =
+    (grind_qf only (width, kind), refl)
+size_of_kind _ (Scalar.Float Float.F64) _ (Value.maybe_nan _ _) _ width kind =
+    (grind_qf only (width, kind), refl)
+size_of_kind _ (Scalar.Long _) _ _ _ never _ = absurd (cc only never)
+size_of_kind _ _ _ _ _ _ never = absurd never
+
+mod _ {pass : Lowering} (ready : IsReady pass) {it : Run} {graph : Graph}
+    (fits : Fits it graph pass) {scope : Scope} {known : Known} {now : MirState}
+    (settled : IsSettled it scope known now) where
+  pub side_is_seen : (source : Operand) (side : Side) (value : Value)
+      → is_closed it.plan.is_open (operand_of source) ≡ true
+      → IsSideOf pass source side
+      → read it.context known.locals (operand_of source) ≡ some value
+      → (bits : Bits) × IsSeen side bits value × IsShown pass it graph known side bits
+  side_is_seen source (Side.Scalar word width) value closed
+        (kind, (ty, is_type, is_kind), has_width, is_word) found =
+      let of_kind = operand_kind fits settled source ty kind value closed is_type is_kind found in
+      let (size, has_one) =
+        size_of_kind it.context.declarations kind width value (is_for_x86 it) has_width of_kind in
+      let (n, is_it, spells, shown) =
+        word_of_operand it settled (operand_of source) word value
+          (rw is_word (is_word_for fits source closed)) found has_one in
+      let small : is_it.number < 256 ^ bytes_in width = rw (← size) spells.is_small in
+      let same : n ≡ is_it.number = is_it.is_all (fits_word width _ small) in
+      (λ _. is_it.number, (kind, has_width,
+          λ _. record {
+            is_number = is_it.is_number;
+            is_valid = is_it.is_valid;
+            is_kind = of_kind;
+            is_small = fits_word width _ small;
+            fits = fits_width kind width _ has_width small;
+          }),
+        λ _ later _ _ regs bytes _ _ _ shows.
+          let is_there = (shown later regs bytes shows).0 ∙ same in
+          (rw is_there small, λ _. sym is_there))
+  side_is_seen source (Side.Lanes held lanes) value closed
+        (local, is_local, is_home, (ty, is_type, is_lanes)) found =
+      let own = vector_type fits ty lanes is_lanes in
+      let typed : has_type it.context value (ty_of ty) ≡ true =
+        rw (← is_type) (typed_operand fits settled (operand_of source) value closed found) in
+      let (first, encodes) =
+        the_value ((whole_layout own.laid_out).encode 0 value)
+          (rw (own.is_vector, own.laid_out.has_whole) at typed) in
+      let is_vector : type_of value ≡ vector_of own.lane lanes.count =
+        ap type_of (encoded_vector own.laid_out 0 value first encodes).is_vector in
+      let is_image = (is_read (operand_of source) value (is_for_x86 it) settled found).is_image in
+      let has = lanes_of_image (is_for_x86 it) own.laid_out value _ is_image is_vector in
+      let size = bytes_in lanes.width in
+      let whole : value_size it.context.declarations value ≡ lanes.count * size =
+        typed_size it.context (ty_of ty) value typed ∙ vector_size (is_for_x86 it) own in
+      let lane_at = λ (index : ℕ) (inside : index < lanes.count).
+        at_below (from_values has.values) index (omega only (inside, has.is_counted)) in
+      let small =
+        λ (index : ℕ) (lane : Value)
+            (listed : get_elem? (from_values has.values) index ≡ some lane).
+          subst (λ n. has.bits index < 256 ^ n) own.has_size
+            (has.each index lane listed).0.is_small in
+      (has.bits, (own.has_width, (own.lane, own.is_type, (from_values has.values,
+          has.is_vector
+            ∙ ap (aggregate (vector_of own.lane lanes.count) 0)
+                (sym (to_values-from_values has.values)),
+          (has.is_counted,
+          λ index lane listed.
+            let (spells, valid, of_type) = has.each index lane listed in
+            (record {
+              is_number = spells.is_number;
+              is_valid = valid;
+              is_kind =
+                  of_own_type lanes.kind own.lane lane (scalar_of_number _ lane spells.is_number)
+                    own.is_type.0 of_type;
+              is_small = fits_word lanes.width _ (small index lane listed);
+              fits = fits_width lanes.kind lanes.width _ own.has_width (small index lane listed);
+            },
+              plain_value own.lane lane own.is_type.1 of_type))))),
+        λ _ later _ pieces regs bytes still valid has_pieces shows.
+          let world = world_at graph (ground_at it later) pieces bytes in
+          let spelled =
+            denoted ready fits still valid pieces has_pieces shows source held value closed found
+              (rw is_local (refl, is_home)) in
+          let short : lanes.count * size < 2 ^ 31 = grind_qf only is_lanes.is_short in
+          record {
+            is_readable = spelled.is_readable;
+            is_whole =
+                ((ready.homes local held is_home).1, omega only (spelled.has_size, whole, short));
+            are_small = λ index inside.
+                let (lane, listed) = lane_at index inside in small index lane listed;
+            bytes = λ index i inside within.
+                let (lane, listed) = lane_at index inside in
+                let (spells, _, of_type) = has.each index lane listed in
+                let wanted = word_bytes (has.bits index) i in
+                let is_byte =
+                  spells.each i (omega only (within, own.has_size))
+                  ∙ ap (byte wanted) (plain_value own.lane lane own.is_type.1 of_type) in
+                let at = index * size + i in
+                let by_byte : (actual : Option ℕ)
+                    → IsSpelled (Stands (this it) later) (byte wanted no_provenance) actual
+                    → actual ≡ some wanted =
+                  elim [
+                    | none ↦ λ never. absurd (cc only never)
+                    | some _ ↦ λ stands. ap some stands.0
+                  ] in
+                by_byte (byte_of world regs held at) (
+                  rw (← is_byte, own.has_size)
+                    (spelled.each at
+                      (omega only (within, whole, later_is_higher index lanes.count size inside))));
+          })
+
+-- ## Three operands
+
+pub record AreSeen (context : Context) (locals : Locals) (a b c : Operand) (p q r : Side)
+    (it : Inputs) : Type 0 where
+  pub values : Value × Value × Value
+  pub are_read :
+      (read context locals (operand_of a) ≡ some values.0)
+      × (read context locals (operand_of b) ≡ some values.1)
+      × (read context locals (operand_of c) ≡ some values.2)
+  pub first : IsSeen p it.first values.0
+  pub second : IsSeen q it.second values.1
+  pub third : IsSeen r it.third values.2
+
+is_alone : (kind : Scalar) → IsOfScalars (IsWordIn kind)
+is_alone _ _ (Value.aggregate _ _ _) it = absurd it.is_number
+is_alone _ _ _ _ = refl
+
+pub shows_side :
+    (context : Context) (locals : Locals) (total : ℕ) (pass : Lowering) (source : Operand)
+    (side : Side) (bits : Bits) (value : Value)
+    → IsSideFor pass total source side
+    → read context locals (operand_of source) ≡ some value
+    → IsSeen side bits value
+    → Lanes.Shows context locals (IsWordAt (width_in side)) total bits (operand_of source)
+shows_side context locals _ _ _ (Side.Lanes _ lanes) bits value ((local, is_local, _, _), counted)
+      found (width, (lane, _, is_vector)) =
+    rw (is_local, ← counted)
+      λ index own inside seen. (lanes.kind, width,
+        (shows_vector context locals lanes.count (IsPlainIn lanes.kind) lane bits local value
+          (rw is_local at found) is_vector index own inside seen).0)
+shows_side context locals total _ source (Side.Scalar _ _) bits value _ found (kind, width, each) =
+    λ index own inside seen. (kind, width,
+      shows_scalar context locals total (IsWordIn kind) (bits index) (operand_of source)
+        (is_alone kind)
+        (λ other is_other.
+          let same : value ≡ other = cc only (found, is_other) in
+          subst (IsWordIn kind (bits index)) same (each index))
+        index own inside seen)
+
+mod _ (context : Context) (locals : Locals) (total : ℕ) (a b c : Operand) (p q r : Side)
+    (inputs : Inputs) where
+  abbrev pub AreShown : Type 0
+  AreShown =
+      Lanes.Shows context locals (IsWordAt (width_in p)) total inputs.first (operand_of a)
+      × Lanes.Shows context locals (IsWordAt (width_in q)) total inputs.second (operand_of b)
+      × Lanes.Shows context locals (IsWordAt (width_in r)) total inputs.third (operand_of c)
+
+  pub are_shown : (pass : Lowering)
+      → IsSideFor pass total a p × IsSideFor pass total b q × IsSideFor pass total c r
+      → AreSeen context locals a b c p q r inputs
+      → AreShown
+  are_shown pass sides seen =
+      (shows_side context locals total pass a p _ _ sides.0 seen.are_read.0 seen.first,
+        shows_side context locals total pass b q _ _ sides.1 seen.are_read.1 seen.second,
+        shows_side context locals total pass c r _ _ sides.2 seen.are_read.2 seen.third)
+
+-- What the code finds fits the side's width.
+pub shown_fits : (world : World) (regs : Regs) (total : ℕ) (side : Side) (bits : Bits) (index : ℕ)
+    → Counts total side
+    → Shows world regs side bits
+    → index < total
+    → bits index < 256 ^ bytes_in (width_in side)
+shown_fits _ _ _ (Side.Lanes _ _) _ index counted shown inside =
+    shown.are_small index (omega only (inside, counted))
+shown_fits _ _ _ (Side.Scalar _ _) _ index _ shown _ = rw (shown.1 index) shown.0

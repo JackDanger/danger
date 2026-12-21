@@ -1,0 +1,262 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The MSRs that say what a processor's VMX allows. SDM 3D Appendix A.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌≤ᵇ◌}
+use X86.Config.Config.{CpuModel}
+use X86.Config.Quirk.{CpuModel-hasQuirk, Quirk}
+use X86.Config.Vmx.{Vmcs, VmcsImage, VmxSupport}
+use X86.Init.{
+  Bool, List, Nat, [], addNat, eqBits, eqNat, mulNat, subNat, !◌, if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌,
+  ◌&&&◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌==◌, ◌>>>◌, ◌|||◌, ◌||◌, ◌∷◌,
+}
+use X86.Msr.Masks.{CpuModel-aligned, bitsAt, bitsBelow, everyBit, high32}
+use X86.State.Vmcs.{
+  EptPointer, EptPointer-checksShadowStacks, EptPointer-levels, EptPointer-memoryType,
+  EptPointer-setsFlags, entryControls, exitControls, functionControls, pinControls, primaryControls,
+  secondaryControls, secondaryExitControls, tertiaryControls,
+}
+use X86.State.VmxControl
+use X86.State.VmxControl.{Vmcs-has, VmxControl}
+use X86.Std.List
+use X86.Std.Option
+
+-- The bits that must be set, and those that may be.
+pub record AllowedBits : Type 0 where
+  pub required : Bits 64
+  pub allowed : Bits 64
+
+unfoldable pub AllowedBits-ofHalves : (x : Bits 64) → AllowedBits
+AllowedBits-ofHalves x = record { required = x &&& ~~~ high32; allowed = x >>> 32 }
+
+unfoldable pub AllowedBits-admits : (s : AllowedBits) (checked v : Bits 64) → Bool
+AllowedBits-admits s checked v =
+    ((s.required &&& ~~~ v) ||| (v &&& ~~~ s.allowed)) &&& checked == 0 # 64
+
+-- A field with default1 controls. `msr` reports them all as required, and `trueMsr` only those
+-- that are. A.2.
+pub record Default1Field : Type 0 where
+  pub field : Nat
+  pub msr : Nat
+  pub trueMsr : Nat
+  pub default1 : Bits 64
+
+unfoldable pub Default1Field-all : List Default1Field
+Default1Field-all = [
+  record { field = pinControls; msr = 0x481; trueMsr = 0x48D; default1 = 0x16 # 64 },
+  record { field = primaryControls; msr = 0x482; trueMsr = 0x48E; default1 = 0x401E172 # 64 },
+  record { field = exitControls; msr = 0x483; trueMsr = 0x48F; default1 = 0x36DFF # 64 },
+  record { field = entryControls; msr = 0x484; trueMsr = 0x490; default1 = 0x11FF # 64 },
+]
+
+unfoldable pub VmxMsr-basic : Nat
+VmxMsr-basic = 0x480
+
+unfoldable pub VmxMsr-misc : Nat
+VmxMsr-misc = 0x485
+
+unfoldable pub VmxMsr-cr0Fixed0 : Nat
+VmxMsr-cr0Fixed0 = 0x486
+
+unfoldable pub VmxMsr-cr0Fixed1 : Nat
+VmxMsr-cr0Fixed1 = 0x487
+
+unfoldable pub VmxMsr-cr4Fixed0 : Nat
+VmxMsr-cr4Fixed0 = 0x488
+
+unfoldable pub VmxMsr-cr4Fixed1 : Nat
+VmxMsr-cr4Fixed1 = 0x489
+
+unfoldable pub VmxMsr-secondary : Nat
+VmxMsr-secondary = 0x48B
+
+unfoldable pub VmxMsr-eptVpid : Nat
+VmxMsr-eptVpid = 0x48C
+
+unfoldable pub VmxMsr-functions : Nat
+VmxMsr-functions = 0x491
+
+unfoldable pub VmxMsr-tertiary : Nat
+VmxMsr-tertiary = 0x492
+
+unfoldable pub VmxMsr-secondaryExit : Nat
+VmxMsr-secondaryExit = 0x493
+
+-- Each exists if the processor allows one of the controls.
+unfoldable pub VmxMsr-optional : List (Nat × List VmxControl)
+VmxMsr-optional = [
+  (VmxMsr-secondary, [ VmxControl.secondary ]),
+  (VmxMsr-eptVpid, [ VmxControl.ept, VmxControl.enableVpid ]),
+  (VmxMsr-functions, [ VmxControl.functions ]),
+  (VmxMsr-tertiary, [ VmxControl.tertiary ]),
+  (VmxMsr-secondaryExit, [ VmxControl.secondaryExit ]),
+]
+
+unfoldable pub basic : (x : VmxSupport) → Bits 64
+basic x = x.capability VmxMsr-basic
+
+unfoldable pub misc : (x : VmxSupport) → Bits 64
+misc x = x.capability VmxMsr-misc
+
+unfoldable pub cr0 : (x : VmxSupport) → AllowedBits
+cr0 x = record { required = x.capability VmxMsr-cr0Fixed0; allowed = x.capability VmxMsr-cr0Fixed1 }
+
+unfoldable pub cr4 : (x : VmxSupport) → AllowedBits
+cr4 x = record { required = x.capability VmxMsr-cr4Fixed0; allowed = x.capability VmxMsr-cr4Fixed1 }
+
+unfoldable pub eptVpid : (x : VmxSupport) → Bits 64
+eptVpid x = x.capability VmxMsr-eptVpid
+
+unfoldable pub revision : (x : VmxSupport) → Bits 31
+revision x = Bits.slice (basic x) 0 31
+
+unfoldable pub regionBytes : (x : VmxSupport) → Nat
+regionBytes x = Bits.field (basic x) 32 13
+
+unfoldable pub narrowAddresses : (x : VmxSupport) → Bool
+narrowAddresses x = Bits.bit (basic x) 48
+
+unfoldable pub dualMonitor : (x : VmxSupport) → Bool
+dualMonitor x = Bits.bit (basic x) 49
+
+unfoldable pub memoryType : (x : VmxSupport) → Nat
+memoryType x = Bits.field (basic x) 50 4
+
+unfoldable pub reportsStringPorts : (x : VmxSupport) → Bool
+reportsStringPorts x = Bits.bit (basic x) 54
+
+unfoldable pub hasTrueMsrs : (x : VmxSupport) → Bool
+hasTrueMsrs x = Bits.bit (basic x) 55
+
+unfoldable pub freeErrorCodes : (x : VmxSupport) → Bool
+freeErrorCodes x = Bits.bit (basic x) 56
+
+unfoldable pub nestedExceptions : (x : VmxSupport) → Bool
+nestedExceptions x = Bits.bit (basic x) 58
+
+unfoldable pub timerRate : (x : VmxSupport) → Nat
+timerRate x = Bits.field (misc x) 0 5
+
+unfoldable pub savesLongMode : (x : VmxSupport) → Bool
+savesLongMode x = Bits.bit (misc x) 5
+
+unfoldable pub hasActivity : (x : VmxSupport) (state : Nat) → Bool
+hasActivity x state = state == 0 || (state ≤ᵇ 3 && Bits.bit (misc x) (5 + state))
+
+unfoldable pub tracesInVmx : (x : VmxSupport) → Bool
+tracesInVmx x = Bits.bit (misc x) 14
+
+unfoldable pub cr3TargetLimit : (x : VmxSupport) → Nat
+cr3TargetLimit x = Bits.field (misc x) 16 9
+
+unfoldable pub msrListLimit : (x : VmxSupport) → Nat
+msrListLimit x = 512 * (Bits.field (misc x) 25 3 + 1)
+
+unfoldable pub writesExitFields : (x : VmxSupport) → Bool
+writesExitFields x = Bits.bit (misc x) 29
+
+unfoldable pub emptyInstructions : (x : VmxSupport) → Bool
+emptyInstructions x = Bits.bit (misc x) 30
+
+-- Each field of controls.
+unfoldable pub controls : (x : VmxSupport) → List (Nat × AllowedBits)
+controls x =
+    List.map
+      (λ f.
+        (f.field, AllowedBits-ofHalves (x.capability (if hasTrueMsrs x then f.trueMsr else f.msr))))
+      Default1Field-all
+    ++ [
+      (secondaryControls, AllowedBits-ofHalves (x.capability VmxMsr-secondary)),
+      (functionControls, record { required = 0 # 64; allowed = x.capability VmxMsr-functions }),
+      (tertiaryControls, record { required = 0 # 64; allowed = x.capability VmxMsr-tertiary }),
+      (secondaryExitControls,
+          record { required = 0 # 64; allowed = x.capability VmxMsr-secondaryExit }),
+    ]
+
+unfoldable pub allows : (x : VmxSupport) (c : VmxControl) → Bool
+allows x c =
+    List.all (c ∷ Option.getD (List.lookup c.field VmxControl.activators) [])
+      λ d. Option.any (λ y. Bits.bit y.allowed d.bit) (List.lookup d.field (controls x))
+
+unfoldable pub hasCapability : (x : VmxSupport) (index : Nat) → Bool
+hasCapability x index =
+    if List.any Default1Field-all (λ y. y.trueMsr == index)
+    then hasTrueMsrs x
+    else Option.all (λ y. List.any y (allows x)) (List.lookup index VmxMsr-optional)
+
+unfoldable pub hasField : (x : VmxSupport) (field : Nat) → Bool
+hasField x field = x.kept field != 0 # 64
+
+-- The part of an image that lies in the region.
+unfoldable pub inRegion : (x : VmxSupport) (image : VmcsImage) → VmcsImage
+inRegion x image = Bits.zext 32704 (Bits.slice image 0 (8 * (regionBytes x - 8)))
+
+-- An unrestricted guest may clear PE and PG.
+unfoldable pub Vmcs-checkedInCr0 : (v : Vmcs) → Bits 64
+Vmcs-checkedInCr0 v = if Vmcs-has v VmxControl.unrestricted then ~~~ bitsAt [ 0, 31 ] else everyBit
+
+unfoldable pub CpuModel-describesVmx : (c : CpuModel) (index : Bits 32) → Bool
+CpuModel-describesVmx c index =
+    ! CpuModel-hasQuirk c Quirk.amdRegisters
+    && VmxMsr-basic ≤ᵇ Bits.toNat index
+    && Bits.toNat index ≤ᵇ VmxMsr-secondaryExit
+
+-- The bits of IA32_VMX_EPT_VPID_CAP. A.10.
+
+unfoldable pub EptCapability-executeOnly : Nat
+EptCapability-executeOnly = 0
+
+unfoldable pub EptCapability-fourLevels : Nat
+EptCapability-fourLevels = 6
+
+unfoldable pub EptCapability-fiveLevels : Nat
+EptCapability-fiveLevels = 7
+
+unfoldable pub EptCapability-uncached : Nat
+EptCapability-uncached = 8
+
+unfoldable pub EptCapability-writeBack : Nat
+EptCapability-writeBack = 14
+
+unfoldable pub EptCapability-pages2m : Nat
+EptCapability-pages2m = 16
+
+unfoldable pub EptCapability-pages1g : Nat
+EptCapability-pages1g = 17
+
+unfoldable pub EptCapability-invept : Nat
+EptCapability-invept = 20
+
+unfoldable pub EptCapability-flags : Nat
+EptCapability-flags = 21
+
+unfoldable pub EptCapability-advancedReports : Nat
+EptCapability-advancedReports = 22
+
+unfoldable pub EptCapability-shadowStacks : Nat
+EptCapability-shadowStacks = 23
+
+unfoldable pub EptCapability-inveptKinds : Nat
+EptCapability-inveptKinds = 24
+
+unfoldable pub EptCapability-invvpid : Nat
+EptCapability-invvpid = 32
+
+unfoldable pub EptCapability-invvpidKinds : Nat
+EptCapability-invvpidKinds = 40
+
+-- SDM 3C 29.2.1.1.
+unfoldable pub CpuModel-acceptsEptPointer : (c : CpuModel) (p : EptPointer) → Bool
+CpuModel-acceptsEptPointer c p =
+    let offers = Bits.bit (eptVpid c.vmx) in
+    Option.any offers (
+      List.lookup (EptPointer-memoryType p)
+        [ (0, EptCapability-uncached), (6, EptCapability-writeBack) ])
+    && Option.any offers (
+        List.lookup (EptPointer-levels p)
+          [ (4, EptCapability-fourLevels), (5, EptCapability-fiveLevels) ])
+    && (! EptPointer-setsFlags p || offers EptCapability-flags)
+    && (! EptPointer-checksShadowStacks p || offers EptCapability-shadowStacks)
+    && CpuModel-aligned c 12 (p &&& ~~~ bitsBelow 8)

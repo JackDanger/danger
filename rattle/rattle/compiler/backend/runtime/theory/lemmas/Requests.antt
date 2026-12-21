@@ -1,0 +1,184 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the routines have in common: calling Linux, and returning.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Fragment, Is, Label, ◌▹◌
+from Rattle.assembler.specs.Follows use AllPass
+from Rattle.assembler.specs.Lemmas.Bytes use load_cong, load_unchanged, stored_writes
+from Rattle.assembler.specs.Loaded use IsUserAddress
+from Rattle.assembler.specs.Machine use Core, compared, load, set_flags, set_register, stored
+from Rattle.assembler.types use R11, Rax, Rcx, Ret, Rsp, Syscall
+from Rattle.runtime.specs.Routines use Calls, JumpsIfFailed
+from Rattle.runtime_theory.specs.Lemmas.Runs use
+    Has, Performs, Runs, Site, Task, branches, goes_on, plainly, regroups, stops, ◌◁◌
+from Rattle.runtime_theory.specs.Linux use IsAt, Names
+from Rattle.x64_refinement.specs.Convention use callee_saved
+from RattleFunction.Processor use Image
+from RattleLanguage.Bytes use range
+from RattleLanguage.Value use fits
+from RattleMemory.Result use Result
+from std.Bool use Bool, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ap, refl, ◌≡◌
+
+abbrev pub Goal : Type 1
+Goal = (pc : ℕ) → Core → Type 0
+
+abbrev pub SameOn : (scratch : ℕ → Bool) (old new : ℕ → ℕ) → Type 0
+SameOn scratch old new = (address : ℕ) → scratch address ≡ true → new address ≡ old address
+
+pub same_word : {scratch : ℕ → Bool} {address : ℕ} (old new : ℕ → ℕ)
+    → SameOn scratch old new
+    → AllPass scratch (range address 8)
+    → load 8 address new ≡ load 8 address old
+same_word {address} old new same inside =
+    load_cong 8 address address old new λ i below.
+      ap (λ byte. byte % 256) (same (address + i) (inside.each (address + i) omega omega))
+
+-- After a system call, `rax` has its result. `rcx`, `r11` and all but the registers are as in `other`.
+abbrev pub resume : (result : ℕ) (other before : Core) → Core
+resume result other before = record other {
+  register =
+      (set_register Rax result (
+        set_register Rcx (other.register Rcx)
+          (set_register R11 (other.register R11) before))).register;
+}
+
+-- The next instruction makes this system call, and the goal holds of whatever it returns.
+pub record IsRequest (image : Image) (scratch : ℕ → Bool) (words : List ℕ)
+    (Then : (result : ℕ) → Goal) (pc : ℕ) (s : Core) : Type 0 where
+  pub call : IsAt image Syscall pc
+  pub names : Names words s.register
+  pub after : (result : ℕ) (other : Core)
+      → result < 2 ^ 64
+      → SameOn scratch s.bytes other.bytes
+      → Then result call.next (resume result other s)
+
+abbrev pub CallsLinux :
+    Image → (scratch : ℕ → Bool) (words : List ℕ) (Then : (result : ℕ) → Goal) → Goal
+CallsLinux image scratch words Then =
+    Runs image scratch scratch (IsRequest image scratch words Then)
+
+abbrev pub saved_registers : Core → List ℕ
+saved_registers s = map s.register callee_saved
+
+-- The routine that began as `start` has returned, with such a result.
+pub record IsBack (start : Core) (Result : ℕ → Type 0) (pc : ℕ) (s : Core) : Type 0 where
+  pub is_back :
+      (pc ≡ load 8 (start.register Rsp) start.bytes) × (s.register Rsp ≡ start.register Rsp + 8)
+  pub keeps_registers : saved_registers s ≡ saved_registers start
+  pub has_result : Result (s.register Rax)
+
+abbrev pub Returning : Image → (scratch : ℕ → Bool) (start : Core) (Result : ℕ → Type 0) → Goal
+Returning image scratch start Result = Runs image scratch scratch (IsBack start Result)
+
+-- A routine may use its return address and the two words below it.
+pub record HasFrame (scratch : ℕ → Bool) (start : Core) : Type 0 where
+  pub is_low : (16 ≤ start.register Rsp) × IsUserAddress (start.register Rsp + 8)
+  pub is_scratch : (address : ℕ)
+      → start.register Rsp - 16 ≤ address
+      → address < start.register Rsp + 8
+      → scratch address ≡ true
+  pub can_return : IsUserAddress (load 8 (start.register Rsp) start.bytes)
+
+pub in_frame : {scratch : ℕ → Bool} {start : Core}
+    → HasFrame scratch start
+    → (address : ℕ) → (start.register Rsp - 16 ≤ address) × (address ≤ start.register Rsp)
+    → AllPass scratch (range address 8)
+in_frame frame _ inside = record {
+  each = λ address above below. frame.is_scratch address omega omega;
+  is_low = omega only (inside, frame.is_low);
+}
+
+-- The routine could return now.
+abbrev pub IsIntact : (start s : Core) → Type 0
+IsIntact start s =
+    (s.register Rsp ≡ start.register Rsp)
+    × (saved_registers s ≡ saved_registers start)
+    × (load 8 (start.register Rsp) s.bytes ≡ load 8 (start.register Rsp) start.bytes)
+
+abbrev pub mmap_words : (flags size : ℕ) → List ℕ
+mmap_words flags size = [ 9, 0, size, 0x3, flags, 2 ^ 64 - 1, 0 ]
+
+pub other_word : (address other word : ℕ) (bytes : ℕ → ℕ)
+    → (address + 8 ≤ other) ⊎ (other + 8 ≤ address)
+    → load 8 address (stored 8 other word bytes) ≡ load 8 address bytes
+other_word address other word bytes = load_unchanged 8 address (stored_writes 8 other word bytes)
+
+abbrev pub task_of : Site → (scratch : ℕ → Bool) → Goal → Task
+task_of site scratch Then = record {
+  site = site;
+  readable = scratch;
+  writable = scratch;
+  Then = Then;
+}
+
+mod _ {site : Site} {scratch : ℕ → Bool} {s : Core} where
+  pub requests_with : {number : ℕ} {Rest : Fragment} {words : List ℕ} {Then : (result : ℕ) → Goal}
+      → Names words (set_register Rax number s).register
+      → ((result : ℕ) (other : Core)
+          → result < 2 ^ 64
+          → SameOn scratch s.bytes other.bytes
+          → (from to : ℕ) → Rest site.at from to
+          → Then result from (resume result other (set_register Rax number s)))
+      → Performs
+          (task_of site scratch (IsRequest site.image scratch words Then))
+          (Calls number ▹ Rest)
+          s
+  requests_with names next = regroups ◁ plainly ◁ record {
+    from = λ code. stops (record {
+      call = record { at = site.at; has_code = site.has_code; next = code.middle; is = code.first };
+      names = names;
+      after = λ result other fits same. next result other fits same _ _ code.rest;
+    });
+  }
+
+  pub requests : {number : ℕ} {Rest : Fragment} {words : List ℕ} {Next : (result : ℕ) → Goal}
+      → Names words (set_register Rax number s).register
+      → ((result : ℕ) (other : Core)
+          → result < 2 ^ 64
+          → SameOn scratch s.bytes other.bytes
+          → Performs
+              (task_of site scratch (Next result))
+              Rest
+              (resume result other (set_register Rax number s)))
+      → Performs
+          (task_of site scratch (
+            IsRequest site.image scratch words
+              λ result. Runs site.image scratch scratch (Next result)))
+          (Calls number ▹ Rest)
+          s
+  requests names next =
+      requests_with names λ result other fits same _ _ code. (next result other fits same).from code
+
+  mod _ {start : Core} {Result : ℕ → Type 0} (frame : HasFrame scratch start)
+      (intact : IsIntact start s) (has_result : Result (s.register Rax)) where
+    pub returns_last : Performs (task_of site scratch (IsBack start Result)) (Is Ret) s
+    returns_last = record {
+      from = λ code.
+          goes_on site.has_code code (rw (intact.0, intact.2) frame.can_return)
+            (rw intact.0 (in_frame frame _ omega))
+            λ _. stops (record {
+              is_back = (rw (intact.0, intact.2), rw intact.0);
+              keeps_registers = intact.1;
+              has_result = has_result;
+            });
+    }
+
+    pub returns :
+        {Rest : Fragment} → Performs (task_of site scratch (IsBack start Result)) (Is Ret ▹ Rest) s
+    returns = record { from = λ code. returns_last.from code.first }
+
+pub checks : {task : Task} {Rest Other : Fragment} {s : Core} {label : Label}
+    → Has Rest label Other
+    → s.register Rax < 2 ^ 64
+    → let next = set_flags (compared (s.register Rax) 0) s in
+      (2 ^ 63 ≤ s.register Rax → Performs task Other next)
+      → (s.register Rax < 2 ^ 63 → Performs task Rest next)
+      → Performs task (JumpsIfFailed label ▹ Rest) s
+checks has fits failed succeeded = regroups (plainly (
+      branches has refl (λ less. failed (grind_qf only (less, fits)))
+        λ more. succeeded (grind_qf only (more, fits))))

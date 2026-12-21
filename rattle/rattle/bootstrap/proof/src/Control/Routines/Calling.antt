@@ -1,0 +1,478 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- One call of a routine.
+
+from Prim.Native.Nat use suc, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use core_of
+from Rattle.assembler.specs.Instructions use CallIndirect, Lea, R11, R15, Rax, Rbp, Rsp
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored
+from Rattle.assembler.specs.Lemmas.Running use assume_valid, from_state
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use
+    Core, effective, push, set_flags, set_register, unknown_flags
+from Rattle.assembler.specs.Running use From, Goal, state_of, the_processor
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.x64_refinement.specs.Convention use
+    HasArguments, HasReturned, Holds, IsStart, Passing, Signature, Taken, after_arguments,
+    arguments_end, next_word, return_address, signature_by, slot_word, stack_slot, take_slot,
+    type_of, word_bytes, word_passing, word_register, word_slot
+from RattleDenotation.Context use performs
+from RattleDenotation.Denotation use Flow, finish_with, or_fault, run_action
+from RattleDenotation.Expressions use Locals
+from RattleDenotation.Operations use Builtin, BuiltinAnswer
+from RattleFunction.Agreement use is_private, lies_on, own_part
+from RattleFunction.Frames use Frame, frames_after
+from RattleFunction.Operations use IsRoutine, at_builtin, maps, routine_result, spawns
+from RattleFunction.Processor use Routine
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use frame_after_others, whose_block
+use RattleFunction.Simulation as Simulation
+from RattleFunction.Simulation use
+    InSync, IsCall, IsReturn, Reaches, State, assumes, by_routine, encoding
+from RattleLanguage.Bytes use Range, end_of, in_range, range
+from RattleLanguage.Syntax use Local, Ty, local_types
+from RattleLanguage.Types use scalar
+from RattleLanguage.Value use BlockId, Value
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Block, Memory
+from RattleMini.Code use assemble, below, emit, given, nothing, size_of, ◌++◌
+from RattleMini.Frames use Home
+from RattleMini.Item use routine_item
+from RattleMini.Statements.Calls use Passed, call_code, pass_all, routine_call
+from RattleMini.Words use address_of
+from RattleMini.X64 use word_code
+from RattleMiniProof.Activation.Accesses use afresh, is_hidden
+from RattleMiniProof.Activation.Changes use
+    arguments_top, is_ordered, is_unreachable, with_others_changes, with_scratch
+from RattleMiniProof.Activation.Trees use along, at_address, performing, world_on
+from RattleMiniProof.Control.Claims use GoesOn, IsAt
+from RattleMiniProof.Control.Passing use FitsWord, IsInWord, keeps_result, stored_elsewhere
+from RattleMiniProof.Control.Returning use passes_word
+from RattleMiniProof.Control.Routines.Words use AreWords, InRegisters, passes_all
+from RattleMiniProof.Control.Running use has_place, run_word, still_has_registers
+from RattleMiniProof.Host use Host, any_view, item_for, runner_of
+from RattleMiniProof.Invariant use
+    Activation, At, Described, HasRegisters, Heap, IsFrame, Ready, Scope, encoding_in, entry_core,
+    frame_pointer, stack_pointer, the_start, world_at
+from RattleMiniProof.Machine.Meaning use CanCompute
+from RattleMiniProof.Machine.Placed use
+    ends_low, first_of, given_code, past, past-join, rest_of, size_of-join, size_of-nothing,
+    was_given
+from RattleMiniProof.Machine.X64.Steps use step
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use ◌>>=◌
+from native.Bool use leb, ltb
+from native.List use drop, get_or, length
+from std.Bool use cond, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev words_taken : ℕ → Taken
+words_taken count = record { words = count; floats = 0; stack = 0 }
+
+abbrev word_parameters : List Value → List Passing
+word_parameters = map λ value. word_passing (type_of value)
+
+next_register : (index : ℕ) → index < 6 → next_word (words_taken index) ≡ word_slot index
+next_register index is_register =
+    let has_room : ltb index 6 ≡ true = grind_qf only is_register in
+    ap (λ b. cond b (word_slot index) (stack_slot 0)) has_room
+
+mod _ {linked : Linked} (this : Activation linked) (memory : Memory) (signature : Signature)
+    (t : Core) (hidden : ℕ → std.Bool.Bool) where
+  abbrev HoldsWord : Value → ℕ → Type 0
+  HoldsWord value word =
+      Holds this.host.setting.program.declarations (encoding_in this memory) value (word_bytes word)
+
+  abbrev PassesWords : List Passing → List Value → Taken → Type 0
+  PassesWords parameters values taken =
+      HasArguments this.host.setting signature t (encoding_in this memory) hidden parameters values
+        taken
+      × ((after_arguments parameters taken).stack ≡ 0)
+
+  passes_words : (values : List Value) (index : ℕ)
+      → InRegisters this memory t.register index values
+      → PassesWords (word_parameters values) values (words_taken index)
+  passes_words [] _ _ = (tt, refl)
+  passes_words (value ∷ rest) index (first, others) =
+      let is_next = next_register index first.0 in
+      let one_more : index + 1 ≡ suc index = omega in
+      let later =
+        subst⁻¹ (PassesWords (word_parameters rest) rest)
+          (ap (λ slot. take_slot slot (words_taken index)) is_next ∙ ap words_taken one_more)
+          (passes_words rest (suc index) others) in
+      subst⁻¹
+        (λ passing. PassesWords (passing ∷ word_parameters rest) (value ∷ rest) (words_taken index))
+        (passes_word (type_of value) first.1)
+        ((subst⁻¹ (λ slot. HoldsWord value (slot_word this.host.setting signature t slot)) is_next
+              (subst
+                (λ own.
+                  Holds own (encoding_in this memory) value
+                    (word_bytes (t.register (word_register index))))
+                this.same_declarations first.2),
+            later.0),
+          later.1)
+
+same_after_push : (index word place : ℕ) (s : Core)
+    → (push word (set_register R11 place s)).register (word_register index)
+      ≡ s.register (word_register index)
+same_after_push (suc (suc (suc (suc (suc _))))) _ _ _ = refl
+same_after_push _ _ _ _ = refl
+
+still_in_registers :
+    {linked : Linked} (this : Activation linked) (memory : Memory) (word place : ℕ) (s : Core)
+    (values : List Value) (index : ℕ)
+    → InRegisters this memory s.register index values
+    → InRegisters this memory (push word (set_register R11 place s)).register index values
+still_in_registers _ _ _ _ _ [] _ _ = tt
+still_in_registers this memory word place s (value ∷ rest) index (first, others) = ((first.0,
+      first.1, subst⁻¹ (IsInWord this memory value) (same_after_push index word place s) first.2),
+    still_in_registers this memory word place s rest (suc index) others)
+
+-- All the routines are called alike, so `overflow` stands for any of them.
+mod _ {linked : Linked} (host : Host linked) (now : State (the_processor (runner_of host))) where
+  abbrev AtAny : List Value → Type 0
+  AtAny arguments =
+      (runner_of host).abi.Passes host.setting now.tables (encoding _ host.setting now)
+        (is_private host.setting now.memory) Routine.overflow arguments now.cpu
+      × ((id : BlockId) (part : Block)
+          → own_part host.setting now.memory id ≡ some part
+          → let top =
+              (runner_of host).abi.frame_top host.setting Routine.overflow arguments now.cpu in
+            lies_on (range top (end_of host.setting.stack - top)) part.addresses ≡ true)
+
+  as_call : {o : Builtin} {routine : Routine} {arguments : List Value}
+      → IsRoutine o routine arguments
+      → Simulation.IsAt _ host.setting routine now × InSync _ host.setting now
+      → AtAny arguments
+      → IsCall _ host.setting routine arguments now
+  as_call spawns facts it = record {
+    is_at = facts.0;
+    in_sync = facts.1;
+    passes = it.0;
+    stack_is_free = it.1;
+  }
+  as_call _ facts it = record {
+    is_at = facts.0;
+    in_sync = facts.1;
+    passes = it.0;
+    stack_is_free = it.1;
+  }
+
+  as_return : {o : Builtin} {routine : Routine} {arguments : List Value}
+      → IsRoutine o routine arguments
+      → (result : Value) (later : State (the_processor (runner_of host)))
+      → IsReturn _ host.setting routine arguments now result later
+      → IsReturn _ host.setting Routine.overflow arguments now result later
+  as_return maps _ _ it = record {
+    in_sync = it.in_sync;
+    returns = it.returns;
+    memory = it.memory;
+    tables = it.tables;
+  }
+  as_return _ _ _ it = record {
+    in_sync = it.in_sync;
+    returns = it.returns;
+    memory = it.memory;
+    tables = it.tables;
+  }
+
+lies_inside : (low high : ℕ) (part : Range)
+    → (low ≤ part.start) × (end_of part ≤ high)
+    → lies_on (range low (high - low)) part ≡ true
+lies_inside low high part place = grind_qf only place
+
+lies_above : (low top high : ℕ) (part : Range)
+    → low ≤ top
+    → top ≤ high
+    → lies_on (range top (high - top)) part ≡ true
+    → lies_on (range low (high - low)) part ≡ true
+lies_above low top high part is_lower is_higher lies = grind_qf only (is_lower, is_higher, lies)
+
+not_in_empty : (start address : ℕ) → ¬ (in_range (range start 0) address ≡ true)
+not_in_empty start address inside = grind_qf only inside
+
+is_past : (top address : ℕ)
+    → top ≤ address
+    → leb top address && not (in_range (range top 0) address) ≡ true
+is_past top address is_above = grind_qf only is_above
+
+mod _ {linked : Linked} (this : Activation linked) (goal : Goal (runner_of this.host))
+    (scope : Scope this) (locals : Locals) (h : Heap) where
+  limits :
+      (this.host.setting.stack.start + 4112 ≤ stack_pointer this)
+      × (stack_pointer this + this.plan.size ≡ frame_pointer this)
+      × (frame_pointer this + 16 ≤ arguments_top this)
+      × (arguments_top this ≤ end_of this.host.setting.stack)
+      × (frame_pointer this + 16 < 2 ^ 47)
+      × (64 ≤ this.plan.homes_end)
+      × (this.plan.homes_end ≤ scope.top)
+      × (scope.top ≤ this.plan.size)
+  limits =
+      let order = is_ordered this in
+      (order.has_reserve, order.has_frame, order.has_return, order.is_inside, order.is_low,
+        omega only order.has_plan, scope.has_top.0, omega only (order.has_plan, scope.has_top))
+
+  blocks_are_above : {bytes : ℕ → ℕ}
+      → IsFrame this scope locals h.memory bytes
+      → (id : BlockId) (part : Block) → own_part this.host.setting h.memory id ≡ some part
+      → lies_on
+          (range (stack_pointer this) (end_of this.host.setting.stack - stack_pointer this))
+          part.addresses
+        ≡ true
+  blocks_are_above frame id part is_own =
+      elim (whose_block frame.is_laid_out.in_frame id part is_own) [
+        | inl is_mine ↦
+            lies_inside (stack_pointer this) (end_of this.host.setting.stack) part.addresses
+              (omega only (scope.has_blocks id part is_mine, limits))
+        | inr is_theirs ↦
+            lies_above (stack_pointer this) (arguments_top this) (end_of this.host.setting.stack)
+              part.addresses (omega only limits) limits.3
+              ((the_start this).stack_is_free id part is_theirs)
+      ]
+
+  mod _ (o : Builtin) (routine : Routine) (arguments : List Value)
+      (is_routine : IsRoutine o routine arguments) (children : BuiltinAnswer o → Computation)
+      (same_frames : frames_after (at_builtin o children this.site.callers) scope.frames
+        ≡ scope.frames) where
+    abbrev Reaching : (pc : ℕ) → Core → Type 0
+    Reaching = From goal (world_on this scope.frames (at_builtin o children this.site.callers) h)
+
+    abbrev Answered : (back : ℕ) → Type 0
+    Answered back =
+        (answer : BuiltinAnswer o) (later : Heap) (u : Core)
+        → Ready this scope locals later.memory u
+        → IsInWord this later.memory (routine_result o answer) (u.register Rax)
+        → At this goal scope.frames (children answer) later back u
+
+    -- The call has pushed its return address.
+    enters : (address back place : ℕ) (s : Core)
+        → this.host.setting.image.entry routine ≡ some address
+        → IsUserAddress back
+        → HasRegisters this s
+        → IsFrame this scope locals h.memory (push back (set_register R11 place s)).bytes
+        → InRegisters this h.memory s.register 0 arguments
+        → Answered back
+        → Reaching address (push back (set_register R11 place s))
+    enters address back place s is_entry is_low has frame are_given answered =
+        let setting = this.host.setting in
+        let rsp = s.register Rsp in
+        let t = set_flags unknown_flags (push back (set_register R11 place s)) in
+        let signature = signature_by word_passing arguments (scalar Ty.unit) in
+        let (has_arguments, no_stack) =
+          passes_words this h.memory signature t (is_private setting h.memory) arguments 0
+            (still_in_registers this h.memory back place s arguments 0 are_given) in
+        let has_top : arguments_end setting signature t ≡ stack_pointer this =
+          omega only (no_stack, limits, has.rsp) in
+        let goes_back : return_address setting signature t ≡ back =
+          omega only (load-stored 8 (rsp - 8) back s.bytes, is_low) in
+        let has_limit : s.register R15 ≡ (entry_core this).register R15 =
+          ap (λ others. get_or others 4 0) has.others in
+        let entered = this.is_entry.is_call.passes in
+        let nobody : RattleLanguage.Value.Callee = record { id = 0; generic_args = [] } in
+        let is_start : IsStart setting signature t (encoding_in this h.memory)
+            (is_private setting h.memory) (any_view nobody) nobody arguments (scalar Ty.unit) =
+          record {
+            has_arguments = has_arguments;
+            has_descriptor = λ _ _. refl;
+            has_result_place = record {
+              is_above = omega only (has_top, limits);
+              each = λ a inside. absurd (not_in_empty _ a inside);
+            };
+            can_return = subst⁻¹ IsUserAddress goes_back is_low;
+            is_aligned =
+                omega only (limits, has.rsp, entered.is_aligned, this.is_planned.is_ordered);
+            has_thread_pointer =
+                ap (λ others. get_or others 3 0) has.others ∙ entered.has_thread_pointer;
+            has_limit = omega only (has_limit, entered.has_limit);
+            is_above_limit = omega only (has_limit, entered.has_limit, limits, has.rsp);
+          } in
+        record {
+          reaches = λ registers steps count shows counts. assumes λ valid.
+              let now =
+                state_of (world_on this scope.frames (at_builtin o children this.site.callers) h)
+                  registers t.bytes steps count in
+              let is_core : core_of this.host.chip now.cpu ≡ t = λ i. record t {
+                register = shows.register i;
+                xmm = shows.xmm i;
+                wide = shows.wide i;
+              } in
+              let is_top : arguments_end setting signature (core_of this.host.chip now.cpu)
+                  ≡ stack_pointer this =
+                ap (arguments_end setting signature) is_core ∙ has_top in
+              by_routine refl is_routine
+                (as_call this.host now is_routine
+                  (is_entry ∙ ap some (sym shows.is_at), frame.is_laid_out.in_frame.agree)
+                  (subst⁻¹
+                      (λ it.
+                        IsStart setting signature it (encoding_in this h.memory)
+                          (is_private setting h.memory) (any_view nobody) nobody arguments
+                          (scalar Ty.unit))
+                      is_core is_start,
+                    λ id part is_own.
+                      subst⁻¹
+                        (λ top.
+                          lies_on (range top (end_of setting.stack - top)) part.addresses ≡ true)
+                        is_top (blocks_are_above frame id part is_own)))
+                λ answer later is_return.
+                  let it = as_return this.host now is_routine _ later is_return in
+                  let u = core_of this.host.chip later.cpu in
+                  let hidden = is_hidden frame.is_laid_out valid.0 in
+                  let keeps = λ (a : ℕ) (is_above : stack_pointer this ≤ a).
+                    is_past (arguments_end setting signature (core_of this.host.chip now.cpu)) a
+                      (omega only (is_above, is_top)) in
+                  let has_returned =
+                    subst
+                      (λ start.
+                        HasReturned setting signature start (encoding _ setting later)
+                          (routine_result o answer)
+                          (this.host.chip.program_counter later.cpu.registers) u)
+                      is_core it.returns in
+                  let ready : Ready this scope locals later.memory u = record {
+                    registers = record {
+                      rsp = omega only (has_returned.is_back.1, limits, has.rsp);
+                      rbp = ap (λ saved. get_or saved 1 0) has_returned.keeps_registers ∙ has.rbp;
+                      others =
+                          ap (λ saved. get_or saved 0 0 ∷ drop 2 saved) has_returned.keeps_registers
+                          ∙ has.others;
+                    };
+                    frame =
+                        with_others_changes frame later.memory u.bytes
+                          (record { keeps = it.memory.same_addresses })
+                          (frame_after_others frame.is_laid_out.in_frame (Described this)
+                            hidden.callers it.memory
+                            (λ a is_above _. keeps a (omega only (is_above, limits))) it.in_sync)
+                          λ a is_own.
+                            it.memory.same_private_bytes a (keeps a (omega only (is_own, limits)))
+                              (hidden.ours a (inl is_own));
+                  } in
+                  let goes_on : At this goal scope.frames (children answer) (afresh later.memory)
+                      (this.host.chip.program_counter later.cpu.registers) u =
+                    at_address (sym (has_returned.is_back.0 ∙ goes_back)) (
+                      answered answer (afresh later.memory) u ready (
+                        subst⁻¹
+                          (λ own.
+                            Holds own (encoding_in this later.memory) (routine_result o answer)
+                              (word_bytes (u.register Rax)))
+                          this.same_declarations has_returned.has_result)) in
+                  let last = λ (frames : List Frame).
+                    state_of (world_at this frames (children answer) (afresh later.memory))
+                      later.cpu.registers later.cpu.bytes (suc steps) count in
+                  subst⁻¹
+                    (λ frames.
+                      Reaches (the_processor (runner_of this.host)) setting goal.Holds
+                        (last frames))
+                    same_frames
+                    (from_state goal (last scope.frames) (omega only counts) goes_on.from);
+        }
+
+    calls : (symbol : Runtime) (passed : List Passed) (home : Home) (from : ℕ) (s : Core)
+        → let code =
+            call_code this.host.places this.plan (address_of (routine_item symbol)) passed home in
+          item_for routine ≡ some (routine_item symbol)
+          → length arguments ≤ 6
+          → IsAt this code from
+          → Ready this scope locals h.memory s
+          → ((bytes : ℕ → ℕ)
+              → IsFrame this scope locals h.memory bytes
+              → ((a : ℕ) → bytes a < 256)
+              → AreWords this h.memory bytes passed arguments)
+          → Answered (past code from)
+          → Reaching from s
+    unfolding call_code CanCompute
+    calls symbol passed home from s has_item are_few code ready words answered =
+        let item = routine_item symbol in
+        let target = word_code this.host.places (address_of item) 0 in
+        let test = leb (this.plan.limit + 8 * (length passed - 6)) this.plan.size in
+        let same = (was_given test target (first_of code)).1 in
+        let first = given_code test target (first_of code) in
+        let tail = assemble [ Lea R11 (below Rbp home.depth), CallIndirect Rax ] in
+        let others =
+          subst (λ c. IsAt this (pass_all 0 passed ++ tail) (past c from)) same (rest_of code) in
+        let placed =
+          has_place {goal = goal} {frames = scope.frames}
+            {thread = at_builtin o children this.site.callers} {h = h} {from = from} ready item
+            first in
+        run_word ready (address_of item) first tt λ t has still _.
+          assume_valid {runner = runner_of this.host} λ valid.
+            passes_all still.frame.is_laid_out passed arguments 0 _ t (omega only are_few)
+              (words t.bytes still.frame valid.well_formed.has_bytes) (first_of others)
+              still.registers.rbp
+              λ u set given_all.
+                let registers = still_has_registers still.registers set.saved in
+                let frame = subst⁻¹ (IsFrame this scope locals h.memory) set.bytes still.frame in
+                let place = effective (below Rbp home.depth) u in
+                let last = first_of (rest_of (rest_of others)) in
+                let back = past (emit (CallIndirect Rax)) _ in
+                let is_target : u.register Rax < 2 ^ 47 =
+                  omega only
+                    (set.rax, has, placed.2, this.host.places_fit item placed.0 placed.1) in
+                step (Lea R11 (below Rbp home.depth)) (first_of (rest_of others)) tt tt refl (
+                  step (CallIndirect Rax) last (is_target, omega only (limits, registers.rsp))
+                    (λ a low high. grind_qf only (
+                      is_unreachable frame.is_laid_out valid.well_formed a
+                        (inr (inl (omega only (low, high, limits, registers.rsp))))))
+                    refl
+                    (enters (u.register Rax) back place u
+                      (this.host.entry routine item _ has_item placed
+                        ∙ ap some (sym (set.rax ∙ has)))
+                      (ends_low last) registers
+                      (with_scratch frame valid.well_formed _ λ a.
+                        by_test (in_range (range (u.register Rsp - 8) 8) a)
+                          (λ inside. inr (inl (grind_qf only (inside, limits, registers.rsp))))
+                          λ outside. inl (
+                            stored_elsewhere 8 (u.register Rsp - 8) back u.bytes a
+                              (grind_qf only outside)))
+                      given_all
+                      (subst Answered
+                        (omega only (ap size_of same,
+                          size_of-join (given test target) (pass_all 0 passed ++ tail),
+                          size_of-join (pass_all 0 passed) tail,
+                          size_of-join (emit (Lea R11 (below Rbp home.depth)))
+                            (emit (CallIndirect Rax) ++ nothing),
+                          size_of-join (emit (CallIndirect Rax)) nothing, size_of-nothing))
+                        answered)))
+
+  pub calling :
+      (o : Builtin) (routine : Routine) (symbol : Runtime) (arguments : List Value)
+      (result : BuiltinAnswer o → Option Value) (passed : List Passed) (target : Local)
+      (home : Home) (rest : Flow → Computation) (from : ℕ) (s : Core)
+      → let code = routine_call this.context this.plan this.host.places symbol passed home in
+        IsRoutine o routine arguments
+        → item_for routine ≡ some (routine_item symbol)
+        → ((next : BuiltinAnswer o → Computation)
+            → frames_after (at_builtin o next this.site.callers) scope.frames ≡ scope.frames)
+        → ((answer : BuiltinAnswer o)
+            → (result answer ≡ some (routine_result o answer)) × FitsWord (routine_result o answer))
+        → length arguments ≤ 6
+        → this.plan.home target ≡ some home
+        → IsAt this code from
+        → Ready this scope locals h.memory s
+        → ((bytes : ℕ → ℕ)
+            → IsFrame this scope locals h.memory bytes
+            → ((a : ℕ) → bytes a < 256)
+            → AreWords this h.memory bytes passed arguments)
+        → GoesOn this goal scope (past code from) rest
+        → At this goal scope.frames
+            (run_action (performs o result) >>= λ value.
+              finish_with this.context (local_types this.f) locals target value >>= rest)
+            h from s
+  unfolding routine_call
+  calling o routine symbol arguments result passed target home rest from s is_routine has_item
+        same_frames has_result are_few is_home code ready words goes_on =
+      let next = λ (value : Value).
+        finish_with this.context (local_types this.f) locals target value >>= rest in
+      let children = λ (answer : BuiltinAnswer o). or_fault (result answer) >>= next in
+      performing next o result (
+        calls o routine arguments is_routine children (same_frames children) symbol passed home from
+          s has_item are_few (first_of code) ready words
+          λ answer later u still holds.
+            along
+              (ap (λ found. or_fault found >>= next) (has_result answer).0
+                ∙ pure-bind (routine_result o answer) next)
+              (keeps_result target home _ rest is_home (rest_of code) still holds
+                (has_result answer).1
+                (subst (λ to. GoesOn this goal scope to rest) (past-join _ _ from) goes_on)))

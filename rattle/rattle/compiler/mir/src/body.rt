@@ -1,0 +1,366 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
+
+//! Statements, and the bodies that hold them.
+
+ghost { from Rattle.mir.specs.Bodies use TakesStatement, append, body_of, statement_of };
+ghost { use Rattle.mir.specs.Internal.Grammar };
+ghost { from Rattle.mir.specs.Internal.Parser use IsWhole, Raw, Writes, raw };
+ghost { use Rattle.mir.specs.Internal.Shapes };
+ghost { from Rattle.mir.specs.Internal.Sound use AcceptsAll, Spells, SpellsAll };
+ghost { from Rattle.mir.types use body-Statement as Statement_variants_ };
+ghost { from RattleLanguage.Syntax use skip, ◌⨾◌ };
+ghost { from RattleLemmas.Tests use IsTrue };
+
+use crate::buffers::ArmBuf;
+use crate::bytes::{Reader, Writer};
+use crate::derive::Pack;
+use crate::list::{Element, List};
+use crate::operator::BulkOp;
+use crate::pack::Pack;
+use crate::pending::Pending;
+use crate::raw::{RawBuf, RawList};
+use crate::rvalue::{FunctionRef, GenericArg, Local, Operand, Place, Rvalue, VectorOp};
+use crate::ty::{Term, Ty};
+use base::ItemId;
+use std::fmt;
+use std::marker::Model;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Pack)]
+pub enum AbortKind {
+    UserAbort,
+    StackOverflow,
+    HeapOverflow,
+    TypeOverflow,
+    TableOverflow,
+}
+
+#[derive(Debug, Drop, Pack)]
+pub struct Arm<'a> {
+    pub keys: List<'a, u128>,
+    pub body: Body<'a>,
+}
+
+#[derive(Debug, Drop, Pack)]
+pub enum Statement<'a> {
+    Assign(Local, Rvalue<'a>),
+    Store(Place<'a>, Operand),
+    Vector(Local, VectorOp<'a>),
+    Bulk(Local, BulkOp, List<'a, Operand>),
+    Call(Local, FunctionRef<'a>, List<'a, Operand>),
+    /// Loads a witness's constant, by its trait and its index there.
+    ReadConstant(Local, GenericArg, ItemId, u32),
+    /// Runs a body with the local pointing to fresh stack memory.
+    WithStorage(Local, Ty, Body<'a>),
+    /// Opens a table of this trait. The body has its witness, and more terms and variables.
+    WithWitness(Operand, ItemId, List<'a, Term<'a>>, List<'a, Ty>, Body<'a>),
+    Cond(Operand, Body<'a>, Body<'a>),
+    /// Takes the first arm whose keys include the integer's bits, or else the last body.
+    Switch(Operand, List<'a, Arm<'a>>, Body<'a>),
+    Block(Body<'a>),
+    Loop(Body<'a>),
+    /// Jumps to the end of an enclosing block or the top of an enclosing loop. The innermost is 0.
+    Exit(u32),
+    Return(Operand),
+    Label(u32),
+    Abort(AbortKind),
+    Unreachable,
+}
+
+impl<'a> Element<'a> for Arm<'a> {
+    fn copy(&self) -> Self {
+        Arm {
+            keys: self.keys.copy(),
+            body: Body {
+                raw: self.body.raw.copy(),
+            },
+        }
+    }
+}
+
+/// A borrowed sequence of statements, which iterates over them.
+#[derive(Drop)]
+pub struct Body<'a> {
+    raw: RawList<'a>,
+    ghost invariant: {
+        AcceptsAll Shapes.statement raw
+    },
+}
+
+impl<'a> Model for Body<'a> {
+    ghost Value = { Raw };
+
+    ghost Body = {
+        λ raw. raw
+    };
+}
+
+impl<'a> Body<'a> {
+    pub fn byte_len(&self) -> usize {
+        self.raw.byte_len()
+    }
+
+    /// The address of its next statement. While its function is loaded, that names the statement
+    /// among all of a program's bodies, so it can stand for a program counter.
+    pub fn address(&self) -> usize {
+        self.raw.bytes().as_ptr().addr()
+    }
+
+    pub fn empty() -> Self
+        ensures { body_of result ≡ skip }
+    {
+        Body {
+            raw: RawList::empty(),
+        }
+    }
+
+    #[inline]
+    pub fn copy(&self) -> Self
+        ensures { result ≡ self.now }
+    {
+        Body {
+            raw: self.raw.copy(),
+        }
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool
+        ensures { IsTrue result ↔ (body_of self.now ≡ skip) }
+    {
+        self.raw.len() == 0
+    }
+
+    /// Compares the bytes.
+    pub fn is_same(&self, other: &Body<'_>) -> bool
+        ensures { IsTrue result → self.now ≡ other.now }
+    {
+        if self.raw.len() != other.raw.len() {
+            return false;
+        }
+        self.raw.bytes() == other.raw.bytes()
+    }
+}
+
+impl<'a, level l> Iterator<l> for Body<'a> {
+    type Item = Statement<'a>;
+
+    ghost next_gives = {
+        λ before item after. Lift {0, l} (TakesStatement before item after)
+    };
+
+    ghost { use Rattle.mir.specs.Bounds as bounds };
+
+    ghost remaining = { record { at_most = λ it. bounds.statement_count (body_of it); shrinks = λ _ _ _ step _. bounds.fewer_statements step.lower } };
+
+    #[inline(always)]
+    fn next(&mut self) -> Option<Statement<'a>> {
+        self.raw.next()
+    }
+}
+
+impl<'a> Clone for Body<'a> {
+    ghost { from Rattle.core.specs.Traits.Clone use always };
+
+    ghost is_clone = { λ source clone. clone ≡ source };
+    ghost exact = { always };
+
+    fn clone(&self) -> Self {
+        Body {
+            raw: self.raw.copy(),
+        }
+    }
+}
+
+impl<'a> Pack<'a> for Body<'a> {
+    #[inline]
+    fn write(&self, out: &mut Writer) {
+        self.raw.write(out);
+    }
+
+    #[inline(always)]
+    fn read(input: &mut Reader<'a>) -> Self {
+        Body {
+            raw: RawList::read(input),
+        }
+    }
+
+    #[inline]
+    fn check(input: &mut Reader<'a>, pending: &mut Pending<'a>) -> bool {
+        let Some(list) = RawList::take(input) else {
+            return false;
+        };
+        pending.add_body(list);
+        true
+    }
+}
+
+/// A body, as it is written.
+///
+/// A nested body is written to a `BodyBuf` of its own. `push` copies it, which takes quadratic time
+/// in deeply nested code. The methods that take a buffer move it instead, and leave it empty.
+#[derive(Drop)]
+pub struct BodyBuf {
+    raw: RawBuf,
+    ghost invariant: {
+        IsWhole Grammar.statement raw × SpellsAll Shapes.statement raw
+    },
+}
+
+impl Model for BodyBuf {
+    ghost Value = { Raw };
+
+    ghost BodyBuf = {
+        λ raw. raw
+    };
+}
+
+// The numbers of these variants of `Statement`.
+const WITH_STORAGE: u8 = 6;
+
+const WITH_WITNESS: u8 = 7;
+
+const COND: u8 = 8;
+
+const SWITCH: u8 = 9;
+
+const BLOCK: u8 = 10;
+
+const LOOP: u8 = 11;
+
+impl BodyBuf {
+    pub fn new() -> Self
+        ensures { body_of result ≡ skip }
+    {
+        BodyBuf { raw: RawBuf::new() }
+    }
+
+    #[inline(always)]
+    pub fn push(&mut self, statement: &Statement<'_>)
+        ensures { body_of self.new ≡ append (body_of self.old) (statement_of statement.now ⨾ skip) }
+    {
+        self.raw.push(statement);
+    }
+
+    pub fn push_storage(&mut self, pointer: Local, ty: Ty, body: &mut BodyBuf)
+        ensures {
+            body_of self.new
+            ≡ append
+                (body_of self.old)
+                (statement_of (Statement_variants_.WithStorage pointer ty body.old) ⨾ skip)
+        }
+    {
+        self.raw.start_variant(WITH_STORAGE);
+        self.raw.write_part(&pointer);
+        self.raw.write_part(&ty);
+        body.move_to(&mut self.raw);
+    }
+
+    pub fn push_witness<'t>(
+        &mut self,
+        table: Operand,
+        id: ItemId,
+        terms: &List<'t, Term<'t>>,
+        variables: &List<'_, Ty>,
+        body: &mut BodyBuf,
+    )
+        ensures {
+            body_of self.new
+            ≡ append (body_of self.old) (
+                statement_of (Statement_variants_.WithWitness table id terms.now variables.now body.old)
+                ⨾ skip)
+        }
+    {
+        self.raw.start_variant(WITH_WITNESS);
+        self.raw.write_part(&table);
+        self.raw.write_part(&id);
+        self.raw.write_part(terms);
+        self.raw.write_part(variables);
+        body.move_to(&mut self.raw);
+    }
+
+    pub fn push_cond(&mut self, test: Operand, on_true: &mut BodyBuf, on_false: &mut BodyBuf)
+        ensures {
+            body_of self.new
+            ≡ append
+                (body_of self.old)
+                (statement_of (Statement_variants_.Cond test on_true.old on_false.old) ⨾ skip)
+        }
+    {
+        self.raw.start_variant(COND);
+        self.raw.write_part(&test);
+        on_true.move_to(&mut self.raw);
+        on_false.move_to(&mut self.raw);
+    }
+
+    pub fn push_switch(&mut self, test: Operand, arms: &mut ArmBuf, otherwise: &mut BodyBuf)
+        ensures {
+            body_of self.new
+            ≡ append
+                (body_of self.old)
+                (statement_of (Statement_variants_.Switch test arms.old otherwise.old) ⨾ skip)
+        }
+    {
+        self.raw.start_variant(SWITCH);
+        self.raw.write_part(&test);
+        arms.move_to(&mut self.raw);
+        otherwise.move_to(&mut self.raw);
+    }
+
+    pub fn push_block(&mut self, body: &mut BodyBuf)
+        ensures {
+            body_of self.new
+            ≡ append (body_of self.old) (statement_of (Statement_variants_.Block body.old) ⨾ skip)
+        }
+    {
+        self.raw.start_variant(BLOCK);
+        body.move_to(&mut self.raw);
+    }
+
+    pub fn push_loop(&mut self, body: &mut BodyBuf)
+        ensures {
+            body_of self.new
+            ≡ append (body_of self.old) (statement_of (Statement_variants_.Loop body.old) ⨾ skip)
+        }
+    {
+        self.raw.start_variant(LOOP);
+        body.move_to(&mut self.raw);
+    }
+
+    pub fn append(&mut self, statements: &mut BodyBuf)
+        ensures { body_of self.new ≡ append (body_of self.old) (body_of statements.old) }
+    {
+        self.raw.move_elements(&mut statements.raw);
+    }
+
+    #[inline]
+    pub(crate) fn move_to(&mut self, out: &mut RawBuf)
+        ensures count { out.new.count ≡ out.old.count }
+        ensures writes { Writes raw self.old out.old.bytes out.new.bytes }
+        ensures spells { Spells Shapes.body out.old.bytes out.new.bytes }
+    {
+        out.move_part(&mut self.raw);
+    }
+
+    /// Keeps the memory, for the next body.
+    pub fn clear(&mut self)
+        ensures { body_of self.new ≡ skip }
+    {
+        self.raw.clear();
+    }
+
+    #[inline]
+    pub fn as_body(&self) -> Body<'_>
+        ensures { result ≡ self.now }
+    {
+        Body {
+            raw: self.raw.as_list(),
+        }
+    }
+}
+
+impl<'a> fmt::Debug for Body<'a> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("..")
+    }
+}

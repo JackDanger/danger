@@ -1,0 +1,729 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! A value comes with what its type says: each number's range, sequence's length and invariant.
+//!
+//! That goes through fields, elements, variants and references. A value that is lent gets them when it
+//! comes back.
+
+mod empty;
+mod generics;
+mod items;
+mod laws;
+mod opened;
+pub(crate) mod reading;
+pub(crate) mod repeated;
+pub(crate) mod shared;
+mod short;
+mod stated;
+mod variants;
+
+use crate::Unsupported;
+use crate::builder::Builder;
+use crate::certificate::known::Entry;
+use crate::flow::joins::unused_name;
+use crate::handles::{Place, Step, Variable};
+use crate::operators::vectors::{Vector, as_vector};
+use crate::ownership::values::{Typed, Value, field_of};
+use crate::terms::expr::{Expr, Exprs, Node};
+use crate::terms::forms::{Borrowed, Form};
+use crate::terms::instances::Type;
+use crate::terms::sizes::Counted;
+use crate::walks::{Fold, Pending, Preorder, Visit};
+use items::ForEach;
+use types::{Access, Head, HeadRef, IntTy, ProofView, Scalar};
+use variants::ByVariant;
+
+/// What one type says, apart from its parts.
+#[derive(Clone, Drop)]
+enum Says<'a> {
+    Nothing,
+    InRange(Scalar),
+    IsChar,
+    /// With its element.
+    HasLength(Expr<'a>, Type<'a>),
+    /// A vector's length, and its lanes' ranges if their type is known.
+    HasLanes(Vector<'a>),
+    Behind(Access, Borrowed<'a>),
+    /// Its length is a `usize`, and a `&mut [T]` will end as long as it is.
+    IsSlice {
+        is_mut: bool,
+        elements: Borrowed<'a>,
+        /// The way to a scalar in each element. If there is one, the length fits an `isize`.
+        to_scalar: Option<Expr<'a>>,
+    },
+    /// Only the second of those, where the function's theorem lacks a slice's layout. With its element.
+    KeepsLength(Type<'a>),
+    /// Only that a `&dyn`'s or a `Box<dyn>`'s model is a tag and the rest.
+    HasTag,
+    /// Its invariant, and perhaps what its fields say.
+    IsValid { shows_fields: bool },
+    /// Its invariant and what its fields say, since it is or holds an opened struct. With the ways to those.
+    IsOpened(Vec<Vec<u32>>),
+    /// The `facts` of its impl of `Owns` or `Model`. With its type arguments.
+    IsStated(Vec<Type<'a>>),
+    /// What its fields say, if it is their variant. With each variant's.
+    HasVariants(Vec<Vec<Type<'a>>>),
+    /// One of those variants.
+    HasFields(Vec<Type<'a>>),
+    /// It has no variants.
+    IsAbsurd,
+}
+
+#[derive(Drop)]
+struct Fact<'a> {
+    name: String,
+    claim: Typed<'a>,
+    /// The halves to take of the checker's fact, where `true` is the second.
+    position: Vec<bool>,
+    for_each: Option<ForEach<'a>>,
+    by_variant: Option<ByVariant<'a>>,
+    /// Whether it can be among a parameter's `T-facts`, which are small and the same at every step.
+    is_plain: bool,
+}
+
+impl<'a> Fact<'a> {
+    fn new(name: String, claim: Typed<'a>, position: Vec<bool>) -> Self {
+        Fact {
+            name,
+            claim,
+            position,
+            for_each: None,
+            by_variant: None,
+            is_plain: true,
+        }
+    }
+
+    fn not_plain(mut self) -> Self {
+        self.is_plain = false;
+        self
+    }
+}
+
+/// A value, or a part of one, whose facts are still to be found.
+#[derive(Drop)]
+struct Part<'a> {
+    ty: Type<'a>,
+    value: Typed<'a>,
+    name: String,
+    /// Within the facts of the innermost element or variant that it is in, if there is one.
+    position: Vec<bool>,
+    counted: Counted,
+}
+
+impl<'a> Part<'a> {
+    fn new(ty: &Type<'a>, value: Typed<'a>, name: String, position: Vec<bool>) -> Self {
+        Part {
+            ty: ty.clone(),
+            value,
+            name,
+            position,
+            counted: Counted::Shown,
+        }
+    }
+
+    /// It stands for every element of something.
+    fn item(x: &'a Exprs, ty: &Type<'a>, name: String) -> Self {
+        let mut item = Part::new(ty, Typed::fixed(x.the("item")), name, Vec::new());
+        item.counted = Counted::Nested;
+        item
+    }
+}
+
+fn flattened<'a>(lists: Vec<Vec<Fact<'a>>>) -> Vec<Fact<'a>> {
+    let mut all = Vec::new();
+    for mut facts in lists {
+        all.append(&mut facts);
+    }
+    all
+}
+
+/// The position of one half of the fact at this one.
+fn half(position: &[bool], is_second: bool) -> Vec<bool> {
+    let mut longer = position.to_vec();
+    longer.push(is_second);
+    longer
+}
+
+impl<'a> Builder<'a> {
+    // Where values are bound
+
+    /// Adds the facts of a variable that has just been set.
+    pub(crate) fn note_facts(
+        &mut self,
+        entry: Entry<'a>,
+        name: &str,
+        variable: Variable<'a>,
+        ty: &Type<'a>,
+        value: Value<'a>,
+    ) {
+        if self.leaves_out(ty) {
+            return;
+        }
+        let (x, facts) = (self.exprs, self.facts_at(ty, value.typed, name));
+        if !facts.is_empty() && self.lasts(ty) && self.is_in_local(variable) {
+            let found = x.call("in_local", &[self.local(variable), x.list(&[])]);
+            let all = self.recall(ty, found);
+            let proofs = self.witnesses_of_facts((ty, name, value), &facts, all);
+            self.add_facts(entry, &facts, &proofs);
+        }
+    }
+
+    /// Adds the facts that goals lack of these places, as the entry `ranges-NAME`.
+    pub(crate) fn note_new_facts(
+        &mut self,
+        name: &str,
+        places: &[Place<'a>],
+    ) -> Result<(), Unsupported> {
+        let mut entry = None;
+        for place in places {
+            if !self.is_at_hand(*place) {
+                continue;
+            }
+            let ty = self.type_of(*place);
+            if self.leaves_out(&ty) {
+                continue;
+            }
+            let (value, own_name, mut facts) = (
+                self.value_at(*place),
+                self.place_name(*place),
+                Vec::new(),
+            );
+            for fact in self.facts_at(&ty, value.typed, &own_name) {
+                if !self.is_known(fact.claim.term) {
+                    facts.push(fact);
+                }
+            }
+            if facts.is_empty() {
+                continue;
+            }
+
+            let found = self.locate(*place, 0, false)?;
+            let all = self.recall(&ty, found);
+            let own = match entry {
+                Some(it) => it,
+                None => self.begin_entry(&format!("ranges-{name}")),
+            };
+            entry = Some(own);
+            let proofs = self.witnesses_of_facts((&ty, &own_name, value), &facts, all);
+            self.add_facts(own, &facts, &proofs);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn note_all_new_facts(&mut self, name: &str) -> Result<(), Unsupported> {
+        let mut places = Vec::new();
+        for it in &self.state.variables {
+            places.push(self.function.places().of(it.variable));
+        }
+        self.note_new_facts(name, &places)
+    }
+
+    /// Whether the facts of a value of this type aren't wanted. That it has no values is of use without goals.
+    fn leaves_out(&mut self, ty: &Type<'a>) -> bool {
+        self.tables.leaves_out_facts
+            && !matches!(self.part_says(ty, Counted::Shown).0, Says::IsAbsurd)
+    }
+
+    /// Whether the author has something to give or prove, or is likely to, or another proof reads the contract off this one.
+    fn has_asked(&self) -> bool {
+        let (asked, resources, summary) = (&self.asked, &self.resources, self.own.summary());
+        !asked.goals.is_empty()
+            || self.has_given()
+            || summary.has_ensures
+            || summary.never_panics && self.own.clauses().has_ensures
+            || resources.hands.has_any()
+            || asked.reading.is_some()
+            || !asked.choices.is_empty()
+            || !asked.givens.is_empty() && !self.has_trivial_invariants()
+            || !resources.hands.hypotheses.is_empty()
+            || !resources.lock_tables.missing_measures.is_empty()
+            || !self.hand_names().is_empty()
+    }
+
+    /// Then the function has to be walked again.
+    pub(crate) fn check_has_facts(&self) -> Result<(), Unsupported> {
+        if self.tables.leaves_out_facts && self.has_asked() {
+            return self.unsupported("a goal that lacks the facts of its values");
+        }
+        Ok(())
+    }
+
+    fn recall(&mut self, ty: &Type<'a>, found: Expr<'a>) -> Expr<'a> {
+        self.row(ty).has_facts = true;
+        let number = self.type_number(ty);
+        self.step("recall_facts", &[self.exprs.number(number), found]);
+        self.assume("facts")
+    }
+
+    /// Of a local whose type says just one thing.
+    pub(crate) fn recall_only_fact(&mut self, variable: Variable<'a>, ty: &Type<'a>) -> Expr<'a> {
+        let x = self.exprs;
+        x.lowered(self.recall(ty, x.call("in_local", &[self.local(variable), x.list(&[])])))
+    }
+
+    /// Of the array that a local refers to.
+    pub(crate) fn recall_array_length(
+        &mut self,
+        variable: Variable<'a>,
+        ty: &Type<'a>,
+    ) -> Expr<'a> {
+        let x = self.exprs;
+        let all = self.recall(ty, x.call("in_local", &[self.local(variable), x.list(&[])]));
+        x.lowered(x.field(all, "0"))
+    }
+
+    /// Of an integer or a `char` in a local.
+    pub(crate) fn recall_range(&mut self, variable: Variable<'a>) -> Expr<'a> {
+        let (x, bound) = (self.exprs, &self.binding(variable));
+        let facts = self.recall(
+            &bound.ty,
+            x.call("in_local", &[self.local(variable), x.list(&[])]),
+        );
+        match bound.ty.head {
+            Head::Scalar(Scalar::Char) => x.lowered(x.field(facts, "0")),
+            _ => x.lowered(facts),
+        }
+    }
+
+    /// That a `&dyn` or a `Box<dyn>` in a local has the value that its methods' clauses see.
+    pub(crate) fn recall_tag(&mut self, variable: Variable<'a>, ty: &Type<'a>) -> Expr<'a> {
+        let (x, is_tagged) = (self.exprs, self.recall_only_fact(variable, ty));
+        x.along(self.decode(ty, x.on(is_tagged)))
+    }
+
+    /// Two places can have one name, as a variable and the value that is assigned to it do.
+    fn add_facts(&mut self, entry: Entry<'a>, facts: &[Fact<'a>], proofs: &[Expr<'a>]) {
+        let mut names = self.part_names(entry);
+        for (fact, proof) in facts.iter().zip(proofs.iter()) {
+            let name = unused_name(&fact.name, &mut names);
+            self.add_written_part(entry, &name, fact.claim.term, *proof);
+            let claim = self.exprs.as_written(fact.claim.term);
+            self.asked.parts.set_of_a_type(claim);
+        }
+    }
+
+    pub(crate) fn is_known(&self, claim: Expr<'a>) -> bool {
+        self.known_proof(claim).is_some()
+    }
+
+    pub(crate) fn known_proof(&self, claim: Expr<'a>) -> Option<Expr<'a>> {
+        let written = self.exprs.as_written(claim);
+        self.asked.parts.of_type(written, &self.state.path)
+    }
+
+    pub(crate) fn lasts(&self, ty: &Type<'a>) -> bool {
+        for region in &self.lifetimes_in(ty) {
+            if self.has_ended(*region) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Whether the function has all of its value, and goals can see that.
+    fn is_at_hand(&self, place: Place<'a>) -> bool {
+        (self.is_in_memory(place) || self.is_whole_local(place))
+            && self.is_all_there(place)
+            && self.is_reached(place)
+    }
+
+    pub(crate) fn is_all_there(&self, place: Place<'a>) -> bool {
+        let (places, state) = (self.function.places(), &self.state);
+        matches!(state.binding(places.root(place)), Some(it) if it.has_value && self.lasts(&it.ty))
+            && !self.overlaps_a_loan(place)
+            && !self.overlaps_one_of(&state.maybe_moved, place)
+            && !self.overlaps_one_of(&state.pinned, place)
+            && !self.is_pinned_place(place)
+            && !self.is_broken_inside(place)
+            && !self.is_guarded_inside(place)
+    }
+
+    fn overlaps_a_loan(&self, place: Place<'a>) -> bool {
+        for loan in &self.state.loans {
+            if self.contains(place, loan.place) || self.contains(loan.place, place) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn overlaps_one_of(&self, others: &[Place<'a>], place: Place<'a>) -> bool {
+        for other in others {
+            if self.contains(place, *other) || self.contains(*other, place) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(crate) fn is_reached(&self, place: Place<'a>) -> bool {
+        let mut next = place;
+        while let Some((parent, step)) = self.function.places().split(next) {
+            let is_there = match field_of(step) {
+                Some(_) if self.variant_count(parent) == 1 => !self.needs_opening(parent),
+                Some((variant, _)) =>
+                    matches!(self.state.variant_at(parent), Some(it) if it.variant == variant),
+                None => step == Step::Deref && self.is_mut(parent),
+            };
+            if !is_there {
+                return false;
+            }
+            next = parent;
+        }
+        true
+    }
+
+    // What a type says
+
+    fn says(&self, ty: &Type<'a>) -> Says<'a> {
+        let head = ty.head;
+        match head {
+            Head::Scalar(Scalar::Unit | Scalar::Bool) => Says::Nothing,
+            Head::Scalar(Scalar::Int(IntTy::Usize | IntTy::Isize))
+                if self.state.machine.is_none() => { Says::Nothing }
+            Head::Scalar(Scalar::Char) => Says::IsChar,
+            Head::Scalar(scalar) => Says::InRange(scalar),
+            _ if let Form::Array { element, length } = ty.form() => {
+                Says::HasLength(self.constant(length), element.clone())
+            }
+            _ if let Some(vector) = as_vector(ty) => self.vector_says(ty, vector),
+            _ if let Form::Reference(access @ (Access::Shared | Access::Unique), it) = ty.form() =>
+                { Says::Behind(*access, it.clone()) }
+            _ if let Form::Slice { is_mut, elements } = ty.form() => {
+                self.slice_says(head, *is_mut, elements)
+            }
+            _ if matches!(self.object_access(ty), Ok(false)) => Says::HasTag,
+            _ if self.freeing(ty).is_some() => Says::HasTag,
+            _ if let Some(arguments) = self.stated_arguments(ty) => Says::IsStated(arguments),
+            _ if !self.knows_fields(ty) || !self.knows_associated_types(ty) => Says::Nothing,
+            _ if self.is_declared_here(ty) && self.has_no_variants(ty) => Says::IsAbsurd,
+            _ if self.is_declared_here(ty) && !self.has_model(ty.named) => {
+                let is_enum = matches!(self.definition(ty.named), Some(it) if it.is_enum());
+                Says::IsValid {
+                    shows_fields: !is_enum && !self.is_recursive(ty.named),
+                }
+            }
+            _ => Says::Nothing,
+        }
+    }
+
+    fn slice_says(&self, head: Head, is_mut: bool, elements: &Borrowed<'a>) -> Says<'a> {
+        match head {
+            Head::Named(id) if self.planned.uses().contains(&goals::Use::Layout(id)) => {
+                Says::IsSlice {
+                    is_mut,
+                    elements: elements.clone(),
+                    to_scalar: self.way_to_itself(&elements.target),
+                }
+            }
+            _ if is_mut => Says::KeepsLength(elements.target.clone()),
+            _ => Says::Nothing,
+        }
+    }
+
+    fn vector_says(&self, ty: &Type<'a>, vector: Vector<'a>) -> Says<'a> {
+        match ty.head {
+            Head::Named(id) if self.planned.uses().contains(&goals::Use::Ownership(id)) =>
+                Says::HasLanes(vector),
+            _ => Says::Nothing,
+        }
+    }
+
+    /// A field's associated type is found in an impl, which a function that only passes the value on may not assume.
+    fn knows_associated_types(&self, ty: &Type<'a>) -> bool {
+        let HeadRef::Named(data) = ty.named else {
+            return true;
+        };
+        let mut projects = false;
+        for written in data.item().types() {
+            projects |= matches!(written.head(), Head::Part(_));
+        }
+
+        let mut walk = Preorder::of_all(&ty.parts);
+        while projects
+            && let Some(part) = walk.next()
+        {
+            if let Head::Impl(id) = part.head {
+                if !self.planned.uses().contains(&goals::Use::Impl(id)) {
+                    return false;
+                }
+                walk.enter(&part.parts);
+            }
+        }
+        true
+    }
+
+    fn has_no_variants(&self, ty: &Type<'a>) -> bool {
+        ty.head == Head::Never
+            || matches!(self.definition(ty.named), Some(it) if it.is_enum() && it.variants().is_empty())
+    }
+
+    /// Whether it is just its fields, and the function's theorem may assume that.
+    pub(crate) fn is_declared_here(&self, ty: &Type<'a>) -> bool {
+        let id = match (ty.head, self.definition(ty.named)) {
+            (Head::Named(id), Some(it)) if it.proof_view() != ProofView::Custom => id,
+            (Head::Tuple, _) => statements::tuple_id(ty.parts.len()),
+            (Head::Never, _) => statements::never_id(),
+            _ => return false,
+        };
+        let uses = self.planned.uses();
+        uses.contains(&goals::Use::Layout(id))
+            && (uses.contains(&goals::Use::Ownership(id)) || self.plan.has_meaning(id))
+    }
+
+    /// As `says_as`, for a value inside another. It is `Nothing` if no part has a fact, or if it has more than
+    /// `max_type_size` parts. Those get their facts when they are bound.
+    fn part_says(&mut self, ty: &Type<'a>, mut counted: Counted) -> (Says<'a>, Counted) {
+        let mut size = self.size_of_value(ty, counted);
+        if size.is_none() && counted == Counted::Shown {
+            counted = Counted::Nested;
+            size = self.size_of_value(ty, counted);
+        }
+        match size {
+            Some(it) if it.has_fact => self.says_as(ty, counted),
+            _ => (Says::Nothing, counted),
+        }
+    }
+
+    /// As `says`, and with which parts count inside it.
+    fn says_as(&mut self, ty: &Type<'a>, counted: Counted) -> (Says<'a>, Counted) {
+        let says = self.says(ty);
+        let says = self.with_short_slices(says);
+        let is_enum = matches!(
+            says,
+            Says::IsValid {
+                shows_fields: false
+            }
+        );
+        if is_enum
+            && counted == Counted::Shown
+            && let Some(each) = self.variants_shown(ty)
+        {
+            return (Says::HasVariants(each), Counted::Nested);
+        }
+        let is_direct = matches!(says, Says::Behind(..) | Says::IsValid { .. });
+        (says, if is_direct { counted } else { Counted::Nested })
+    }
+
+    /// The parts that show, which of theirs count, and whether it has a fact of its own.
+    pub(crate) fn parts_and_fact(
+        &mut self,
+        ty: &Type<'a>,
+        counted: Counted,
+    ) -> (Vec<Type<'a>>, Counted, bool) {
+        let (says, inside) = self.says_as(ty, counted);
+        let has_fact = match &says {
+            Says::InRange(_)
+            | Says::IsChar
+            | Says::HasLength(..)
+            | Says::HasLanes(_)
+            | Says::IsSlice { .. }
+            | Says::KeepsLength(_)
+            | Says::IsStated(_)
+            | Says::IsAbsurd => true,
+            Says::IsValid { shows_fields } => *shows_fields && self.has_invariant(ty.head),
+            _ => false,
+        };
+        (self.parts_shown(ty, &says), inside, has_fact)
+    }
+
+    fn parts_shown(&mut self, ty: &Type<'a>, says: &Says<'a>) -> Vec<Type<'a>> {
+        match says {
+            Says::Behind(_, it) => vec![it.target.clone()],
+            Says::IsSlice { elements, .. } => vec![elements.target.clone()],
+            Says::HasLength(_, element) => vec![element.clone()],
+            Says::IsStated(arguments) => stated::each_twice(arguments),
+            Says::HasVariants(each) => variants::all_fields(each),
+            Says::HasFields(fields) => fields.clone(),
+            Says::IsValid { shows_fields: true } | Says::IsOpened(_) => self
+                .field_types(ty)
+                .pop()
+                .unwrap_or_default(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn facts_at(&mut self, ty: &Type<'a>, value: Typed<'a>, name: &str) -> Vec<Fact<'a>> {
+        self.facts_in(Part::new(ty, value, String::from(name), Vec::new()))
+    }
+
+    fn facts_in(&mut self, whole: Part<'a>) -> Vec<Fact<'a>> {
+        let (mut fold, mut visit) = (Fold::new(), Visit::Enter(whole));
+        loop {
+            visit = match visit {
+                Visit::Enter(part) => {
+                    let (says, inside) = self.part_says(&part.ty, part.counted);
+                    let mut inner = Vec::new();
+                    for mut it in self.inner_parts(&part, &says) {
+                        it.counted = inside;
+                        inner.push(it);
+                    }
+                    fold.after(inner, (part, says))
+                }
+                Visit::Leave(waiting, inner) => {
+                    let (part, says) = waiting;
+                    fold.value(self.all_facts(&part, &says, inner))
+                }
+                Visit::Done(facts) => return facts,
+            };
+        }
+    }
+
+    /// From those of each inner part.
+    fn all_facts(
+        &self,
+        part: &Part<'a>,
+        says: &Says<'a>,
+        inner: Vec<Vec<Fact<'a>>>,
+    ) -> Vec<Fact<'a>> {
+        let mut facts = self.own_facts(part, says);
+        let mut others = match says {
+            Says::HasLength(_, element) => self.for_each_item(part, element, flattened(inner)),
+            Says::IsSlice {
+                is_mut,
+                elements,
+                ..
+            } => {
+                let list = part.elements(self.exprs, *is_mut);
+                self.for_each_item(&list, &elements.target, flattened(inner))
+            }
+            Says::IsStated(types) => self.stated_facts(part, types, &inner),
+            Says::HasVariants(each) => self.variant_facts(part, each, inner),
+            _ => flattened(inner),
+        };
+        facts.append(&mut others);
+        facts
+    }
+
+    fn own_facts(&self, part: &Part<'a>, says: &Says<'a>) -> Vec<Fact<'a>> {
+        let (x, value, name, position) = (self.exprs, part.value, &part.name, &part.position);
+        match says {
+            Says::InRange(scalar) if !self.is_constant(value.term) => {
+                let claim = self.in_range(*scalar, value).raised(x);
+                vec![Fact::new(name.clone(), claim, position.clone())]
+            }
+            Says::IsChar if !self.is_constant(value.term) => {
+                let in_range = self.in_range(Scalar::Int(IntTy::U32), value).raised(x);
+                let is_char = Typed::apply(x, x.library("IsChar"), &[value]).raised(x);
+                vec![
+                    Fact::new(name.clone(), in_range, half(position, false)),
+                    Fact::new(format!("{name}-is_char"), is_char, half(position, true)),
+                ]
+            }
+            Says::IsAbsurd if self.known_absurdity().is_none() => {
+                let claim = Typed::fixed(x.library("Never"));
+                vec![Fact::new(name.clone(), claim, half(position, true)).not_plain()]
+            }
+            Says::IsValid { shows_fields: true } if self.has_invariant(part.ty.head) => {
+                let claim = Typed::apply(x, self.part_of_type(&part.ty, "invariant"), &[value]);
+                let fact = Fact::new(format!("{name}-invariant"), claim, half(position, false));
+                vec![fact.not_plain()]
+            }
+            Says::HasLength(length, _) if self.is_named(value.term) => {
+                vec![self.length_fact(part, *length, half(position, false))]
+            }
+            Says::HasLanes(vector) if self.is_named(value.term) => self.lane_facts(part, vector),
+            Says::IsSlice {
+                is_mut,
+                elements,
+                to_scalar,
+            } => self.slice_facts(part, *is_mut, &elements.target, to_scalar.is_some()),
+            Says::KeepsLength(element) if self.is_named(value.term) => {
+                vec![self.last_length(part, element, position.clone())]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn length_fact(&self, list: &Part<'a>, length: Expr<'a>, position: Vec<bool>) -> Fact<'a> {
+        let x = self.exprs;
+        let own = Typed::apply(x, x.library("list_length"), &[list.value]);
+        let claim = self.equation(x.library("Natural"), own, Typed::fixed(length));
+        Fact::new(format!("{}-length", list.name), claim.raised(x), position)
+    }
+
+    fn lane_facts(&self, lanes: &Part<'a>, vector: &Vector<'a>) -> Vec<Fact<'a>> {
+        let (x, count, position) = (self.exprs, self.constant(&vector.count), &lanes.position);
+        let Head::Scalar(lane) = vector.lane.head else {
+            return vec![self.length_fact(lanes, count, position.clone())];
+        };
+
+        let arguments = [self.sort(lane), Typed::fixed(count), lanes.value];
+        let claim = Typed::apply(x, x.library("LanesInRange"), &arguments).raised(x);
+        vec![
+            self.length_fact(lanes, count, half(position, false)),
+            Fact::new(format!("{}-lanes", lanes.name), claim, half(position, true)),
+        ]
+    }
+
+    fn inner_parts(&mut self, part: &Part<'a>, says: &Says<'a>) -> Vec<Part<'a>> {
+        match says {
+            Says::Behind(access, it) => {
+                let field = if *access == Access::Shared {
+                    "now"
+                } else {
+                    "old"
+                };
+                let referent = part.value.field(self.exprs, field);
+                vec![Part::new(
+                    &it.target,
+                    referent,
+                    part.name.clone(),
+                    part.position.clone()
+                )]
+            }
+            Says::HasLength(_, element) => self.any_item(part, element),
+            Says::IsSlice {
+                is_mut,
+                elements,
+                ..
+            } => { self.any_item(&part.elements(self.exprs, *is_mut), &elements.target) }
+            Says::IsStated(arguments) => self.any_arguments(part, arguments),
+            Says::HasVariants(each) => self.any_fields(part, each),
+            Says::IsValid { .. } => {
+                let fields = self.parts_shown(&part.ty, says);
+                self.field_parts(part, &fields)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn field_parts(&self, whole: &Part<'a>, fields: &[Type<'a>]) -> Vec<Part<'a>> {
+        let (name, mut position, mut parts) = (&whole.name, whole.position.clone(), Vec::new());
+        for (index, ty) in fields.iter().enumerate() {
+            position.push(true);
+            let inner = match self.definition(whole.ty.named) {
+                Some(it) => format!("{name}-{}", self.own_field_name(it, index)),
+                None => format!("{name}-field-{index}"),
+            };
+            let field = self.member(&whole.ty, whole.value, index);
+            parts.push(Part::new(ty, field, inner, half(&position, false)));
+        }
+        parts
+    }
+
+    fn is_constant(&self, term: Expr<'a>) -> bool {
+        let mut pending = Pending::of(term);
+        while let Some(part) = pending.next() {
+            match self.exprs.node(part) {
+                Node::Apply(function, argument) => {
+                    pending.enter_one(argument);
+                    pending.enter_one(function);
+                }
+                Node::Global(..) | Node::GlobalAt(..) | Node::LevelNumber(_) | Node::Number(_) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Any other value was computed from these, and goals have its expression.
+    fn is_named(&self, term: Expr<'a>) -> bool {
+        let (x, mut root) = (self.exprs, term);
+        while let Node::Project(whole, _) = x.node(root) {
+            root = whole;
+        }
+        matches!(x.node(root), Node::Known(..) | Node::Bound(_))
+    }
+}

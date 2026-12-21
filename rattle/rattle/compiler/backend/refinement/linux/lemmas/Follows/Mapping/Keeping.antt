@@ -1,0 +1,127 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A window stays until its thread leaves the kernel.
+
+from Prim.Native.Nat use ℕ, ◌/◌
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Layouts use by_cases
+from Rattle.linux.specs.Lemmas.Follows.Mapping.Windows use InWindow, Opens, in_window
+from Rattle.linux.specs.Lemmas.Follows.Relation use IsThread, RealThread, Tied, paging, working
+from Rattle.linux.specs.Lemmas.Follows.Scene use
+    IsScene, Knows, Local, Moves, Scene, Setup, processor_of, sleeps_on
+from Rattle.linux.specs.Lemmas.Follows.Space use frame_for, layout_of
+from RattleFunction.Processor use Processor
+from RattleLanguage.Options use is_some
+from RattleMemory.Memory use ThreadId
+from RattleThreads.Kernel use waits
+from RattleThreads.Machine use Task, asleep, in_kernel, woken_up
+use X86.Base.Table
+from X86.Machine.Memory use Memory
+from X86.State.Translation use AccessKind
+from X86User.Linux.State use UserPage
+from X86User.Machine.UserMachine use Thread, Threads-get
+from std.Bool use Bool, false, false≢true, true
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+sleeper_has_none : {processor : Processor} (task : Task processor) (address : ℕ)
+    → is_some (sleeps_on task) ≡ true
+    → (in_window task address ≡ false) × (in_window (woken_up task) address ≡ false)
+sleeper_has_none (in_kernel _ (waits _ _ _) (asleep _)) _ _ = (refl, refl)
+sleeper_has_none _ _ never = absurd (false≢true never)
+
+has_entry : (kind : AccessKind) (found : Option UserPage) (frame : ℕ)
+    → frame_for kind found ≡ some frame
+    → is_some found ≡ true
+unfolding frame_for
+has_entry _ (some _) _ _ = refl
+has_entry _ none frame never = absurd (none-ne-some frame never)
+
+mod _ {setup : Setup} where
+  abbrev pub HasWindow : Scene setup → (slot page : ℕ) → Type 0
+  HasWindow now = InWindow setup.loading now.seats now.process.tasks
+
+  -- Each page that has opened is in this slot's window.
+  abbrev pub OpensFor : (slot : ℕ) (now later : Scene setup) → Type 0
+  OpensFor slot now later =
+      (kind : AccessKind) (page frame : ℕ)
+      → frame_for kind (Table.get later.kernel.pages page) ≡ some frame
+      → (frame_for kind (Table.get now.kernel.pages page) ≡ some frame) ⊎ HasWindow later slot page
+
+  known_window : {slot : ℕ} {local : Local setup} {now : Scene setup}
+      → Knows slot local now
+      → (address : ℕ)
+      → in_window (now.process.tasks local.id) address ≡ in_window local.task address
+  known_window {local} knows address =
+      let at = λ (task : Task (processor_of setup)). in_window task address in
+      elim knows.task [
+        | inl same ↦ ap at same
+        | inr woken ↦
+            let closed = sleeper_has_none local.task address woken.0 in
+            ap at woken.1 ∙ closed.1 ∙ sym closed.0
+      ]
+
+  pub window_moves : {slot : ℕ} {old new : Local setup} {now later : Scene setup}
+      → Knows slot old now
+      → Knows slot new later
+      → ((address : ℕ) → in_window old.task address ≡ true → in_window new.task address ≡ true)
+      → (page : ℕ) → HasWindow now slot page
+      → HasWindow later slot page
+  window_moves {old} {new} {now} before after keeps _ (id, seated, is_low, inside) = (new.id,
+      after.seat, is_low,
+      λ address within.
+        let same = some-injective old.id id (sym before.seat ∙ seated) in
+        let (unloaded, no_entry, was) = inside address within in
+        (unloaded, no_entry,
+          known_window after address
+            ∙ keeps address (
+                sym (known_window before address)
+                ∙ ap (λ who. in_window (now.process.tasks who) address) same
+                ∙ was)))
+
+  pub opens_for : {slot : ℕ} {local : Local setup} (now : Scene setup) {later : Scene setup}
+      → IsScene later
+      → Knows slot local later
+      → Opens setup.loading (layout_of now.kernel) (layout_of later.kernel) (in_window local.task)
+      → OpensFor slot now later
+  opens_for {local = local} _ scene knows opens kind page frame found =
+      elim (opens kind page frame found) [
+        | inl old ↦ inl old
+        | inr (not_read_only, new) ↦ inr (local.id, knows.seat,
+            (scene.layout.is_low page (has_entry kind _ frame found)).1,
+            λ address within.
+              let (unloaded, inside) = new address within in
+              let vdso = scene.layout.has_vdso in
+              (unloaded,
+                by_cases (setup.loading.clock.is_entry address)
+                  (λ is_entry. absurd (false≢true (
+                      sym not_read_only
+                      ∙ (vdso.has_pages page
+                          (rw within at (vdso.has_clock address is_entry).0)).0)))
+                  λ not_entry. not_entry,
+                known_window knows address ∙ inside))
+      ]
+
+  thread_knows :
+      {now : Scene setup} {slot : ℕ} (thread : RealThread) (has_retired : Bool) (id : ThreadId)
+      → IsThread now slot thread has_retired
+      → now.seats slot ≡ some id
+      → (local : Local setup) × Knows slot local now
+  thread_knows Thread.absent _ id it seated = absurd (none-ne-some id (sym it.1 ∙ seated))
+  thread_knows (Thread.inKernel _ _) _ _ (_, working _ stay inside _) _ = (stay.local, inside.knows)
+  thread_knows (Thread.inKernel _ _) _ _ (_, paging _ _ _ _ _ inside _ _) _ = (_, inside.knows)
+  thread_knows (Thread.ready _) _ _ it _ = (_, it.2)
+  thread_knows (Thread.running _ _ _) _ _ it _ = (_, it.2)
+
+  pub other_window_stays :
+      {threads : List RealThread} {memory : Memory ℕ} {now later : Scene setup} {retired : ℕ → Bool}
+      → Tied threads memory now retired
+      → (other : ℕ) → ((local : Local setup) → Knows other local now → Knows other local later)
+      → (page : ℕ) → HasWindow now other page
+      → HasWindow later other page
+  other_window_stays {threads} {retired} tied other keeps page has =
+      let (local, knows) =
+        thread_knows (Threads-get threads other) (retired other) has.0 (tied.each other) has.1 in
+      window_moves knows (keeps local knows) (λ _ it. it) page has

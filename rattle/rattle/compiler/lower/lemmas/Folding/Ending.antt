@@ -1,0 +1,303 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How a thread that runs alone, with no event, comes to an end.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌
+from RattleDenotation.Operations use abort, on_world, plain, reserve
+from RattleDenotation.Platform use Event
+from RattleDenotation.Program use Program, enter
+from RattleLanguage.MemoryOp use
+    MemoryAnswer, MemoryOp, allocate_stack, find_static, free_stack, load, store
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use AbortKind, heap_overflow, type_overflow, user_abort
+from RattleLanguage.Value use Value
+from RattleLists.Cases use not_none, same_some
+from RattleMachine.Fairness use HasTurn, IsFair, NeverHalts, Run, mover
+from RattleMachine.History use Access, History, record_access
+from RattleMachine.Machine use
+    Outcome, State, Step, StepBy, Steps, aborted, cleans_up, ending, exhausts, faulted, first_step,
+    halted, halts, is_asleep, moves, no_steps, pauses, performs, returned, running, runs_out,
+    schedules, stopped, violates, wakes_up
+from RattleMachine.Thread use Thread, ThreadStep, at_node, calls, chooses, reserves, returns
+from RattleMachine.World use Sleeper, World, perform_plain, plain_access, refusals
+from RattleMemory.Memory use Memory, MemoryChoice, perform_memory
+from RattleMemory.Result use Result, done, impossible, undefined, ◌>>=◌
+from RattleMemory.ThreadLocals use cleanup
+from RattleTrees.Node use Choice, choose, fault, op, ret
+from RattleTrees.Tree use root
+from native.List use get_elem?
+from std.Bool use false, false≢true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsSilent : MemoryOp → Type 0
+IsSilent (load _ _ _) = Unit
+IsSilent (store _ _ _ _) = Unit
+IsSilent (allocate_stack _ _) = Unit
+IsSilent (free_stack _ _) = Unit
+IsSilent (find_static _) = Unit
+IsSilent _ = ⊥
+
+no_refusal : (o : MemoryOp) (answer : MemoryAnswer o) (trace : List Event)
+    → IsSilent o
+    → refusals o answer trace ≡ trace
+no_refusal (load _ _ _) _ _ _ = refl
+no_refusal (store _ _ _ _) _ _ _ = refl
+no_refusal (allocate_stack _ _) _ _ _ = refl
+no_refusal (free_stack _ _) _ _ _ = refl
+no_refusal (find_static _) _ _ _ = refl
+no_refusal _ _ _ never = absurd never
+
+pub done_first : {A B : Type 0} (first : Result A) (next : A → Result B) {b : B}
+    → (first >>= next) ≡ done b
+    → (a : A) × (first ≡ done a) × (next a ≡ done b)
+done_first (done a) _ rest = (a, refl, rest)
+done_first undefined _ never = absurd (cc only never)
+done_first impossible _ never = absurd (cc only never)
+
+pub same_done : {A : Type 0} {a b : A} → done a ≡ done b → a ≡ b
+same_done same = cc only same
+
+-- What has to hold of each memory on the way, and of the result.
+pub record Watch : Type 1 where
+  pub program : Program
+  pub Kept : Memory → Type 0
+  pub Returns : Value → Type 0
+  pub no_cleanup :
+      (memory : Memory) (id : ℕ) → Kept memory → bind (get_elem? memory id) (cleanup 0 id) ≡ none
+
+mod _ (watch : Watch) where
+  open watch use program, Kept, Returns, no_cleanup
+
+  abbrev pub IsFine : Outcome → Type 0
+  IsFine (returned value) = Returns value
+  IsFine (aborted user_abort) = ⊥
+  IsFine (aborted heap_overflow) = ⊥
+  IsFine stopped = ⊥
+  IsFine _ = Unit
+
+  pub record IsQuiet (world : World) : Type 0 where
+    pub awake : world.sleepers ≡ []
+    pub silent : world.trace ≡ []
+    pub kept : Kept world.memory
+
+  pub data Ends : State → Type 0 where
+    ended : (outcome : Outcome) (trace : List Event)
+        → IsFine outcome × (trace ≡ [])
+        → Ends (halted outcome trace)
+    goes_on : (thread : Thread) (world : World)
+        → IsQuiet world
+        → ((after : State) → StepBy program [ thread ] world 0 thread after → Ends after)
+        → Ends (running [ thread ] world)
+
+  pub record Settles (thread : Thread) (memory : Memory) : Type 0 where
+    pub within :
+        (world : World) → IsQuiet world → world.memory ≡ memory → Ends (running [ thread ] world)
+
+  -- What each step that the thread can take leads to.
+  abbrev pub Next : Thread → Memory → Type 0
+  Next (at_node (ret value) []) _ = Returns value
+  Next (at_node (ret value) (caller ∷ callers)) memory =
+      Settles (at_node (root (caller value)) callers) memory
+  Next (at_node fault _) _ = Unit
+  Next (at_node (choose arity next) callers) memory =
+      (choice : Choice arity) → Settles (at_node (root (next choice)) callers) memory
+  Next (at_node (op (inr invocation) next) callers) memory =
+      Settles (at_node (root (enter program invocation)) (next ∷ callers)) memory
+  Next (at_node (op (inl (abort type_overflow)) _) _) _ = Unit
+  Next (at_node (op (inl (reserve _)) next) callers) memory =
+      Settles (at_node (root (next tt)) callers) memory
+  Next (at_node (op (inl (on_world (plain o))) next) callers) memory =
+      IsSilent o
+      × ((choice : MemoryChoice o) (answer : MemoryAnswer o) (later : Memory)
+          → perform_memory program.declarations.target o choice memory ≡ done (answer, later)
+          → Kept later × Settles (at_node (root (next answer)) callers) later)
+  Next _ _ = ⊥
+
+  ends_well : (thread : Thread) (memory : Memory) (outcome : Outcome)
+      → Next thread memory
+      → ending 0 thread ≡ some outcome
+      → IsFine outcome
+  ends_well (at_node (ret _) []) _ _ fine is = subst IsFine (same_some is) fine
+  ends_well (at_node fault _) _ _ _ is = subst IsFine (same_some is) tt
+  ends_well (at_node (op (inl (abort type_overflow)) _) _) _ _ _ is = subst IsFine (same_some is) tt
+  ends_well (at_node (op (inl (abort _)) _) _) _ _ never _ = absurd never
+  ends_well _ _ _ _ never = absurd (not_none never)
+
+  lacks_room :
+      (thread : Thread) (kind : AbortKind) → runs_out thread ≡ some kind → IsFine (aborted kind)
+  lacks_room thread user_abort never = absurd (grind only never)
+  lacks_room thread heap_overflow never = absurd (grind only never)
+  lacks_room _ _ _ = tt
+
+  after_move : {before after : Thread} (memory : Memory)
+      → ThreadStep program before after
+      → Next before memory
+      → Settles after memory
+  after_move _ (chooses _ _ _ choice) next = next choice
+  after_move _ (reserves _ _ _) next = next
+  after_move _ (calls _ _ _) next = next
+  after_move _ (returns _ _ _) next = next
+
+  performed :
+      (o : MemoryOp) (choice : MemoryChoice o) (world : World) (answer : MemoryAnswer o)
+      (after : World)
+      → IsSilent o
+      → perform_plain program.declarations.target 0 o choice world ≡ done (answer, after)
+      → (perform_memory program.declarations.target o choice world.memory
+          ≡ done (answer, after.memory))
+        × (after.sleepers ≡ world.sleepers)
+        × (after.trace ≡ world.trace)
+  performed o choice world answer after is_silent is =
+      let (result, first, rest) = done_first _ _ is in
+      let (history, same) = recorded result (plain_access o result.0) rest in
+      (first ∙ λ i. done ((same i).0, (same i).1.memory), sym λ i. (same i).1.sleepers,
+        sym (λ i. (same i).1.trace) ∙ no_refusal o result.0 world.trace is_silent)
+    where
+      made : MemoryAnswer o × Memory → History → MemoryAnswer o × World
+      made result history = (result.0,
+          record world {
+            memory = result.1;
+            history = history;
+            trace = refusals o result.0 world.trace;
+          })
+
+      history_after : Option Access → Result History
+      history_after found = elim found [
+        | some new ↦ record_access 0 new world.history
+        | none ↦ done world.history
+      ]
+
+      recorded : (result : MemoryAnswer o × Memory) (found : Option Access)
+          → (history_after found >>= λ history. done (made result history)) ≡ done (answer, after)
+          → (history : History) × (made result history ≡ (answer, after))
+      recorded result found rest =
+          let (history, _, last) =
+            done_first (history_after found) (λ history. done (made result history)) rest in
+          (history, same_done {a = made result history} last)
+
+  after_step : (only : Thread) (world : World) {thread : Thread} {after : State}
+      → StepBy program [ only ] world 0 thread after
+      → IsQuiet world
+      → Next thread world.memory
+      → Ends after
+  after_step _ world (moves move) quiet next =
+      (after_move world.memory move next).within world quiet refl
+  after_step _ world (halts thread outcome is) quiet next =
+      ended _ _ (ends_well thread world.memory outcome next is, quiet.silent)
+  after_step _ world (performs (plain o) _ _ choice answer after is) quiet next =
+      let (in_memory, sleepers, trace) = performed o choice world answer after next.0 is in
+      let (kept, settles) = next.1 choice answer after.memory in_memory in
+      settles.within after
+        (record { awake = sleepers ∙ quiet.awake; silent = trace ∙ quiet.silent; kept = kept }) refl
+  after_step _ _ (violates _ _ _ _ _) quiet _ = ended _ _ (tt, quiet.silent)
+  after_step _ _ (exhausts thread is) quiet _ = ended _ _ (lacks_room thread _ is, quiet.silent)
+  after_step _ world (cleans_up _ id _ is) quiet _ =
+      absurd (not_none (sym (no_cleanup world.memory id quiet.kept) ∙ is))
+  after_step _ _ _ _ never = absurd never
+
+  pub by_step : (thread : Thread) (memory : Memory) → Next thread memory → Settles thread memory
+  by_step thread memory next = record {
+    within = λ world quiet same.
+        goes_on thread world quiet
+          λ after step. after_step thread world step quiet (subst⁻¹ (Next thread) same next);
+  }
+
+  -- ## Runs
+
+  abbrev ByIt : Thread → World → {before after : State} → Step program before after → Type 0
+  ByIt thread world {after} step =
+      ((after ≡ running [ thread ] world) × (mover step ≡ none))
+      ⊎ StepBy program [ thread ] world 0 thread after
+
+  own_step : (only thread : Thread) (world : World) (me : ℕ) {after : State}
+      → get_elem? [ only ] me ≡ some thread
+      → StepBy program [ only ] world me thread after
+      → StepBy program [ only ] world 0 only after
+  own_step only _ world zero {after} found step =
+      subst⁻¹ (λ it. StepBy program [ only ] world 0 it after) (same_some found) step
+  own_step _ _ _ (suc _) never _ = absurd (not_none never)
+
+  which_step :
+      (thread : Thread) (world : World) {before after : State} (step : Step program before after)
+      → world.sleepers ≡ []
+      → before ≡ running [ thread ] world
+      → ByIt thread world step
+  which_step thread world {after} (schedules threads its me moved found _ step) _ same =
+      let same_threads : threads ≡ [ thread ] = cc only same in
+      let same_world : its ≡ world = cc only same in
+      inr (
+        own_step thread moved world me
+          (subst (λ it. get_elem? it me ≡ some moved) same_threads found)
+          (subst (λ it. StepBy program [ thread ] it me moved after) same_world
+            (subst (λ it. StepBy program it its me moved after) same_threads step)))
+  which_step _ world (wakes_up _ its id asleep) awake same =
+      let same_world : its ≡ world = cc only same in
+      absurd (false≢true (
+        sym (ap (λ (it : List Sleeper). is_asleep (record world { sleepers = it }) id) awake)
+        ∙ subst (λ it. is_asleep it id ≡ _) same_world asleep))
+  which_step _ _ (pauses _) _ same = inl (same, refl)
+
+  stays_halted : {before after : State} (outcome : Outcome) (trace : List Event)
+      → Step program before after
+      → before ≡ halted outcome trace
+      → after ≡ halted outcome trace
+  stays_halted _ _ (pauses _) same = same
+  stays_halted _ _ _ never = absurd (cc only never)
+
+  still_ends : {before after : State} → Ends before → Step program before after → Ends after
+  still_ends (ended outcome trace fine) step =
+      subst⁻¹ Ends (stays_halted outcome trace step refl) (ended outcome trace fine)
+  still_ends {after} (goes_on thread world quiet next) step =
+      elim (which_step thread world step quiet.awake refl) [
+        | inl paused ↦ subst⁻¹ Ends paused.0 (goes_on thread world quiet next)
+        | inr own ↦ next after own
+      ]
+
+  abbrev pub Holds : State → Type 0
+  Holds (halted outcome trace) = IsFine outcome × (trace ≡ [])
+  Holds (running _ world) = Kept world.memory
+
+  holds_now : {state : State} → Ends state → Holds state
+  holds_now (ended _ _ fine) = fine
+  holds_now (goes_on _ _ quiet _) = quiet.kept
+
+  pub always_holds : {first last : State} → Steps program first last → Ends first → Holds last
+  always_holds (no_steps _) ends = holds_now ends
+  always_holds (first_step step rest) ends = always_holds rest (still_ends ends step)
+
+  mod _ (run : Run program) (fair : IsFair (λ _. false) run) where
+    moves_by : (thread : Thread) (world : World) (wait time : ℕ)
+        → world.sleepers ≡ []
+        → run.state time ≡ running [ thread ] world
+        → HasTurn (λ _. false) run 0 (wait + time)
+        → (at : ℕ) × StepBy program [ thread ] world 0 thread (run.state (suc at))
+    moves_by thread world zero time awake is turn =
+        elim (which_step thread world (run.step time) awake is) [
+          | inl paused ↦
+              let now : HasTurn (λ _. false) run 0 time =
+                subst (HasTurn (λ _. false) run 0) omega turn in
+              absurd (not_none (sym paused.1 ∙ (now (rw (is, awake) grind)).1))
+          | inr own ↦ (time, own)
+        ]
+    moves_by thread world (suc wait) time awake is turn =
+        let later = moves_by thread world wait (suc time) awake in
+        elim (which_step thread world (run.step time) awake is) [
+          | inl paused ↦ later paused.0 (subst (HasTurn (λ _. false) run 0) omega turn)
+          | inr own ↦ (time, own)
+        ]
+
+    pub halts_at_last :
+        {state : State} → Ends state → (time : ℕ) → run.state time ≡ state → ¬ (NeverHalts run)
+    halts_at_last (ended _ _ _) time is endless =
+        let (_, _, runs) = endless time in cc only (is, runs)
+    halts_at_last (goes_on thread world quiet next) time is endless =
+        let (later, is_later, turn) = fair.to_threads 0 time in
+        let after_wait : later ≡ later - time + time = omega only is_later in
+        let (at, step) =
+          moves_by thread world (later - time) time quiet.awake is
+            (subst (HasTurn (λ _. false) run 0) after_wait turn) in
+        halts_at_last (next (run.state (suc at)) step) (suc at) refl endless

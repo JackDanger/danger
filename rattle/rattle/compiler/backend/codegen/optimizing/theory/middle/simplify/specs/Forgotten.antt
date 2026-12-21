@@ -1,0 +1,98 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A write into the area drops out where, on every way on, its bytes are written again before
+-- anything can read them. Each point of the function has a set of such bytes.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use Code, End, Graph, Line, plain, return
+from Rattle.mid.specs.Meaning use Regs, address
+from Rattle.mid.types use Addr, Inst, Operand, Reg-Type as Reg
+from Rattle.simplify_theory.specs.Blocks use next
+from Rattle.simplify_theory.specs.Fused use Quiet
+from RattleLemmas.Widths use bytes
+from native.List use get_elem?
+from std.Bool use Bool, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- bytes of the area, by their distance from its start
+abbrev pub Dead : Type 0
+Dead = ℕ → Bool
+
+abbrev pub Less : Dead → Dead → Type 0
+Less D E = (p : ℕ) → D p ≡ true → E p ≡ true
+
+abbrev pub Empty : Dead → Type 0
+Empty D = (p : ℕ) → ¬ (D p ≡ true)
+
+abbrev pub In : (p start n : ℕ) → Type 0
+In p start n = (start ≤ p) × (p < start + n)
+
+-- the address is this far into the area
+abbrev pub At : Addr → ℕ → Type 0
+At a start = (area : ℕ) (ρ : Regs) → area < 2 ^ 63 → address area ρ a ≡ area + start
+
+-- Of the n bytes at the address, with D the set before a line and E the set after it.
+mod _ (a : Addr) (n : ℕ) where
+  abbrev pub Misses : Dead → Type 0
+  Misses D = (start : ℕ) × At a start × ((p : ℕ) → D p ≡ true → ¬ In p start n)
+
+  abbrev pub Holds : Dead → Type 0
+  Holds D = (start : ℕ) × At a start × ((p : ℕ) → D p ≡ true → In p start n)
+
+  abbrev pub Writes : Dead → Dead → Type 0
+  Writes D E =
+      Less D E ⊎ ((start : ℕ) × At a start × ((p : ℕ) → D p ≡ true → In p start n ⊎ (E p ≡ true)))
+
+  abbrev pub Unread : Dead → Dead → Type 0
+  Unread D E = Less D E × (start : ℕ) × At a start × ((p : ℕ) → In p start n → E p ≡ true)
+
+pub data Step (D E : Dead) : Line → Line → Type 0 where
+  whole : (x : Line) → Empty D → Step D E x x
+  quiet : (i : Inst) → Quiet (plain i) → Less D E → Step D E (plain i) (plain i)
+  loads : (w : Width) (d : Reg) (a : Addr)
+      → Misses a (bytes (width w)) D
+      → Less D E
+      → Step D E (plain (Inst.Load w d a)) (plain (Inst.Load w d a))
+  stores : (w : Width) (a : Addr) (v : Operand)
+      → Writes a (bytes (width w)) D E
+      → Step D E (plain (Inst.Store w a v)) (plain (Inst.Store w a v))
+  -- a copy between places that are apart reads none of what it writes
+  copies : (d a : Addr) (n : ℕ) (apart : Bool)
+      → Misses a n D ⊎ ((apart ≡ true) × Holds d n D)
+      → Writes d n D E
+      → Step D E (plain (Inst.Copy d a n apart)) (plain (Inst.Copy d a n apart))
+  no_store : (w : Width) (a : Addr) (v : Operand)
+      → Unread a (bytes (width w)) D E
+      → Step D E (plain (Inst.Store w a v)) (plain Inst.Nop)
+  no_copy : (d a : Addr) (n : ℕ) (apart : Bool)
+      → Unread d n D E
+      → Step D E (plain (Inst.Copy d a n apart)) (plain Inst.Nop)
+
+pub data Steps : Dead → List Line → List Line → Dead → Type 0 where
+  done : {D : Dead} → Steps D [] [] D
+  more : {D E F : Dead} {x y : Line} {xs ys : List Line}
+      → Step D E x y
+      → Steps E xs ys F
+      → Steps D (x ∷ xs) (y ∷ ys) F
+
+-- nothing is dead at a return, and what is dead at another end is so where it goes
+abbrev pub Ends : (ℕ → Dead) → Dead → End → Type 0
+Ends entry F e =
+    ((vs : List Operand) → e ≡ return vs → Empty F)
+    × ((ρ : Regs) (l : ℕ) → next e ρ ≡ some l → Less F (entry l))
+
+abbrev pub Forgets : (ℕ → Dead) → ℕ → Code → Code → Type 0
+Forgets entry l c c' = (F : Dead) × Steps (entry l) c.0 c'.0 F × Ends entry F c.1 × (c'.1 ≡ c.1)
+
+pub record Forgotten (G G' : Graph) : Type 0 where
+  pub params : G'.params ≡ G.params
+  pub area : G'.area ≡ G.area
+  pub entry : ℕ → Dead
+  pub blocks : (l : ℕ) (c : Code)
+      → get_elem? G.blocks l ≡ some c
+      → (c' : Code) × (get_elem? G'.blocks l ≡ some c') × Forgets entry l c c'

@@ -1,0 +1,133 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Values from their fields, in any home, and storage in the area.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Run
+from Rattle.layout.specs.Internal.Functions use answers_of
+from Rattle.layout.specs.Types.Layouts use Layouts
+from Rattle.layout.specs.Types.LayoutsShapeId use ShapeId
+from Rattle.layout.specs.Types.Shape use Shape
+from Rattle.mid.specs.Meaning use Regs, operand
+from Rattle.mid.types use Addr, BinOp, Operand as Word
+from Rattle.mir.types use rvalue-Operand as Operand, ty-Ty as Ty
+use Rattle.o3_tracking.specs.Homes
+from Rattle.to_mid.specs.Internal.Locals use LaysOut
+from Rattle.to_mid.specs.Internal.Moves use Assigns, IsReserved, Part, pieces_from
+from Rattle.to_mid.specs.Internal.Operands use HasShape, IsDenoted
+from Rattle.to_mid.specs.Internal.Places use offset_of
+from Rattle.to_mid.specs.Internal.Places.Tags use tag_at
+from Rattle.to_mid.specs.Internal.Slots use setting
+from Rattle.to_mid.specs.Internal.Temporaries use ComputesIn, ComputesWhen, World, address_at, count
+from Rattle.to_mid.specs.Internal.Words.Pairs use on_words
+from Rattle.to_mid.types use
+    Declined, builder-Builder as Builder, function-Lowering as Lowering, value-Source as Source,
+    value-Value as Value
+from native.Bool use eqb, ltb
+from native.List use get_elem?, length
+from std.Bool use cond, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, Option as prelude-Option, none, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+mod _ (pass : Lowering) (world : World) (regs : Regs) where
+  -- A wide constant is in registers that the code has taken since.
+  abbrev pub IsNew : Operand → Value → Type 0
+  IsNew (Operand.WideConstant _ _) value =
+      ((run : Run) × (value.source ≡ Source.Pieces run))
+      × ((i : ℕ) (it : Homes.Piece)
+          → get_elem? (pieces_from world.pieces value) i ≡ some it
+          → count pass.out ≤ it.register)
+  IsNew _ _ = Unit
+
+  abbrev pub StandsIn : Operand → Value → Type 0
+  StandsIn source value = IsDenoted pass source value world regs × IsNew source value
+
+  abbrev pub StandIn : List Operand → List Value → Type 0
+  StandIn [] values = values ≡ []
+  StandIn (_ ∷ _) [] = ⊥
+  StandIn (source ∷ sources) (value ∷ values) = StandsIn source value × StandIn sources values
+
+abbrev pub AreFields : Layouts → ShapeId → (variant first : ℕ) → List Value → List Part → Type 0
+AreFields _ _ _ _ [] parts = parts ≡ []
+AreFields _ _ _ _ (_ ∷ _) [] = ⊥
+AreFields layouts shape variant first (value ∷ values) (part ∷ parts) =
+    ((offset : ℕ) × (offset_of layouts shape variant first ≡ some offset)
+      × (part ≡ (offset, value)))
+    × AreFields layouts shape variant (first + 1) values parts
+
+abbrev pub tag_parts : Shape → (width : ℕ) (tag : Option ℕ) → List Part
+tag_parts _ _ none = []
+tag_parts shape width (some bits) =
+    [ (shape.tag.offset, record { source = Source.Bits bits; start = 0; size = width }) ]
+
+abbrev pub AreOutside : List Part → (start size : ℕ) → Type 0
+AreOutside parts start size =
+    (k : ℕ) (part : Part)
+    → get_elem? parts k ≡ some part
+    → (part.0 + part.1.size ≤ start) ⊎ (start + size ≤ part.0)
+
+-- The tag's part also has bytes that no field has.
+abbrev pub IsWidened : (fields : List Part) (start size whole width : ℕ) → Type 0
+IsWidened fields start size whole width =
+    (size ≤ width) × (start + width ≤ whole) × AreOutside fields start width
+
+abbrev pub FindsValues : (old new : Lowering) → List Operand → List Value → Type 0
+FindsValues old new sources values =
+    (setting new ≡ setting old)
+    × (length values ≡ length sources)
+    × ComputesWhen old.out new.out (λ _ _. Unit) λ world regs. StandIn old world regs sources values
+
+pub record ConstructsIn (IsHome : Value → Type 0) (old new : Lowering) (local variant : ℕ)
+    (fields : List Value) : Type 0 where
+  pub same_setting : setting new ≡ setting old
+  pub home : Value
+  pub is_home : IsHome home
+  pub id : ShapeId
+  pub has_id : HasShape old (Operand.Copy local) id
+  pub shape : Shape
+  pub has_shape : (answers_of old.layouts.now).get id ≡ Some shape
+  pub tag_is_word : (bits : ℕ) → tag_at shape variant ≡ some bits → bits < 2 ^ 64
+  pub parts : List Part
+  pub are_fields : AreFields old.layouts.now id variant 0 fields parts
+  pub width : ℕ
+  pub has_width : (bits : ℕ)
+      → tag_at shape variant ≡ some bits
+      → (width ≡ shape.tag.size) ⊎ IsWidened parts shape.tag.offset shape.tag.size home.size width
+  pub assigns : Assigns old.out new.out home (parts ++ tag_parts shape width (tag_at shape variant))
+
+abbrev pub ConstructsFrom : (old new : Lowering) (local variant : ℕ) → List Value → Type 0
+ConstructsFrom old new local =
+    ConstructsIn (λ home. get_elem? old.homes local ≡ some home) old new local
+
+-- ## Storage
+
+-- The area's allocations are aligned to 8, and to 16 from that size on.
+abbrev pub slack_for : (size align : ℕ) → ℕ
+slack_for size align = cond (ltb 8 align && (ltb size 16 || ltb 16 align)) (align - 1) 0
+
+abbrev pub raised : (address slack : ℕ) → ℕ
+raised address slack =
+    cond (eqb slack 0) address
+      (on_words BinOp.And (on_words BinOp.Add address slack) (2 ^ 64 - 1 - slack))
+
+pub record Aligns (old new : Builder) (size align : ℕ) (result : Word) : Type 0 where
+  pub laid : Builder
+  pub lays_out : LaysOut old laid
+  pub room : Addr
+  pub total : ℕ
+  pub has_total : (0 < total) × (size + slack_for size align ≤ total)
+  pub is_short : laid.declined ≡ None → total < 2 ^ 31
+  pub is_reserved : laid.declined ≡ None → IsReserved old laid total room
+  pub computes :
+      ComputesIn laid new
+        (λ _ _. true)
+        λ world regs.
+          operand regs result ≡ raised (address_at world regs room) (slack_for size align)
+
+abbrev pub IsLaidOut : (old new : Lowering) → Ty → prelude-Option ShapeId → Type 0
+IsLaidOut old new ty (Some shape) =
+    (new ≡ old) × ((answers_of old.layouts.now).shape ty ≡ Some shape)
+IsLaidOut old new _ None = new ≡ record old { out.declined = Some Declined.TooLarge }

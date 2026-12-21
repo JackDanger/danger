@@ -1,0 +1,329 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Has antt check that each quoted piece of MIR equals its syntax, written by hand. A proof can't see
+//! a name, so this is what ties the strings in `specs/` to the constructors.
+//!
+//! Its arguments are a folder for antt's cache, and then each library's name and folder.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+mod items;
+mod table;
+
+use antt::{Location, Module, Project, Snippet, Term};
+use base::{ItemId, ItemPath, Span};
+use mir::{
+    Arm, ArmBuf, BinaryOp, BodyBuf, Constant, ConstantBuf, Intrinsic, List, Operand, Place,
+    Projection, Rvalue, Statement, Static, TermBuf, Ty, UnaryOp, VectorOp,
+};
+use quote::{cite, constructor};
+use std::process::ExitCode;
+use table::x;
+
+#[unconfined]
+fn main() -> ExitCode {
+    let mut words = std::env::args().skip(1);
+    let Some(cache) = words.next() else {
+        return ExitCode::FAILURE;
+    };
+
+    let mut cases = Cases::new();
+    table::add_all(&mut cases);
+    nested_forms(&mut cases);
+    enclosing_forms(&mut cases, &BodyBuf::new());
+    terms_and_constants(&mut cases);
+    items::add_all(&mut cases);
+
+    let mut project = Project::new();
+    while let (Some(library), Some(folder)) = (words.next(), words.next()) {
+        project.add_folder(&library, &folder);
+    }
+
+    let Cases { checks, .. } = cases;
+    project.add_module(ItemPath::root("Checks"), checks);
+    match project.check(&cache, 2) {
+        Ok(_) => ExitCode::SUCCESS,
+        Err(errors) => {
+            for error in &errors {
+                eprintln!("{error:?}");
+            }
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn nested_forms(cases: &mut Cases) {
+    let projections = [
+        Projection::Field(1, 2),
+        Projection::Element(x(3)),
+        Projection::Further(x(4)),
+        Projection::Unaligned,
+    ];
+    cases.rvalue(
+        Rvalue::Load(place(&projections)),
+        "load (unaligned (further (element_of (field_of (deref (copy 0) bool) 1 2) (copy 3)) (copy 4)))",
+    );
+
+    let fields = [
+        Operand::Constant(Ty::Bool, 1),
+        Operand::WideConstant(Ty::Bool, 0x2_0000_0000_0000_0003),
+    ];
+    cases.rvalue(
+        Rvalue::Construct(Ty::Bool, 0, List::new(&fields)),
+        "construct bool 0 (List.◌∷◌ (constant bool 1) (List.◌∷◌ (constant bool 0x20000000000000003) List.[]))",
+    );
+
+    let mut buffer = BodyBuf::new();
+    buffer.push(&Statement::Unreachable);
+    cases.statement(branch(&buffer), "cond (copy 0) (seq unreachable skip) skip");
+
+    cases.statement(
+        with_witness(&TermBuf::new(), &[Ty::Bool], &BodyBuf::new()),
+        "with_witness (copy 0) ID List.[] (List.◌∷◌ bool List.[]) skip",
+    );
+
+    let mut arms = ArmBuf::new();
+    add_arm(&mut arms, &[7], &buffer);
+    cases.statement(
+        switch(&arms, &BodyBuf::new()),
+        "switch (copy 0) (arm (List.◌∷◌ 7 List.[]) (seq unreachable skip) (otherwise skip))",
+    );
+}
+
+fn enclosing_forms(cases: &mut Cases, empty: &BodyBuf) {
+    cases.statement(
+        Statement::WithStorage(1, Ty::Bool, empty.as_body()),
+        "with_storage 1 bool skip",
+    );
+    cases.statement(Statement::Block(empty.as_body()), "block skip");
+    cases.statement(Statement::Loop(empty.as_body()), "loop skip");
+}
+
+/// Runs the whole body, or else all but its first statement.
+fn branch<'a>(buffer: &'a BodyBuf) -> Statement<'a> {
+    let whole = buffer.as_body();
+    let mut rest = whole.clone();
+    rest.next();
+    Statement::Cond(x(0), whole, rest)
+}
+
+fn with_witness<'a>(terms: &'a TermBuf, variables: &'a [Ty], body: &'a BodyBuf) -> Statement<'a> {
+    Statement::WithWitness(
+        x(0),
+        id(),
+        terms.as_list(),
+        List::new(variables),
+        body.as_body(),
+    )
+}
+
+fn add_arm<'a>(arms: &mut ArmBuf, keys: &'a [u128], buffer: &'a BodyBuf) {
+    arms.push(&Arm {
+        keys: List::new(keys),
+        body: buffer.as_body(),
+    });
+}
+
+fn switch<'a>(arms: &'a ArmBuf, otherwise: &'a BodyBuf) -> Statement<'a> {
+    Statement::Switch(x(0), arms.as_list(), otherwise.as_body())
+}
+
+fn terms_and_constants(cases: &mut Cases) {
+    cases.term(mir::Term::Type(Ty::Bool), "type_term bool");
+    cases.term(
+        mir::Term::FixedArray(Ty::Bool, 1),
+        "type_term (array bool 1)",
+    );
+    cases.term(mir::Term::FixedSimd(Ty::Bool, 1), "type_term (simd bool 1)");
+    cases.term(
+        mir::Term::MaybeUninit(Ty::Bool),
+        "type_term (maybe_uninit bool)",
+    );
+    cases.term(
+        mir::Term::Named(id(), List::empty()),
+        "named_term ID List.[]",
+    );
+    cases.term(mir::Term::Const(1), "const_term 1");
+    cases.term(mir::Term::Array(1, 2), "array_term 1 2");
+    cases.term(mir::Term::Simd(1, 2), "simd_term 1 2");
+    cases.term(mir::Term::Impl(id(), List::empty()), "impl_term ID List.[]");
+    cases.term(mir::Term::Part(1, 2), "part_term 1 2");
+    cases.term(mir::Term::Apply(1, List::empty()), "apply_term 1 List.[]");
+
+    let mut fields = ConstantBuf::new();
+    fields.push(&Constant::Table(2));
+    cases.constant(
+        Constant::Aggregate(Ty::Bool, 1, fields.as_constants()),
+        "aggregate_constant bool 1 (next_constant (table_constant 2) no_constants)",
+    );
+    let mut repeat = ConstantBuf::new();
+    repeat.push_repeat(Ty::Bool, 3, &mut fields);
+    for constant in repeat.as_constants() {
+        cases.constant(constant, "repeat_constant bool 3 (table_constant 2)");
+    }
+    cases.constant(Constant::Scalar(Ty::Bool, 1), "scalar_constant bool 1");
+    cases.constant(
+        Constant::Function(id(), List::empty()),
+        "function_constant ID List.[]",
+    );
+    cases.constant(Constant::Static(id(), 1), "static_constant ID 1");
+}
+
+/// It is `ID` in the syntax.
+fn id() -> ItemId {
+    ItemId::root("item")
+}
+
+fn place<'a>(projections: &'a [Projection]) -> Place<'a> {
+    Place {
+        pointer: x(0),
+        ty: Ty::Bool,
+        projections: List::new(projections),
+    }
+}
+
+#[derive(Drop)]
+pub struct Cases {
+    checks: Module,
+    count: u32,
+}
+
+impl Cases {
+    fn new() -> Self {
+        let mut checks = Module::new();
+        checks.open(ItemPath::root("RattleLanguage").child("Syntax"));
+        for (library, name) in [
+            ("RattleIeee", "Arithmetic"),
+            ("RattleIeee", "Float"),
+            ("RattleIntegers", "Integer"),
+            ("std", "Bool"),
+            ("std", "List"),
+            ("std", "Option"),
+        ] {
+            checks.use_module(ItemPath::root(library).child(name));
+        }
+        Cases { checks, count: 0 }
+    }
+
+    fn statement(&mut self, statement: Statement<'_>, text: &str) {
+        self.add(
+            constructor("Statement"),
+            quote::quote_statement(statement),
+            "",
+            text,
+        );
+    }
+
+    fn impl_constant(&mut self, constant: mir::ImplConstant, text: &str) {
+        self.add(
+            constructor("ImplConstant"),
+            quote::quote_impl_constant(constant),
+            "",
+            text,
+        );
+    }
+
+    fn rvalue(&mut self, rvalue: Rvalue<'_>, text: &str) {
+        self.statement(Statement::Assign(0, rvalue), &format!("assign 0 ({text})"));
+    }
+
+    fn vector(&mut self, op: VectorOp<'_>, text: &str) {
+        self.statement(Statement::Vector(0, op), &format!("vector 0 ({text})"));
+    }
+
+    fn ty(&mut self, ty: Ty, text: &str) {
+        self.rvalue(Rvalue::SizeOf(ty), &format!("size_of ({text})"));
+    }
+
+    fn unary(&mut self, op: UnaryOp, text: &str) {
+        self.rvalue(
+            Rvalue::Unary(op, Ty::Bool, x(0)),
+            &format!("unary ({text}) bool (copy 0)"),
+        );
+    }
+
+    fn binary(&mut self, op: BinaryOp, text: &str) {
+        self.rvalue(
+            Rvalue::Binary(op, Ty::Bool, x(0), x(0)),
+            &format!("binary ({text}) bool (copy 0) (copy 0)"),
+        );
+    }
+
+    fn intrinsic(&mut self, op: Intrinsic<'_>, text: &str) {
+        self.rvalue(
+            Rvalue::Intrinsic(op, List::empty()),
+            &format!("intrinsic ({text}) List.[]"),
+        );
+    }
+
+    fn term(&mut self, term: mir::Term<'_>, text: &str) {
+        self.in_static(
+            &[term],
+            Constant::Table(0),
+            "terms",
+            &format!("List.◌∷◌ ({text}) List.[]"),
+        );
+    }
+
+    fn constant(&mut self, constant: Constant<'_>, text: &str) {
+        self.in_static(&[], constant, "initial", text);
+    }
+
+    fn in_static<'a>(
+        &mut self,
+        terms: &'a [mir::Term<'a>],
+        initial: Constant<'a>,
+        field: &str,
+        text: &str,
+    ) {
+        let item = Static {
+            id: id(),
+            terms: List::new(terms),
+            ty: Ty::Bool,
+            initial,
+            writable: true,
+        };
+        self.add(
+            constructor("Static"),
+            quote::quote_static(item),
+            field,
+            text,
+        );
+    }
+
+    /// Checks that `quoted`, or else its `field`, is `text`. An error's file is the case's number.
+    fn add(&mut self, ty: Term, quoted: Term, field: &str, text: &str) {
+        self.add_fields(ty, quoted, &[(field, text)]);
+    }
+
+    fn add_fields(&mut self, ty: Term, quoted: Term, expected: &[(&str, &str)]) {
+        self.count = self.count.saturating_add(1);
+        let (name, location) = (
+            format!("case-{}", self.count),
+            Location::new(self.count, Span::new(0, 0)),
+        );
+        self.checks.define(&name, ty, quoted, Some(location));
+
+        for (field, text) in expected {
+            let whole = Term::global(&ItemPath::root("Checks"), &name);
+            let found = if field.is_empty() {
+                whole
+            } else {
+                Term::project(whole, field)
+            };
+            let written = Term::Snippet(Snippet::new(
+                &text.replace("ID", &id().to_bits().to_string()),
+                4,
+                location,
+            ));
+            self.checks.define(
+                &format!("{name}-agrees_on_{field}"),
+                cite("std", "Path", "◌≡◌").apply(found).apply(written),
+                cite("std", "Path", "refl"),
+                Some(location),
+            );
+        }
+    }
+}

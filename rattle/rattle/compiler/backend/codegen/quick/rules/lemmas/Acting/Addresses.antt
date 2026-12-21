@@ -1,0 +1,460 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Intrinsics on addresses, and hints. A pointer to a hidden object may be moved and measured.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Meaning use number, word
+from Rattle.flat_ir.specs.Program use barrier
+from Rattle.flat_ir.specs.Words use Word, is_marked, unknown
+from Rattle.flat_ir.types use Kind, Op
+from Rattle.flat_rules.specs.Lemmas.Acting.Answering use answers_if, giving, is_scalar, performing
+from Rattle.flat_rules.specs.Lemmas.Acting.Inputs use
+    AreBefore, are_shared, inputs_after_moves, inputs_after_steps, open_if_unmarked
+from Rattle.flat_rules.specs.Lemmas.Acting.Rules use
+    acts_after_moving, acts_by_operating, acts_faulting, acts_giving, acts_learning, acts_less,
+    acts_unless_none, acts_when
+from Rattle.flat_rules.specs.Lemmas.Reading.Gaining use barrier_action, barrier_is_call
+from Rattle.flat_rules.specs.Lemmas.Reading.Moving use covers_itself, moves_less, moves_nothing
+from Rattle.flat_rules.specs.Lemmas.Reading.Obeying use flat_obeys
+from Rattle.flat_rules.specs.Lemmas.Reading.Pointers use follows_word, number_of_word, word_stands
+from Rattle.flat_rules.specs.Reading.Acting use Acts, AreInputs, Enacts, IsInput, IsOutput
+from Rattle.flat_rules.specs.Reading.Data use Points, Regs
+from Rattle.flat_rules.specs.Reading.Known use Code, Follows, Run, reader_of, this
+from Rattle.flat_rules.specs.Reading.Moving use Facts, IsFurther, Made, Moves, nothing, taken_of
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Acting use is_for_x86
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Addresses use
+    added, expose_operates, finds_by_waiting, represents_difference, subtracted, with_addr_operates,
+    with_exposed_operates
+from Rattle.o3_rules.specs.Lemmas.Reading.Calling use call_less
+from Rattle.o3_rules.specs.Lemmas.Reading.Following use as_tree, knowing
+from Rattle.o3_rules.specs.Lemmas.Values.Computing use valid_of_image
+from Rattle.o3_rules.specs.Lemmas.Values.Numbers use number_of_image, on_x86, only_number
+from Rattle.o3_tracking.specs.Homes use IsImage
+from Rattle.o3_tracking.specs.Known use Known
+from Rattle.o3_tracking.specs.Numbers use IsNumberOf, IsScalar, provenance_of
+from Rattle.o3_tracking.specs.Reading.Builtins.Assigning use TakeWords
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use type_of, type_size
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use number_found
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Offsets use moved_address
+from Rattle.x64_refinement.specs.Lemmas.Values use size_of_layout
+from RattleDenotation.Context use as_usize, gives, usize_value
+from RattleDenotation.Intrinsics use in_one_block, intrinsic_action, moved_by
+from RattleIntegers.Integer use difference, pos, ℤ
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use digits
+from RattleLanguage.Layout.Scalars use int_layout, pointer_layout, unit_layout
+from RattleLanguage.Operators use wrap
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy
+use RattleLanguage.Syntax
+from RattleLanguage.Syntax use Intrinsic, i64, u64
+from RattleLanguage.Target use signed_word, unsigned_word, x86_64
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use
+    Pointer, Provenance, Value, eqb_IntTy, fits, has_nan, int, no_provenance, ptr, to_bits, uninit,
+    unit
+from RattleTrees.Proofs.Tree use pure-bind
+from native.Bool use eqb, leb, ltb
+from native.List use get_elem?, length
+from std.Bool use false, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr
+from std.Option use Option, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Values that fill a word
+
+record IsWide (declarations : Declarations) (value : Value) : Type 0 where
+  is_number : IsScalar value × (has_nan value ≡ false)
+  size : type_size declarations (type_of value) ≡ 8
+
+mod _ (declarations : Declarations) (is_x86 : declarations.target ≡ x86_64) where
+  wide_pointer : (pointer : Pointer) → IsWide declarations (ptr pointer)
+  wide_pointer pointer = record {
+    is_number = (tt, refl);
+    size =
+        size_of_layout declarations (type_of (ptr pointer)) _
+          (on_x86 declarations is_x86 Syntax.raw_pointer);
+  }
+
+  wide_integer :
+      (ty : Syntax.IntTy) (n : ℤ) → (int_layout x86_64 ty).size ≡ 8 → IsWide declarations (int ty n)
+  wide_integer ty n size = record {
+    is_number = (tt, refl);
+    size =
+        size_of_layout declarations (type_of (int ty n)) _
+          (on_x86 declarations is_x86 (Syntax.int ty))
+        ∙ size;
+  }
+
+  unit_image : IsImage declarations unit λ _. uninit
+  unit_image = record {
+    layout = unit_layout;
+    nans = 0;
+    has_layout = on_x86 declarations is_x86 Syntax.unit;
+    encodes = refl;
+  }
+
+  pointer_image : (pointer : Pointer)
+      → pointer.address < 2 ^ 64
+      → (image : Mir.Bytes) × IsImage declarations (ptr pointer) image
+  pointer_image pointer small =
+      let test : leb 0 pointer.address && ltb pointer.address (256 ^ 8) ≡ true =
+        grind_qf only small in
+      (digits pointer.address pointer.provenance,
+        record {
+          layout = pointer_layout x86_64 0;
+          nans = 0;
+          has_layout = on_x86 declarations is_x86 Syntax.raw_pointer;
+          encodes = rw test;
+        })
+
+  integer_image : (ty : Syntax.IntTy) (n : ℤ)
+      → (eqb_IntTy ty ty ≡ true) × (fits ty n ≡ true)
+      → (image : Mir.Bytes) × IsImage declarations (int ty n) image
+  integer_image ty n (same, valid) = (digits (to_bits ty n) no_provenance,
+      record {
+        layout = int_layout x86_64 ty;
+        nans = 0;
+        has_layout = on_x86 declarations is_x86 (Syntax.int ty);
+        encodes = rw (same, valid);
+      })
+
+mod _ (it : Run) where
+  abbrev declarations : Declarations
+  declarations = it.context.declarations
+
+  is_x86 : declarations.target ≡ x86_64
+  is_x86 = is_for_x86 (reader_of it)
+
+  abbrev Aims : MirState → (at : ℕ) (mark : Option ℕ) (n : ℕ) → Facts
+  Aims now at mark n regs bytes =
+      Points (this it) it.program it.placement now regs bytes
+        (word it.program it.placement regs.state at) mark n
+
+  -- It may be followed where MIR follows a pointer with this provenance.
+  abbrev HasNumber : MirState → (at n : ℕ) → Provenance → Facts
+  HasNumber now at n provenance regs bytes =
+      (mark : Option ℕ) × Aims now at mark n regs bytes × Follows it now regs mark provenance
+
+  number_of_input : (now : MirState) (regs : Regs) (bytes : Bytes) (at n : ℕ) (value : Value)
+      → IsWide declarations value × IsNumberOf n value
+      → IsInput it now regs at value
+      → HasNumber now at n (provenance_of value) regs bytes
+  number_of_input now regs _ _ n value (wide, is_number) input =
+      let (found, spells) =
+        number_of_image declarations is_x86 value input.image input.is_image wide.is_number.0 in
+      let size =
+        sym (size_of_layout declarations (type_of value) _ input.is_image.has_layout) ∙ wide.size in
+      let each = rw size at spells.each in
+      let stands = λ (i : ℕ) (inside : i < 8). input.has_low i (omega only (inside, wide.size)) in
+      let (mark, marks, follows) = follows_word it now regs input.own found _ _ each stands in
+      (mark, (input.own, input.is_word,
+          rw (only_number n found value wide.is_number.1 is_number spells.is_number) (
+            number_of_word it now regs input.own found _ _ each (rw size at spells.is_small)
+              stands),
+          marks),
+        follows)
+
+  mod _ {made : Made} {to : Code it} {known : Known} {now : MirState} {Needs : Facts}
+      {result : ℕ} where
+    acts_giving_number : (value : Value) (n : ℕ)
+        → IsWide declarations value × IsNumberOf n value
+        → ((image : Mir.Bytes) × IsImage declarations value image)
+        → Moves it made to known now nothing Needs
+            (λ _ _. HasNumber now result n (provenance_of value))
+        → Acts it made to known now (gives value) Needs result
+    acts_giving_number value n (wide, is_number) (image, is_image) moves =
+        let (found, spells) =
+          number_of_image declarations is_x86 value image is_image wide.is_number.0 in
+        let size =
+          sym (size_of_layout declarations (type_of value) _ is_image.has_layout) ∙ wide.size in
+        let same = only_number n found value wide.is_number.1 is_number spells.is_number in
+        acts_giving it value image (wide.is_number.0, is_image)
+          (moves_less it (covers_itself it made nothing) (λ _ _ _ needs. needs)
+            (λ _ _ next _ _ _ (mark, (own, is_word, has, marks), follows). (own, is_word,
+              λ i inside.
+                word_stands it now next own found _ image (rw size at spells.each) mark
+                  (rw same at has) marks follows i inside.1))
+            moves)
+
+    -- The address of a pointer among the operands is a word.
+    knowing_address : {tree : _} (pointer : Pointer) (at : ℕ)
+        → ((regs : Regs) (bytes : Bytes) → Needs regs bytes → IsInput it now regs at (ptr pointer))
+        → (pointer.address < 2 ^ 64 → Enacts it made to known now tree Needs result)
+        → Enacts it made to known now tree Needs result
+    knowing_address pointer _ has acts =
+        acts_learning it (ltb pointer.address (2 ^ 64))
+          (λ regs bytes needs.
+            let input = has regs bytes needs in
+            grind_qf only (valid_of_image declarations is_x86 (ptr pointer) _ input.is_image))
+          λ small. acts (grind_qf only small)
+
+  -- It has no bytes, so any word will do.
+  unit_is_output : (now : MirState) (regs : Regs) (bytes : Bytes)
+      → IsOutput it now 0 unit (λ _. uninit) regs bytes
+  unit_is_output _ _ _ =
+      let empty =
+        size_of_layout declarations (type_of unit) _ (on_x86 declarations is_x86 Syntax.unit) in
+      (unknown, refl, λ _ never. absurd (omega only (never, empty)))
+
+  mod _ (made : Made) (known : Known) (now : MirState) where
+    abbrev pub Does : (to : ℕ) → Intrinsic → List Value → (words : List ℕ) (result : ℕ) → Type 1
+    Does to name values words =
+        Acts it made (some to) known now (intrinsic_action it.context name values)
+          (AreInputs it now words values)
+
+    -- ## No code
+
+    pub prefetch_acts : (values : List Value) (words : List ℕ)
+        → Does made.position Intrinsic.prefetch values words 0
+    prefetch_acts [ ptr _ ] _ =
+        acts_giving it unit _ (tt, unit_image declarations is_x86)
+          (moves_nothing it λ regs bytes _ _. unit_is_output now regs bytes)
+    prefetch_acts _ _ = acts_faulting it
+
+    pub addr_acts : (values : List Value) (first : ℕ) (rest : List ℕ)
+        → Does made.position Intrinsic.addr values (first ∷ rest) first
+    addr_acts [ ptr pointer ] first _ =
+        knowing_address pointer first (λ _ _ given. given.0)
+          λ small.
+            let n = pointer.address in
+            rw (ap unsigned_word is_x86) (
+              acts_giving_number (int u64 (pos n)) n
+                (wide_integer declarations is_x86 u64 _ refl, omega only small)
+                (integer_image declarations is_x86 u64 _ (refl, grind_qf only small))
+                (moves_nothing it λ regs bytes _ (_, given).
+                  let (mark, aims, _) =
+                    number_of_input now regs bytes first n (ptr pointer)
+                      (wide_pointer declarations is_x86 pointer, omega only small) given.0 in
+                  (mark, aims, inl tt)))
+    addr_acts _ _ _ = acts_faulting it
+
+    -- ## Sums and differences
+
+    -- The result points where the left one does.
+    abbrev pub Combines : (to left right result : ℕ) (operator : ℕ → ℕ → ℕ) → Type 1
+    Combines to left right result operator =
+        (a b : ℕ)
+        → Moves it made (some to) known now nothing
+            (λ regs _.
+              (number it.program it.placement regs.state 8 left ≡ some a)
+              × (number it.program it.placement regs.state 8 right ≡ some b))
+            λ old bytes new later.
+              (mark : Option ℕ)
+              → Aims now left mark a old bytes
+              → Aims now result mark (operator a b) new later
+
+    combined :
+        (to left right result a b : ℕ) (operator : ℕ → ℕ → ℕ) (first second : Value) (rest : List ℕ)
+        → IsWide declarations first × IsNumberOf a first
+        → IsWide declarations second × IsNumberOf b second
+        → Combines to left right result operator
+        → Moves it made
+            (some to)
+            known now nothing
+            (AreInputs it now (left ∷ right ∷ rest) [ first, second ])
+            λ _ _. HasNumber now result (operator a b) (provenance_of first)
+    combined _ left right _ a b _ first second _ one other combines =
+        moves_less it (covers_itself it made nothing)
+          (λ regs bytes _ given.
+            let (_, (_, is_left, has_left, _), _) =
+              number_of_input now regs bytes left a first one given.0 in
+            let (_, (_, is_right, has_right, _), _) =
+              number_of_input now regs bytes right b second other given.1.0 in
+            (rw is_left has_left, rw is_right has_right))
+          (λ regs bytes _ _ (_, given) changes moved.
+            let (mark, aims, follows) = number_of_input now regs bytes left a first one given.0 in
+            (mark, moved mark aims, rw changes.same.1 follows))
+          (combines a b)
+
+    mod _ (to first second result : ℕ) (rest : List ℕ) where
+      pub offset_acts : (values : List Value)
+          → Combines to first second result added
+          → Does to Intrinsic.offset values (first ∷ second ∷ rest) result
+      offset_acts [ ptr pointer, int ty bytes ] adds =
+          acts_when it (eqb_IntTy ty (signed_word declarations.target)) _ λ is_isize.
+            knowing_address pointer first (λ _ _ given. given.0)
+              λ small.
+                let is_i64 = eq_of_eqb_IntTy ty _ is_isize ∙ ap signed_word is_x86 in
+                let moved = moved_by it.context pointer bytes in
+                let sum = moved_address it.context is_x86 pointer bytes in
+                rw is_i64 (
+                  acts_giving_number (ptr moved) _
+                    (wide_pointer declarations is_x86 moved, omega only (sum, small))
+                    (pointer_image declarations is_x86 moved (omega only sum))
+                    (combined to first second result pointer.address _ added (ptr pointer)
+                      (int i64 bytes) rest
+                      (wide_pointer declarations is_x86 pointer, omega only small)
+                      (wide_integer declarations is_x86 i64 bytes refl, refl) adds))
+      offset_acts _ _ = acts_faulting it
+
+      pub distance_acts : (values : List Value)
+          → Combines to first second result subtracted
+          → Does to Intrinsic.distance values (first ∷ second ∷ rest) result
+      distance_acts [ ptr last, ptr start ] subtracts =
+          acts_when it
+            (in_one_block last.provenance start.provenance || eqb last.address start.address) _
+            λ _.
+              knowing_address last first (λ _ _ given. given.0)
+                λ one.
+                  knowing_address start second (λ _ _ given. given.1.0)
+                    λ other.
+                      let apart = wrap i64 (difference last.address start.address) in
+                      let (valid, is_number, _) =
+                        represents_difference (λ _. Unit) last.address start.address (one, other) in
+                      rw (ap signed_word is_x86) (
+                        acts_giving_number (int i64 apart) _
+                          (wide_integer declarations is_x86 i64 apart refl, is_number)
+                          (integer_image declarations is_x86 i64 apart (refl, valid))
+                          (moves_less it (covers_itself it made nothing) (λ _ _ _ given. given)
+                            (λ _ _ _ _ _ _ (mark, aims, _). (mark, aims, inl tt))
+                            (combined to first second result last.address start.address subtracted
+                              (ptr last) (ptr start) rest
+                              (wide_pointer declarations is_x86 last, omega only one)
+                              (wide_pointer declarations is_x86 start, omega only other)
+                              subtracts)))
+      distance_acts _ _ = acts_faulting it
+
+  -- ## Spinning
+
+  pub spin_loop_acts :
+      (made : Made) (known : Known) (now : MirState) (op : Op) (values : List Value)
+      (words : List ℕ)
+      → (get_elem? it.program.ops made.position ≡ some op) × (op.kind ≡ Kind.Barrier)
+      → made.objects ≤ length it.program.objects
+      → Does made known now (suc made.position) Intrinsic.spin_loop values words 0
+  spin_loop_acts made known now op [] _ is_barrier is_made = record {
+    runs = λ scope points First next (within, settled) hidden first rest.
+        as_tree (pure-bind unit next) (
+          knowing First (λ regs bytes has. ((first regs bytes has).0, tt))
+            (finds_by_waiting (reader_of it) (taken_of made) known now barrier _ _ (next unit)
+              (inr (barrier_action it made.position op is_barrier))
+              (call_less _ _ _ (λ _ _. tt) (λ _ _ _. tt) (λ _ _ _ _ _. tt)
+                (barrier_is_call it made.position op is_barrier (taken_of made) (omega only)))
+              hidden points scope (λ _ _ _. Unit) (within.depth, is_made) (λ _ _ _ _ _ _ _ _. tt)
+              settled (λ _ _ _. tt)
+              λ _ later is_later still _.
+                knowing _ (λ regs bytes (shows, _). (shows.0, unit_is_output later regs bytes))
+                  (rest unit _ later (tt, unit_image declarations is_x86) (is_later, still))));
+  }
+  spin_loop_acts _ _ _ _ _ _ _ _ = acts_faulting it
+
+  -- ## Pointers that others may follow
+
+  is_plain : (now : MirState) (value : Value) (n : ℕ)
+      → as_usize it.context value ≡ some n
+      → are_shared now [ value ] ≡ true
+  is_plain _ value n found = rw (number_found _ value n found)
+
+  mod _ (made : Made) (known : Known) (now : MirState) (first : ℕ) (rest : List ℕ) where
+    pub with_exposed_acts : (op : Op) (values : List Value)
+        → (get_elem? it.program.ops made.position ≡ some op) × (op.kind ≡ Kind.Barrier)
+        → (made.objects ≤ length it.program.objects) × AreBefore made.position (first ∷ rest)
+        → TakeWords values
+        → Does made known now
+            (suc made.position)
+            Intrinsic.with_exposed_provenance values
+            (first ∷ rest)
+            first
+    with_exposed_acts op [ value ] is_barrier is_made take =
+        acts_unless_none it (as_usize it.context value) _ λ address found. rw found at (
+          acts_by_operating it {made = made}
+            {action = intrinsic_action it.context Intrinsic.with_exposed_provenance [ value ]}
+            (first ∷ rest) [ value ] is_made take (is_plain now value address found)
+            (answers_if (as_usize it.context value) _ λ _ _.
+              performing _ _ λ (found : Pointer) value same.
+                subst (λ own. is_scalar own ≡ true) (some-injective (ptr found) value same) refl)
+            (with_exposed_operates (reader_of it) (taken_of made) known now barrier _ _ [ value ]
+              first rest (inr (barrier_action it made.position op is_barrier))
+              (call_less _ _ _ (λ _ _. tt) (λ _ _ _. tt)
+                (λ _ _ _ _ same. same first (is_made.1 first (inl refl)))
+                (barrier_is_call it made.position op is_barrier (taken_of made) (omega only)))))
+    with_exposed_acts _ _ _ _ _ = acts_faulting it
+
+    -- The code goes on only if the first word has no mark.
+    abbrev pub Exposes : (to : ℕ) → Type 1
+    Exposes to =
+        Moves it made (some to) known now nothing
+          (λ regs _. (own : Word) × (word it.program it.placement regs.state first ≡ some own))
+          λ regs bytes _ later.
+            (later ≡ bytes)
+            × (own : Word) × (word it.program it.placement regs.state first ≡ some own)
+            × (is_marked 8 own ≡ false)
+
+    mod _ (more : Made) (further : IsFurther it made more) (exposes : Exposes more.position)
+        (is_made : (more.objects ≤ length it.program.objects)
+          × AreBefore made.position (first ∷ rest)) where
+      after_exposing : (name : Intrinsic) (pointer : Pointer) (values : List Value) (result : ℕ)
+          → TakeWords (ptr pointer ∷ values)
+          → ((later : MirState)
+              → are_shared later [ ptr pointer ] ≡ true
+              → Does more known later more.position name
+                  (ptr pointer ∷ values)
+                  (first ∷ rest)
+                  result)
+          → Does made known now more.position name (ptr pointer ∷ values) (first ∷ rest) result
+      after_exposing _ pointer values _ take acts =
+          let all = ptr pointer ∷ values in
+          acts_after_moving it more
+            (λ state regs bytes.
+              AreInputs it state (first ∷ rest) all regs bytes
+              × (are_shared state [ ptr pointer ] ≡ true))
+            further
+            (moves_less it (covers_itself it made nothing)
+              (λ _ _ _ given. (given.0.own, given.0.is_word))
+              (λ regs _ _ _ (_, given) changes (_, own, is_word, unmarked).
+                (inputs_after_moves it now (first ∷ rest) all changes is_made.1 given,
+                  rw (
+                    open_if_unmarked it now regs first (ptr pointer) refl given.0
+                      (rw (some-injective _ _ (sym given.0.is_word ∙ is_word)) unmarked))))
+              exposes)
+            (λ steps regs bytes (given, shared).
+              (inputs_after_steps it now steps regs bytes (first ∷ rest) all given, shared))
+            λ _.
+              acts_learning it _ (λ _ _ (_, shared). shared)
+                λ shared. acts_less it (λ _ _ _ (given, _). given) (acts _ shared)
+
+      are_early :
+          (more.objects ≤ length it.program.objects) × AreBefore more.position (first ∷ rest)
+      are_early = (is_made.0, λ at listed. omega only (is_made.1 at listed, further.counts.0))
+
+      pub expose_acts : (values : List Value)
+          → TakeWords values
+          → Does made known now more.position Intrinsic.expose_provenance values
+              (first ∷ rest)
+              first
+      expose_acts [ ptr pointer ] take =
+          after_exposing Intrinsic.expose_provenance pointer [] first take λ later shared.
+            acts_by_operating it (first ∷ rest) [ ptr pointer ] are_early take shared
+              (performing _ _ λ _ value same.
+                rw (← some-injective (usize_value it.context pointer.address) value same))
+              (expose_operates (reader_of it) (taken_of more) known later _ [ ptr pointer ] first
+                rest)
+      expose_acts _ _ = acts_faulting it
+
+  pub with_addr_acts :
+      (made more : Made) (known : Known) (now : MirState) (first second : ℕ) (rest : List ℕ)
+      (values : List Value)
+      → IsFurther it made more × Exposes made known now first (second ∷ rest) more.position
+      → (more.objects ≤ length it.program.objects) × AreBefore made.position (first ∷ second ∷ rest)
+      → TakeWords values
+      → Does made known now more.position Intrinsic.with_addr values (first ∷ second ∷ rest) second
+  with_addr_acts made more known now first second rest [ ptr pointer, value ] (further, exposes)
+        is_made take =
+      let words = first ∷ second ∷ rest in
+      let values = [ ptr pointer, value ] in
+      after_exposing made known now first (second ∷ rest) more further exposes is_made
+        Intrinsic.with_addr pointer [ value ] second take
+        λ later shared. acts_unless_none it (as_usize it.context value) _ λ address found.
+          rw found at (
+            acts_by_operating it {made = more}
+              {action = intrinsic_action it.context Intrinsic.with_addr values} words values
+              (are_early made known now first (second ∷ rest) more further exposes is_made) take
+              (grind_qf only (shared, is_plain later value address found))
+              (answers_if (as_usize it.context value) _ λ _ _. giving _ refl)
+              (with_addr_operates (reader_of it) (taken_of more) known later _ values first second
+                rest))
+  with_addr_acts _ _ _ _ _ _ _ _ _ _ _ = acts_faulting it

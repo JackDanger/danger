@@ -1,0 +1,481 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A run that leaves out some loads numbers its accesses differently. This relates the two histories,
+-- by a function `e` from the target's numbers to the source's.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Options use all
+from RattleLanguage.Proofs.Options use index_in_bounds
+from RattleMachine.History use
+    Access, History, Location, Message, View, after_fence, after_wake, collide, insert_message,
+    join, learn, message_at_age, messages_at, record_access, sees_conflicts, view_if
+from RattleMachine.Proofs.History use sees_conflicts_iff
+from RattleMemory.Result use
+    Result, assume, assumed, done, impossible, require, undefined, ◌>>=◌, ◌>>◌
+from native.Bool use eqb, ltb
+from native.List use drop, get_elem?, length, length-append, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use some
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- Unless the source is at fault, it can do whatever the target does.
+pub data Mirrors {A B : Type 0} (P : A → B → Type 0) : Result A → Result B → Type 0 where
+  source_undefined : (target : Result A) → Mirrors P target undefined
+  target_impossible : (source : Result B) → Mirrors P impossible source
+  both_done : (a : A) (b : B) → P a b → Mirrors P (done a) (done b)
+
+mod _ {C D : Type 0} {Q : C → D → Type 0} where
+  pub mirrors_bind : {A B : Type 0} {P : A → B → Type 0} {r : Result A} {r' : Result B}
+      → Mirrors P r r'
+      → (f : A → Result C) (g : B → Result D) → ((a : A) (b : B) → P a b → Mirrors Q (f a) (g b))
+      → Mirrors Q (r >>= f) (r' >>= g)
+  mirrors_bind (source_undefined _) _ _ _ = source_undefined _
+  mirrors_bind (target_impossible _) _ _ _ = target_impossible _
+  mirrors_bind (both_done a b p) _ _ next = next a b p
+
+  pub mirrors_after : {A : Type 0} (r : Result A) (f : A → Result C) (g : A → Result D)
+      → ((a : A) → Mirrors Q (f a) (g a))
+      → Mirrors Q (r >>= f) (r >>= g)
+  mirrors_after (done a) _ _ next = next a
+  mirrors_after undefined _ _ _ = source_undefined _
+  mirrors_after impossible _ _ _ = target_impossible _
+
+  pub mirrors_assume : (a b : Bool) (r : Result C) (r' : Result D)
+      → (a ≡ true → b ≡ true)
+      → Mirrors Q r r'
+      → Mirrors Q (assume a >> r) (assume b >> r')
+  mirrors_assume false _ _ _ _ _ = target_impossible _
+  mirrors_assume true true _ _ _ next = next
+  mirrors_assume true false _ _ implies _ = absurd (grind_qf only (implies refl))
+
+  pub mirrors_require : (a b : Bool) (r : Result C) (r' : Result D)
+      → (b ≡ true → a ≡ true)
+      → Mirrors Q r r'
+      → Mirrors Q (require a >> r) (require b >> r')
+  mirrors_require _ false _ _ _ _ = source_undefined _
+  mirrors_require true true _ _ _ next = next
+  mirrors_require false true _ _ implies _ = absurd (grind_qf only (implies refl))
+
+pub either_way : {A B : Type 0} (P : A → B → Type 0) (test : Bool) (a a' : A) (b b' : B)
+    → P a b
+    → P a' b'
+    → P (cond test a a') (cond test b b')
+either_way _ true _ _ _ _ first _ = first
+either_way _ false _ _ _ _ _ second = second
+
+-- The source has made `count` accesses.
+mod _ (e : ℕ → ℕ) (count : ℕ) where
+  pub record SameView (v w : View) : Type 0 where
+    pub same : (i : ℕ) → v i ≡ w (e i)
+    pub bounded : (j : ℕ) → count ≤ j → w j ≡ false
+
+  pub record SameMessage (m n : Message) : Type 0 where
+    pub bytes : m.bytes ≡ n.bytes
+    pub is_update : m.is_update ≡ n.is_update
+    pub view : SameView m.view n.view
+
+  -- The oldest message's access means nothing.
+  abbrev pub SameMessages : List Message → List Message → Type 0
+  SameMessages [] [] = Unit
+  SameMessages (m ∷ ms) (n ∷ ns) =
+      SameMessage m n
+      × (0 < length ms → (n.access ≡ e m.access) × n.access < count)
+      × SameMessages ms ns
+  SameMessages _ _ = ⊥
+
+  pub record SameViews (h k : History) : Type 0 where
+    pub views : (id : ℕ) → SameView (h.views id) (k.views id)
+    pub messages : (place : Location) → SameMessages (h.messages place) (k.messages place)
+    pub fenced : SameView h.fenced k.fenced
+    pub woken : (address : ℕ) → SameView (h.woken address) (k.woken address)
+
+pub record Embeds (e : ℕ → ℕ) (few many : List Access) : Type 0 where
+  pub past : (i : ℕ) → i < length few → e i < length many × (get_elem? many (e i) ≡ get_elem? few i)
+  pub future : (i : ℕ) → length few ≤ i → e i + length few ≡ i + length many
+
+-- The source has made at least `floor` accesses.
+pub record Agree (e : ℕ → ℕ) (floor : ℕ) (h k : History) : Type 0 where
+  pub embeds : Embeds e h.accesses k.accesses
+  pub same : SameViews e (length k.accesses) h k
+  pub enough : floor ≤ length k.accesses
+
+mod _ (e : ℕ → ℕ) (count : ℕ) where
+  pub all_newer : (p q : ℕ → Bool)
+      → ((i : ℕ) → p i ≡ true → q (e i) ≡ true)
+      → (age : ℕ) (ms ns : List Message) → SameMessages e count ms ns
+      → (0 < age → age < length ms)
+      → all (λ (m : Message). p m.access) (take age ms) ≡ true
+      → all (λ (n : Message). q n.access) (take age ns) ≡ true
+  all_newer _ _ _ zero _ _ _ _ _ = refl
+  all_newer _ _ _ (suc _) _ [] _ _ _ = refl
+  all_newer _ _ _ (suc _) [] (_ ∷ _) same _ _ = absurd same
+  all_newer p q implies (suc age) (m ∷ ms) (n ∷ ns) same young holds =
+      let short : age < length ms = omega (young omega) in
+      let here : p m.access ≡ true = grind_qf only holds in
+      ap₂ ◌&&◌ (ap q (same.1 (omega short)).0 ∙ implies _ here)
+        (all_newer p q implies age ms ns same.2 (λ _. short) (grind_qf only holds))
+
+  same_element : (age : ℕ) (ms ns : List Message)
+      → SameMessages e count ms ns
+      → Mirrors (SameMessage e count) (assumed (get_elem? ms age)) (assumed (get_elem? ns age))
+  same_element _ [] _ _ = target_impossible _
+  same_element _ (_ ∷ _) [] same = absurd same
+  same_element zero (m ∷ _) (n ∷ _) same = both_done m n same.0
+  same_element (suc age) (_ ∷ ms) (_ ∷ ns) same = same_element age ms ns same.2
+
+  -- A write that has a place in the target has one in the source.
+  pub same_place : (m n : Message) (age : ℕ) (ms ns : List Message)
+      → SameMessages e count ms ns
+      → Mirrors (λ _ _. Unit {0}) (insert_message m age ms) (insert_message n age ns)
+  same_place _ _ zero _ _ _ = both_done _ _ tt
+  same_place _ _ (suc age) ms ns same = mirrors_bind (same_element age ms ns same) _ _ λ a b alike.
+      mirrors_assume _ _ _ _ (λ free. ap not (sym alike.is_update) ∙ free) (both_done _ _ tt)
+
+mod _ {e : ℕ → ℕ} {count : ℕ} where
+  pub same_join : {v v' w w' : View}
+      → SameView e count v w
+      → SameView e count v' w'
+      → SameView e count (join v v') (join w w')
+  same_join a b = record {
+    same = λ i. ap₂ ◌||◌ (a.same i) (b.same i);
+    bounded = λ j late. ap₂ ◌||◌ (a.bounded j late) (b.bounded j late);
+  }
+
+  pub same_empty : SameView e count (λ _. false) λ _. false
+  same_empty = record { same = λ _. refl; bounded = λ _ _. refl }
+
+  pub same_if : (wanted : Bool) {v w : View}
+      → SameView e count v w
+      → SameView e count (view_if wanted v) (view_if wanted w)
+  same_if true same = same
+  same_if false _ = same_empty
+
+  pub same_at_age : {v w : View} (age : ℕ) (ms ns : List Message)
+      → SameView e count v w
+      → SameMessages e count ms ns
+      → age < length ms
+      → Mirrors (SameMessage e count) (message_at_age v age ms) (message_at_age w age ns)
+  same_at_age {v} {w} age ms ns view same young =
+      mirrors_assume _ _ _ _
+        (all_newer e count (λ i. not (v i)) (λ j. not (w j))
+          (λ i unseen. ap not (sym (view.same i)) ∙ unseen) age ms ns same λ _. young)
+        (same_element e count age ms ns same)
+
+  same_inserted : (m n : Message)
+      → SameMessage e count m n
+      → (n.access ≡ e m.access) × n.access < count
+      → (age : ℕ) (ms ns : List Message) → SameMessages e count ms ns
+      → age < length ms
+      → SameMessages e count (take age ms ++ m ∷ drop age ms) (take age ns ++ n ∷ drop age ns)
+  same_inserted m n new named zero ms ns same _ = (new, λ _. named, same)
+  same_inserted m n new named (suc age) [] _ _ young = absurd (omega young)
+  same_inserted m n new named (suc age) (_ ∷ _) [] same _ = absurd same
+  same_inserted m n new named (suc age) (_ ∷ ms) (_ ∷ ns) same young = (same.0,
+      λ _. same.1 (omega young), same_inserted m n new named age ms ns same.2 (omega young))
+
+  pub same_insert : (m n : Message)
+      → SameMessage e count m n
+      → (n.access ≡ e m.access) × n.access < count
+      → (age : ℕ) (ms ns : List Message) → SameMessages e count ms ns
+      → age < length ms
+      → Mirrors (SameMessages e count) (insert_message m age ms) (insert_message n age ns)
+  same_insert m n new named zero ms ns same _ = both_done _ _ (new, λ _. named, same)
+  same_insert m n new named (suc age) ms ns same young =
+      mirrors_bind (same_element e count age ms ns same) _ _ λ a b alike.
+        mirrors_assume _ _ _ _ (λ free. ap not (sym alike.is_update) ∙ free)
+          (both_done _ _ (same_inserted m n new named (suc age) ms ns same young))
+
+  pub same_messages_at : {h k : History} (place : Location) (current : Bytes)
+      → SameViews e count h k
+      → SameMessages e count (messages_at place current h) (messages_at place current k)
+  same_messages_at {h} {k} place current same =
+      by_lists (h.messages place) (k.messages place) (same.messages place)
+    where
+      by_lists : (ms ns : List Message)
+          → SameMessages e count ms ns
+          → SameMessages e count
+              (messages_at place current (record h { messages = λ _. ms }))
+              (messages_at place current (record k { messages = λ _. ns }))
+      by_lists [] [] _ = (record { bytes = refl; is_update = refl; view = same_empty },
+          λ never. absurd (omega never), tt)
+      by_lists (_ ∷ _) (_ ∷ _) it = it
+      by_lists [] (_ ∷ _) it = absurd it
+      by_lists (_ ∷ _) [] it = absurd it
+
+-- The numbering may change above the accesses that have been made.
+mod _ (e : ℕ → ℕ) (count : ℕ) (e' : ℕ → ℕ) (count' : ℕ) (grows : count ≤ count')
+    (old : (i : ℕ) → e i < count → e' i ≡ e i) (new : (i : ℕ) → e i ≤ e' i) where
+  renumber_view : {v w : View} → SameView e count v w → SameView e' count' v w
+  renumber_view view = record {
+    same = λ i. grind_qf only (view.same i, old i, new i, view.bounded (e i), view.bounded (e' i));
+    bounded = λ j late. view.bounded j omega;
+  }
+
+  pub renumber_messages :
+      (ms ns : List Message) → SameMessages e count ms ns → SameMessages e' count' ms ns
+  renumber_messages (m ∷ ms) (n ∷ ns) (alike, named, rest) =
+      (record { bytes = alike.bytes; is_update = alike.is_update; view = renumber_view alike.view },
+        λ newer. grind_qf only (named newer, old m.access, grows), renumber_messages ms ns rest)
+  renumber_messages [] [] same = same
+  renumber_messages _ _ same = same
+
+  renumber : {h k : History} → SameViews e count h k → SameViews e' count' h k
+  renumber same = record {
+    views = λ id. renumber_view (same.views id);
+    messages = λ place. renumber_messages _ _ (same.messages place);
+    fenced = renumber_view same.fenced;
+    woken = λ address. renumber_view (same.woken address);
+  }
+
+pub element_of_longer : {A : Type 0} (list : List A) (a : A) (i : ℕ)
+    → i < length list
+    → get_elem? (list ++ [ a ]) i ≡ get_elem? list i
+element_of_longer [] _ _ short = absurd (omega short)
+element_of_longer (_ ∷ _) _ zero _ = refl
+element_of_longer (_ ∷ rest) a (suc i) short = element_of_longer rest a i (omega short)
+
+pub last_element :
+    {A : Type 0} (list : List A) (a : A) → get_elem? (list ++ [ a ]) (length list) ≡ some a
+last_element [] _ = refl
+last_element (_ ∷ rest) a = last_element rest a
+
+pub one_longer : {A : Type 0} (list : List A) (a : A) → length (list ++ [ a ]) ≡ suc (length list)
+one_longer list a = omega (length-append list [ a ])
+
+embeds_both : {e : ℕ → ℕ} {few many : List Access} (new : Access)
+    → Embeds e few many
+    → Embeds e (few ++ [ new ]) (many ++ [ new ])
+embeds_both {e} {few} {many} new it = record {
+  past = λ i short. grind_qf only (short, it.past i, it.future i, one_longer few new,
+      one_longer many new, element_of_longer few new i, element_of_longer many new (e i),
+      last_element few new, last_element many new);
+  future = λ i late. grind_qf only (late, it.future i, one_longer few new, one_longer many new);
+}
+
+-- Leaves out the number `count`.
+abbrev pub skipping : (count : ℕ) → (ℕ → ℕ) → ℕ → ℕ
+skipping count e i = cond (ltb (e i) count) (e i) (suc (e i))
+
+embeds_source : {e : ℕ → ℕ} {few many : List Access} (new : Access)
+    → Embeds e few many
+    → Embeds (skipping (length many) e) few (many ++ [ new ])
+embeds_source {e} {few} {many} new it = record {
+  past = λ i short.
+      grind_qf only (it.past i short, one_longer many new, element_of_longer many new (e i));
+  future = λ i late. grind_qf only (late, it.future i late, one_longer many new);
+}
+
+mod _ {e : ℕ → ℕ} {floor : ℕ} {h k : History} (agree : Agree e floor h k) where
+  pub with_floor : (lower : ℕ) → lower ≤ length k.accesses → Agree e lower h k
+  with_floor _ enough = record { embeds = agree.embeds; same = agree.same; enough = enough }
+
+  pub agree_learn : (me : ℕ) {v w : View}
+      → SameView e (length k.accesses) v w
+      → Agree e floor (learn me v h) (learn me w k)
+  agree_learn me view = record {
+    embeds = agree.embeds;
+    enough = agree.enough;
+    same = record {
+      views = λ id.
+          either_way (SameView e (length k.accesses)) (eqb id me) _ _ _ _
+            (same_join view (agree.same.views id)) (agree.same.views id);
+      messages = agree.same.messages;
+      fenced = agree.same.fenced;
+      woken = agree.same.woken;
+    };
+  }
+
+  pub agree_fenced : {v w : View}
+      → SameView e (length k.accesses) v w
+      → Agree e floor (record h { fenced = v }) (record k { fenced = w })
+  agree_fenced view = record {
+    embeds = agree.embeds;
+    enough = agree.enough;
+    same = record {
+      views = agree.same.views;
+      messages = agree.same.messages;
+      fenced = view;
+      woken = agree.same.woken;
+    };
+  }
+
+  pub agree_wake :
+      (me address : ℕ) → Agree e floor (after_wake me address h) (after_wake me address k)
+  agree_wake me address = record {
+    embeds = agree.embeds;
+    enough = agree.enough;
+    same = record {
+      views = agree.same.views;
+      messages = agree.same.messages;
+      fenced = agree.same.fenced;
+      woken = λ other.
+          either_way (SameView e (length k.accesses)) (eqb other address) _ _ _ _
+            (same_join (agree.same.views me) (agree.same.woken other)) (agree.same.woken other);
+    };
+  }
+
+  pub agree_messages : (test : Location → Bool) (ms ns : List Message)
+      → SameMessages e (length k.accesses) ms ns
+      → Agree e floor
+          (record h { messages = λ other. cond (test other) ms (h.messages other) })
+          (record k { messages = λ other. cond (test other) ns (k.messages other) })
+  agree_messages test ms ns same = record {
+    embeds = agree.embeds;
+    enough = agree.enough;
+    same = record {
+      views = agree.same.views;
+      messages = λ other.
+          either_way (SameMessages e (length k.accesses)) (test other) ms (h.messages other) ns
+            (k.messages other) same (agree.same.messages other);
+      fenced = agree.same.fenced;
+      woken = agree.same.woken;
+    };
+  }
+
+  pub next_number : e (length h.accesses) ≡ length k.accesses
+  next_number = omega (agree.embeds.future (length h.accesses) omega)
+
+  no_new_races : (me : ℕ) (new : Access)
+      → sees_conflicts (k.views me) new 0 k.accesses ≡ true
+      → sees_conflicts (h.views me) new 0 h.accesses ≡ true
+  no_new_races me new sees =
+      (sees_conflicts_iff (h.views me) new 0 h.accesses).1 λ i old found clash.
+        let here : 0 + i ≡ i = omega in
+        let there : e i ≡ 0 + e i = omega in
+        ap (h.views me) here
+        ∙ (agree.same.views me).same i
+        ∙ ap (k.views me) there
+        ∙ (sees_conflicts_iff (k.views me) new 0 k.accesses).0 sees (e i) old
+            ((agree.embeds.past i (index_in_bounds h.accesses i old found)).1 ∙ found) clash
+
+  with_accesses : (e' : ℕ → ℕ) (few : List Access) (new : Access)
+      → ((i : ℕ) → e i < length k.accesses → e' i ≡ e i)
+      → ((i : ℕ) → e i ≤ e' i)
+      → Embeds e' few (k.accesses ++ [ new ])
+      → Agree e'
+          (suc floor)
+          (record h { accesses = few })
+          (record k { accesses = k.accesses ++ [ new ] })
+  with_accesses e' few new old later embeds =
+      let same =
+        renumber e (length k.accesses) e' (length (k.accesses ++ [ new ]))
+          (omega (one_longer k.accesses new)) old later agree.same in
+      record {
+        embeds = embeds;
+        enough = omega (agree.enough, one_longer k.accesses new);
+        same = record {
+          views = same.views;
+          messages = same.messages;
+          fenced = same.fenced;
+          woken = same.woken;
+        };
+      }
+
+mod _ {e : ℕ → ℕ} {floor : ℕ} {h k : History} (agree : Agree e floor h k) (me : ℕ) where
+  pub agree_fence : Agree e floor (after_fence me h) (after_fence me k)
+  agree_fence =
+      agree_fenced (agree_learn agree me agree.same.fenced)
+        (same_join (agree.same.views me) agree.same.fenced)
+
+  pub both_access : (new : Access)
+      → Mirrors (Agree e (suc floor)) (record_access me new h) (record_access me new k)
+  both_access new =
+      let longer =
+        with_accesses agree e (h.accesses ++ [ new ]) new (λ _ _. refl) (λ _. omega)
+          (embeds_both new agree.embeds) in
+      let own : SameView e (length (k.accesses ++ [ new ])) (eqb (length h.accesses))
+          (eqb (length k.accesses)) =
+        record {
+          same = λ i. grind_qf only (agree.embeds.past i, agree.embeds.future i);
+          bounded = λ j late. grind_qf only (late, one_longer k.accesses new);
+        } in
+      mirrors_require _ _ _ _ (no_new_races agree me new) (
+        both_done _ _ (
+          agree_learn
+            (agree_messages longer (λ other. new.writes && collide other new.location) [] [] tt) me
+            own))
+
+  -- The source alone reads.
+  pub source_reads : (place : Location)
+      → Mirrors
+          (Agree (skipping (length k.accesses) e) (suc floor))
+          (done h)
+          (record_access me (record { location = place; writes = false; is_atomic = false }) k)
+  source_reads place =
+      let new : Access = record { location = place; writes = false; is_atomic = false } in
+      let e' = skipping (length k.accesses) e in
+      let longer =
+        with_accesses agree e' h.accesses new (λ i early. grind_qf only early) (λ i. grind_qf)
+          (embeds_source new agree.embeds) in
+      let own : SameView e' (length (k.accesses ++ [ new ])) (λ _. false)
+          (eqb (length k.accesses)) =
+        record {
+          same = λ i. grind_qf;
+          bounded = λ j late. grind_qf only (late, one_longer k.accesses new);
+        } in
+      mirrors_require true _ (done h) _ (λ _. refl)
+        (both_done _ _ (record {
+          embeds = longer.embeds;
+          enough = longer.enough;
+          same = record {
+            views = λ id.
+                either_way
+                  (λ (_ : Unit {0}). SameView e' (length (k.accesses ++ [ new ])) (h.views id))
+                  (eqb id me) tt tt _ _ (same_join own (longer.same.views id))
+                  (longer.same.views id);
+            messages = longer.same.messages;
+            fenced = longer.same.fenced;
+            woken = longer.same.woken;
+          };
+        }))
+
+  -- The source alone writes where there are no messages.
+  pub source_writes : (place : Location)
+      → ((other : Location) → collide other place ≡ true → k.messages other ≡ [])
+      → Mirrors
+          (Agree (skipping (length k.accesses) e) (suc floor))
+          (done h)
+          (record_access me (record { location = place; writes = true; is_atomic = false }) k)
+  source_writes place empty =
+      let new : Access = record { location = place; writes = true; is_atomic = false } in
+      let e' = skipping (length k.accesses) e in
+      let longer =
+        with_accesses agree e' h.accesses new (λ i early. grind_qf only early) (λ i. grind_qf)
+          (embeds_source new agree.embeds) in
+      let own : SameView e' (length (k.accesses ++ [ new ])) (λ _. false)
+          (eqb (length k.accesses)) =
+        record {
+          same = λ i. grind_qf;
+          bounded = λ j late. grind_qf only (late, one_longer k.accesses new);
+        } in
+      mirrors_require true _ (done h) _ (λ _. refl)
+        (both_done _ _ (record {
+          embeds = longer.embeds;
+          enough = longer.enough;
+          same = record {
+            views = λ id.
+                either_way
+                  (λ (_ : Unit {0}). SameView e' (length (k.accesses ++ [ new ])) (h.views id))
+                  (eqb id me) tt tt _ _ (same_join own (longer.same.views id))
+                  (longer.same.views id);
+            messages = λ other.
+                (elim (collide other place)
+                    as (λ b.
+                      collide other place ≡ b
+                      → SameMessages e' (length (k.accesses ++ [ new ])) (h.messages other)
+                          (cond b [] (k.messages other))) [
+                            | true ↦ λ p.
+                                subst
+                                  (SameMessages e' (length (k.accesses ++ [ new ]))
+                                    (h.messages other))
+                                  (empty other p) (longer.same.messages other)
+                            | false ↦ λ _. longer.same.messages other
+                          ])
+                  refl;
+            fenced = longer.same.fenced;
+            woken = longer.same.woken;
+          };
+        }))

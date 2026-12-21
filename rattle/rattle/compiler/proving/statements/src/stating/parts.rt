@@ -1,0 +1,139 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! States a crate's items on several threads, with the result of going through them in order.
+
+ghost { from Rattle.antt.specs.Panics use AnttMayPanic };
+
+use super::{Located, Stated, state_located};
+use crate::callable::sharing::Shared;
+use crate::{Declared, Summaries};
+use antt::Module;
+use base::ItemId;
+use limits::HEADERS_PER_TASK;
+use pool::Pool;
+use std::collections::BTreeMap;
+
+/// `descriptions` has the position of each type's `impl Owns` or `impl Model`.
+pub(super) fn state_all<'a>(
+    summaries: &'a Summaries,
+    all: &[Located<'a>],
+    descriptions: &BTreeMap<ItemId, usize>,
+    stated: &mut Stated,
+    pool: &Pool,
+)
+    panics_only_if { AnttMayPanic }
+{
+    stated.shared = Some(Shared::new());
+    let start = &*stated;
+    let parts = pool.map_aside(
+        &parallel::cuts(all.len(), HEADERS_PER_TASK),
+        |cut|
+            requires { cut.now.end ≤ length all.now }
+            panics_only_if { AnttMayPanic }
+        {
+            let mut part = start.with_nothing();
+            state_each(summaries, all, cut.within(all), descriptions, &mut part);
+            part
+        },
+    );
+
+    let mut rest = all;
+    for part in parts {
+        let (these, later) = rest.split_at(rest.len().min(HEADERS_PER_TASK));
+        rest = later;
+        // Only the first derive in a ring defines its induction, and a shared name has one definition.
+        if part
+            .inductions
+            .iter()
+            .any(|it| stated.inductions.contains(it))
+            || !stated.shares_as(&part)
+        {
+            state_each(summaries, all, these, descriptions, stated);
+        } else {
+            stated.append(part);
+        }
+    }
+    stated.define_shared();
+}
+
+fn state_each<'a>(
+    summaries: &'a Summaries,
+    all: &[Located<'a>],
+    these: &[Located<'a>],
+    descriptions: &BTreeMap<ItemId, usize>,
+    stated: &mut Stated,
+)
+    panics_only_if { AnttMayPanic }
+{
+    for located in these {
+        let description = descriptions.get(&located.item.id()).copied();
+        state_located(summaries, all, *located, description, stated);
+    }
+}
+
+impl Stated {
+    /// It knows what an item's statement reads, but for the inductions and `declared`.
+    pub fn with_nothing(&self) -> Stated {
+        Stated {
+            marks: self.marks,
+            described: self.described.clone(),
+            reading_ends: self.reading_ends.clone(),
+            values: Module::new(),
+            contracts: Module::new(),
+            private_contracts: Module::new(),
+            closures: Module::new(),
+            laws: Vec::new(),
+            owed: Vec::new(),
+            derives_on_models: Vec::new(),
+            tied: Vec::new(),
+            inductions: Vec::new(),
+            shared: self.shared.as_ref().map(|_| Shared::new()),
+            declared: Declared::new(),
+            errors: Vec::new(),
+        }
+    }
+
+    pub fn append(&mut self, mut part: Stated) {
+        move_definitions(&mut part.values, &mut self.values);
+        move_definitions(&mut part.contracts, &mut self.contracts);
+        move_definitions(&mut part.private_contracts, &mut self.private_contracts);
+        move_definitions(&mut part.closures, &mut self.closures);
+        self.laws.append(&mut part.laws);
+        self.owed.append(&mut part.owed);
+        self.derives_on_models.append(&mut part.derives_on_models);
+        self.tied.append(&mut part.tied);
+        self.inductions.append(&mut part.inductions);
+        self.declared.append_items(&mut part.declared);
+        self.errors.append(&mut part.errors);
+        if let (Some(shared), Some(more)) = (&mut self.shared, part.shared.take()) {
+            shared.append(more);
+        }
+    }
+
+    fn shares_as(&self, part: &Stated) -> bool {
+        match (&self.shared, &part.shared) {
+            (Some(shared), Some(more)) => shared.agrees_with(more),
+            _ => true,
+        }
+    }
+
+    fn define_shared(&mut self) {
+        let Some(shared) = self.shared.take() else {
+            return;
+        };
+        for (is_private, definition) in shared.into_cited() {
+            if is_private {
+                self.private_contracts.add(definition);
+            } else {
+                self.contracts.add(definition);
+            }
+        }
+    }
+}
+
+fn move_definitions(from: &mut Module, to: &mut Module) {
+    for definition in from.take_definitions() {
+        to.add(definition);
+    }
+}

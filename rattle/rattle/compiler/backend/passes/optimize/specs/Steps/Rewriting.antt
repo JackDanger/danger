@@ -1,0 +1,163 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each step of `rewrite` is given and does.
+
+from Prim.Native.Nat use ℕ, ◌+◌
+from Rattle.mir.specs.Bodies use body_of, statement_of
+from Rattle.mir.specs.Meaning use operand_of, ty_of
+from Rattle.mir_optimizer.specs.Steps.Ghosts use Ghosts
+from Rattle.mir_optimizer.specs.Terms use KeepsItems
+from Rattle.mir_optimizer.specs.Traversal.Bodies.Typing use
+    Given, IsTyped, Retypes, StatementIn, StaysTyped, StillReads, WholeIn
+from Rattle.mir_optimizer.specs.Traversal.Scoping use
+    Bounded, IsScoped, IsSteady, StaysScoped, Takes
+from Rattle.mir_optimizer.specs.Traversal.Taming use Enclosed, IsTame, IsTameStatement, StaysTame
+from Rattle.mir_optimizer.specs.Traversal.Walking use
+    Everywhere, HoldsBodies, Rewrites, RewritesStatement, Rules, Shows, Within, Wrote
+from Rattle.mir_optimizer.specs.Traversal.Writing use
+    Closes, IsWhole, Writes, arm_bodies, new_branch, texts
+from Rattle.mir_optimizer.types use
+    walk-tasks-Arms as Arms, walk-tasks-Frame as Frame, walk-tasks-Rest as Rest,
+    walk-tasks-Task as Task, writer-Writer as Writer
+from Rattle.stack.specs.Machine use Contract, Goes
+from Rattle.stack.types use step-Step as Step
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use Body, Statement, block, loop, with_storage
+from RattleMirOptimizer.Matching use Pairs
+from native.List use length
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Path use ◌≡◌
+
+-- What is known of some code that has been written.
+pub record Facts : Type 1 where
+  pub Follows : Rules → Type 0
+  pub Fits : (count : ℕ) → Type 0
+  pub Tame : (more : ℕ) → Type 0
+  pub Typed : (from to : ℕ) → Type 0
+
+abbrev pub of_body : (depth : ℕ) → Body → (old new : Writer) → Facts
+of_body depth body old new = record {
+  Follows = λ rules. Wrote old new (Rewrites rules depth body);
+  Fits = StaysScoped old new;
+  Tame = λ more. StaysTame old new (depth + more);
+  Typed = λ from to. IsTyped from body → StaysTyped old new to;
+}
+
+abbrev pub of_statement : (depth : ℕ) → Statement → (old new : Writer) → Facts
+of_statement depth it old new = record {
+  Follows = λ rules. Wrote old new (RewritesStatement rules depth it);
+  Fits = StaysScoped old new;
+  Tame = λ more. StaysTame old new (depth + more);
+  Typed = λ from to. WholeIn from it → StaysTyped old new to;
+}
+
+abbrev pub of_arms : (depth : ℕ) (old new : List Body) → Facts
+of_arms depth old new = record {
+  Follows = λ rules. Pairs (Rewrites rules depth) old new;
+  Fits = λ count. All (IsScoped count) new;
+  Tame = λ more. All (IsTame (depth + more)) new;
+  Typed = λ from to. All (IsTyped from) old → All (IsTyped to) new;
+}
+
+mod _ {R : Type 0} (it : Ghosts R) where
+  -- `InEach P` says that `P` holds of each statement of the code.
+  pub record IsReady (now : R) (InEach : (Statement → Type 0) → Type 0) (Tame : Type 0)
+      : Type 0 where
+    pub sound : it.scoping.IsSound now
+    pub names : InEach (Takes it.scoping now)
+    pub tame : Tame
+    pub typed : Given it.reading now λ count. InEach (StatementIn count)
+
+  pub record Did (old new : R) (facts : Facts) : Type 0 where
+    pub learns : Shows it.rewriting.worlds old new λ w. facts.Follows (it.rewriting.rules w)
+    pub items : KeepsItems (it.table old) (it.table new)
+    pub steady : IsSteady it.scoping old new
+    pub room : Bounded it.scoping old new facts.Fits
+    pub tame : Enclosed it.exits old new facts.Tame
+    pub reads : StillReads it.reading old new
+    pub typed : Retypes it.typing old new facts.Typed
+
+  abbrev pub ReadyForBody : R → (depth : ℕ) → Body → Type 0
+  ReadyForBody now depth body = IsReady now (λ P. Everywhere P body) (IsTame depth body)
+
+  abbrev pub ReadyForStatement : R → (depth : ℕ) → Statement → Type 0
+  ReadyForStatement now depth s = IsReady now (λ P. P s × Within P s) (IsTameStatement depth s)
+
+  abbrev pub ReadyForArms : R → (depth : ℕ) → List Body → Type 0
+  ReadyForArms now depth arms = IsReady now (λ P. All (Everywhere P) arms) (All (IsTame depth) arms)
+
+  abbrev pub CanOpen : R → (depth : ℕ) → Statement → Type 0
+  CanOpen now depth s = HoldsBodies s × ReadyForStatement now depth s
+
+  abbrev pub Pre : R × Writer → Task → Type 0
+  Pre now (Task.Body body nesting) = ReadyForBody now.0 nesting.targets (body_of body)
+  Pre now (Task.Inside s nesting) = CanOpen now.0 nesting.targets (statement_of s.now)
+
+  abbrev pub Post : R × Writer → Task → R × Writer → Type 0
+  Post old (Task.Body body nesting) new =
+      Did old.0 new.0 (of_body nesting.targets (body_of body) old.1 new.1)
+  Post old (Task.Inside s nesting) new =
+      Did old.0 new.0 (of_statement nesting.targets (statement_of s.now) old.1 new.1)
+
+  abbrev pub CanGoOn : R → Arms → Type 0
+  CanGoOn now arms =
+      ReadyForArms now arms.nesting.targets (arm_bodies arms.left)
+      × IsWhole arms.original
+      × (length arms.written + length (arm_bodies arms.left) ≡ length (arm_bodies arms.original))
+
+  mod _ (Goal : R × Writer → Type 0) where
+    -- All that is left is to rewrite `rest`.
+    abbrev pub Then : Rest → R × Writer → Type 0
+    Then rest now =
+        Pre now (Task.Body rest.body rest.nesting)
+        × ((new : R × Writer) → ⊤ → Post now (Task.Body rest.body rest.nesting) new → Goal new)
+
+    -- Before `arms.rest`, the other arms are rewritten and the branch is written.
+    abbrev pub AfterArms : R → Arms → Writer → Type 0
+    AfterArms now arms out =
+        (new : R × Writer) (more : List Body)
+        → Did now new.0 (of_arms arms.nesting.targets (arm_bodies arms.left) more)
+        → Writes out new.1
+            (new_branch (operand_of arms.test) arms.original (texts arms.written ++ more))
+        → Then arms.rest new
+
+    -- All that is left is to finish the frame's statement, and rewrite what follows it.
+    abbrev pub After : Frame → R × Writer → Type 0
+    After (Frame.Block outer rest) now =
+        (out : Writer) → Closes now.1 out outer block → Then rest (now.0, out)
+    After (Frame.Loop outer rest) now =
+        (out : Writer) → Closes now.1 out outer loop → Then rest (now.0, out)
+    After (Frame.Storage outer pointer ty rest) now =
+        (out : Writer)
+        → Closes now.1 out outer (with_storage pointer (ty_of ty))
+        → Then rest (now.0, out)
+    After (Frame.Arm outer arms) now =
+        (out : Writer) (next : Arms)
+        → out.body ≡ outer
+        → next.written ≡ arms.written ++ [ now.1.body ]
+        → CanGoOn now.0 (record arms { written = next.written })
+          × AfterArms now.0 (record arms { written = next.written }) out
+
+  abbrev pub steps : Contract {0} (R × Writer) Task Frame ⊤
+  steps = record {
+    Pre = Pre;
+    Post = λ old task new _. Post old task new;
+    Awaits = λ frame old task middle inner.
+        (now : R × Writer) → Post middle inner now → After (Post old task) frame now;
+  }
+
+  abbrev pub GoesOnWith : R → Arms → (old new : Writer) → Step Task Frame ⊤ → Type 0
+  GoesOnWith now arms old new step =
+      (first : R × Writer) (task : Task)
+      → AfterArms (Post first task) now arms old
+      → Goes steps first task (now, new) step
+
+  abbrev pub OpensBefore : R × Writer → Statement → Rest → R × Writer → Step Task Frame ⊤ → Type 0
+  OpensBefore old s rest new step =
+      (first : R × Writer) (task : Task)
+      → ((now : R × Writer)
+          → Did old.0 now.0 (of_statement rest.nesting.targets s old.1 now.1)
+          → Then (Post first task) rest now)
+      → Goes steps first task new step

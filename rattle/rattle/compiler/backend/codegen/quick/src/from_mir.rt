@@ -1,0 +1,884 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Reads a function's MIR. Every local is a variable.
+
+ghost { from Rattle.flat.specs.Internal.Existing use IsIndexed, ValueExists };
+ghost { from Rattle.flat.specs.Internal.Flow use HasFlow, KeepsFlow, Passes, finished };
+ghost {
+  from Rattle.flat.specs.Internal.Holding use
+    ArgumentsFit, DatumExists, HomeExists, IsBacked, ScalarExists, SpendsExisting, StaysBacked
+};
+ghost {
+  from Rattle.flat.specs.Internal.Locals use
+    GoesOn, GoesOnTo, GoesOnWith, HoldsExisting, HomesExist, IsLaidOut, IsTyped, KeepsAims
+};
+ghost {
+  from Rattle.flat.specs.Internal.Mir use
+    Assigns, HasShape, IsRoomOf, Lists, MayOwn, ReadsAmong, ReadsBody, ReadsOperand, ReadsStatement,
+    ReadsType, ReadsWord
+};
+ghost {
+  from Rattle.flat.specs.Internal.Mir.Entering use
+    ArePlain, Declares, DeclaresLocals, ReadsEntry, ReadsTable, ReadsWhole
+};
+ghost {
+  from Rattle.flat.specs.Internal.Mir.Scopes use
+    Finishes, Goes, HasRead, HasSwitched, MaySwitch, Resumes, TakesReachable
+};
+ghost { from Rattle.flat.specs.Internal.Types use CanTest, IsType, is_scalar };
+ghost { from Rattle.flat.specs.View use IsCounted, program_of };
+ghost { from Rattle.flat.types use from_mir-Scope as Scope };
+ghost { from Rattle.flat_ir.specs.Program use IsShaped };
+ghost { from Rattle.flat_rules.specs.Knowing use AreAvailable };
+ghost { from Rattle.flat_stages.specs.Stages use Reads };
+ghost { from Rattle.mir.specs.Bodies use arms_with, body_of, statement_of };
+ghost { from Rattle.mir.specs.Items use generics_of };
+ghost { from Rattle.mir.specs.Meaning use operand_of, ty_of };
+ghost { from Rattle.o3_graph.specs.Halves use MayLower };
+ghost { from Rattle.o3_interface.specs.Compiled use HasOrder };
+ghost { from Rattle.recipes.specs.Slots use needs_for };
+ghost { use RattleLanguage.Syntax as Mir };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from native.List use get_elem? as slice_get };
+ghost { from std.List use map };
+
+mod callees;
+mod homes;
+mod keys;
+mod places;
+mod roads;
+mod rvalues;
+mod vectors;
+
+use crate::calls::{lookups, passing};
+use crate::data::{Datum, EMPTY, Form, Lowerer, Type, parts};
+use crate::reached::Reached;
+use crate::scalars::intrinsics;
+use crate::table::Table;
+use crate::{calls, data, fold};
+use base::ItemId;
+use flat_ir::*;
+use layout::Layouts;
+use mir::{Arm, Body, BulkOp, Entry, Function, List, Local, Operand, Statement, Ty, Walk};
+use tables::Slots;
+use x64_backend::Signatures;
+
+#[derive(Clone, Copy)]
+pub struct Home {
+    variable: Datum,
+    declared: Ty,
+    /// That of its values.
+    ty: Type,
+    /// The builder has been promised that it won't be assigned again.
+    is_final: bool,
+    /// The type of the enclosing storage that it points to. Nothing may assign it meanwhile.
+    storage: Option<Ty>,
+    /// The variable holds two words as one vector.
+    is_vector: bool,
+    /// Its values are likely to be used whole.
+    is_whole: bool,
+}
+
+#[derive(Drop)]
+struct Reader<'r, 'a> {
+    l: Lowerer,
+    homes: Table<Home>,
+    targets: Table<Label>,
+    function: &'r Function<'a>,
+    layouts: &'r Layouts<'r>,
+    signatures: &'r Signatures<'r>,
+    slots: Slots,
+    /// The function's id, once its slots are filled.
+    started: Option<ItemId>,
+    wants_table: bool,
+    loops: u32,
+}
+
+/// A statement that is waiting for one of its bodies to be read.
+#[derive(Drop)]
+enum Scope<'a> {
+    Storage { pointer: Local, outer: Object },
+    OnTrue {
+        on_false: Body<'a>,
+        other: Label,
+        done: Label,
+    },
+    Arm { next: Label, rest: Switch<'a> },
+    /// The last body of a `Cond` or a `Switch`.
+    LastBranch { done: Label },
+    Block { done: Label },
+    Loop { start: Label, outer: u32 },
+}
+
+/// What is left of a `Switch`.
+#[derive(Drop)]
+struct Switch<'a> {
+    tested: Datum,
+    arms: List<'a, Arm<'a>>,
+    otherwise: Body<'a>,
+    done: Label,
+}
+
+/// The body to read next and what waits for it, or `None` once the statement is finished.
+type Inner<'a> = Option<(Scope<'a>, Body<'a>)>;
+
+/// Gives what the function reads from its slots.
+pub fn read<level l>(
+    id: ItemId,
+    function: &Function<'_>,
+    layouts: &Layouts<'_>,
+    signatures: &Signatures<'_>,
+    expects_table: bool,
+    l: &mut Lowerer,
+    homes: &mut Table<Home>,
+    reached: &mut Reached,
+) -> Option<Slots>
+where
+    l >= 1,
+    logic l
+    ensures has_shapes { IfSome result λ _. MayLower function.now layouts.now }
+    ensures has_order { IfSome result (HasOrder function.now) }
+    ensures reads {
+        IfSome result λ it.
+          IsShaped (program_of l.new.b)
+          × IsCounted l.new.b
+          × Reads id function.now layouts.now signatures.now
+              (program_of l.new.b)
+              (needs_for (generics_of function.now.generics) it)
+    }
+    ensures available { IfSome result λ _. AreAvailable (program_of l.new.b) }
+    ensures exists { IfSome result λ _. IsIndexed l.new.b }
+{
+    if function.generics.parameter_count > 0
+        || !matches!(function.entry, Entry::Start)
+        || !layouts.terms_have_values()
+    {
+        return None;
+    }
+    l.has_lanes = homes::has_lanes(layouts, function.variables.clone());
+    let mut reader = Reader {
+        l: std::mem::replace(l, Lowerer::new()),
+        homes: std::mem::replace(homes, Table::new()),
+        targets: Table::new(),
+        function,
+        layouts,
+        signatures,
+        slots: Slots::new(),
+        started: None,
+        wants_table: expects_table,
+        loops: 0,
+    };
+
+    // The tables come first, so the first use of one that wasn't expected starts the function over.
+    reader.whole(id, reached);
+    if reader.wants_table != expects_table {
+        reader.whole(id, reached);
+    }
+    let Reader {
+        l: written,
+        homes: declared,
+        slots,
+        wants_table,
+        ..
+    } = reader;
+    *l = written;
+    *homes = declared;
+    if l.has_succeeded() {
+        Some(if wants_table { slots } else { Slots::new() })
+    } else {
+        None
+    }
+}
+
+impl Reader<'_, '_> {
+    fn whole<level l>(&mut self, id: ItemId, reached: &mut Reached)
+    where
+        l >= 1,
+        logic l
+        requires { (self.old.targets ≡ []) × (self.old.started ≡ None) × (self.old.loops ≡ 0) }
+        ensures meaning { ReadsWhole self.old self.new id }
+        ensures exists {
+            IsBacked self.new.l
+            × (self.new.targets ≡ [])
+            × (self.old.wants_table ≡ false → self.new.started ≡ None)
+        }
+        ensures flows { HasFlow self.new.l.b finished }
+    {
+        *reached = Reached::Locals;
+        self.declare_locals();
+        self.enter();
+        self.find_table(id);
+        self.body(self.function.body.clone(), reached);
+        if self.l.b.is_reached {
+            self.l.b.stop(marker(Kind::Unreachable, 0, 0));
+        }
+    }
+
+    fn find_table<level l>(&mut self, id: ItemId)
+    where
+        l >= 1,
+        logic l
+        requires { HoldsExisting self.old }
+        ensures meaning { ReadsTable self.old self.new id }
+        ensures exists {
+            HoldsExisting self.new
+            × (self.new.targets ≡ self.old.targets)
+            × (self.old.wants_table ≡ false → self.new.started ≡ self.old.started)
+        }
+        ensures flows { KeepsFlow self.old.l.b self.new.l.b }
+    {
+        if self.wants_table {
+            self.slots.reserve_ready();
+            lookups::fill_slots(&mut self.l, id);
+            self.started = Some(id);
+        }
+    }
+
+    fn declare_locals(&mut self)
+        ensures declares { DeclaresLocals self.old self.new }
+        ensures count { length self.new.l.arguments ≤ length self.new.homes }
+        ensures exists {
+            IsBacked self.new.l
+            × ArgumentsFit self.new.l
+            × HomesExist self.new
+            × KeepsAims self.old self.new
+            × (self.new.wants_table ≡ self.old.wants_table)
+        }
+        ensures flows { HasFlow self.new.l.b finished }
+    {
+        self.l.clear();
+        self.homes.clear();
+        self.l.is_supported &= self.slots.start(&self.function.generics).is_ok();
+
+        self.declare(self.function.parameters.clone(), false);
+        for index in 0..self.homes.len() {
+            let variable = self.homes.item(index).variable;
+            self.l.arguments.push((variable, passing(variable.ty)));
+        }
+        self.declare(self.function.variables.clone(), self.l.has_lanes);
+    }
+
+    /// Puts the arguments in their homes.
+    fn enter<level l>(&mut self)
+    where
+        l >= 1,
+        logic l
+        requires given { length self.old.l.arguments ≤ length self.old.homes }
+        requires exist { IsBacked self.old.l × ArgumentsFit self.old.l × HomesExist self.old }
+        ensures meaning { ReadsEntry self.old self.new }
+        ensures exists {
+            SpendsExisting self.old.l self.new.l
+            × HomesExist self.new
+            × KeepsAims self.old self.new
+            × (self.new.wants_table ≡ self.old.wants_table)
+        }
+        ensures flows { KeepsFlow self.old.l.b self.new.l.b }
+    {
+        let returned = self.shaped(self.function.result);
+        calls::receive_parameters(&mut self.l, returned, 0);
+        for index in 0..self.l.arguments.len() {
+            let (home, value) = (self.homes.item(index), self.l.arguments.item(index).0);
+            self.l.set(home.variable, value);
+        }
+        self.l.arguments.clear();
+    }
+
+    fn declare(&mut self, types: List<'_, Ty>, has_lanes: bool)
+        requires { IsBacked self.old.l × HomesExist self.old }
+        ensures declares { Declares self.old self.new types }
+        ensures arguments { self.new.l.arguments ≡ self.old.l.arguments }
+        ensures plain { has_lanes ≡ false → ArePlain self.old.homes → ArePlain self.new.homes }
+        ensures exists {
+            StaysBacked self.old.l self.new.l
+            × HomesExist self.new
+            × KeepsAims self.old self.new
+            × (self.new.wants_table ≡ self.old.wants_table)
+        }
+        ensures flows { KeepsFlow self.old.l.b self.new.l.b }
+    {
+        for declared in types {
+            let ty = self.ty(declared);
+            let is_whole = homes::is_whole(self.layouts, declared, ty, has_lanes);
+            let is_vector = homes::is_vector(ty, is_whole);
+            let is_pair = homes::is_pair(ty, is_whole);
+            let variable = self
+                .l
+                .variable(homes::variable_type(ty, is_vector, is_pair));
+            self.homes.push(Home {
+                variable,
+                declared,
+                ty,
+                is_final: false,
+                storage: None,
+                is_vector,
+                is_whole,
+            });
+        }
+    }
+
+    #[inline(always)]
+    fn ty(&mut self, ty: Ty) -> Type
+        ensures reads { ReadsType self.old self.new ty result }
+        ensures has_shape { HasShape self.old self.new ty }
+        ensures exists {
+            IsType result
+            × (self.new ≡ record self.old { l.is_supported = self.new.l.is_supported })
+        }
+        ensures flows { KeepsFlow self.old.l.b self.new.l.b }
+    {
+        if let Ty::Term(_) = ty {
+            self.shaped(ty)
+        } else {
+            self.l.scalar_type(ty)
+        }
+    }
+
+    #[inline(always)]
+    fn shaped(&mut self, ty: Ty) -> Type
+        ensures reads { ReadsType self.old self.new ty result }
+        ensures has_shape { HasShape self.old self.new ty }
+        ensures exists {
+            IsType result
+            × (self.new ≡ record self.old { l.is_supported = self.new.l.is_supported })
+        }
+        ensures flows { KeepsFlow self.old.l.b self.new.l.b }
+    {
+        self.l.shaped_type(self.layouts, self.layouts.shape(ty))
+    }
+
+    #[inline(always)]
+    fn home(&self, local: Local) -> Home
+        requires given { local < length self.now.homes }
+        requires exist { HomesExist self.now }
+        ensures meaning { slice_get self.now.homes local ≡ Some result }
+        ensures exists { HomeExists self.now.l result.variable }
+        ensures typed { IsTyped self.now result }
+    {
+        self.homes.item(local)
+    }
+
+    #[inline]
+    fn operand<level l>(&mut self, operand: Operand) -> Datum
+    where
+        l >= 1,
+        logic l
+        requires { HoldsExisting self.old }
+        ensures reads { ReadsOperand self.old self.new (operand_of operand) result }
+        ensures among { ReadsAmong self.old self.new (operand_of operand) result }
+        ensures exists { GoesOnTo self.old self.new result }
+        ensures flows { KeepsFlow self.old.l.b self.new.l.b }
+    {
+        match operand {
+            Operand::Copy(local) if local < self.homes.len() => {
+                let home = self.home(local);
+                if home.is_vector {
+                    data::vectors::get(&mut self.l, home.variable.at)
+                } else if homes::has_pair(home.ty, home.variable.ty) {
+                    data::halves::get(&mut self.l, home.variable)
+                } else {
+                    self.l.get(home.variable)
+                }
+            }
+            Operand::Constant(ty, bits) => rvalues::constant(self, ty, bits, 0),
+            Operand::WideConstant(ty, bits) => {
+                let low = (bits % 0x1_0000_0000_0000_0000) as u64;
+                rvalues::constant(self, ty, low, (bits >> 64) as u64)
+            }
+            _ => {
+                self.l.decline();
+                EMPTY.at(NONE)
+            }
+        }
+    }
+
+    fn keep<level l>(&mut self, local: Local, value: Datum)
+    where
+        l >= 1,
+        logic l
+        requires given { local < length self.old.homes }
+        requires exist { HoldsExisting self.old × DatumExists self.old.l value }
+        ensures meaning { Assigns self.old self.new local value }
+        ensures exists { GoesOn self.old self.new }
+        ensures flows { KeepsFlow self.old.l.b self.new.l.b }
+    {
+        let home = self.home(local);
+        self.l.is_supported &= home.storage.is_none() && (!home.is_final || self.loops == 0);
+        if !self.l.is_supported {
+            return;
+        }
+        if home.is_vector {
+            data::vectors::set(&mut self.l, home.variable.at, value);
+        } else if homes::has_pair(home.ty, home.variable.ty) {
+            data::halves::set(&mut self.l, home.variable, value);
+        } else {
+            self.l.set(home.variable, value);
+        }
+    }
+
+    fn room(&self, local: Local) -> Value
+        requires given { local < length self.now.homes }
+        requires exist { HoldsExisting self.now }
+        ensures meaning { IsRoomOf self.now local result }
+        ensures exists { ValueExists self.now.l.b result }
+    {
+        let home = self.home(local);
+        if homes::has_pair(home.ty, home.variable.ty) {
+            ANY
+        } else if home.variable.ty.form == Form::Memory {
+            home.variable.at
+        } else {
+            ANY
+        }
+    }
+
+    fn body<level l>(&mut self, body: Body<'_>, reached: &mut Reached)
+    where
+        l >= 1,
+        logic l
+        requires exist { HoldsExisting self.old }
+        requires shaped { self.old.l.is_supported ≡ true → IsLaidOut self.old }
+        ensures meaning { ReadsBody self.old self.new (body_of body) }
+        ensures exists { GoesOn self.old self.new }
+        ensures flows { Passes self.old.l.b self.new.l.b self.old.targets }
+    {
+        let mut walk = Walk::new(body);
+        'statements: loop {
+            let inner = match self.reachable(&mut walk) {
+                Some(statement) => {
+                    *reached = Reached::at(&statement);
+                    self.begin(statement)
+                }
+                None => {
+                    let Some(scope) = walk.leave() else { return };
+                    self.resume(scope)
+                }
+            };
+            if let Some((scope, body)) = inner {
+                walk.enter(body, scope);
+            }
+        }
+    }
+
+    /// The next statement, unless no run gets to it or the function is declined.
+    #[inline(always)]
+    fn reachable<'c, level l>(&self, walk: &mut Walk<'c, Scope<'c>>) -> Option<Statement<'c>>
+    where
+        l >= 1,
+        logic l
+        ensures steps { TakesReachable self.now walk.old.rest result walk.new.rest }
+        ensures open { walk.new.open ≡ walk.old.open }
+    {
+        if self.l.b.is_reached && self.l.is_supported {
+            walk.next()
+        } else {
+            None
+        }
+    }
+
+    #[inline(always)]
+    fn begin<'c, level l>(&mut self, statement: Statement<'c>) -> Inner<'c>
+    where
+        l >= 1,
+        logic l
+        requires exist { HoldsExisting self.old }
+        requires shaped { IsLaidOut self.old }
+        ensures { Goes (HasRead self.old (statement_of statement)) self.new result }
+    {
+        match statement {
+            Statement::WithStorage(pointer, ty, body) => self.with_storage(pointer, ty, body),
+            Statement::Cond(condition, on_true, on_false) => self.cond(
+                condition, on_true, on_false,
+            ),
+            Statement::Switch(value, arms, otherwise) => self.switch(value, arms, otherwise),
+            Statement::Block(body) => self.block(body),
+            Statement::Loop(body) => self.forever(body),
+            other => {
+                self.leaf(other);
+                None
+            }
+        }
+    }
+
+    fn resume<'c, level l>(&mut self, scope: Scope<'c>) -> Inner<'c>
+    where
+        l >= 1,
+        logic l
+        requires { Resumes scope self.old }
+        ensures { Goes (Finishes scope self.old) self.new result }
+    {
+        match scope {
+            Scope::Storage { pointer, outer } => self.after_storage(pointer, outer),
+            Scope::OnTrue {
+                on_false,
+                other,
+                done,
+            } => self.after_true(on_false, other, done),
+            Scope::Arm { next, rest } => self.after_arm(next, rest),
+            Scope::LastBranch { done } => self.after_last_branch(done),
+            Scope::Block { done } => self.after_block(done),
+            Scope::Loop { start, outer } => self.after_loop(start, outer),
+        }
+    }
+
+    #[inline(always)]
+    fn leaf<level l>(&mut self, statement: Statement<'_>)
+    where
+        l >= 1,
+        logic l
+        requires exist { HoldsExisting self.old }
+        requires shaped { IsLaidOut self.old }
+        ensures meaning { ReadsStatement self.old self.new (statement_of statement) }
+        ensures exists { GoesOn self.old self.new }
+        ensures flows { Passes self.old.l.b self.new.l.b self.old.targets }
+    {
+        match statement {
+            Statement::Vector(local, op) if local < self.homes.len() => {
+                let value = roads::operation(self, local, op);
+                self.keep(local, value);
+            }
+            Statement::Assign(local, rvalue) if local < self.homes.len() => {
+                let value = rvalues::rvalue(self, local, rvalue);
+                self.keep(local, value);
+            }
+            Statement::Store(place, value) => {
+                let (to, value) = (places::place(self, place).0, self.operand(value));
+                data::halves::store(&mut self.l, to, value);
+            }
+            Statement::Call(local, callee, arguments) if local < self.homes.len() => {
+                callees::call(self, local, callee, arguments);
+            }
+            Statement::Bulk(local, op, operands) if local < self.homes.len() => {
+                if let BulkOp::CompareBytes = op {
+                    self.list(operands);
+                    let order = intrinsics::compare_arguments(&mut self.l);
+                    self.keep(local, order);
+                } else {
+                    self.l.is_supported &= self.home(local).ty == EMPTY;
+                    self.list(operands);
+                    intrinsics::bulk_arguments(&mut self.l, op);
+                }
+            }
+            Statement::Exit(count) => {
+                let depth = self.targets.len();
+                if count < depth {
+                    let target = self.targets.item(depth - 1 - count);
+                    self.l.b.jump(target);
+                } else {
+                    self.l.is_supported = false;
+                }
+            }
+
+            Statement::Return(value) => {
+                let value = self.operand(value);
+                calls::return_value(&mut self.l, value);
+            }
+            Statement::Abort(kind) => calls::abort(&mut self.l, kind),
+            Statement::Unreachable => self.l.b.stop(marker(Kind::Unreachable, 0, 0)),
+            Statement::Label(_) => {}
+            _ => self.l.is_supported = false,
+        }
+    }
+
+    fn cond<'c, level l>(
+        &mut self,
+        condition: Operand,
+        on_true: Body<'c>,
+        on_false: Body<'c>,
+    ) -> Inner<'c>
+    where
+        l >= 1,
+        logic l
+        requires exist { HoldsExisting self.old }
+        requires shaped { IsLaidOut self.old }
+        ensures {
+            Goes
+              (HasRead self.old (
+                Mir.Statement.cond
+                  (operand_of condition)
+                  (body_of on_true)
+                  (body_of on_false)))
+              self.new result
+        }
+    {
+        let (holds, other, done) = (self.tested(condition), self.l.b.label(), self.l.b.label());
+        parts::test_key(&mut self.l, holds, 0, false, other, other);
+        Some((
+            Scope::OnTrue {
+                on_false,
+                other,
+                done,
+            },
+            on_true,
+        ))
+    }
+
+    fn after_true<'c, level l>(
+        &mut self,
+        on_false: Body<'c>,
+        other: Label,
+        done: Label,
+    ) -> Inner<'c>
+    where
+        l >= 1,
+        logic l
+        requires { Resumes (Rattle.flat.types.from_mir-Scope.OnTrue on_false other done) self.old }
+        ensures {
+            Goes (Finishes (Rattle.flat.types.from_mir-Scope.OnTrue on_false other done) self.old) self.new result
+        }
+    {
+        self.l.b.jump(done);
+        self.l.b.bind(other);
+        Some((Scope::LastBranch { done }, on_false))
+    }
+
+    fn after_last_branch<'c, level l>(&mut self, done: Label) -> Inner<'c>
+    where
+        l >= 1,
+        logic l
+        requires { Resumes (Scope.LastBranch done) self.old }
+        ensures { Goes (Finishes (Scope.LastBranch done) self.old) self.new result }
+    {
+        self.l.b.bind(done);
+        None
+    }
+
+    fn switch<'c, level l>(
+        &mut self,
+        value: Operand,
+        arms: List<'c, Arm<'c>>,
+        otherwise: Body<'c>,
+    ) -> Inner<'c>
+    where
+        l >= 1,
+        logic l
+        requires exist { HoldsExisting self.old }
+        requires shaped { IsLaidOut self.old }
+        ensures {
+            Goes
+              (HasRead self.old
+                (Mir.switch (operand_of value) (arms_with body_of arms otherwise)))
+              self.new result
+        }
+    {
+        let (tested, done) = (self.tested(value), self.l.b.label());
+        self.next_arm(Switch {
+            tested,
+            arms,
+            otherwise,
+            done,
+        })
+    }
+
+    fn next_arm<'c, level l>(&mut self, mut rest: Switch<'c>) -> Inner<'c>
+    where
+        l >= 1,
+        logic l
+        requires { MaySwitch rest self.old }
+        ensures { Goes (HasSwitched rest self.old) self.new result }
+    {
+        let Some(Arm { keys, body }) = rest.arms.next() else {
+            return Some((Scope::LastBranch { done: rest.done }, rest.otherwise));
+        };
+        let next = self.l.b.label();
+        keys::test_keys(&mut self.l, rest.tested, keys, next);
+        Some((Scope::Arm { next, rest }, body))
+    }
+
+    fn after_arm<'c, level l>(&mut self, next: Label, rest: Switch<'c>) -> Inner<'c>
+    where
+        l >= 1,
+        logic l
+        requires { Resumes (Scope.Arm next rest) self.old }
+        ensures { Goes (Finishes (Scope.Arm next rest) self.old) self.new result }
+    {
+        self.l.b.jump(rest.done);
+        self.l.b.bind(next);
+        self.next_arm(rest)
+    }
+
+    fn block<'c, level l>(&mut self, body: Body<'c>) -> Inner<'c>
+    where
+        l >= 1,
+        logic l
+        requires exist { HoldsExisting self.old }
+        requires shaped { IsLaidOut self.old }
+        ensures { Goes (HasRead self.old (Mir.block (body_of body))) self.new result }
+    {
+        let done = self.l.b.label();
+        self.targets.push(done);
+        Some((Scope::Block { done }, body))
+    }
+
+    fn after_block<'c, level l>(&mut self, done: Label) -> Inner<'c>
+    where
+        l >= 1,
+        logic l
+        requires { Resumes (Scope.Block done) self.old }
+        ensures { Goes (Finishes (Scope.Block done) self.old) self.new result }
+    {
+        self.targets.pop();
+        self.l.b.bind(done);
+        None
+    }
+
+    fn forever<'c, level l>(&mut self, body: Body<'c>) -> Inner<'c>
+    where
+        l >= 1,
+        logic l
+        requires exist { HoldsExisting self.old }
+        requires shaped { IsLaidOut self.old }
+        ensures { Goes (HasRead self.old (Mir.loop (body_of body))) self.new result }
+    {
+        let (start, outer) = (self.l.b.label(), self.loops);
+        self.l.b.start_loop(start);
+        self.loops = outer + 1;
+        self.targets.push(start);
+        Some((Scope::Loop { start, outer }, body))
+    }
+
+    fn after_loop<'c, level l>(&mut self, start: Label, outer: u32) -> Inner<'c>
+    where
+        l >= 1,
+        logic l
+        requires { Resumes (Scope.Loop start outer) self.old }
+        ensures { Goes (Finishes (Scope.Loop start outer) self.old) self.new result }
+    {
+        self.targets.pop();
+        self.loops = outer;
+        self.l.b.jump(start);
+        self.l.b.end_loop(start);
+        None
+    }
+
+    fn with_storage<'c, level l>(&mut self, pointer: Local, ty: Ty, body: Body<'c>) -> Inner<'c>
+    where
+        l >= 1,
+        logic l
+        requires exist { HoldsExisting self.old }
+        requires shaped { IsLaidOut self.old }
+        ensures {
+            Goes
+              (HasRead self.old (Mir.with_storage pointer (ty_of ty) (body_of body)))
+              self.new result
+        }
+    {
+        let (size, outer) = (self.ty(ty).size, self.l.b.scope);
+        let Some(home) = self.homes.find(pointer) else {
+            self.l.is_supported = false;
+            return None;
+        };
+        let Some(align) = self.may_own(home, ty, size) else {
+            self.l.is_supported = false;
+            return None;
+        };
+        if !self.l.is_supported {
+            return None;
+        }
+
+        let pads = self.l.pads(size);
+        let start = fold::storage::storage(&mut self.l.b, size, align, pads);
+        self.l.b.set(home.variable.at, start, true);
+        self.homes.put(
+            pointer,
+            Home {
+                is_final: true,
+                storage: Some(ty),
+                ..home
+            },
+        );
+        Some((Scope::Storage { pointer, outer }, body))
+    }
+
+    fn after_storage<'c, level l>(&mut self, pointer: Local, outer: Object) -> Inner<'c>
+    where
+        l >= 1,
+        logic l
+        requires { Resumes (Scope.Storage pointer outer) self.old }
+        ensures { Goes (Finishes (Scope.Storage pointer outer) self.old) self.new result }
+    {
+        self.homes.item_mut(pointer).storage = None;
+        self.l.b.scope = outer;
+        None
+    }
+
+    fn scalar<level l>(&mut self, operand: Operand) -> Datum
+    where
+        l >= 1,
+        logic l
+        requires { HoldsExisting self.old }
+        ensures reads { ReadsOperand self.old self.new (operand_of operand) result }
+        ensures among { ReadsAmong self.old self.new (operand_of operand) result }
+        ensures is_scalar { self.new.l.is_supported ≡ true → is_scalar result.ty.form ≡ true }
+        ensures exists { GoesOn self.old self.new × ScalarExists self.new.l result }
+        ensures flows { KeepsFlow self.old.l.b self.new.l.b }
+    {
+        let value = self.operand(operand);
+        self.l.scalar(value)
+    }
+
+    /// An address, an index or a count. MIR faults if it is a float.
+    fn word<level l>(&mut self, operand: Operand) -> Value
+    where
+        l >= 1,
+        logic l
+        requires { HoldsExisting self.old }
+        ensures meaning { ReadsWord self.old self.new (operand_of operand) result }
+        ensures exists { GoesOnWith self.old self.new result }
+        ensures flows { KeepsFlow self.old.l.b self.new.l.b }
+    {
+        let value = self.scalar(operand);
+        if value.ty.form == Form::Float {
+            ANY
+        } else {
+            value.at
+        }
+    }
+
+    /// The alignment of the storage, if the local can have it.
+    fn may_own(&self, home: Home, ty: Ty, size: u32) -> Option<u32>
+        ensures { IfSome result (MayOwn self.now home ty size) }
+    {
+        let shape = self.layouts.shape(ty)?;
+        let align = self.layouts.layout(shape).align();
+        if fold::storage::may_align(size, align)
+            && home.variable.ty.is_word()
+            && home.storage.is_none()
+            && (!home.is_final || self.loops == 0)
+            && self.l.b.objects.len() < LASTING
+        {
+            Some(low(align))
+        } else {
+            None
+        }
+    }
+
+    fn tested<level l>(&mut self, operand: Operand) -> Datum
+    where
+        l >= 1,
+        logic l
+        requires { HoldsExisting self.old }
+        ensures reads { ReadsOperand self.old self.new (operand_of operand) result }
+        ensures can_test { self.new.l.is_supported ≡ true → CanTest result.ty }
+        ensures exists { GoesOnTo self.old self.new result }
+        ensures flows { KeepsFlow self.old.l.b self.new.l.b }
+    {
+        let value = self.operand(operand);
+        self.l.tested(value)
+    }
+
+    fn list<level l>(&mut self, operands: List<'_, Operand>)
+    where
+        l >= 1,
+        logic l
+        requires { HoldsExisting self.old }
+        ensures meaning { Lists self.old self.new (map operand_of operands) }
+        ensures exists { GoesOn self.old self.new }
+        ensures flows { KeepsFlow self.old.l.b self.new.l.b }
+    {
+        for operand in operands {
+            let value = self.operand(operand);
+            self.l.arguments.push((value, passing(value.ty)));
+        }
+    }
+}

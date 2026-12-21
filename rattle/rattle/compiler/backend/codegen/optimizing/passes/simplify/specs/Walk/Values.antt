@@ -1,0 +1,193 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The walk's values: what a step does to them, and how the log brings back what was known.
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.ids.types use Class, Label
+from Rattle.mid.specs.TheConstants use BLOCKS, INSTS, REGS
+from Rattle.mid.types use Func, Inst, Operand, Reg-Type as Reg
+from Rattle.simplify.specs.TheConstants use walk-tables-values-UNDOS as UNDOS
+from Rattle.simplify.specs.Walk.Known use Ordered, k_of
+from Rattle.simplify.types use
+    analyses-Analyses as Analyses, link-Link as Link, values-known-Known as Known,
+    walk-tables-values-Undo as Undo, walk-tables-values-Values as Values
+from Rattle.walk_rules.specs.Lemmas.Transfer.Clear use flip
+from Rattle.walk_rules.specs.Lemmas.Transfer.Sound use known
+from Rattle.walk_theory.specs.Facts use Meets
+from native.Bool use eqb, leb
+from native.List use get_or, length
+from std.Bool use Bool, cond, false
+from std.Logic use ◌⊎◌
+from std.Option use Option
+from std.Path use ◌≡◌
+
+abbrev pub any_known : Known
+any_known = record { lo = 0; hi = 18446744073709551615; zeros = 0 }
+
+-- what is claimed of the nth phi
+abbrev claimed : Option Known → Known
+claimed Option.none = any_known
+claimed (Option.some k) = cond (leb k.lo k.hi) k any_known
+
+abbrev pub claim_of : Analyses → ℕ → Known
+claim_of a n = claimed (get_or a.claims n Option.none)
+
+-- whether the loop of this head is claimed to write no memory
+abbrev pub still_at : Analyses → ℕ → Bool
+still_at a l = get_or a.still l false
+
+abbrev pub known_at : Values → ℕ → Known
+known_at v r = get_or v.known r (record { lo = 0; hi = 0; zeros = 0 })
+
+abbrev pub no_undo : Undo
+no_undo = record { reg = record { id = 0 }; was = record { lo = 0; hi = 0; zeros = 0 } }
+
+abbrev pub log_at : Values → ℕ → Undo
+log_at v i = get_or v.log i no_undo
+
+abbrev pub writer_at : Values → ℕ → Link
+writer_at v r = get_or v.writer r Link.End
+
+pub record ValuesOk (v : Values) : Type 0 where
+  pub names : length v.names ≡ REGS
+  pub writer : length v.writer ≡ REGS
+  pub home : length v.home ≡ REGS
+  pub known : length v.known ≡ REGS
+  pub log : length v.log ≡ UNDOS
+  pub depths : length v.log_at_depth ≡ BLOCKS
+  pub nlog : v.nlog ≤ UNDOS
+  pub regs : (i : ℕ) → i < v.nlog → (log_at v i).reg.id < REGS
+  pub rows : (r row : ℕ) → writer_at v r ≡ Link.Row row → row < INSTS
+  pub ordered : (r : ℕ) → r < REGS → Ordered (k_of (known_at v r))
+  pub logged : (i : ℕ) → i < v.nlog → Ordered (k_of (log_at v i).was)
+
+-- a register of the table, or a number
+abbrev pub InTable : Operand → Type 0
+InTable (Operand.Reg d) = d.id < REGS
+InTable (Operand.Imm n) = Unit {0}
+
+-- the other tables stay
+pub record Same (v v' : Values) : Type 0 where
+  pub names : v'.names ≡ v.names
+  pub writer : v'.writer ≡ v.writer
+  pub home : v'.home ≡ v.home
+  pub depths : v'.log_at_depth ≡ v.log_at_depth
+
+-- A history of what was known: h i is what the walk knew where the log was i long. An entry of the
+-- log says what to bring back.
+abbrev pub History : Values → (ℕ → ℕ → Known) → Type 0
+History v h =
+    ((r : ℕ) → r < REGS → h v.nlog r ≡ known_at v r)
+    × ((i r : ℕ)
+        → i < v.nlog
+        → r < REGS
+        → h i r ≡ cond (eqb r (log_at v i).reg.id) (log_at v i).was (h (i + 1) r))
+
+-- what narrowing does: the register knows at most more than it did, and the log grew to say what it
+-- knew
+pub record Narrowed (v v' : Values) (o : Operand) (k : Known) : Type 0 where
+  pub ok : ValuesOk v'
+  pub same : Same v v'
+  pub more : v.nlog ≤ v'.nlog
+  pub kept : (i : ℕ) → i < v.nlog → log_at v' i ≡ log_at v i
+  pub new : (i : ℕ) → v.nlog ≤ i → i < v'.nlog → Operand.Reg (log_at v' i).reg ≡ o
+  pub stays :
+      (r : ℕ) → ((d : Reg) → o ≡ Operand.Reg d → ¬ (d.id ≡ r)) → known_at v' r ≡ known_at v r
+  pub narrows : (d : Reg)
+      → o ≡ Operand.Reg d
+      → (x : ℕ) → Meets (k_of (known_at v d.id)) x
+      → Meets (k_of k) x
+      → Meets (k_of (known_at v' d.id)) x
+  pub told : (h : ℕ → ℕ → Known)
+      → History v h
+      → (h' : ℕ → ℕ → Known) × History v' h' × ((i r : ℕ) → i ≤ v.nlog → r < REGS → h' i r ≡ h i r)
+
+pub record Undone (v v' : Values) (mark : ℕ) : Type 0 where
+  pub ok : ValuesOk v'
+  pub same : Same v v'
+  pub at_mark : v'.nlog ≡ mark
+  pub kept : (i : ℕ) → i < mark → log_at v' i ≡ log_at v i
+  pub back : (h : ℕ → ℕ → Known) → History v h → (r : ℕ) → r < REGS → known_at v' r ≡ h mark r
+
+abbrev pub home_at : Values → ℕ → Label
+home_at v r = get_or v.home r (record { id = 0 })
+
+-- a register gets its row, its block and what is known of it, which no earlier moment of the walk
+-- knew anything of
+pub record Wrote (v v' : Values) (d : Reg) (row : ℕ) (k : Known) (b : Label) : Type 0 where
+  pub ok : ValuesOk v'
+  pub names : v'.names ≡ v.names
+  pub depths : v'.log_at_depth ≡ v.log_at_depth
+  pub nlog : v'.nlog ≡ v.nlog
+  pub log : v'.log ≡ v.log
+  pub known : known_at v' d.id ≡ k
+  pub writer : writer_at v' d.id ≡ Link.Row row
+  pub home : home_at v' d.id ≡ b
+  pub others : (r : ℕ)
+      → ¬ (r ≡ d.id)
+      → (known_at v' r ≡ known_at v r)
+        × (writer_at v' r ≡ writer_at v r)
+        × (home_at v' r ≡ home_at v r)
+  pub told : (h : ℕ → ℕ → Known)
+      → History v h
+      → ((i : ℕ) → i < v.nlog → ¬ ((log_at v i).reg.id ≡ d.id))
+      → (h' : ℕ → ℕ → Known) × History v' h' × ((i r : ℕ) → ¬ (r ≡ d.id) → h' i r ≡ h i r)
+
+abbrev pub name_at : Values → ℕ → Reg
+name_at v r = get_or v.names r (record { id = 0 })
+
+-- a register that the walk has not written: unknown's effect
+pub record Reset (v v' : Values) (d : Reg) : Type 0 where
+  pub ok : ValuesOk v'
+  pub depths : v'.log_at_depth ≡ v.log_at_depth
+  pub nlog : v'.nlog ≡ v.nlog
+  pub log : v'.log ≡ v.log
+  pub name : name_at v' d.id ≡ d
+  pub known : known_at v' d.id ≡ any_known
+  pub writer : writer_at v' d.id ≡ Link.End
+  pub home : home_at v' d.id ≡ record { id = 0 }
+  pub others : (r : ℕ)
+      → ¬ (r ≡ d.id)
+      → (name_at v' r ≡ name_at v r)
+        × (known_at v' r ≡ known_at v r)
+        × (writer_at v' r ≡ writer_at v r)
+        × (home_at v' r ≡ home_at v r)
+  pub told : (h : ℕ → ℕ → Known)
+      → History v h
+      → ((i : ℕ) → i < v.nlog → ¬ ((log_at v i).reg.id ≡ d.id))
+      → (h' : ℕ → ℕ → Known) × History v' h' × ((i r : ℕ) → ¬ (r ≡ d.id) → h' i r ≡ h i r)
+
+pub record Named (v v' : Values) (d holder : Reg) : Type 0 where
+  pub ok : ValuesOk v'
+  pub known : v'.known ≡ v.known
+  pub writer : v'.writer ≡ v.writer
+  pub home : v'.home ≡ v.home
+  pub depths : v'.log_at_depth ≡ v.log_at_depth
+  pub nlog : v'.nlog ≡ v.nlog
+  pub log : v'.log ≡ v.log
+  pub here : name_at v' d.id ≡ holder
+  pub others : (r : ℕ) → ¬ (r ≡ d.id) → name_at v' r ≡ name_at v r
+
+abbrev pub class_at : Func → ℕ → Class
+class_at f r = get_or f.classes r Class.Int
+
+abbrev pub KnownIs : Known → Values → Operand → Type 0
+KnownIs k v (Operand.Reg d) = k ≡ known_at v d.id
+KnownIs k v (Operand.Imm n) = k_of k ≡ known n n (flip n)
+
+-- the operand, or the number that is all that is known of the register
+abbrev pub Resolved : Operand → Values → Operand → Type 0
+Resolved r v (Operand.Imm n) = r ≡ Operand.Imm n
+Resolved r v (Operand.Reg d) =
+    (r ≡ Operand.Reg d)
+    ⊎ ((r ≡ Operand.Imm (known_at v d.id).lo)
+        × ((known_at v d.id).lo ≡ (known_at v d.id).hi)
+        × ((known_at v d.id).lo < 2 ^ 64))
+
+abbrev pub RowIs : Inst → Func → Link → Type 0
+RowIs i f Link.End = i ≡ Inst.Nop
+RowIs i f (Link.Row row) = i ≡ get_or f.insts row Inst.Nop
+
+abbrev pub DefIs : Inst → Func → Values → Operand → Type 0
+DefIs i f v (Operand.Imm n) = i ≡ Inst.Nop
+DefIs i f v (Operand.Reg d) = RowIs i f (writer_at v d.id)

@@ -1,0 +1,418 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the assembly's state shows in the processor's, during one call of the runtime.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Follows use AllPass, Chip, Follows, HasCode
+from Rattle.assembler.specs.Lemmas.Bytes use
+    load-lt, load-stored, load_cong, load_unchanged, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use
+    AfterReserves, From, Goal, IsValidWorld, Runner, World, may_read
+from Rattle.assembler.specs.Loaded use IsUserAddress, Linked
+from Rattle.assembler.specs.Machine use Core, load, stored
+from Rattle.assembler.types use Rsp
+from Rattle.object.types use Runtime, Table
+from Rattle.tables.specs.Lemmas.Running.Words use HasRegisters, is_place, load_digits, unwrapped
+from Rattle.tables.specs.Linking use HasConstant, HasRuntime
+from RattleFunction.Agreement use is_private
+from RattleFunction.Cache use Cache, Updates, no_updates, then_update
+from RattleFunction.Frames use call_frame
+from RattleFunction.Operations use HasFaulted, IsOverflowing, is_writable
+from RattleFunction.Processor use Cpu, Encoding, Routine, Setting, in_cache
+from RattleLanguage.Bytes use range
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use stack_overflow, table_overflow
+from RattleLanguage.Value use Provenance, Value
+from RattleMachine.Machine use runs_out
+from RattleTableAssembly.Listings use number_of
+from RattleTableAssembly.Machine use
+    Activation, IsFixed, IsWellFormed as IsSound, Registers, Stack, changed
+from RattleTableAssembly.Proofs.Registers use changed-other, changed-same
+from RattleTableAssembly.Reserve use frames_bytes, stack_bytes
+from RattleTableCache.Instance use byte_of, is_filled, is_table_word, table_cache, word_around
+from RattleTableCache.Proofs use filled_fits, reachable_is_a_cache, where_is, word_of_fits
+from RattleTableRuntime.Meaning use Caller, IsCacheWord
+from RattleTableRuntime.Protocol use IsCache, word_of
+from RattleTables.Executable use number_at
+from RattleTables.Proofs.Numbers use first_byte, has_byte, number_fits
+from RattleTables.Stored use Tables
+from RattleTables.Table use or_zero
+from native.Decide use ℕ_discrete
+from native.List use get_elem?
+from std.Bool use Bool, false, not, true, ◌&&◌, ◌||◌
+from std.List use List
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- A processor whose cache is ours.
+pub record Host (linked : Linked) (caller : Caller) : Type 1 where
+  pub chip : Chip
+  pub follows : Follows chip
+  pub Passes :
+      Setting → Tables → Encoding → (ℕ → Bool) → Routine → List Value → Cpu chip.Registers → Type 0
+  pub Returns :
+      Setting
+      → Encoding
+      → Routine
+      → List Value
+      → Cpu chip.Registers
+      → Value
+      → Cpu chip.Registers
+      → Type 0
+  pub frame_top : Setting → Routine → List Value → Cpu chip.Registers → ℕ
+  pub is_lent : Setting → Routine → List Value → Cpu chip.Registers → ℕ → Bool
+  pub IsConstant : Provenance → Type 0
+  pub setting : Setting
+  pub has_code : HasCode setting.image linked
+  pub has_runtime : HasRuntime caller.executable linked setting
+
+mod _ {linked : Linked} {caller : Caller} (host : Host linked caller) where
+  abbrev pub our_cache : Cache Tables
+  our_cache = table_cache caller.is_linked host.IsConstant
+
+  abbrev pub runner_of : Runner linked
+  runner_of = record {
+    chip = host.chip;
+    abi = record {
+      Tables = Tables;
+      Passes = host.Passes;
+      Returns = host.Returns;
+      frame_top = host.frame_top;
+      is_lent = host.is_lent;
+      cache = λ _ _. our_cache;
+    };
+    follows = host.follows;
+    setting = host.setting;
+    has_code = host.has_code;
+  }
+
+  abbrev pub Grown : (old new : Tables) → Type 0
+  Grown = Updates our_cache λ _. true
+
+  -- What holds as compiled code calls the runtime.
+  pub record MayCall (w : World runner_of) (start : Core) : Type 0 where
+    pub is_valid : IsValidWorld w start.bytes
+    pub depth : ℕ
+    pub is_running : get_elem? w.frames depth ≡ some call_frame
+    pub has_top : start.register Rsp ≡ caller.scratch_address - frames_bytes + stack_bytes
+    pub has_stack :
+        AllPass
+          (is_private host.setting w.memory)
+          (range (caller.scratch_address - frames_bytes) (stack_bytes + 8))
+    pub has_word : (address n : ℕ)
+        → caller.word address ≡ some n
+        → start.register Rsp ≤ address
+          × AllPass (is_private host.setting w.memory) (range address 8)
+          × (load 8 address start.bytes ≡ n)
+    pub may_run_out :
+        caller.MayRunOut
+        → AfterReserves
+            (λ t. (runs_out t ≡ some stack_overflow) ⊎ (runs_out t ≡ some table_overflow))
+            w.thread
+    pub may_abort : caller.MayAbort → AfterReserves (λ t. IsOverflowing t ⊎ HasFaulted t) w.thread
+
+pub record Entry : Type 1 where
+  pub linked : Linked
+  pub caller : Caller
+  pub host : Host linked caller
+  pub goal : Goal (runner_of host)
+  pub world : World (runner_of host)
+  pub start : Core
+  pub may_call : MayCall host world start
+
+private_is_apart : (in_stack in_block in_image in_cache other : Bool)
+    → in_stack && not in_block ≡ true
+    → (in_image || in_cache ≡ true → in_stack || other ≡ false)
+    → (in_cache ≡ false) × (in_block || in_stack || (in_image || in_cache) ≡ true)
+private_is_apart a b c d e = grind_qf
+
+mod _ (it : Entry) where
+  abbrev pub low : ℕ
+  low = it.caller.scratch_address - frames_bytes
+
+  abbrev pub high : ℕ
+  high = low + stack_bytes
+
+  abbrev pub is_shared : (address : ℕ) → Bool
+  is_shared = in_cache it.host.setting.image
+
+  abbrev pub world_with : Tables → World (runner_of it.host)
+  world_with tables = record it.world { tables = tables }
+
+  pub record HasBytes (stack : Stack) (bytes : ℕ → ℕ) : Type 0 where
+    pub stack_fits : (address : ℕ) → stack address < 2 ^ 64
+    pub has_stack : (address : ℕ)
+        → low ≤ address × address ≤ high × (address % 8 ≡ low % 8)
+        → load 8 address bytes ≡ stack address
+    pub keeps : (address : ℕ)
+        → (address < low) ⊎ (high ≤ address)
+        → is_shared address ≡ false
+        → bytes address ≡ it.start.bytes address
+
+  pub record Goes (pc : ℕ) (now : Registers) (stack : Stack) (tables : Tables) : Type 0 where
+    pub on : (s : Core)
+        → HasRegisters it.start.register now s.register
+        → HasBytes stack s.bytes
+        → Grown it.host it.world.tables tables
+        → IsUserAddress pc × From it.goal (world_with tables) pc s
+
+  abbrev pub activation : Activation
+  activation = record {
+    caller = it.caller;
+    address_of = λ name. it.linked.address (Runtime (Table (number_of name)));
+    first_frame = it.caller.scratch_address - 8;
+    handler = 0;
+    IsSafe = Goes;
+  }
+
+  pub both_grown : {a b c : Tables} → Grown it.host a b → Grown it.host b c → Grown it.host a c
+  both_grown first no_updates = first
+  both_grown first (then_update earlier callee passes last) =
+      then_update (both_grown first earlier) callee passes last
+
+  pub is_a_cache :
+      {tables : Tables} → Grown it.host it.world.tables tables → IsCache it.caller.is_linked tables
+  is_a_cache grown =
+      reachable_is_a_cache it.caller.is_linked it.host.IsConstant
+        (both_grown it.may_call.is_valid.is_reachable grown)
+
+  pub if_private : (address : ℕ)
+      → is_private it.host.setting it.world.memory address ≡ true
+      → (is_shared address ≡ false) × 0 < address
+  if_private address private =
+      let facts = it.may_call.is_valid.well_formed in
+      let (apart, mapped) = private_is_apart _ _ _ _ _ private (facts.image_is_apart address) in
+      (apart, omega only (facts.is_mapped address mapped).0)
+
+  own_is_private : (address : ℕ)
+      → low ≤ address × address ≤ high
+      → AllPass (is_private it.host.setting it.world.memory) (range address 8)
+  own_is_private address bounds = record {
+    each = λ other above under.
+        it.may_call.has_stack.each other (omega only (bounds, above)) (omega only (bounds, under));
+    is_low = omega only (bounds, it.may_call.has_stack.is_low);
+  }
+
+  pub own_is_writable : (address : ℕ)
+      → low ≤ address × address ≤ high
+      → AllPass (is_writable it.host.setting it.world.memory it.world.touched) (range address 8)
+  own_is_writable address bounds =
+      let private = own_is_private address bounds in
+      record {
+        each = λ other above under. grind_qf only (private.each other above under);
+        is_low = private.is_low;
+      }
+
+  pub record CanRead (tables : Tables) (bytes : ℕ → ℕ) (count address n : ℕ) : Type 0 where
+    pub is_allowed : AllPass (may_read (world_with tables)) (range address count)
+    pub value : load count address bytes ≡ n
+
+  reads_private : (tables : Tables) (bytes : ℕ → ℕ) (address n : ℕ)
+      → AllPass (is_private it.host.setting it.world.memory) (range address 8)
+      → load 8 address bytes ≡ n
+      → CanRead tables bytes 8 address n
+  reads_private tables bytes address n private value = record {
+    is_allowed = record {
+      each = λ other above under. grind_qf only (private.each other above under);
+      is_low = private.is_low;
+    };
+    value = value;
+  }
+
+  pub reads_own : (tables : Tables) {stack : Stack} {bytes : ℕ → ℕ}
+      → HasBytes stack bytes
+      → (address : ℕ) → low ≤ address × address ≤ high × (address % 8 ≡ low % 8)
+      → CanRead tables bytes 8 address (stack address)
+  reads_own tables has address bounds =
+      reads_private tables _ address _ (own_is_private address (bounds.0, bounds.1))
+        (has.has_stack address bounds)
+
+  pub reads_constant : (tables : Tables) {bytes : ℕ → ℕ} {count address n : ℕ}
+      → IsValidWorld (world_with tables) bytes
+      → HasConstant it.host.setting.image count address n
+      → CanRead tables bytes count address n
+  reads_constant tables {bytes} {count} {address} valid constant = record {
+    is_allowed = record {
+      each = λ other above under. grind_qf only (constant.is_there other above under);
+      is_low = constant.is_mapped.1;
+    };
+    value =
+        load_cong count address address _ bytes (λ i inside. ap (◌% 256) (
+          is_loaded (address + i) _ refl
+            (constant.is_there (address + i) omega (omega only inside))))
+        ∙ constant.value;
+  }
+    where
+      is_loaded : (other : ℕ) (found : Option ℕ)
+          → it.host.setting.image.bytes other ≡ found
+          → is_some found ≡ true
+          → bytes other ≡ or_zero found
+      is_loaded other (some byte) holds _ = valid.well_formed.has_image other byte holds
+      is_loaded _ none _ wrong = cc only wrong
+
+  loads_number : (size address n : ℕ)
+      → number_at it.caller.executable size address ≡ some n
+      → load size address (λ other. or_zero (it.host.setting.image.bytes other)) ≡ n
+  unfolding load
+  loads_number zero _ _ found = cc only found
+  loads_number (suc size) address n found =
+      let (first, rest, is_first, is_rest, sum) =
+        first_byte it.caller.executable size address n found in
+      let own : or_zero (it.host.setting.image.bytes address) ≡ first =
+        ap or_zero (it.host.has_runtime.byte address first is_first).0 in
+      omega only (own, sum, loads_number size (address + 1) rest is_rest,
+        (it.caller.is_linked.is_placed.bytes_fit address first is_first).2)
+
+  pub has_number : (size address n : ℕ)
+      → number_at it.caller.executable (suc size) address ≡ some n
+      → HasConstant it.host.setting.image (suc size) address n
+  has_number size address n found = record {
+    is_there = λ other above under.
+        let own = has_byte it.caller.executable (suc size) address n other found (above, under) in
+        ap is_some (it.host.has_runtime.byte other own.0 own.1).0;
+    value = loads_number (suc size) address n found;
+    is_mapped =
+        let last =
+          has_byte it.caller.executable (suc size) address n (address + size) found omega in
+        omega only ((it.host.has_runtime.byte _ last.0 last.1).1,
+          (number_fits it.caller.executable it.caller.is_linked.is_placed (suc size) address n
+            found).1);
+  }
+
+  pub word_is_shared : (address other : ℕ)
+      → IsCacheWord it.caller address
+      → address ≤ other × other < address + 8
+      → is_shared other ≡ true
+  word_is_shared address other inside near =
+      rw (it.host.has_runtime.cache, it.host.has_runtime.shortcut_words)
+        (grind_qf only (inside, near))
+
+  pub byte_in_word : (tables : Tables) (address i other : ℕ)
+      → address % 8 ≡ 0
+      → i < 8
+      → other ≡ address + i
+      → byte_of it.caller.executable tables other
+        ≡ word_of it.caller.executable tables address / 256 ^ i % 256
+  byte_in_word tables address i other aligned inside at =
+      let around : word_around other ≡ address = omega only (aligned, inside, at) in
+      let place : other % 8 ≡ i = omega only (aligned, inside, at) in
+      λ j. word_of it.caller.executable tables (around j) / 256 ^ place j % 256
+
+  pub loads_shared : {tables : Tables}
+      → IsCache it.caller.is_linked tables
+      → (bytes : ℕ → ℕ)
+      → ((address : ℕ)
+          → is_shared address ≡ true
+          → bytes address ≡ byte_of it.caller.executable tables address)
+      → (address : ℕ) → IsCacheWord it.caller address
+      → load 8 address bytes ≡ word_of it.caller.executable tables address
+  loads_shared {tables} cache bytes holds address inside =
+      load_digits 8 address (word_of it.caller.executable tables address) bytes
+        (λ i other within at.
+          holds other (word_is_shared address other inside (omega only (within, at)))
+          ∙ byte_in_word tables address i other inside.1 within at)
+      ∙ sym (unwrapped _ _ refl (word_of_fits it.caller.is_linked cache address))
+
+  pub reads_filled : {tables : Tables} {bytes : ℕ → ℕ}
+      → IsCache it.caller.is_linked tables
+      → IsValidWorld (world_with tables) bytes
+      → (address n : ℕ) → tables.view.word address ≡ some n
+      → CanRead tables bytes 8 address n
+  reads_filled {tables} {bytes} cache valid address n filled =
+      elim (where_is it.caller.is_linked cache address n filled) [
+        | inr constant ↦ reads_constant tables valid (has_number 7 address n constant)
+        | inl shared ↦
+            let inside : IsCacheWord it.caller address = omega only shared.0 in
+            let is_word : is_table_word it.caller.executable address ≡ true =
+              grind_qf only shared in
+            record {
+              is_allowed = record {
+                each = λ other above under.
+                    let around : word_around other ≡ address =
+                      omega only (inside.1, above, under) in
+                    let fixed : is_filled it.caller.executable tables other ≡ true =
+                      subst⁻¹
+                        (λ a.
+                          is_some (tables.view.word a) && is_table_word it.caller.executable a
+                          ≡ true)
+                        around (grind_qf only (filled, is_word)) in
+                    either_or_both _ _ _ (word_is_shared address other inside (above, under)) fixed;
+                is_low = omega only (shared.0, it.caller.is_linked.is_placed.cache_fits,
+                    it.caller.is_linked.is_placed.words_fit);
+              };
+              value =
+                  loads_shared cache bytes valid.holds_tables address inside
+                  ∙ grind_qf only (filled, shared.1);
+            }
+      ]
+    where
+      either_or_both : (a b c : Bool) → b ≡ true → c ≡ true → a || b && c ≡ true
+      either_or_both a b c first second = grind_qf only (first, second)
+
+  pub reads_fixed : {tables : Tables} {stack : Stack} {bytes : ℕ → ℕ}
+      → IsCache it.caller.is_linked tables
+      → IsValidWorld (world_with tables) bytes
+      → HasBytes stack bytes
+      → (address n : ℕ) → IsFixed activation tables address n
+      → CanRead tables bytes 8 address n
+  reads_fixed cache valid _ address n (inl filled) = reads_filled cache valid address n filled
+  reads_fixed {tables} {bytes} _ _ has address n (inr lent) =
+      let (above, private, value) = it.may_call.has_word address n lent in
+      reads_private tables bytes address n private (
+        load_cong 8 address address it.start.bytes bytes (λ i inside. ap (◌% 256) (
+          has.keeps (address + i) (inr (omega only (above, it.may_call.has_top)))
+            (if_private _ (private.each (address + i) omega (omega only inside))).0))
+        ∙ value)
+
+  pub low_is_positive : 0 < low
+  low_is_positive = (if_private low (it.may_call.has_stack.each low omega omega)).1
+
+  pub is_sound : {tables : Tables} {stack : Stack} {bytes : ℕ → ℕ}
+      → IsCache it.caller.is_linked tables
+      → HasBytes stack bytes
+      → IsSound activation stack tables
+  is_sound cache has =
+      let positive = low_is_positive in
+      record {
+        stack_fits = has.stack_fits;
+        top_fits = omega only (positive, it.may_call.has_stack.is_low);
+        fixed_fits = λ address n. elim [
+          | inl filled ↦ omega only (filled_fits it.caller.is_linked cache address n filled)
+          | inr lent ↦
+              let (above, _, value) = it.may_call.has_word address n lent in
+              (omega only (above, it.may_call.has_top), subst (◌< 2 ^ 64) value (load-lt 8 _ _))
+        ];
+      }
+
+  pub storing : {stack : Stack} {bytes : ℕ → ℕ}
+      → HasBytes stack bytes
+      → (place word address n : ℕ) → place ≡ address
+      → word ≡ n
+      → n < 2 ^ 64
+      → low ≤ address × address < high × (address % 8 ≡ low % 8)
+      → HasBytes (changed stack address n) (stored 8 place word bytes)
+  storing {stack} {bytes} has place word address n is_place is_word fits bounds =
+      let writes = stored_writes 8 place word bytes in
+      record {
+        stack_fits = λ other. elim (ℕ_discrete other address) [
+          | yes same ↦ subst⁻¹ (◌< 2 ^ 64) (changed-same stack address n other same) fits
+          | no differs ↦
+              subst⁻¹ (◌< 2 ^ 64) (changed-other stack address n other differs)
+                (has.stack_fits other)
+        ];
+        has_stack = λ other within. elim (ℕ_discrete other address) [
+          | yes same ↦
+              ap (λ a. load 8 a (stored 8 place word bytes)) (same ∙ sym is_place)
+              ∙ load-stored 8 place word bytes
+              ∙ omega only (is_word, fits, changed-same stack address n other same)
+          | no differs ↦
+              load_unchanged 8 other writes (omega only (differs, within.2, bounds.2, is_place))
+              ∙ has.has_stack other within
+              ∙ sym (changed-other stack address n other differs)
+        ];
+        keeps = λ other outside apart.
+            writes.keeps other (omega only (outside, bounds, is_place))
+            ∙ has.keeps other outside apart;
+      }

@@ -1,0 +1,444 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Moves of vectors and floats.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.types use Float, Reg, Size, Vreg
+from Rattle.x64.specs.Exec use Dst, Result, Src, exec, fetched, longer, meaning, stored
+use Rattle.x64.specs.Instr as Spelt
+from Rattle.x64.specs.Instr use instr, op_instr
+from Rattle.x64.specs.Operand use Form, addr, at128, at256, encoding, gpr, vreg
+from Rattle.x64.specs.State use Core, State, address, isa
+from Rattle.x64.types use Coding, Inst, Mem-Type as Mem, Op-Type as Op, vector-Long as Long
+from Rattle.x64_performs.specs.Lemmas.General.Scalar use addr_is_64_bit
+from Rattle.x64_performs.specs.Lemmas.Vectors.Forms use
+    At, Row, at_128, at_256, enc, fits, len, one_at, reads, takes, tv, view
+from RattleLanguage.Options use only_if, ◌>>=◌ as Number->>=
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLemmas.Instructions use
+    Destination, Source, gives, move, perform, read, write, write_all, write_back
+from RattleLemmas.Memory use allowed, can_write, store_bytes
+from RattleLemmas.Processor use at, set_gpr, set_mem, store
+from RattleLemmas.Proofs.Instructions.Running use move_ran, reading2_ran, wrote_one
+from RattleLemmas.Proofs.Options use by_bind
+from RattleLists.Cases use not_none, same_some
+from RattleX86Execution.Proofs.Places use allowed_within
+from RattleX86Execution.Proofs.Representation use
+    Represents_gpr_fits, Represents_of_eq, Represents_of_state
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-if, Wp-pure
+from RattleX86Execution.Representation use Executes, ExecutesRestartably, Overwrites
+from RattleX86Instructions.Operands use IsAddress
+from RattleX86Instructions.Proofs.Addresses use
+    Represents-IsAddress, Represents-load_fits, Wp-writeMem
+from RattleX86Instructions.Proofs.Registers use IsRegister-ofNumber, Wp-readGpr, Wp-writeGprZx
+from RattleX86Instructions.Proofs.Vectors.Memory use
+    Wp-checkMoveAlignment, Wp-loadUnmasked, Wp-storeUnmasked
+from RattleX86Instructions.Proofs.Vectors.Operands use
+    Wp-readScalar, Wp-readVec_source, Wp-writeLanes_destination
+from RattleX86Instructions.Proofs.Vectors.Operations use PerformsVector_of_eq
+from RattleX86Instructions.Proofs.Vectors.Registers use
+    Wp-readVec_low, Wp-vzeroupper, Wp-writeScalar, Wp-writeVec_128
+from RattleX86Instructions.Proofs.Vectors.Shapes use
+    IsAccessSize-Length, as_encoded_of_same_high, contains_first_lane
+from RattleX86Instructions.Vectors use
+    IsScalarSource, PerformsVector, as_encoded, vector_destination, vector_meaning, vector_source
+from RattleX86Words.Proofs.Sizes use Size-bits_bounds, lanes_fill, pow-Size-bytes
+from RattleX86Words.Proofs.Words use toNat-zext_wider
+from X86.Base.Bits use zext
+use X86.Base.Size as Z
+from X86.Base.Size use bytes
+from X86.Init use eqNat, if◌then◌else◌
+use X86.Insn.Instr
+from X86.Insn.ReadWrite use GprMem-read, GprMem-write, RegMem-write
+use X86.Insn.Simd.SimdMove
+from X86.Insn.Simd.SimdMove use checkMoveAlignment
+from X86.Insn.Simd.VecMemory use
+    activeAmong, activeLanes, loadUnmasked, loadVec, storeUnmasked, storeVec, touchMasked
+from X86.Insn.Simd.VecOperand use readScalar, readVec, writeLanes, writeScalar, writeVec
+use X86.Insn.Xsave.StateInstr
+from X86.Machine.Memory use StoreKind
+from X86.Sem.Sem use Sem, ◌>>=◌
+from X86.State.Regs use VReg
+from X86.State.Translation use AccessKind
+from X86.Std.BitVec use toNat_ofNat
+use X86.Std.List
+from X86.Syntax.Instr use Instr
+use X86.Syntax.Operand as O
+from X86.Syntax.Operand use Address, Alignment, Encoding, Length
+from X86.Syntax.VecShape use
+    Length-bits, ScalarForm-shape, Shape-lanes, Shape-whole, VecForm-shape, VexLength-length,
+    merging
+from native.Bool use leb, ltb
+from std.Bool use Bool, cond, false, true, true≢false, ◌&&◌
+from std.List use [], ◌∷◌
+from std.Logic use ◌≢◌
+from std.Option use Option, some
+from std.Path use ap, fun_ext, refl, sym, ◌∙◌, ◌≡◌
+
+runs : Unit {0}
+unfolding Instr.exec SimdMove.run SimdMove.shape VecForm-shape ScalarForm-shape VexLength-length
+    merging loadVec storeVec
+runs = tt
+
+-- ---- between registers
+
+abbrev moving : Encoding → Length → VReg → VReg → Sem Unit
+moving e l d x = do writeLanes (Shape-whole e l Z.b32) d (← readVec (Length-bits l) x)
+
+move_is : (f : Form) (d x : Vreg)
+    → Instr.exec (Spelt.move f d x) ≡ (moving (enc f) (len f) (vreg d) (vreg x))
+unfolding runs
+move_is (Form.vex O.v128) d x = refl
+move_is _ d x = refl
+
+move_at : (f : Form) (d x : Vreg)
+    → d.n < 16
+    → x.n < 16
+    → PerformsVector view (enc f) (one_at (len f) (λ a. a) d x) (Instr.exec (Spelt.move f d x))
+move_at f d x td tx = PerformsVector_of_eq (move_is f d x) (record {
+  out = λ E on c pc r m z h fr n.
+      move_ran _ _ (λ a. a) c n
+        λ a ea ew. Wp-bind (
+          Wp-readVec_source (enc f) h (fits f) (reads (len f) x tx) ea λ u eu.
+            Wp-writeLanes_destination (enc f) (len f) Z.b32 h (takes (len f) d td)
+              (lanes_fill (len f) Z.b32) (fits f) u eu ew λ r' j. j);
+})
+
+mod _ (k : Coding) (d x : Vreg) (td : d.n < 16) (tx : x.n < 16) where
+  pub movaps : Row k (Op.Movaps d x)
+  unfolding meaning
+  movaps = at_128 (At (λ l. one_at l (λ a. a) d x) _) k (move_at (at128 k) d x td tx)
+
+  pub long_move : k ≢ Coding.Plain → Row k (Op.Long (Long.Move d x))
+  unfolding meaning longer
+  long_move n = at_256 (At (λ l. one_at l (λ a. a) d x) _) k n (move_at at256 d x td tx)
+
+-- ---- loads
+
+abbrev guarded : Bool → ℕ → Core → Result
+guarded b a c = Number->>= (only_if b a) λ v. gives v c.flags
+
+passed : {d : Core} (b : Bool) (a : ℕ) (c : Core) (w : Dst)
+    → write_back c [ w ] (guarded b a c) ≡ some d
+    → write c.gpr c w a ≡ some d
+passed true a c w e = wrote_one c.gpr w a [] c e
+passed false a c w e = absurd (not_none e)
+
+abbrev loading : Encoding → Length → VReg → Address → Sem Unit
+loading e l d a = do
+  writeLanes (Shape-whole e l Z.b32) d
+      (← loadUnmasked (← checkMoveAlignment Alignment.unaligned (Shape-whole e l Z.b32) a)
+        (Length-bits l) a)
+
+load_is : (f : Form) (d : Vreg) (a : Mem)
+    → Instr.exec (Spelt.load f d a) ≡ (loading (enc f) (len f) (vreg d) (addr a))
+unfolding runs
+load_is (Form.vex O.v128) d a = refl
+load_is _ d a = refl
+
+whole_bytes : (l : Length) → (8 * (Length-bits l / 8) ≡ Length-bits l) × (0 < Length-bits l)
+whole_bytes Length.v128 = omega
+whole_bytes _ = omega
+
+load_at : (f : Form) (d : Vreg) (a : Mem)
+    → d.n < 16
+    → IsAddress isa a (addr a)
+    → PerformsVector view
+        (enc f)
+        (fetched (Length-bits (len f) / 8) a (vector_destination (len f) d.n))
+        (Instr.exec (Spelt.load f d a))
+load_at f d a td ta = PerformsVector_of_eq (load_is f d a) (record {
+  out = λ E on c pc r m z h fr n.
+      let k = Length-bits (len f) / 8 in
+      reading2_ran (Source.address_of a) (Source.mem a k) [ vector_destination (len f) d.n ]
+        (λ p v g. Number->>= (only_if (ltb (p + k) (2 ^ 64)) v) λ y. gives y g) c n
+        λ p v _ ev ew. Wp-bind (
+          Wp-checkMoveAlignment (enc f) (len f) Z.b32 _ (
+            Wp-bind (
+              Wp-loadUnmasked _ k h fr (Represents-IsAddress h ta) (λ _. addr_is_64_bit a)
+                (whole_bytes (len f)).0 (whole_bytes (len f)).1 (IsAccessSize-Length (len f)) ev
+                λ u eu.
+                  Wp-writeLanes_destination (enc f) (len f) Z.b32 h (takes (len f) d td)
+                    (lanes_fill (len f) Z.b32) (fits f) u eu
+                    (passed (ltb (p + k) (2 ^ 64)) v c _ ew) λ r' j. j)));
+})
+
+mod _ (k : Coding) (d : Vreg) (a : Mem) (td : d.n < 16) (ta : IsAddress isa a (addr a)) where
+  pub vec_load : Row k (Op.VecLoad d a)
+  unfolding meaning
+  vec_load =
+      at_128 (At (λ l. fetched (Length-bits l / 8) a (vector_destination l d.n)) _) k
+        (load_at (at128 k) d a td ta)
+
+  pub long_load : k ≢ Coding.Plain → Row k (Op.Long (Long.Load d a))
+  unfolding meaning longer
+  long_load n =
+      at_256 (At (λ l. fetched (Length-bits l / 8) a (vector_destination l d.n)) _) k n
+        (load_at at256 d a td ta)
+
+-- ---- stores, which may fault part of the way
+
+stored_inv : {P : Type 0} {d : Core} (k : ℕ) (p : Src) (a : Mem) (c : Core)
+    → perform (stored k p a) c ≡ some d
+    → ((v : ℕ) → read c p ≡ some v → store c k (address c.gpr a) v ≡ some d → P)
+    → P
+stored_inv k p a c n j =
+    reading2_ran (Source.address_of a) p [ Destination.to_mem a k ]
+      (λ q v g. Number->>= (only_if (ltb (q + k) (2 ^ 64)) v) λ y. gives y g) c n
+      λ q v _ ev ew. j v ev (passed (ltb (q + k) (2 ^ 64)) v c (Destination.to_mem a k) ew)
+
+store_high : {d : Core} (c : Core) (k a v : ℕ) → store c k a v ≡ some d → d.high ≡ c.high
+store_high c k a v e =
+    sym (ap (λ (x : Core). x.high) (only_if_found (allowed can_write c.perm k a) _ e).1)
+
+overwritten : (m n : ℕ → ℕ) (k a v : ℕ)
+    → ((z : ℕ) → (leb a z && ltb z (a + k)) ≡ false → m z ≡ n z)
+    → store_bytes m k a v ≡ store_bytes n k a v
+unfolding store_bytes
+overwritten m n k a v h = fun_ext λ z. go _ (leb a z && ltb z (a + k)) (h z)
+  where
+    go : {x y : ℕ} (u : ℕ) (b : Bool) → (b ≡ false → x ≡ y) → cond b u x ≡ cond b u y
+    go u true p = refl
+    go u false p = p refl
+
+abbrev ending : Encoding → ℕ → Core → Option Core → Option State
+ending e pc c o = Number->>= o λ d. some (at pc (as_encoded e c d))
+
+abbrev storing_into : Encoding → ℕ → Core → ℕ → Mem → (ℕ → ℕ) → Option State
+storing_into e pc c k a s = ending e pc c (
+    Number->>= (only_if (allowed can_write c.perm k (address c.gpr a)) (set_mem c s))
+      (write_all c.gpr [] []))
+
+same_end : (e : Encoding) (b : Bool) (pc : ℕ) (c : Core) (s : ℕ → ℕ) (k : ℕ) (a : Mem) (v : ℕ)
+    → store_bytes s k (address c.gpr a) v ≡ store_bytes c.mem k (address c.gpr a) v
+    → ending e pc
+        (set_mem c s)
+        (write_back (set_mem c s) [ Destination.to_mem a k ] (guarded b v c))
+      ≡ ending e pc c (write_back c [ Destination.to_mem a k ] (guarded b v c))
+same_end Encoding.legacy true pc c s k a v q = ap (storing_into Encoding.legacy pc c k a) q
+same_end e true pc c s k a v q = ap (storing_into e pc c k a) q
+same_end e false pc c s k a v q = refl
+
+abbrev under : ℕ → Mem → Core → ℕ → Bool
+under k a c z = leb (address c.gpr a) z && ltb z (address c.gpr a + k)
+
+unread : (e : Encoding) (l : Length) (k x : ℕ) (a : Mem) (pc : ℕ) (c : Core) (s : ℕ → ℕ)
+    → ((z : ℕ) → under k a c z ≡ false → s z ≡ c.mem z)
+    → vector_meaning e (stored k (vector_source l x) a) pc (set_mem c s)
+      ≡ vector_meaning e (stored k (vector_source l x) a) pc c
+unfolding perform
+unread e Length.v128 k x a pc c s h =
+    same_end e (ltb (address c.gpr a + k) (2 ^ 64)) pc c s k a _ (overwritten s c.mem k _ _ h)
+unread e _ k x a pc c s h =
+    same_end e (ltb (address c.gpr a + k) (2 ^ 64)) pc c s k a _ (overwritten s c.mem k _ _ h)
+
+inside : (a k z : ℕ) → (leb a z && ltb z (a + k)) ≡ true → (a ≤ z) × (z < a + k)
+inside a k z h = grind_qf
+
+covered : (a k z : ℕ) → a ≤ z → z < a + k → (leb a z && ltb z (a + k)) ≡ true
+covered a k z p q = grind_qf
+
+abbrev blind : (e : Encoding) (l : Length) (k x : ℕ) (a : Mem)
+    → Overwrites (vector_meaning e (stored k (vector_source l x) a))
+blind e l k x a = record {
+  is_written = under k a;
+  writable = λ pc c s n z y. by_bind (perform (stored k (vector_source l x) a) c) _ n λ d p _.
+      stored_inv k (vector_source l x) a c p λ v _ q.
+        allowed_within can_write c.perm k (address c.gpr a)
+          (only_if_found (allowed can_write c.perm k (address c.gpr a)) _ q).0 z
+          (inside (address c.gpr a) k z y).0 (inside (address c.gpr a) k z y).1;
+  ignores = unread e l k x a;
+}
+
+abbrev storing : Encoding → Length → Address → VReg → Sem Unit
+storing e l a x = do
+  storeUnmasked (← checkMoveAlignment Alignment.unaligned (Shape-whole e l Z.b32) a) StoreKind.plain
+      a (← readVec (Length-bits l) x)
+
+store_is : (f : Form) (a : Mem) (x : Vreg)
+    → Instr.exec (Spelt.store f a x) ≡ (storing (enc f) (len f) (addr a) (vreg x))
+unfolding runs
+store_is (Form.vex O.v128) a x = refl
+store_is _ a x = refl
+
+abbrev Stores : Mem → Vreg → Instr → Encoding → Length → Type 1
+Stores a x j e l =
+    ExecutesRestartably view e
+      (vector_meaning e (stored (Length-bits l / 8) (vector_source l x.n) a)) j
+
+store_at : (f : Form) (a : Mem) (x : Vreg)
+    → IsAddress isa a (addr a)
+    → x.n < 16
+    → Stores a x (Spelt.store f a x) (enc f) (len f)
+store_at f a x ta tx = record {
+  overwrites = blind (enc f) (len f) (Length-bits (len f) / 8) x.n a;
+  is_lost = λ _. false;
+  ignores_lost = λ pc c. refl;
+  out = λ E on c pc r m s h fr _ n _.
+      let k = Length-bits (len f) / 8 in
+      by_bind (perform (stored k (vector_source (len f) x.n) a) c) _ n λ d p q.
+        stored_inv k (vector_source (len f) x.n) a c p λ v ev ew. rw (store_is f a x) (
+          Wp-bind (
+            Wp-checkMoveAlignment (enc f) (len f) Z.b32 _ (
+              Wp-bind (
+                Wp-readVec_source (enc f) h (fits f) (reads (len f) x tx) ev λ u eu.
+                  Wp-storeUnmasked _ _ tt k h fr (Represents-IsAddress h ta) (λ _. addr_is_64_bit a)
+                    (whole_bytes (len f)).0 (whole_bytes (len f)).1 (IsAccessSize-Length (len f))
+                    (covered (address c.gpr a) k) u eu ew
+                    λ m' j. Represents_of_state q (
+                      Represents_of_eq (as_encoded_of_same_high (enc f) c d (store_high c k _ v ew))
+                        j)))));
+}
+
+abbrev pub Blindly : Coding → Op → Type 1
+Blindly k op = ExecutesRestartably view (encoding k) (exec (Inst.Op k op)) (instr (Inst.Op k op))
+
+pub blind_runs : (k : Coding) (op : Op)
+    → ExecutesRestartably view
+        (encoding k)
+        (vector_meaning (encoding k) (meaning op))
+        (op_instr k op)
+    → Blindly k op
+unfolding exec
+blind_runs Coding.Plain op h = h
+blind_runs _ op h = h
+
+mod _ (k : Coding) (a : Mem) (x : Vreg) (ta : IsAddress isa a (addr a)) (tx : x.n < 16) where
+  pub vec_store : Blindly k (Op.VecStore a x)
+  unfolding meaning
+  vec_store =
+      blind_runs k (Op.VecStore a x) (at_128 (Stores a x _) k (store_at (at128 k) a x ta tx))
+
+  pub long_store : k ≢ Coding.Plain → Blindly k (Op.Long (Long.Store a x))
+  unfolding meaning longer
+  long_store n =
+      blind_runs k (Op.Long (Long.Store a x)) (at_256 (Stores a x _) k n (store_at at256 a x ta tx))
+
+-- ---- to and from general registers
+
+from_gpr : (e : Encoding) (s : Z.Size) (g : ℕ → ℕ) (d : Vreg) (x : Reg)
+    → d.n < 16
+    → x.n < 16
+    → ((a : ℕ) → a < 2 ^ 64 → a % 2 ^ Z.bits s ≡ g a)
+    → PerformsVector view e
+        (move (Source.gpr x.n) (Destination.to_vec d.n) g)
+        do writeVec e (vreg d) (zext 128 (← GprMem-read s (O.reg (gpr x))))
+unfolding GprMem-read
+from_gpr e s g d x td tx k = record {
+  out = λ E on c pc r m z h fr n. move_ran _ _ g c n λ a ea ew. Wp-bind (
+      Wp-readGpr s h (IsRegister-ofNumber tx) refl (
+        Wp-writeVec_128 e h (tv d td) _
+          (toNat-zext_wider 128 _ (omega ((Size-bits_bounds s).1))
+            ∙ toNat_ofNat _ (c.gpr x.n)
+            ∙ k (c.gpr x.n) (Represents_gpr_fits h x.n tx)
+            ∙ ap g (same_some ea))
+          λ r' j. Represents_of_eq (ap (as_encoded e c) (same_some ew)) j));
+}
+
+pub to_xmm :
+    (k : Coding) (s : Size) (d : Vreg) (x : Reg) → d.n < 16 → x.n < 16 → Row k (Op.ToXmm s d x)
+unfolding meaning runs
+to_xmm k Size.S32 d x td tx = from_gpr _ Z.b32 (λ a. a % 2 ^ 32) d x td tx λ a l. refl
+to_xmm k Size.S64 d x td tx = from_gpr _ Z.b64 (λ a. a) d x td tx λ a l. omega
+
+to_gpr : (e : Encoding) (s : Z.Size) (d : Reg) (x : Vreg)
+    → d.n < 16
+    → x.n < 16
+    → PerformsVector view e
+        (move (Source.vec x.n) (Destination.to_gpr d.n) λ a. a % 2 ^ Z.bits s)
+        do GprMem-write s (O.reg (gpr d)) (← readVec (Z.bits s) (vreg x))
+unfolding GprMem-write perform
+to_gpr e s d x td tx = record {
+  out = λ E on c pc r m z h fr n. Wp-bind (
+      Wp-readVec_low h (tv x tx) (omega ((Size-bits_bounds s).1)) λ u eu.
+        Wp-writeGprZx h (IsRegister-ofNumber td) u ((Size-bits_bounds s).1) eu λ _ j.
+          Represents_of_eq
+            (as_encoded_of_same_high e c (set_gpr c d.n (c.vec x.n % 2 ^ Z.bits s)) refl
+              ∙ ap (as_encoded e c) (same_some n))
+            j);
+}
+
+pub from_xmm :
+    (k : Coding) (s : Size) (d : Reg) (x : Vreg) → d.n < 16 → x.n < 16 → Row k (Op.FromXmm s d x)
+unfolding meaning runs
+from_xmm k Size.S32 d x td tx = to_gpr _ Z.b32 d x td tx
+from_xmm k Size.S64 d x td tx = to_gpr _ Z.b64 d x td tx
+
+-- ---- one float
+
+load_one : (e : Encoding) (s : Z.Size) (d : Vreg) (a : Mem)
+    → d.n < 16
+    → IsAddress isa a (addr a)
+    → PerformsVector view e (move (Source.mem a (bytes s)) (Destination.to_vec d.n) λ v. v) do
+      writeScalar
+          (Shape-whole e Length.v128 s)
+          (vreg d)
+          (zext 128 (← readScalar (Shape-whole e Length.v128 s) (O.mem (addr a))))
+load_one e s d a td ta = record {
+  out = λ E on c pc r m z h fr n.
+      move_ran _ _ (λ v. v) c n
+        λ v ev ew.
+          let l : v < 2 ^ Z.bits s =
+            rw (pow-Size-bytes s).0 at (Represents-load_fits h (bytes s) _ ev) in
+          Wp-bind (
+            Wp-readScalar e s h fr (IsScalarSource.mem ta refl) ev λ u eu.
+              Wp-writeScalar e s h (tv d td) _
+                (toNat-zext_wider 128 u (omega ((Size-bits_bounds s).1))
+                  ∙ eu
+                  ∙ native.Nat.mod-eq_of_lt l)
+                λ r' j. Represents_of_eq (ap (as_encoded e c) (same_some ew)) j);
+}
+
+pub float_load : (k : Coding) (t : Float) (d : Vreg) (a : Mem)
+    → d.n < 16
+    → IsAddress isa a (addr a)
+    → Row k (Op.FloatLoad t d a)
+unfolding meaning runs bytes
+float_load Coding.Plain Float.F32 d a td ta = load_one _ Z.b32 d a td ta
+float_load Coding.Plain Float.F64 d a td ta = load_one _ Z.b64 d a td ta
+float_load k Float.F32 d a td ta = load_one _ Z.b32 d a td ta
+float_load k Float.F64 d a td ta = load_one _ Z.b64 d a td ta
+
+store_one : (e : Encoding) (s : Z.Size) (a : Mem) (x : Vreg)
+    → IsAddress isa a (addr a)
+    → x.n < 16
+    → PerformsVector view e
+        (move (Source.vec x.n) (Destination.to_mem a (bytes s)) λ v. v % 2 ^ Z.bits s)
+        do
+          if List.contains (← activeLanes (Shape-whole e Length.v128 s)) 0
+              then (do RegMem-write {sz = s} (O.mem (addr a)) (← readVec (Z.bits s) (vreg x)))
+              else touchMasked (Z.bits s) (addr a) AccessKind.write
+unfolding activeLanes activeAmong
+store_one e s a x ta tx = record {
+  out = λ E on c pc r m z h fr n.
+      move_ran _ _ (λ v. v % 2 ^ Z.bits s) c n
+        λ v ev ew. Wp-bind (
+          Wp-pure _ (
+            Wp-if (List.contains (Shape-lanes (Shape-whole e Length.v128 s)) 0)
+              (λ _. Wp-bind (
+                Wp-readVec_low h (tv x tx) (omega ((Size-bits_bounds s).1)) λ u eu.
+                  Wp-writeMem s h fr (Represents-IsAddress h ta) refl u
+                    (ap (store c (bytes s) (address c.gpr a))
+                        (eu ∙ ap (λ (y : ℕ). y % 2 ^ Z.bits s) (same_some ev))
+                      ∙ ew)
+                    λ m' j.
+                      Represents_of_eq
+                        (as_encoded_of_same_high e c z (store_high c (bytes s) _ _ ew)) j))
+              λ y. absurd (true≢false (sym (contains_first_lane e s) ∙ y))));
+}
+
+pub float_store : (k : Coding) (t : Float) (a : Mem) (x : Vreg)
+    → IsAddress isa a (addr a)
+    → x.n < 16
+    → Row k (Op.FloatStore t a x)
+unfolding meaning runs bytes RegMem-write
+float_store Coding.Plain Float.F32 a x ta tx = store_one _ Z.b32 a x ta tx
+float_store Coding.Plain Float.F64 a x ta tx = store_one _ Z.b64 a x ta tx
+float_store k Float.F32 a x ta tx = store_one _ Z.b32 a x ta tx
+float_store k Float.F64 a x ta tx = store_one _ Z.b64 a x ta tx
+
+pub vzeroupper : Executes view Encoding.vex (exec Inst.Vzeroupper) (instr Inst.Vzeroupper)
+unfolding exec Instr.exec StateInstr.run
+vzeroupper = record {
+  out = λ E on c pc r m s h fr n _. Wp-vzeroupper h λ r' j. Represents_of_state n j;
+}

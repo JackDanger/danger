@@ -1,0 +1,117 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A limit on system calls reaches `IsCorrect`. `Log`'s `main` has the permission to do any IO, and
+-- its claim says that it only writes to descriptor 2.
+mod Trace {𝓁} where
+from Prim.Native.Nat use ℕ
+from Prim.Native.String use String
+from RattleSep.Proofs.Fold use unless_it_panics
+from RattleContracts.Main {𝓁} use guarantee_for, main_call, program_for
+from RattleContractsTests.Effects.Log {𝓁} use logs_seven, writes_only_to_2, writes_to
+from RattleContractsTests.Effects.Straying use Stops, at_operation, until_each
+from RattleContractsTests.Support.CallNames use are_same
+from RattleContractsTests.Support.Targets use Chip, little64
+from RattleContractsTests.Support.Turns use beginning, begins_there, both_true
+from RattleDenotation.Operations use await_reply, on_world, system_call
+from RattleDenotation.Platform use Event, Footprint, SystemRequest, requested
+from RattleGuarantees.Guarantee use AnyIo, Claim, IsCorrect
+from RattleIntegers.Integer use pos
+from RattleLanguage.Value use Value, int, ptr
+from RattleMachineTests.Linux use linux, same_name, transfer
+from RattleSep.Proofs.Claim use keeps_claim
+from RattleSep.Proofs.Requests use AsksWithin, keeps_limit
+from native.Bool use eqb
+from std.Bool use false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use ∥∥₁_elim
+from std.Option use none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub IsWriteTo2 : SystemRequest → Type 0
+IsWriteTo2 it = (it.name ≡ "write") × (size : ℕ) × ([ 2, size ] ≡ it.arguments)
+
+abbrev pub OnlyWritesTo2 : List Event → Type 0
+OnlyWritesTo2 [] = Unit {0}
+OnlyWritesTo2 (requested _ it ∷ rest) = IsWriteTo2 it × OnlyWritesTo2 rest
+OnlyWritesTo2 (_ ∷ rest) = OnlyWritesTo2 rest
+
+abbrev any_io : Claim {0, 0}
+any_io = record {
+  always = AnyIo;
+  ensures = λ _ _. Unit {0};
+  may_panic = false;
+  total = none;
+  detaches = false;
+  limit = none;
+}
+
+abbrev pub only_logs : Claim
+only_logs = record any_io { always = OnlyWritesTo2 }
+
+by_operands : (name : String) (operands : List Value) (it : Footprint)
+    → writes_to 2 (system_call name operands) ≡ true
+    → ((name ≡ "write") → transfer true operands ≡ some it)
+    → (name ≡ "write") × (size : ℕ) × ([ 2, size ] ≡ it.arguments)
+by_operands name (int ty (pos file) ∷ rest) it allowed found =
+    let (named, to_2) = both_true (same_name name "write") (eqb file 2) allowed in
+    let is_write = are_same name "write" named in
+    let (size, arguments) = transfers rest (found is_write) (grind only to_2) in
+    (is_write, size, arguments)
+  where
+    transfers : (more : List Value)
+        → transfer true (int ty (pos file) ∷ more) ≡ some it
+        → 2 ≡ file
+        → (size : ℕ) × ([ 2, size ] ≡ it.arguments)
+    transfers [ ptr _, int _ (pos size) ] e same =
+        (size, (λ i. [ same i, size ]) ∙ λ i. (some-injective _ it e i).arguments)
+    transfers _ e _ = absurd (none-ne-some it e)
+by_operands _ _ _ never _ = absurd (false≢true never)
+
+mod _ (chip : Chip) where
+  abbrev Asks : List Event → Type 0
+  Asks = AsksWithin linux (guarantee_for (logs_seven 2 (writes_to 2) chip)).fold
+
+  only_writes : (calls : List Event) → Asks calls → OnlyWritesTo2 calls
+  only_writes [] _ = tt
+  only_writes (requested _ it ∷ rest) (asked, more) =
+      let found =
+        by_operands it.name asked.operands asked.footprint
+          (unless_it_panics (guarantee_for (logs_seven 2 (writes_to 2) chip)).fold it.name
+            asked.operands refl asked.allowed)
+          λ is_write.
+            let same = some-injective _ asked.row (ap linux (sym is_write) ∙ asked.listed) in
+            (λ i. (same i).footprint asked.header asked.list asked.operands)
+            ∙ asked.has_footprint in
+      ((found.0, found.1, found.2 ∙ asked.arguments), only_writes rest more)
+  only_writes (_ ∷ rest) more = only_writes rest more
+
+  pub logs_correctly : IsCorrect (program_for (logs_seven 2 (writes_to 2) chip)) 0 only_logs
+  logs_correctly =
+      let e = logs_seven 2 (writes_to 2) chip in
+      let adequate = writes_only_to_2 chip in
+      keeps_limit (guarantee_for e) (program_for e) 0 any_io OnlyWritesTo2 adequate.keeps
+        (λ calls _. only_writes calls)
+        (keeps_claim (guarantee_for e) any_io (program_for e)
+          (record {
+            always = λ _ _. tt;
+            returns = λ _ _ _ is_seven. (7, omega, sym is_seven.lower, tt);
+            exits = λ _ _ _ _. tt;
+            panics = λ may. may;
+            terminates = λ it claimed. absurd (none-ne-some it claimed);
+            joins = λ _. refl;
+          })
+          0 adequate.starts adequate.keeps)
+
+-- ---- The twin that writes to descriptor 1
+
+abbrev until_asked : Stops
+until_asked = [ (0, at_operation (elim [ on_world (await_reply _) ↦ true | _ ↦ false ])) ]
+
+pub printing_is_seen : ¬ (IsCorrect (program_for (logs_seven 1 (writes_to 2) little64)) 0 only_logs)
+printing_is_seen correct =
+    let e = logs_seven 1 (writes_to 2) little64 in
+    let program = program_for e in
+    let run = until_each program until_asked (beginning program (main_call e)) in
+    ∥∥₁_elim (correct.always _ (_, _, begins_there program (main_call e) refl, run.1 tt, refl))
+      hlevel λ only. let clash : [ 2, only.0.1 ] ≡ [ 1, 1 ] = (only.0).2 in cc only clash

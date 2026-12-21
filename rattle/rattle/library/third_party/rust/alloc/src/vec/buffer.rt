@@ -1,0 +1,317 @@
+// Modified by Anthropic, 2026-12-14
+// Modified by Jack Danger for Danger, 2026
+
+//! Getting a buffer from an allocator, and giving it back.
+
+use super::Header;
+use crate::intrinsics;
+use crate::alloc::{AllocError, Allocator, max_count, out_of_memory};
+use core::ptr::NonNull;
+
+/// Where a buffer with no room points. It is at least 16, so that a static's is aligned on every target.
+#[inline]
+pub(super) const fn dangling_address<level l, #[may_dangle] T>() -> usize
+    logic l
+    ensures* { specs.fact (specs.vec.Dangles {l} T-name result) }
+    spec { λ run. limited_to (λ _. no_effects) this-clauses run }
+{
+    let align = intrinsics::align_of::<T>();
+    if align < 16 { 16 } else { align }
+}
+
+/// Room for `count` values. With 0, neither this nor `deallocate_in` asks the allocator.
+pub(super) fn allocate_in<T, A: Allocator>(alloc: &A, count: usize) -> Result<NonNull<T>, AllocError>
+    ensures* {
+        specs.allocator.if_ok result-mir λ p.
+            [ specs.vec.buffer A-Allocator.heap A-Allocator.Extra T-name A-name alloc-model p count [] ]
+    }
+    spec {
+        λ run. limited_to
+            (λ this-call _ _.
+                specs.vec.allocating (A-Allocator.allocate-allows this-call) (A-Allocator.deallocate-allows this-call)
+                    (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call))
+            this-clauses run
+    }
+{
+    if count == 0 {
+        let address = dangling_address::<T>();
+        return Ok(unsafe { intrinsics::retype(intrinsics::with_addr(0 as *const u8, address)) });
+    }
+    if count > max_count::<T>() {
+        return Err(AllocError);
+    }
+    match alloc.allocate(count * intrinsics::size_of::<T>(), intrinsics::align_of::<T>()) {
+        Ok(block) => Ok(unsafe { intrinsics::retype(block) }),
+        Err(error) => Err(error),
+    }
+}
+
+#[inline(never)]
+pub(super) unsafe fn deallocate_in<#[may_dangle] T, A: Allocator>(alloc: &A, buffer: NonNull<T>, capacity: usize)
+    requires* { specs.vec.buffer A-Allocator.heap A-Allocator.Extra T-name A-name alloc-model buffer capacity [] }
+    spec {
+        λ run. limited_to
+            (λ this-call _ _ _.
+                specs.vec.allocating (A-Allocator.allocate-allows this-call) (A-Allocator.deallocate-allows this-call)
+                    (A-Allocator.allocate_zeroed-allows this-call) (A-Allocator.reallocate-allows this-call))
+            this-clauses run
+    }
+{
+    if capacity == 0 {
+        return;
+    }
+    let size = capacity * intrinsics::size_of::<T>();
+    unsafe { alloc.deallocate(intrinsics::retype(buffer), size, intrinsics::align_of::<T>()) }
+}
+
+#[inline]
+unsafe fn reallocate<T, A: Allocator>(
+    alloc: &A,
+    old: NonNull<T>,
+    old_capacity: usize,
+    capacity: usize,
+) -> Result<NonNull<T>, AllocError>
+    ghost models: { List specs.vec.Model }
+    requires { length models ≤ capacity }
+    requires* { specs.vec.buffer A-Allocator.heap A-Allocator.Extra T-name A-name alloc-model old old_capacity models }
+    ensures* {
+        let buffer = specs.vec.buffer A-Allocator.heap A-Allocator.Extra T-name A-name alloc-model in
+        specs.vec.ok_or result-mir (λ p. buffer p capacity models) (buffer old old_capacity models)
+    }
+    spec {
+        λ run. limited_to
+            (λ this-call _ _ _ _.
+                specs.vec.allocating (A-Allocator.allocate-allows this-call)
+                    (A-Allocator.deallocate-allows this-call) (A-Allocator.allocate_zeroed-allows this-call)
+                    (A-Allocator.reallocate-allows this-call))
+            this-clauses run
+    }
+{
+    if capacity == 0 {
+        unsafe { deallocate_in(alloc, old, old_capacity) };
+        let address = dangling_address::<T>();
+        return Ok(unsafe { intrinsics::retype(intrinsics::with_addr(0 as *const u8, address)) });
+    }
+    let size = intrinsics::size_of::<T>();
+    let align = intrinsics::align_of::<T>();
+    match unsafe { resize(alloc, intrinsics::retype(old), old_capacity, capacity, size, align) } {
+        Ok(block) => Ok(unsafe { intrinsics::retype(block) }),
+        Err(error) => Err(error),
+    }
+}
+
+/// The same, with the allocator moved out of its place for the call. So nothing points into the vector, and an
+/// optimizer can keep that in registers.
+#[inline]
+pub(super) unsafe fn reallocate_at<T, A: Allocator>(
+    place: *mut A,
+    old: NonNull<T>,
+    old_capacity: usize,
+    capacity: usize,
+) -> Result<NonNull<T>, AllocError>
+    ghost alloc: { specs.vec.Model }
+    ghost models: { List specs.vec.Model }
+    requires { length models ≤ capacity }
+    requires* { specs.value_at A-name place alloc }
+    requires* { specs.vec.buffer A-Allocator.heap A-Allocator.Extra T-name A-name alloc old old_capacity models }
+    ensures* { specs.value_at A-name place alloc }
+    ensures* {
+        let buffer = specs.vec.buffer A-Allocator.heap A-Allocator.Extra T-name A-name alloc in
+        specs.vec.ok_or result-mir (λ p. buffer p capacity models) (buffer old old_capacity models)
+    }
+    spec {
+        λ run. limited_to
+            (λ this-call _ _ _ _.
+                specs.vec.allocating (A-Allocator.allocate-allows this-call)
+                    (A-Allocator.deallocate-allows this-call) (A-Allocator.allocate_zeroed-allows this-call)
+                    (A-Allocator.reallocate-allows this-call))
+            this-clauses run
+    }
+{
+    unsafe {
+        let moved = intrinsics::load(place);
+        let answer = reallocate(&moved, old, old_capacity, capacity);
+        intrinsics::store(place, moved);
+        answer
+    }
+}
+
+/// The same, but it aborts if the allocator refuses.
+#[inline]
+pub(super) unsafe fn grow_to<#[may_dangle] T, A: Allocator>(
+    place: *mut A,
+    old: NonNull<T>,
+    old_capacity: usize,
+    capacity: usize,
+) -> NonNull<T>
+    ghost alloc: { specs.vec.Model }
+    ghost models: { List specs.vec.Model }
+    requires { 0 < capacity × length models ≤ capacity }
+    requires* { specs.value_at A-name place alloc }
+    requires* { specs.vec.buffer A-Allocator.heap A-Allocator.Extra T-name A-name alloc old old_capacity models }
+    ensures* { specs.value_at A-name place alloc }
+    ensures* { specs.vec.buffer A-Allocator.heap A-Allocator.Extra T-name A-name alloc result capacity models }
+    spec {
+        λ run. limited_to
+            (λ this-call _ _ _ _.
+                specs.vec.allocating_or_aborting (A-Allocator.allocate-allows this-call)
+                    (A-Allocator.deallocate-allows this-call) (A-Allocator.allocate_zeroed-allows this-call)
+                    (A-Allocator.reallocate-allows this-call))
+            this-clauses run
+    }
+{
+    let size = intrinsics::size_of::<T>();
+    let align = intrinsics::align_of::<T>();
+    unsafe {
+        let moved = intrinsics::load(place);
+        let block = resize_or_abort(&moved, intrinsics::retype(old), old_capacity, capacity, size, align);
+        intrinsics::store(place, moved);
+        intrinsics::retype(block)
+    }
+}
+
+/// Afterwards there is room for that many more elements.
+#[inline]
+pub(super) unsafe fn make_room<#[may_dangle] T, A: Allocator>(header: *mut Header<T>, place: *mut A, additional: usize)
+    ghost alloc: { specs.vec.Model }
+    ghost models: { List specs.vec.Model }
+    requires* { specs.value_at A-name place alloc }
+    requires* { specs.resizing.roomy A-Allocator.heap A-Allocator.Extra T-name A-name alloc header models 0 }
+    ensures* { specs.value_at A-name place alloc }
+    ensures* { specs.resizing.roomy A-Allocator.heap A-Allocator.Extra T-name A-name alloc header models additional }
+    spec {
+        λ run. limited_to
+            (λ this-call _ _ _.
+                specs.vec.allocating_or_aborting (A-Allocator.allocate-allows this-call)
+                    (A-Allocator.deallocate-allows this-call) (A-Allocator.allocate_zeroed-allows this-call)
+                    (A-Allocator.reallocate-allows this-call))
+            this-clauses run
+    }
+{
+    unsafe {
+        let len = (*header).len;
+        let capacity = (*header).capacity;
+        if capacity - len < additional {
+            let larger = larger_capacity(len, capacity, additional, intrinsics::size_of::<T>());
+            (*header).buffer = grow_to(place, (*header).buffer, capacity, larger);
+            (*header).capacity = larger;
+        }
+    }
+}
+
+/// It at least doubles, so that adding is cheap on the whole.
+fn larger_capacity(len: usize, capacity: usize, additional: usize, size: usize) -> usize
+    ensures { len + additional ≤ result }
+    spec { λ run. limited_to (λ _ _ _ _ _. runs_out_of_heap) this-clauses run }
+{
+    let Some(needed) = len.checked_add(additional) else { out_of_memory() };
+    needed.max(capacity.saturating_add(capacity)).max(least_capacity(size))
+}
+
+/// The same for one more element, in a vector that is full.
+#[inline]
+pub(super) fn doubled(len: usize, size: usize) -> usize
+    requires { 2 * len < 2 ^ usize_bits }
+    ensures { len < result }
+    spec { λ run. limited_to (λ _ _ _. no_effects) this-clauses run }
+{
+    (2 * len).max(least_capacity(size))
+}
+
+/// What a vector grows to at first, for elements of this size.
+#[inline]
+pub(super) fn least_capacity(size: usize) -> usize
+    ensures { 0 < result }
+    spec { λ run. limited_to (λ _ _. no_effects) this-clauses run }
+{
+    if size == 1 {
+        8
+    } else if size <= 1024 {
+        4
+    } else {
+        1
+    }
+}
+
+/// Two numbers up to this have a product that fits an `isize` on every target.
+const SMALL: usize = 32768;
+
+/// These two take the element's size, so that all types share their code.
+#[inline(never)]
+unsafe fn resize<A: Allocator>(
+    alloc: &A,
+    old: *mut u8,
+    old_capacity: usize,
+    capacity: usize,
+    size: usize,
+    align: usize,
+) -> Result<*mut u8, AllocError>
+    ghost prefix: { specs.allocator.Prefix }
+    requires { specs.IsAlignment align × prefix.size ≤ capacity * size }
+    requires* {
+        specs.resizing.movable (A-Allocator.heap alloc-model) A-Allocator.Extra A-name size align prefix old old_capacity
+    }
+    ensures* {
+        let heap = A-Allocator.heap alloc-model in
+        specs.vec.ok_or result-mir
+            (λ p. specs.resizing.moved heap A-Allocator.Extra A-name size align prefix p capacity)
+            (specs.resizing.movable heap A-Allocator.Extra A-name size align prefix old old_capacity)
+    }
+    spec {
+        λ run. limited_to
+            (λ this-call _ _ _ _ _ _.
+                specs.vec.allocating (A-Allocator.allocate-allows this-call)
+                    (A-Allocator.deallocate-allows this-call) (A-Allocator.allocate_zeroed-allows this-call)
+                    (A-Allocator.reallocate-allows this-call))
+            this-clauses run
+    }
+{
+    if (capacity > SMALL) | (size > SMALL) {
+        // The largest `isize`.
+        let most: usize = !0 >> 1;
+        if capacity > most {
+            return Err(AllocError);
+        }
+        if size != 0 {
+            if capacity > most / size {
+                return Err(AllocError);
+            }
+        }
+    }
+    if old_capacity == 0 {
+        return alloc.allocate(capacity * size, align);
+    }
+    unsafe { alloc.reallocate(old, old_capacity * size, capacity * size, align) }
+}
+
+#[inline(never)]
+unsafe fn resize_or_abort<A: Allocator>(
+    alloc: &A,
+    old: *mut u8,
+    old_capacity: usize,
+    capacity: usize,
+    size: usize,
+    align: usize,
+) -> *mut u8
+    ghost prefix: { specs.allocator.Prefix }
+    requires { specs.IsAlignment align × prefix.size ≤ capacity * size }
+    requires* {
+        specs.resizing.movable (A-Allocator.heap alloc-model) A-Allocator.Extra A-name size align prefix old old_capacity
+    }
+    ensures* {
+        specs.resizing.moved (A-Allocator.heap alloc-model) A-Allocator.Extra A-name size align prefix result capacity
+    }
+    spec {
+        λ run. limited_to
+            (λ this-call _ _ _ _ _ _.
+                specs.vec.allocating_or_aborting (A-Allocator.allocate-allows this-call)
+                    (A-Allocator.deallocate-allows this-call) (A-Allocator.allocate_zeroed-allows this-call)
+                    (A-Allocator.reallocate-allows this-call))
+            this-clauses run
+    }
+{
+    match unsafe { resize(alloc, old, old_capacity, capacity, size, align) } {
+        Ok(block) => block,
+        Err(_) => out_of_memory(),
+    }
+}

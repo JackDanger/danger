@@ -1,0 +1,110 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Questions about a type and its fields.
+
+use Rattle.body.specs.Syntax as Code
+from Rattle.body.specs.Syntax use Variable
+use RattleLanguage.Syntax as Mir
+from RattleReference.Elaboration.Builder use Build, all_items, compute, constant, entry_of, type_key
+from RattleReference.Elaboration.Places use
+    Place, all_but, body_variable, contents, deref, field, from_end, from_start, index, project,
+    source_variable, type_at
+from RattleReference.Names.Items use Field, a_data_type, item
+from RattleReference.Names.Queries use has_written_drop, lang_bound, variants_of
+from RattleReference.Prelude use
+    Bool, List, String, [], false, filter, find, get, get_elem?, get_or, length, lift, map, modify,
+    none, not, numbered, pure, some, true, try_map, when, ℕ, if◌then◌else◌, ◌==◌, ◌>>=◌, ◌>>◌, ◌||◌,
+    ◌∷◌
+use RattleReference.Traits.Solving
+from RattleReference.Traits.Solving use normalize_fully
+from RattleReference.Tries use at, change
+from RattleReference.Types use
+    Ty, array_ty, head, mentions, of_closure, of_named, of_never, of_tuple, parts, same, substitute,
+    usize
+
+abbrev pub has_trait : (name : String) → Ty → Build Bool
+has_trait name τ = get >>= λ now.
+    let bound = lang_bound now.env.items name [ τ ] in
+    elim (find (λ (it : Ty × Bool). same it.0 bound) (at now.answers (type_key bound))) [
+      | some it ↦ pure it.1
+      | none ↦ do
+        answer ← lift (Solving.holds now.env bound)
+        -- What a closure holds may not be known yet.
+        when (not (mentions (elim [ of_closure _ ↦ true | _ ↦ false ]) τ)) (
+            modify
+              λ it. record it { answers = change ((bound, answer) ∷◌) it.answers (type_key bound) })
+        pure answer
+    ]
+
+-- The types of each variant's fields that pass the test.
+abbrev pub variants_with : (Field → Bool) → Ty → Build (List (List Ty))
+variants_with test τ = get >>= λ now. elim (head τ) [
+  | of_tuple ↦ pure [ parts τ ]
+  | of_never ↦ pure []
+  | of_named id ↦ elim (item now.env.items id).kind [
+    | a_data_type _ variants ↦ try_map variants λ variant.
+        try_map (filter test variant.fields)
+          λ it. lift (normalize_fully now.env (substitute (parts τ) it.type))
+    | _ ↦ pure [ [] ]
+  ]
+  | _ ↦ pure [ [] ]
+]
+
+abbrev pub variant_types : Ty → Build (List (List Ty))
+variant_types = variants_with λ _. true
+
+abbrev pub field_types : Ty → (variant : ℕ) → Build (List Ty)
+field_types τ which = get >>= λ now. elim (get_elem? (variants_of now.env.items τ) which) [
+  | some variant ↦
+      try_map variant.fields λ it. lift (normalize_fully now.env (substitute (parts τ) it.type))
+  | none ↦ do pure (get_or (← variant_types τ) which [])
+]
+
+abbrev pub variant_count : Ty → Build ℕ
+variant_count τ = all_items >>= λ items. pure (elim (head τ) [
+  | of_never ↦ 0
+  | of_named id ↦ elim (item items id).kind [ a_data_type _ variants ↦ length variants | _ ↦ 1 ]
+  | _ ↦ 1
+])
+
+abbrev pub fields_at : Place → (variant : ℕ) → Build (List Place)
+fields_at place variant = do
+  types ← field_types (type_at place) variant
+  pure (map (λ (number, τ). project place (field variant number) τ) (numbered types))
+
+-- An enum, or a struct with a written `Drop`, is one piece until it is unpacked.
+abbrev pub needs_unpacking : Ty → Build Bool
+needs_unpacking τ = do pure (not ((← variant_count τ) == 1) || has_written_drop (← all_items) τ)
+
+abbrev field_at : (whole : Ty) → Code.Place → (variant number : ℕ) → Ty → Build Code.Place
+field_at σ whole variant number τ = do
+  type ← entry_of τ
+  is_payload ← needs_unpacking σ
+  pure (if is_payload then Code.payload whole variant number type else Code.field whole number type)
+
+-- Of an array or a slice.
+abbrev pub length_at : Ty → Code.Place → Build Variable
+length_at (array_ty _ count) _ = do compute usize (Code.const_value (← entry_of count))
+length_at τ slice = do compute usize (Code.read (← field_at τ slice 0 1 usize))
+
+abbrev pub minus : ℕ → Variable → Build Variable
+minus n x = do
+  compute usize (Code.binary (Mir.sub Mir.strict) (Code.move x) (Code.move (← constant usize n)))
+
+abbrev pub code_place : Place → Build Code.Place
+code_place (source_variable _ _) = pure (Code.variable 0)  -- only in a closure's trial pass
+code_place (body_variable x _) = pure (Code.variable x)
+code_place (project base contents _) = code_place base
+code_place (project base deref τ) = do pure (Code.deref (← code_place base) (← entry_of τ))
+code_place (project base (index x) τ) = do
+  number ← compute usize (Code.read (Code.variable x))
+  pure (Code.element (← code_place base) number (← entry_of τ))
+code_place (project base (from_start n) τ) = do
+  pure (Code.element (← code_place base) (← constant usize n) (← entry_of τ))
+code_place (project base (from_end n) τ) = do
+  whole ← code_place base
+  pure (Code.element whole (← length_at (type_at base) whole >>= minus n) (← entry_of τ))
+code_place (project base (all_but _ _) _) = code_place base  -- see `Patterns.borrow_part`
+code_place (project base (field variant number) τ) = do
+  field_at (type_at base) (← code_place base) variant number τ

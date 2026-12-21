@@ -1,0 +1,162 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Transcendental functions, to a relative error near 2 ^ -120. Sums are in fixed point.
+use X86.Arith.Extended
+use X86.Arith.Extended.{one}
+use X86.Arith.Ieee
+use X86.Arith.Ieee.{ExactResult, FloatValue}
+use X86.Arith.Ieee.ExactResult.{invalid, ratio}
+use X86.Arith.Ieee.FloatValue.{finite, infinity}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Init.{
+  Bool, Int, Nat, Option, addInt, addNat, divNat, eqBool, eqNat, false, max, min, modNat, mulNat,
+  none, some, subNat, true, if◌then◌else◌, ◌!=◌, ◌%◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌^◌,
+}
+use X86.State.Mxcsr.{RoundMode}
+use X86.Std.Bool
+use X86.Std.Int
+use X86.Std.List
+use X86.Std.Nat
+use X86.Std.Option
+
+-- The number one, in fixed point.
+unfoldable pub unit : Nat
+unit = 2 ^ 160
+
+-- The series that starts at one and whose term `k + 1` is term `k` times `± x * p k / q k`.
+unfoldable pub sum : (negative : Bool) (x : Nat) (p q : Nat → Nat) → Nat
+sum negative x p q =
+    let step : Nat → Nat → Nat = λ k rest.
+      let term = x * rest * p k / (unit * q k) in if negative then unit - term else unit + term in
+    List.foldr step unit (List.range 128)
+
+-- `artanh z / z`, for `z = a / b` up to a third.
+unfoldable pub artanhOver : (a b : Nat) → Nat
+artanhOver a b = sum false (a * a * unit / (b * b)) (λ k. 2 * k + 1) λ k. 2 * k + 3
+
+-- `arctan z * (1 + z ^ 2) / z`, for `z = a / b` up to one.
+unfoldable pub arctanOver : (a b : Nat) → Nat
+arctanOver a b = sum false (a * a * unit / (a * a + b * b)) (λ k. 2 * k + 2) λ k. 2 * k + 3
+
+unfoldable pub ln2 : Nat
+ln2 = 2 * artanhOver 1 3 / 3
+
+unfoldable pub ln10 : Nat
+ln10 = 3 * ln2 + 2 * artanhOver 1 9 / 9
+
+unfoldable pub pi : Nat
+pi = 2 * arctanOver 1 1
+
+-- `y * log2 (a / b)`.
+unfoldable pub timesLog2 : (y : FloatValue) (a b : Nat) → ExactResult
+timesLog2 y a b =
+    let high = max a b in
+    let whole = Nat.log2 (high / min a b) in
+    let low = min a b * 2 ^ whole in
+    let top =
+      whole * ln2 * (high + low) + 2 * (high - low) * artanhOver (high - low) (high + low) in
+    Ieee.scale one (ln2 * (high + low)) (Ieee.mul Extended.format y (finite (a <ᵇ b) top))
+
+unfoldable pub fyl2x : (x y : FloatValue) → ExactResult
+fyl2x (finite s u) y =
+    if u == 0 then Ieee.div Extended.format y (finite true 0)
+    else if s then invalid
+    else timesLog2 y u one
+fyl2x (infinity false) y = Ieee.mul Extended.format y (infinity false)
+fyl2x _ _ = invalid
+
+unfoldable pub fyl2xp1 : (x y : FloatValue) → ExactResult
+fyl2xp1 (finite s u) y =
+    if u == 0
+    then Ieee.mul Extended.format y (finite s 0)
+    else timesLog2 y (if s then one - u else one + u) one
+fyl2xp1 _ _ = invalid
+
+unfoldable pub f2xm1 : FloatValue → ExactResult
+f2xm1 (finite s u) =
+    if u == one
+    then ratio s one (1 + Bool.toNat s)
+    else ratio s (u * ln2 * sum s (u * ln2 / one) (λ _. 1) λ k. k + 2) (unit * unit)
+f2xm1 _ = invalid
+
+-- The angle of the point with coordinates `± x` and `± y`.
+unfoldable pub angle : (left below : Bool) (x y : Nat) → ExactResult
+angle left below x y =
+    let norm = max 1 (x * x + y * y) in
+    let small = x * y * arctanOver (min x y) (max x y) in
+    let acute = if y ≤ᵇ x then small else pi * norm / 2 - small in
+    ratio below ((if left then pi * norm - acute else acute) * one) (norm * unit)
+
+unfoldable pub fpatan : (x y : FloatValue) → ExactResult
+fpatan (finite s x) (finite t y) = angle s t x y
+fpatan (infinity s) (finite t _) = angle s t 1 0
+fpatan (finite s _) (infinity t) = angle s t 0 1
+fpatan (infinity s) (infinity t) = angle s t 1 1
+fpatan _ _ = invalid
+
+-- A right angle as argument reduction has it: π is cut to 66 bits. SDM 1 8.3.8.
+unfoldable pub rightAngle : Nat
+rightAngle = pi * 2 ^ 64 / unit * one / 2 ^ 65
+
+-- The sine of `x / one` plus `turns` right angles, multiplied by `unit`. A tiny square is kept
+-- above zero, so that the result falls on the right side of `x` or of one.
+unfoldable pub sine : (turns x : Nat) → FloatValue
+sine turns x =
+    let q = Ieee.roundDiv RoundMode.nearest false x rightAngle in
+    let r = Extended.distance x (q * rightAngle) in
+    let square = r * r * unit / (one * one) + 24 * min r 1 in
+    let flipped = 2 ≤ᵇ (q + turns) % 4 in
+    if (q + turns) % 2 == 1
+    then finite flipped (one * sum true square (λ _. 1) λ k. (2 * k + 1) * (2 * k + 2))
+    else finite (flipped != (x <ᵇ q * rightAngle))
+        (r * sum true square (λ _. 1) λ k. (2 * k + 2) * (2 * k + 3))
+
+unfoldable pub signed : (negative : Bool) (v : FloatValue) → FloatValue
+signed negative v = if negative then Ieee.negate v else v
+
+unfoldable pub sin : FloatValue → ExactResult
+sin (finite s u) = Ieee.scale 1 unit (Ieee.exactly (signed s (sine 0 u)))
+sin _ = invalid
+
+unfoldable pub cos : FloatValue → ExactResult
+cos (finite _ u) = Ieee.scale 1 unit (Ieee.exactly (sine 1 u))
+cos _ = invalid
+
+unfoldable pub tan : FloatValue → ExactResult
+tan (finite s u) = Ieee.div Extended.format (signed s (sine 0 u)) (sine 1 u)
+tan _ = invalid
+
+-- Below, `x` is the exact magnitude and `eighth` an eighth of a unit in its last place.
+
+-- Rounded to a full significand, `n` eighths are within `bound / 20` units of `x`, except where a
+-- small error crosses a power of two.
+unfoldable pub bounded : (mode : RoundMode) (negative : Bool) (bound x eighth n : Nat) → Bool
+bounded mode negative bound x eighth n =
+    let grid = 2 ^ Ieee.excess Extended.format n 1 in
+    let rounded = Extended.distance (Ieee.roundDiv mode negative n grid * grid * eighth) x in
+    20 * min rounded (Extended.distance (n * eighth) x + 7 * eighth) <ᵇ bound * 8 * eighth
+
+-- The quarter around `n` eighths is within `slack / 2 ^ 68` of `x`, relatively. If `x` fits a
+-- significand, the quarter touches it and is not above the `best` one.
+unfoldable pub close : (x eighth best n slack : Nat) → Bool
+close x eighth best n slack =
+    let gap = Extended.distance (n * eighth) x - eighth in
+    if x % (8 * eighth) == 0 then gap == 0 && n ≤ᵇ best else 2 ^ 68 * gap <ᵇ slack * x
+
+-- What a processor may compute in place of a number other than zero, before it rounds: the middle
+-- of a quarter of a unit in the last place, `step` quarters away.
+unfoldable pub near : (mode : RoundMode) (bound : Nat) (slack : Option Nat) (step : Int)
+    → ExactResult
+    → Option ExactResult
+near mode bound slack step (ratio s a b) =
+    let shift = 2 ^ (Nat.log2 b + 64) in
+    let place = 2 ^ Ieee.excess Extended.format (a * shift) b in
+    let quarter = (4 * a * shift - Bool.toNat (Ieee.away s mode)) / (b * place) in
+    let n = 2 * Int.toNat (Int.ofNat quarter + step) + 1 in
+    let x = 8 * a * shift in
+    let tight = Option.all (close x (b * place) (2 * quarter + 1) n) slack in
+    if a != 0 && bounded mode s bound x (b * place) n && tight
+    then some (ratio s (n * place) (8 * shift))
+    else none
+near mode bound slack step _ = none

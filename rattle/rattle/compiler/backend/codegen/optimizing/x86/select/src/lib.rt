@@ -1,0 +1,178 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Instruction selection for x86-64: the rules that the walk of `select_base` calls, then a sweep
+//! of the flags.
+
+#![targets("x86_64-linux")]
+#![total]
+
+mod calls;
+mod choose;
+mod compare;
+mod cx;
+mod flags;
+mod ints;
+mod made;
+mod memory;
+mod operand;
+mod reads;
+mod rules;
+pub mod shorter;
+mod vectors;
+
+ghost { from Rattle.abi_theory.specs.Signed use places_at };
+ghost { use Rattle.mid.specs.Graph as Mid };
+ghost { from Rattle.mid.types use Inst as MidInst };
+ghost { from Rattle.refusal.types use Outcome };
+ghost { from Rattle.select_base.specs.Steps use RowHere, ValueLine };
+ghost { from Rattle.select_base.specs.Views use OperandOk, RegOk };
+ghost { from Rattle.wide_low.specs.Grown use Sized };
+ghost { from Rattle.wide_x64_low.specs.Low use graph as low };
+ghost { from Rattle.x64_select.specs.At use LineSelected, Ready as Ready_ };
+ghost { from Rattle.x64_select.specs.Steps use ScratchSized, SelectedThen };
+
+use cx::Cx;
+use ids::{Class, FnId, Signatures};
+use ints::{arith, carry, wide};
+use machine::{Float, Width};
+use mid::{Inst, LaneSet, Operand, ThreeOp};
+use refusal::{Outcome, Refusal};
+use rules::Rules;
+use select_base::cx::class;
+use select_base::joints::Sides;
+use select_base::words::is_half;
+use select_base::{havoc, set};
+use vectors::{blend, blocks, float, words};
+use x64::Op;
+
+#[derive(Drop)]
+pub struct Scratch {
+    pub walk: select_base::Scratch,
+    pub flags: flags::Scratch,
+}
+
+pub fn select(
+    spreads_floats: bool,
+    f: &mid::Func,
+    id: FnId,
+    sigs: &Signatures,
+    out: &mut wide_x64_low::Func,
+    s: &mut Scratch,
+) -> Outcome
+    requires { Sized out.old × ScratchSized s.old }
+    ensures sized_scratch { Sized out.new × ScratchSized s.new }
+    ensures selected_if_ok {
+        result ≡ Outcome.Ok
+        → SelectedThen id.id (places_at sigs.now) (Mid.graph f.now) (low out.new)
+    }
+{
+    s.walk.tables.spreads_floats = spreads_floats;
+    let outcome = select_base::select::<Rules>(f, id, sigs, out, &mut s.walk);
+    if let Outcome::Ok = outcome {
+        flags::drop_redundant_compares(out, sigs, &s.walk.tables.graph, &mut s.flags);
+    }
+    outcome
+}
+
+/// The operations on lanes that `select` takes.
+pub fn lane_set() -> LaneSet {
+    set::lane_set::<Rules>()
+}
+
+/// An instruction whose only effect is to write one register.
+fn value(cx: &mut Cx, inst: &Inst)
+    requires { Ready_ cx.old × ValueLine inst.now × RowHere cx.old inst.now }
+    ensures { LineSelected cx.old cx.new inst.now }
+{
+    match *inst {
+        Inst::Move { dst, src } => copy_word(cx, dst, src),
+        Inst::AssumeFits { dst, src, .. } => copy_word(cx, dst, Operand::Reg { reg: src }),
+        Inst::AssumeIs { dst, src, .. } => copy_word(cx, dst, Operand::Reg { reg: src }),
+        Inst::Bin {
+            op,
+            s,
+            dst,
+            lhs,
+            rhs,
+        } => arith::bin(cx, op, s, dst, lhs, rhs),
+        Inst::Un { op, s, dst, src } => arith::un(cx, op, s, dst, src),
+        Inst::Zext { from, dst, src } => arith::zext(cx, from, dst, src),
+        Inst::Sext { from, to, dst, src } => arith::sext(cx, from, to, dst, src),
+        Inst::Set { test, dst } => choose::set(cx, test, dst),
+        Inst::Select { test, dst, yes, no } => choose::select(cx, test, dst, yes, no),
+        Inst::Lea { dst, addr } => memory::lea(cx, dst, addr),
+        Inst::Load { w, dst, addr } => memory::load(cx, w, dst, addr),
+        Inst::FloatBin {
+            op,
+            f,
+            dst,
+            lhs,
+            rhs,
+        } => float::bin(cx, op, f, dst, lhs, rhs),
+        Inst::FloatNeg { f, dst, src } => float::neg(cx, f, dst, src),
+        Inst::IntToFloat { f, s, dst, src } => float::from_int(cx, f, s, dst, src),
+        Inst::FloatToInt { f, s, dst, src } => float::to_int(cx, f, s, dst, src),
+        Inst::FloatToFloat { to, dst, src } => float::convert(cx, to, dst, src),
+        Inst::Three { op, dst, a, b, c } => match op {
+            ThreeOp::Fma { f } => float::fused(cx, f, dst, a, b, c),
+            ThreeOp::Sum { less } => carry::sum(cx, less, dst, a, b, c),
+            ThreeOp::Carry { less } => carry::carry(cx, less, dst, a, b, c),
+            ThreeOp::Divide { rest } => wide::divide_long(cx, rest, dst, a, b, c),
+        },
+        Inst::Havoc { dst } => havoc(cx, dst),
+        Inst::Address { dst, at } => select_base::address(cx, dst, at),
+        Inst::Lanes {
+            op,
+            w,
+            dst,
+            lhs,
+            rhs,
+        } => blend::alone(cx, op, w, dst, Sides { lhs, rhs }),
+        Inst::Block {
+            op,
+            high,
+            dst,
+            a,
+            b,
+            c,
+        } => blocks::alone(cx, op, high, dst, a, b, c),
+        Inst::Nop
+        | Inst::Div { .. }
+        | Inst::Store { .. }
+        | Inst::Copy { .. }
+        | Inst::Bulk { .. }
+        | Inst::Call { .. } => {}
+    }
+}
+
+fn copy_word(cx: &mut Cx, dst: mid::Reg, src: Operand)
+    requires { Ready_ cx.old × RegOk cx.old dst × OperandOk cx.old src }
+    ensures { LineSelected cx.old cx.new (MidInst.Move dst src) }
+{
+    if is_half(cx.f, src) {
+        return words::move_out(cx, dst, src);
+    }
+    match class(cx.f, dst) {
+        Class::Int => {
+            let d = cx.def_gpr(dst);
+            cx::materialize(cx, d, src);
+        }
+        Class::Float => {
+            let at = cx.at;
+            if let Some(addr) = operand::from_memory(cx, Width::W64, src, at, at) {
+                let mem = cx::mem(cx, addr);
+                let d = cx.def_xmm(dst);
+                let f = Float::F64;
+                return cx.op(Op::FloatLoad {
+                    f,
+                    dst: d,
+                    src: mem,
+                });
+            }
+            let d = cx.def_xmm(dst);
+            cx::materialize_xmm(cx, d, src);
+        }
+        Class::Low | Class::High => cx.refuse(Refusal::Internal),
+    }
+}

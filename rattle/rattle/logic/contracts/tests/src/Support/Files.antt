@@ -1,0 +1,213 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How the tests read Linux's system calls as input and output. The logic knows none of this.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Platform use Event as TraceEntry, SystemCall, SystemRequest
+from RattleGuarantees.Calls use is_named
+from RattleIntegers.Integer use negsuc, pos, ℤ
+from RattleLanguage.Value use Value, int
+from RattleMachineTests.Linux use linux
+from RattleSep.Outside use Exchange, calls_of, only_calls
+from RattleTriples.Outside use Outside
+from native.Bool use eqb
+from native.List use get_or, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use Option
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub has_file : List ℕ → ℕ → Bool
+has_file [] _ = false
+has_file (first ∷ rest) file = eqb first file || has_file rest file
+
+pub data Event : Type 0 where
+  -- An input of no bytes is the end of a file.
+  input output : (file : ℕ) (bytes : List ℕ) → Event
+  read_error write_error : (file error : ℕ) → Event
+  other_call : (file : ℕ) → Exchange → Event
+
+-- Too large to be a descriptor.
+abbrev pub no_file : ℕ
+no_file = 4294967296
+
+-- Input, output and error.
+abbrev pub standard_files : ℕ
+standard_files = 3
+
+abbrev pub file_of : Event → ℕ
+file_of (input file _) = file
+file_of (output file _) = file
+file_of (read_error file _) = file
+file_of (write_error file _) = file
+file_of (other_call file _) = file
+
+-- A transfer's arguments are its file and its size. It answers a count, or a negated error number.
+abbrev pub as_a_read : (file : ℕ) → Exchange → (result : ℤ) → Event
+as_a_read file call (pos done) = elim (get_or call.request.arguments 1 0) [
+  | zero ↦ other_call file call
+  | suc _ ↦ input file (take done (get_or call.received 0 []))
+]
+as_a_read file _ (negsuc n) = read_error file (suc n)
+
+abbrev pub as_a_write : (file : ℕ) → Exchange → (result : ℤ) → Event
+as_a_write file call (pos done) = output file (take done (get_or call.request.sent 0 []))
+as_a_write file _ (negsuc n) = write_error file (suc n)
+
+abbrev pub file_used : SystemRequest → ℕ
+file_used call = get_or call.arguments 0 no_file
+
+abbrev pub size_asked : SystemRequest → ℕ
+size_asked call = get_or call.arguments 1 0
+
+abbrev pub event_of : Exchange → Event
+event_of call =
+    let file = file_used call.request in
+    let name = call.request.name in
+    cond (is_named "read" name) (as_a_read file call call.result)
+      (cond (is_named "write" name) (as_a_write file call call.result) (other_call no_file call))
+
+abbrev pub events_of : (calls : List Exchange) → List Event
+events_of = map event_of
+
+abbrev pub file_events : (trace : List TraceEntry) → List Event
+file_events trace = events_of (calls_of trace)
+
+abbrev pub file_for : SystemRequest → ℕ
+file_for call =
+    cond (is_named "read" call.name || is_named "write" call.name) (file_used call) no_file
+
+pub same_file : (call : Exchange) → file_for call.request ≡ file_of (event_of call)
+same_file call =
+    by_names (is_named "read" call.request.name) (is_named "write" call.request.name) call.result
+  where
+    by_names : (reads writes : Bool) (result : ℤ)
+        → let file = file_used call.request in
+          cond (reads || writes) file no_file
+          ≡ file_of (
+              cond reads
+                (as_a_read file call result)
+                (cond writes (as_a_write file call result) (other_call no_file call)))
+    by_names true _ (pos count) =
+        let file = file_used call.request in
+        elim (size_asked call.request)
+          as (λ size.
+            file ≡ file_of (elim size [
+              | zero ↦ other_call file call
+              | suc _ ↦ input file (take count (get_or call.received 0 []))
+            ])) [ zero ↦ refl | suc _ ↦ refl ]
+    by_names true _ (negsuc _) = refl
+    by_names false true (pos _) = refl
+    by_names false true (negsuc _) = refl
+    by_names false false _ = refl
+
+abbrev pub is_on : (files : ℕ → Bool) → SystemRequest → Bool
+is_on files call = files (file_for call)
+
+abbrev pub events_on : (files : List ℕ) → List Event → List Event
+events_on _ [] = []
+events_on files (event ∷ rest) =
+    cond (has_file files (file_of event)) (event ∷ events_on files rest) (events_on files rest)
+
+pub same_events : (files : List ℕ) (calls : List Exchange)
+    → events_of (only_calls (is_on (has_file files)) calls) ≡ events_on files (events_of calls)
+same_events _ [] = refl
+same_events files (call ∷ rest) =
+    let kept = only_calls (is_on (has_file files)) rest in
+    let later = events_on files (events_of rest) in
+    elim (is_on (has_file files) call.request)
+      as (λ b. events_of (cond b (call ∷ kept) kept) ≡ cond b (event_of call ∷ later) later) [
+        | true ↦ λ i. event_of call ∷ same_events files rest i
+        | false ↦ same_events files rest
+      ]
+    ∙ ap (λ file. cond (has_file files file) (event_of call ∷ later) later) (same_file call)
+
+-- Linux's EINTR. Any other error may last, as one for a closed pipe does.
+abbrev pub is_interrupted : (error : ℕ) → Bool
+is_interrupted error = eqb error 4
+
+-- The call was interrupted, or it was a write that wrote nothing.
+abbrev pub needs_retry : Event → Bool
+needs_retry (read_error _ error) = is_interrupted error
+needs_retry (write_error _ error) = is_interrupted error
+needs_retry (output _ []) = true
+needs_retry (other_call _ call) = elim call.result [ negsuc n ↦ is_interrupted (suc n) | _ ↦ false ]
+needs_retry _ = false
+
+abbrev pub brings_input : (file : ℕ) → Event → Bool
+brings_input file (input own (_ ∷ _)) = eqb own file
+brings_input _ _ = false
+
+abbrev pub bytes_in : (file : ℕ) → List Event → List ℕ
+bytes_in _ [] = []
+bytes_in file (input own bytes ∷ rest) = cond (eqb own file) bytes [] ++ bytes_in file rest
+bytes_in file (_ ∷ rest) = bytes_in file rest
+
+abbrev pub bytes_out : (file : ℕ) → List Event → List ℕ
+bytes_out _ [] = []
+bytes_out file (output own bytes ∷ rest) = cond (eqb own file) bytes [] ++ bytes_out file rest
+bytes_out file (_ ∷ rest) = bytes_out file rest
+
+-- ---- What a claim assumes of each file
+
+abbrev pub numbers_among : (operands : List Value) → List ℕ
+numbers_among [] = []
+numbers_among (int _ (pos n) ∷ rest) = n ∷ numbers_among rest
+numbers_among (_ ∷ rest) = numbers_among rest
+
+-- A transfer at an idle file need never return, and nor need any other call.
+abbrev pub hangs_at : (is_idle : ℕ → Bool) → SystemRequest → Bool
+hangs_at is_idle call =
+    cond (is_named "read" call.name || is_named "write" call.name)
+      (not (eqb (size_asked call) 0) && is_idle (file_used call)) true
+
+-- The end of a file is no setback.
+abbrev pub read_sets_back_at : (input_ends : Bool) (result : ℤ) → Bool
+read_sets_back_at _ (negsuc n) = is_interrupted (suc n)
+read_sets_back_at _ (pos zero) = false
+read_sets_back_at input_ends (pos (suc _)) = input_ends
+
+abbrev pub write_sets_back_at : (size : ℕ) (result : ℤ) → Bool
+write_sets_back_at _ (negsuc n) = is_interrupted (suc n)
+write_sets_back_at size (pos zero) = not (eqb size 0)
+write_sets_back_at _ (pos (suc _)) = false
+
+abbrev pub sets_back_at : (input_ends : ℕ → Bool) → Exchange → Bool
+sets_back_at input_ends call =
+    let name = call.request.name in
+    cond (is_named "read" name)
+      (read_sets_back_at (input_ends (file_used call.request)) call.result)
+      (cond (is_named "write" name) (write_sets_back_at (size_asked call.request) call.result)
+        (elim call.result [ pos _ ↦ false | negsuc n ↦ is_interrupted (suc n) ]))
+
+-- A server waits at the idle files. The finite inputs give only finitely many bytes.
+abbrev pub with_files : (idle finite_inputs : List ℕ) → Outside
+with_files idle finite_inputs = record {
+  may_hang = hangs_at (has_file idle);
+  sets_back = sets_back_at (has_file finite_inputs);
+}
+
+mod _ (outside : Outside) where
+  abbrev pub one_byte_of : (file : ℕ) → SystemRequest
+  one_byte_of file = record { name = "read"; arguments = [ file, 1 ]; sent = [] }
+
+  abbrev pub idles_at : (file : ℕ) → Bool
+  idles_at file = outside.may_hang (one_byte_of file)
+
+  abbrev pub input_ends : (file : ℕ) → Bool
+  input_ends file =
+      outside.sets_back (record { request = one_byte_of file; received = []; result = pos 1 })
+
+  -- What the claim assumes of a call goes by its file, as in `with_files`.
+  abbrev pub GoesByFile : Type 0
+  GoesByFile =
+      ◌≡◌ {A = (SystemRequest → Bool) × (Exchange → Bool)} (outside.may_hang, outside.sets_back)
+        (hangs_at idles_at, sets_back_at input_ends)
+
+abbrev pub AboutWrites : Type 0
+AboutWrites = Option SystemCall × (SystemRequest → Bool) × (Exchange → Bool)
+
+-- The toy Linux's row, and what a claim that goes by file assumes.
+abbrev pub usual_writes : Outside → AboutWrites
+usual_writes it = (linux "write", hangs_at (idles_at it), sets_back_at (input_ends it))

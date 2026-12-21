@@ -1,0 +1,532 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Records that are found by a key, and read a page at a time.
+//!
+//! A file has the pages, and then a [`Finder`], which a reader takes whole. Each page is checked when it
+//! is read. A finder that its checksum passes may still be forged, so every number in it is checked too.
+
+ghost { from Rattle.encoding.specs.Keys use NeverFall };
+ghost { use Rattle.encoding.specs.Paged as spec };
+ghost { from Rattle.encoding.specs.Words use words_in, words_of };
+ghost { from RattleLemmas.Options use IfSome, OnSome };
+ghost { from RattleLemmas.Sorting use IsPermutation };
+ghost { from RattleLemmas.Quantifiers use Contains };
+ghost { from native.List use drop, get_elem? as slice_get, get_or, take };
+
+use crate::keys::{Columns, Keys};
+use crate::words::word_in;
+use crate::{Words, checksum_of};
+
+/// A page ends with the record that reaches this many words.
+const PAGE_WORDS: usize = 128;
+
+/// The keys that start alike are about this many.
+const KEYS_PER_BUCKET: usize = 4;
+
+/// So many cost little more to read than one.
+const FEW_PAGES: usize = 32;
+
+const HALF: u64 = 1 << 32;
+
+const WHOLE: u128 = 1 << 64;
+
+const UNREAD: u32 = u32::MAX;
+
+/// The columns of a [`Finder`], for a file.
+pub type Stored = (Columns, (Words, (Words, Words)));
+
+/// A row is a key, with the place of its record and 32 bits that the writer chose. A key may have several.
+#[derive(Drop)]
+pub struct Finder {
+    keys: Keys,
+    /// The place, and the bits above it.
+    rows: Words,
+    /// One more word for each row, if the writer kept those.
+    extras: Words,
+    /// Where each page ends, in words, and its checksum.
+    pages: Words,
+    ghost has_rows: { length rows ≡ length keys.keys },
+}
+
+/// A page's number times `PAGE_WORDS`, and the position in it.
+pub type Place = u32;
+
+/// Puts records in pages, in the order in which they come.
+#[derive(Drop)]
+pub struct Writer {
+    bytes: Vec<u8>,
+    page_start: usize,
+    pages: Vec<u64>,
+    rows: Vec<(u64, u64)>,
+    /// Each key above its row's position, since one number sorts faster than a tuple.
+    order: Vec<u128>,
+    ghost has_page: { spec.IsLaid bytes page_start pages × (length bytes - page_start < 1024) },
+    ghost has_rows: { spec.IsOrderOf rows order },
+}
+
+/// The pages that have been read.
+#[derive(Drop)]
+pub struct Pages {
+    /// Where each starts in `bytes`, in words.
+    starts: Vec<u32>,
+    bytes: Vec<u8>,
+    /// How many of those have been checked.
+    checked: usize,
+    /// How many runs have been added.
+    reads: usize,
+}
+
+#[derive(Clone, Copy)]
+pub enum Lookup<'a> {
+    Found(&'a [[u8; 8]]),
+    /// It is in this page.
+    Unread(usize),
+    Damaged,
+}
+
+impl Writer {
+    pub fn new() -> Self
+        ensures { (key row extra : ℕ) → ¬ spec.HasNamed result key row extra }
+    {
+        Writer {
+            bytes: Vec::new(),
+            page_start: 0,
+            pages: Vec::new(),
+            rows: Vec::new(),
+            order: Vec::new(),
+        }
+    }
+
+    /// It fails if there are too many pages.
+    pub fn add(&mut self, words: &[u64]) -> Option<Place>
+        ensures adds { IfSome result λ place. spec.HasAdded self.new place words.now }
+        ensures keeps { spec.Keeps self.old self.new }
+        ensures names { (self.new.rows ≡ self.old.rows) × (self.new.order ≡ self.old.order) }
+    {
+        let place = self.next_place()?;
+        add_record(words, &mut self.bytes);
+        self.page_start = end_full_page(&self.bytes, self.page_start, &mut self.pages);
+        Some(place)
+    }
+
+    fn next_place(&self) -> Option<Place>
+        ensures {
+            IfSome result λ it.
+              it ≡ length self.now.pages / 2 * 128 + (length self.now.bytes - self.now.page_start) / 8
+        }
+    {
+        let (page, offset) = (
+            self.pages.len() / 2,
+            (self.bytes.len() - self.page_start) / 8,
+        );
+        u32::try_from(page.checked_mul(PAGE_WORDS)?.checked_add(offset)?).ok()
+    }
+
+    pub fn name(&mut self, key: u64, place: Place, bits: u32, extra: u64)
+        ensures names { spec.HasNamed self.new key (spec.row_of place bits) extra }
+        ensures keeps { spec.Keeps self.old self.new }
+    {
+        self.order
+            .push(key as u128 * WHOLE + self.rows.len() as u128);
+        self.rows.push((place as u64 + bits as u64 * HALF, extra));
+    }
+
+    pub fn row_count(&self) -> usize
+        ensures { result ≡ length self.now.rows }
+    {
+        self.rows.len()
+    }
+
+    /// Gives the pages and their finder.
+    pub fn finish(self, keeps_extras: bool) -> (Vec<u8>, Stored)
+        ensures records {
+            (place : ℕ) (words : List ℕ)
+            → spec.HasAdded self place words
+            → spec.Holds result.0 (spec.finder_of result.1).pages place words
+        }
+        ensures names {
+            keeps_extras ≡ true
+            → (key row extra : ℕ)
+            → spec.HasNamed self key row extra
+            → spec.Names (spec.finder_of result.1) key row extra
+        }
+        ensures honest { length self.rows < 2 ^ 32 → spec.IsHonest (spec.finder_of result.1) }
+    {
+        let Writer {
+            bytes,
+            page_start,
+            pages,
+            rows,
+            order,
+        } = self;
+        let pages = with_last_page(&bytes, page_start, pages);
+        let (keys, rest, extras) = in_order(&sorted(order), &rows, keeps_extras);
+        let tables = (Words::of(&rest), (Words::of(&extras), Words::of(&pages)));
+        (bytes, (Keys::columns(&keys, KEYS_PER_BUCKET), tables))
+    }
+}
+
+/// Gives the start of the page that is open afterward.
+fn end_full_page(bytes: &[u8], start: usize, pages: &mut Vec<u64>) -> usize
+    requires { spec.IsLaid bytes.now start pages.old }
+    ensures laid { spec.IsLaid bytes.now result pages.new × (length bytes.now - result < 1024) }
+    ensures keeps {
+        (place : ℕ) (words : List ℕ)
+        → spec.Added bytes.now pages.old place words
+        → spec.Added bytes.now pages.new place words
+    }
+{
+    if bytes.len() - start < PAGE_WORDS * 8 {
+        return start;
+    }
+    end_page(bytes, start, pages);
+    bytes.len()
+}
+
+fn with_last_page(bytes: &[u8], start: usize, mut pages: Vec<u64>) -> Vec<u64>
+    requires { spec.IsLaid bytes.now start pages }
+    ensures {
+        (place : ℕ) (words : List ℕ)
+        → spec.Added bytes.now pages place words
+        → spec.Holds bytes.now result place words
+    }
+{
+    if start == bytes.len() {
+        return pages;
+    }
+    end_page(bytes, start, &mut pages);
+    pages
+}
+
+fn end_page(bytes: &[u8], start: usize, pages: &mut Vec<u64>)
+    requires { start ≤ length bytes.now }
+    ensures { (sum : ℕ) × (pages.new ≡ pages.old ++ [ length bytes.now / 8, sum ]) }
+{
+    let sum = u64::from_le_bytes(checksum_of(bytes.split_at(start).1));
+    pages.extend_from_slice(&[bytes.len() as u64 / 8, sum]);
+}
+
+fn sorted(mut order: Vec<u128>) -> Vec<u128>
+    ensures moved { IsPermutation order result }
+    ensures sorted { NeverFall result }
+{
+    order.sort_unstable();
+    order
+}
+
+/// The keys, the rows and the extras.
+fn in_order(
+    order: &[u128],
+    rows: &[(u64, u64)],
+    keeps_extras: bool,
+) -> (Vec<u64>, Vec<u64>, Vec<u64>)
+    requires { spec.IsOrderOf rows.now order.now }
+    ensures keys { result.0 ≡ spec.keys_in order.now }
+    ensures rows { result.1 ≡ spec.rows_in rows.now order.now }
+    ensures extras { keeps_extras ≡ true → result.2 ≡ spec.extras_in rows.now order.now }
+{
+    let (mut keys, mut rest) = (
+        Vec::with_capacity(order.len()),
+        Vec::with_capacity(order.len()),
+    );
+    let mut extras = Vec::new();
+    for index in 0..order.len() {
+        let both = order[index];
+        let (row, extra) = rows[(both % WHOLE) as usize];
+        keys.push((both / WHOLE) as u64);
+        rest.push(row);
+        if keeps_extras {
+            extras.push(extra);
+        }
+    }
+    (keys, rest, extras)
+}
+
+fn add_record(record: &[u64], out: &mut Vec<u8>)
+    ensures { out.new ≡ out.old ++ spec.written record.now }
+{
+    out.extend_from_slice(&(record.len() as u64).to_le_bytes());
+    for word in record {
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+}
+
+#[inline]
+fn word(words: &Words, index: usize) -> Option<u64>
+    ensures { IfSome result λ it. slice_get words.now index ≡ Some it }
+{
+    if index < words.len() {
+        Some(words.get(index))
+    } else {
+        None
+    }
+}
+
+impl Finder {
+    pub fn new(stored: Stored) -> Option<Self>
+        ensures { IfSome result λ it. it ≡ spec.finder_of stored }
+    {
+        let (keys, (rows, (extras, pages))) = stored;
+        let keys = Keys::new(keys);
+        if rows.len() != keys.len() {
+            return None;
+        }
+        Some(Finder {
+            keys,
+            rows,
+            extras,
+            pages,
+        })
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now.keys.keys }
+    {
+        self.keys.len()
+    }
+
+    #[inline]
+    pub fn key(&self, row: usize) -> u64
+        requires { row < length self.now.keys.keys }
+        ensures { slice_get self.now.keys.keys row ≡ Some result }
+    {
+        self.keys.get(row)
+    }
+
+    #[inline]
+    pub fn place(&self, row: usize) -> Place
+        requires { row < length self.now.keys.keys }
+        ensures { result ≡ get_or self.now.rows row 0 % 2 ^ 32 }
+    {
+        (self.rows.get(row) % HALF) as u32
+    }
+
+    #[inline]
+    pub fn bits(&self, row: usize) -> u32
+        requires { row < length self.now.keys.keys }
+    {
+        (self.rows.get(row) / HALF) as u32
+    }
+
+    #[inline]
+    pub fn extra(&self, row: usize) -> Option<u64> {
+        word(&self.extras, row)
+    }
+
+    /// The first row that has the key, and the end of those.
+    #[inline]
+    pub fn find(&self, key: u64) -> (usize, usize)
+        ensures inside { (result.0 ≤ result.1) × (result.1 ≤ length self.now.keys.keys) }
+        ensures keyed {
+            (row : ℕ) → result.0 ≤ row → row < result.1 → slice_get self.now.keys.keys row ≡ Some key
+        }
+        ensures complete {
+            spec.IsHonest self.now
+            → (row : ℕ) → slice_get self.now.keys.keys row ≡ Some key → (result.0 ≤ row) × (row < result.1)
+        }
+    {
+        self.keys.find(key)
+    }
+
+    pub fn page_count(&self) -> usize
+        ensures { result ≡ length self.now.pages / 2 }
+    {
+        self.pages.len() / 2
+    }
+
+    /// Where the page starts among the pages, in bytes. The count of pages gives their end.
+    pub fn start_of(&self, page: usize) -> Option<u64>
+        ensures { IfSome result λ it. it ≡ spec.page_start self.now.pages page * 8 }
+    {
+        match page.checked_sub(1) {
+            Some(before) => word(&self.pages, before.checked_mul(2)?)?.checked_mul(8),
+            None => Some(0),
+        }
+    }
+
+    /// In bytes.
+    fn len_of(&self, page: usize) -> Option<usize>
+        ensures {
+            IfSome result λ it.
+              spec.page_start self.now.pages (page + 1) * 8
+              ≡ spec.page_start self.now.pages page * 8 + it
+        }
+    {
+        let end = self.start_of(page.checked_add(1)?)?;
+        Some(end.checked_sub(self.start_of(page)?)? as usize)
+    }
+
+    /// The keys that several rows have.
+    pub fn repeated(&self) -> Vec<u64>
+        ensures {
+            NeverFall self.now.keys.keys
+            → (first second key : ℕ)
+            → first < second
+            → slice_get self.now.keys.keys first ≡ Some key
+            → slice_get self.now.keys.keys second ≡ Some key
+            → Contains result key
+        }
+    {
+        let words = self.keys.words();
+        let (rows, mut repeated) = (words.rows(), Vec::new());
+        for row in 1..words.len() {
+            let key = word_in(rows, row);
+            if key == word_in(rows, row - 1) {
+                repeated.push(key);
+            }
+        }
+        repeated
+    }
+
+    /// The keys that the other has too.
+    pub fn shared_with(&self, other: &Finder) -> Vec<u64>
+        ensures {
+            NeverFall self.now.keys.keys
+            → NeverFall other.now.keys.keys
+            → (here there key : ℕ)
+            → slice_get self.now.keys.keys here ≡ Some key
+            → slice_get other.now.keys.keys there ≡ Some key
+            → Contains result key
+        }
+    {
+        let (own, theirs) = (self.keys.words(), other.keys.words());
+        let (these, those) = (own.rows(), theirs.rows());
+        let (mut this, mut that, mut shared) = (0, 0, Vec::new());
+        'merge: while this < own.len() && that < theirs.len() {
+            let (a, b) = (word_in(these, this), word_in(those, that));
+            if a == b {
+                shared.push(a);
+            }
+            // Which one goes on can't be predicted, so this has no branch.
+            this += (a <= b) as usize;
+            that += (b < a) as usize;
+        }
+        shared
+    }
+}
+
+impl Pages {
+    pub fn new(finder: &Finder) -> Self
+        ensures { (file : List ℕ) → spec.Mirrors file finder.now.pages result }
+    {
+        let mut starts = Vec::new();
+        starts.resize_with_copies(finder.page_count(), UNREAD);
+        Pages {
+            starts,
+            bytes: Vec::new(),
+            checked: 0,
+            reads: 0,
+        }
+    }
+
+    /// Room for the bytes of a run, which [`Self::add`] then checks.
+    pub fn room(&mut self, len: usize) -> Option<&mut [u8]>
+        ensures mirrors {
+            (file table : List ℕ) → spec.Mirrors file table self.old → spec.Mirrors file table self.new
+        }
+        ensures room { IfSome result λ it. drop self.new.checked self.new.bytes ≡ it.new }
+    {
+        self.bytes
+            .resize_with_copies(self.checked.checked_add(len)?, 0);
+        Some(self.bytes.split_at_mut_checked(self.checked)?.1)
+    }
+
+    /// The room has the pages from `first` up to `end`. It fails if one is damaged.
+    pub fn add(&mut self, finder: &Finder, first: usize, end: usize) -> Option<()>
+        ensures {
+            (file : List ℕ)
+            → spec.Mirrors file finder.now.pages self.old
+            → drop self.old.checked self.old.bytes ≡ spec.run_of file finder.now.pages first end
+            → spec.Mirrors file finder.now.pages self.new
+        }
+    {
+        self.reads = self.reads.saturating_add(1);
+        for page in first..end {
+            self.add_page(finder, page)?;
+        }
+        Some(())
+    }
+
+    /// The room starts with this page.
+    fn add_page(&mut self, finder: &Finder, page: usize) -> Option<()>
+        ensures {
+            (file : List ℕ) (end : ℕ)
+            → spec.Awaits file finder.now.pages self.old page end
+            → spec.Mirrors file finder.now.pages self.new
+              × OnSome result (spec.Awaits file finder.now.pages self.new (page + 1) end)
+        }
+    {
+        let len = finder.len_of(page)?;
+        self.check(finder, page, len)?;
+        let (start, checked) = (self.checked / 8, self.checked.checked_add(len)?);
+        if start >= UNREAD as usize || page >= self.starts.len() {
+            return None;
+        }
+        self.starts[page] = start as u32;
+        self.checked = checked;
+        Some(())
+    }
+
+    fn check(&self, finder: &Finder, page: usize, len: usize) -> Option<()>
+        ensures { OnSome result (len ≤ length (drop self.now.checked self.now.bytes)) }
+    {
+        let (_, rest) = self.bytes.split_at_checked(self.checked)?;
+        let (own, _) = rest.split_at_checked(len)?;
+        let sum = word(&finder.pages, page.checked_mul(2)?.checked_add(1)?)?;
+        (u64::from_le_bytes(checksum_of(own)) == sum).then_some(())
+    }
+
+    #[inline]
+    pub fn record(&self, place: Place) -> Lookup<'_>
+        ensures {
+            (file table words : List ℕ)
+            → spec.Mirrors file table self.now
+            → spec.Holds file table place words
+            → spec.Gives result words
+        }
+    {
+        let page = place as usize / PAGE_WORDS;
+        match self.starts.get(page) {
+            Some(&UNREAD) => Lookup::Unread(page),
+            Some(&start) => self.record_at(start as usize + place as usize % PAGE_WORDS),
+            None => Lookup::Damaged,
+        }
+    }
+
+    fn record_at(&self, at: usize) -> Lookup<'_>
+        ensures {
+            (words : List ℕ) → spec.IsAt (words_in self.now.bytes) at words → spec.Gives result words
+        }
+    {
+        let rows = self.bytes.as_chunks::<8>().0;
+        if at >= rows.len() {
+            return Lookup::Damaged;
+        }
+        let (len, (_, rest)) = (word_in(rows, at), rows.split_at(at + 1));
+        match rest.split_at_checked(len as usize) {
+            Some((record, _)) => Lookup::Found(record),
+            None => Lookup::Damaged,
+        }
+    }
+
+    /// The first page and the end of each run to read in one call, for these pages. After many reads
+    /// the rest are likely to follow, so it takes all.
+    pub fn runs(&self, mut wanted: Vec<usize>) -> Vec<(usize, usize)> {
+        wanted.sort_unstable();
+        wanted.dedup();
+        let (count, reads) = (self.starts.len(), self.reads.saturating_add(wanted.len()));
+        if !wanted.is_empty() && (count <= FEW_PAGES || reads > count / 8) {
+            return vec![(0, count)];
+        }
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        for page in wanted {
+            match runs.last_mut() {
+                Some(last) if page <= last.1.saturating_add(1) => last.1 = page.saturating_add(1),
+                _ => runs.push((page, page.saturating_add(1))),
+            }
+        }
+        runs
+    }
+}

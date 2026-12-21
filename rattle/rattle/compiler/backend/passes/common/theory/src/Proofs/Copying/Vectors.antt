@@ -1,0 +1,194 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Copies of vector statements and of reads of a witness's constant.
+
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Context use Context, concrete, has_type, type_layout
+from RattleDenotation.Denotation use can_enter, run_body
+from RattleDenotation.Expressions use Locals, read
+from RattleDenotation.Vectors use Vector, as_vector, lane_of
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use all, bind, is_some, only_if
+from RattleLanguage.Proofs.Options use bind_found, index_in_bounds, only_if_found
+from RattleLanguage.Syntax use
+    Body, Intrinsic, Local, Operand, Rvalue, Ty, VectorOp, assign, constant, copy, intrinsic,
+    offset, operand, vector, works_on_lanes, ◌⨾◌
+from RattleLanguage.Types use scalar, simd_of
+from RattleLanguage.Value use Value, aggregate
+from RattleMirOptimizer.Copying use Guest, Host, IsPlaced, is_pure_vector, local_type, names
+from RattleMirOptimizer.Matching use Matching, SameRvalue, same_intrinsic, same_wide, untyped
+from RattleMirOptimizer.Proofs.Copying.Agreement use
+    accepts, agree_drop, run_body-finish, source_if, takes
+from RattleMirOptimizer.Proofs.Copying.Guarded use
+    guarded_at, guarded_plain, plain_then_guarded, source_is
+from RattleMirOptimizer.Proofs.Copying.PureVectors use run_vector-then, skip_vector
+from RattleMirOptimizer.Proofs.Copying.Statements use
+    SoundBody, SoundStatement, both_finish, join_sound
+from RattleMirOptimizer.Proofs.Locals.Numbers use and_true
+from RattleMirOptimizer.Proofs.PlainLanes use
+    has_plain_lanes, is_plain, laid_out_is_plain, plain_anywhere, typed_is_plain
+from RattleMirOptimizer.Proofs.Refinement use refines_pure
+from RattleMirOptimizer.Proofs.Refinement.Relation use Setting
+from RattleMirOptimizer.Proofs.Renaming use Carries, kept_if, kept_operand, kept_rvalue, kept_then
+from RattleMirOptimizer.Proofs.Vectors use VectorsAlike, run_vector, vectors_refine
+from RattleMirOptimizer.Renaming use Renaming, SameOperand, matching, new_context, old_context
+from RattleMirOptimizer.Vectors use SameVector
+from RattleTrees.Proofs.Tree use pure-bind
+from RattleTrees.Tree use pure
+from native.List use get_elem?
+from std.Bool use Bool, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+works_alike : {m : Matching} {e f : Rvalue} → SameRvalue m e f → works_on_lanes e ≡ works_on_lanes f
+works_alike (same_intrinsic {olds} {news} (untyped {name} _) _) = by_name name
+  where
+    by_name :
+        (it : Intrinsic) → works_on_lanes (intrinsic it olds) ≡ works_on_lanes (intrinsic it news)
+    by_name offset = refl
+    by_name _ = refl
+works_alike (same_intrinsic (same_wide _) _) = refl
+works_alike _ = refl
+
+pub each_passes : (test : Ty → Bool) (types : List Ty) (x : Local) (ty : Ty)
+    → all test types ≡ true
+    → get_elem? types x ≡ some ty
+    → test ty ≡ true
+each_passes _ [] _ ty _ never = absurd (none-ne-some ty never)
+each_passes test (first ∷ rest) Prim.Native.Nat.zero ty p found =
+    subst (λ it. test it ≡ true) (some-injective first ty found)
+      (and_true (test first) (all test rest) p).0
+each_passes test (first ∷ rest) (Prim.Native.Nat.suc x) ty p found =
+    each_passes test rest x ty (and_true (test first) (all test rest) p).1 found
+
+abbrev pub IsLaidOut : Host → Guest → Type 0
+IsLaidOut host g =
+    (x : Local) (ty : Ty)
+    → get_elem? g.types x ≡ some ty
+    → is_some (type_layout (old_context (names host g)) ty) ≡ true
+
+pub entered_is_laid_out : (context : Context) (types : List Ty)
+    → can_enter context types ≡ true
+    → (x : Local) (ty : Ty) → get_elem? types x ≡ some ty
+    → is_some (type_layout context ty) ≡ true
+entered_is_laid_out context types enters x ty =
+    each_passes (λ it. is_some (type_layout context it)) types x ty
+      (and_true (all is_some context.environment) _ enters).1
+
+pub drop_vector_sound :
+    (host : Host) (setting : Setting) (g : Guest) (depth : ℕ) (x : Local) (operation : VectorOp)
+    (old new : Body)
+    → g.is_dead x ≡ true
+    → is_pure_vector (old_context (names host g)) operation ≡ true
+    → SoundBody host setting g depth old new
+    → SoundBody host setting g depth (vector x operation ⨾ old) new
+drop_vector_sound host setting g _ x operation old new dead is_quiet rest = record {
+  at = λ outer l' l h.
+      let was = old_context (names host g) in
+      let is = new_context (names host g) in
+      let ty = get_elem? g.types x in
+      guarded_at (sym (pure-bind tt λ (_ : Unit {0}). run_body is host.types new l'))
+        (run_body-finish was g.types (vector x operation) x (run_vector was l ty operation pure) old
+          l refl (run_vector-then was l ty operation _))
+        (plain_then_guarded (skip_vector setting was l ty operation is_quiet) λ _ value _.
+          source_if (accepts was g.types x value)
+            λ p. rest.at outer l' _ (agree_drop x (takes was g x value p) dead h));
+}
+
+mod _ (host : Host) (setting : Setting) (g : Guest) (placed : IsPlaced host g) (depth : ℕ)
+    (x y : Local) where
+  mod _ (renamed : g.local x ≡ some y) (laid_out : IsLaidOut host g) where
+    abbrev r : Renaming
+    r = names host g
+
+    same_type : (ty : Ty)
+        → get_elem? g.types x ≡ some ty
+        → concrete (old_context r) ty ≡ local_type (new_context r) host.types y
+    same_type ty p =
+        (λ i. bind (sym p i) (concrete (old_context r)))
+        ∙ placed.typed x y (index_in_bounds g.types x ty p) renamed
+
+    declared : (ty : Ty)
+        → get_elem? g.types x ≡ some ty
+        → (found : Option Ty) → get_elem? host.types y ≡ found
+        → (own : Ty) × (get_elem? host.types y ≡ some own)
+          × (concrete (old_context r) ty ≡ concrete (new_context r) own)
+    declared ty p (some own) q =
+        (own, q, same_type ty p ∙ λ i. bind (q i) (concrete (new_context r)))
+    declared ty p none q = absurd (false≢true (
+          (λ i. is_some (
+            bind (sym (same_type ty p ∙ λ k. bind (q k) (concrete (new_context r))) i)
+              (layout_of r.declarations)))
+          ∙ laid_out x ty p))
+
+    plain_vector : (found : Option Value) (it : Vector)
+        → ((value : Value) → found ≡ some value → has_plain_lanes value ≡ true)
+        → bind found as_vector ≡ some it
+        → is_plain it.lane_type ≡ true
+    plain_vector (some (aggregate (simd_of (scalar lane) count) variant values)) it plain p =
+        ap (λ (own : Vector). is_plain own.lane_type) (sym (some-injective _ it p))
+        ∙ plain (aggregate (simd_of (scalar lane) count) variant values) refl
+    plain_vector _ it _ never = absurd (none-ne-some it never)
+
+    plain_read : (l : Locals)
+        → ((u : Local) (value : Value) → l u ≡ some value → has_plain_lanes value ≡ true)
+        → (a : Operand) (value : Value) → read (old_context r) l a ≡ some value
+        → has_plain_lanes value ≡ true
+    plain_read _ plain (copy u) value p = plain u value p
+    plain_read _ _ (constant ty bits) value p =
+        let (own, _, typed) = bind_found _ (λ it. only_if (has_type (old_context r) it ty) it) p in
+        let (fits, equal) = only_if_found (has_type (old_context r) own ty) own typed in
+        ap has_plain_lanes (sym equal) ∙ typed_is_plain (old_context r) own ty fits
+
+    alike : (l' l : Locals)
+        → Carries r l l'
+        → ((u : Local) (value : Value) → l u ≡ some value → has_plain_lanes value ≡ true)
+        → VectorsAlike r.declarations g.terms host.terms l l'
+            (get_elem? g.types x)
+            (get_elem? host.types y)
+            (SameOperand r)
+            (SameRvalue (matching r))
+    alike l' l carries plain = record {
+      reads = λ _ _. kept_operand r l l' carries;
+      lanes = λ e f count lane it.
+          kept_if (works_on_lanes e) (works_on_lanes f) (works_alike it)
+            (kept_rvalue r _ _ (λ u v p. kept_then (lane_of count lane) (carries u v p)) it);
+      destination = λ ty p. declared ty p _ refl;
+      built_lanes = λ ty lane count p q.
+          plain_anywhere r.declarations.target g.terms host.terms lane (
+            laid_out_is_plain r.declarations (simd_of (scalar lane) count)
+              ((λ i. is_some (bind (sym q i) (layout_of r.declarations))) ∙ laid_out x ty p));
+      read_lanes = λ a it p.
+          plain_anywhere r.declarations.target g.terms host.terms it.lane_type
+            (plain_vector _ it (plain_read l plain a) p);
+    }
+
+    pub vector_sound : (old new : VectorOp)
+        → SameVector (SameOperand r) (SameRvalue (matching r)) old new
+        → SoundStatement host setting g depth (vector x old) (vector y new)
+    vector_sound _ _ same = record {
+      at = λ outer l' l h. guarded_plain (
+          vectors_refine _ _ (alike l' l h.carries h.plain) same
+            (both_finish host setting g placed depth outer l' l h x y renamed));
+    }
+
+    pub join_vector_sound : (temporary : Local) (from to : VectorOp) (old new : Body)
+        → g.is_dead temporary ≡ true
+        → get_elem? g.types temporary ≡ get_elem? g.types x
+        → SameVector (SameOperand r) (SameRvalue (matching r)) from to
+        → SoundBody host setting g depth old new
+        → SoundBody host setting g depth
+            (vector temporary from ⨾ assign x (operand (copy temporary)) ⨾ old)
+            (vector y to ⨾ new)
+    join_vector_sound temporary from to old new dead typed same =
+        join_sound host setting g placed depth temporary x y (vector temporary from) (vector y to)
+          old new (λ l. run_vector (old_context r) l (get_elem? g.types temporary) from pure)
+          (λ l. run_vector (new_context r) l (get_elem? host.types y) to pure) refl refl dead
+          renamed (λ l. run_vector-then (old_context r) l (get_elem? g.types temporary) from _)
+          (λ l. run_vector-then (new_context r) l (get_elem? host.types y) to _)
+          λ _ l' l h.
+            source_is (λ i. run_vector (old_context r) l (typed i) from pure)
+              (vectors_refine pure pure (alike l' l h.carries h.plain) same
+                λ value. refines_pure value value refl)

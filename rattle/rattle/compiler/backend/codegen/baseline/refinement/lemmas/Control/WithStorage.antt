@@ -1,0 +1,684 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that starts a `with_storage`.
+
+from Prim.Native.Nat use bit_and, suc, zero, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Bytes use load-stored, stored_writes
+from Rattle.assembler.specs.Lemmas.Running use AreWords, Goal, already, has_aborted
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use
+    Core, Flags, effective, load, negate, set_bytes, set_flags, set_register, wrap
+from Rattle.x64_refinement.specs.Instructions use R15, Rax, Rbp, Rcx, Rdx, Rsp
+from Rattle.x64_refinement.specs.Internal.Codegen use LowerStack
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Kind, ShapeId, Shapes, below, deeper, fixed_repr, largest_fixed, long_repr, open_repr,
+    repr_of_known, repr_of_shape, scalar_kind
+from Rattle.x64_refinement.specs.Internal.Nesting use
+    BeginStorage, ExitTarget, LoadExtent, Placing, below_rsp, in_fixed_part, nowhere, placing_for,
+    placing_of, saved_depth, with_placing
+from Rattle.x64_refinement.specs.Internal.Place use is_near
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, Heap, MayStop, PublicIn, Shared, along, assuming, at_fault, frame_base, go,
+    runner_of, stack_limit, the_context, the_declarations
+from Rattle.x64_refinement.specs.Lemmas.Changes use IsInside, is_unreachable, with_scratch
+from Rattle.x64_refinement.specs.Lemmas.Control.Alignment use
+    deeper_lem, layout_is_bounded, power_fits, rounding, splits_power
+from Rattle.x64_refinement.specs.Lemmas.Control.Exits use
+    CanExit, Exits, HasSaved, Restores, can_exit_from, can_exit_from_lower
+from Rattle.x64_refinement.specs.Lemmas.Control.Scopes use
+    can_deepen, can_lower, is_added, pinning, stays_pinned, with_pins, without_pins
+from Rattle.x64_refinement.specs.Lemmas.Control.Storage use
+    aiming, holding, run_allocate, storage_block
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Synchronizing use at_root
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    IsFrame, IsScope, IsScratch, Ready, Scope, bounds, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use effective-below, run_load_word, run_lower_stack
+from Rattle.x64_refinement.specs.Lemmas.Scalars.Integers use fits_word
+from Rattle.x64_refinement.specs.Lemmas.Tables.Reading use reading_layout
+from Rattle.x64_refinement.specs.Lemmas.Tables.Slots use run_lay_out, will_stop
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents
+from RattleDenotation.Context use concrete, performs, type_layout
+from RattleDenotation.Denotation use or_fault, run_action
+from RattleDenotation.Expressions use Locals, begin_storage, holds_of
+from RattleDenotation.Operations use abort, on_memory
+from RattleFunction.Agreement use is_own, is_real
+from RattleFunction.Frames use Frame, storage_frame
+from RattleFunction.Operations use IsOverflowing, resumed
+from RattleFunction.Proofs.Blocks use by_test
+from RattleFunction.Proofs.Frame use own_found, same_place, slot_found, with_slot_here
+from RattleIeee.Float use binary32
+from RattleLanguage.Bytes use Range, in_range, is_inside, range
+from RattleLanguage.Layout use Layout, layout_of, scalar_layout
+from RattleLanguage.MemoryOp use allocate_stack
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Proofs.Sizes use is_power
+from RattleLanguage.Syntax use
+    IntTy, TermIndex, Ty, generic, i128, isize, type_overflow, u128, usize
+from RattleLanguage.Target use signed_word, unsigned_word, x86_64
+from RattleLanguage.Types use Concrete, lookup, scalar
+from RattleLanguage.Value use BlockId, Value, ptr
+from RattleMachine.Thread use Computation, at_node
+from RattleMemory.Memory use pointer_into
+from RattleTrees.Node use fault, map_children, op
+from RattleTrees.Proofs.Tree use fault-bind, node-bind, pure-bind, root-node
+from RattleTrees.Tree use node, pure, root, ◌>>=◌
+from native.Bits use two-pow-pos
+from native.Bool use leb, ltb
+from native.List use get_or
+from std.Bool use Bool, cond, false, true, ◌||◌
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, ap₂, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+-- ## Where the block fits
+
+abbrev FitsWord : Ty → Type 0
+FitsWord ty =
+    holds_of (scalar_layout x86_64 ty) (λ layout. ltb 8 layout.size || ltb 8 layout.align) ≡ false
+
+divides_eight : (address k : ℕ) → 2 ^ k ≤ 8 → address % 8 ≡ 0 → address % 2 ^ k ≡ 0
+divides_eight address zero _ is_aligned = let it : address % 1 ≡ 0 = omega only is_aligned in it
+divides_eight address (suc zero) _ is_aligned =
+    let it : address % 2 ≡ 0 = omega only is_aligned in it
+divides_eight address (suc (suc zero)) _ is_aligned =
+    let it : address % 4 ≡ 0 = omega only is_aligned in it
+divides_eight address (suc (suc (suc zero))) _ is_aligned =
+    let it : address % 8 ≡ 0 = omega only is_aligned in it
+divides_eight _ (suc (suc (suc (suc k)))) is_small _ =
+    absurd (
+      omega only (is_small, two-pow-pos k, splits_power (suc (suc (suc (suc k)))) k 4 (omega only)))
+
+mod _ {linked : Linked} (this : Activation linked) where
+  abbrev Suits : Placing → Concrete → Type 0
+  Suits (in_fixed_part size align) ty =
+      (layout : Layout) × (layout_of (the_declarations this) ty ≡ some layout)
+      × ((depth : ℕ)
+          → deeper depth size align ≤ frame_base this
+          → (depth + layout.size ≤ deeper depth size align)
+            × ((frame_base this - deeper depth size align) % layout.align ≡ 0))
+  Suits (below_rsp term) ty = lookup this.environment term ≡ some ty
+  Suits nowhere _ = Unit
+
+  suits_scalar : (ty : Ty)
+      → FitsWord ty
+      → (layout : Layout) → scalar_layout (the_declarations this).target ty ≡ some layout
+      → Suits (in_fixed_part 8 8) (scalar ty)
+  suits_scalar ty fits_word layout has_layout = (layout, has_layout,
+      λ depth is_inside.
+        let (_, k, _, is_power) =
+          layout_is_bounded (the_declarations this) (scalar ty) layout
+            this.host.is_linked.is_for_x86 has_layout in
+        let is_small : ltb 8 layout.size || ltb 8 layout.align ≡ false =
+          ap (λ found. holds_of found λ (it : Layout). ltb 8 it.size || ltb 8 it.align)
+            (sym has_layout ∙ ap (λ target. scalar_layout target ty) this.host.is_linked.is_for_x86)
+          ∙ fits_word in
+        let fit : (layout.size ≤ 8) × (layout.align ≤ 8) = grind_qf only is_small in
+        let address = frame_base this - deeper depth 8 8 in
+        (omega only fit.0,
+          ap (λ align. address % align) is_power
+            ∙ divides_eight address k (omega only (fit.1, is_power))
+                (omega only (is_inside, (bounds this).5))))
+
+  suits_aligned : (shape : ShapeId) (ty : Concrete)
+      → this.Describes shape ty
+      → ltb 16 (this.plan.shapes.align shape) ≡ false
+      → Suits (in_fixed_part (this.plan.shapes.size shape) (this.plan.shapes.align shape)) ty
+  suits_aligned shape ty describes is_small =
+      let (layout, has_layout, has_size, has_align) = this.has_shapes.layout shape ty describes in
+      let (_, k, _, is_power) =
+        layout_is_bounded (the_declarations this) ty layout this.host.is_linked.is_for_x86
+          has_layout in
+      (layout, has_layout,
+        λ depth.
+          rw (← has_size, ← has_align, is_power)
+            (deeper_lem (frame_base this) depth layout.size k
+              (grind_qf only (is_small, has_align, is_power)) (bounds this).5))
+
+  -- Both have 16 bytes, at a multiple of 16.
+  suits_long : (own : IntTy) (written : Ty) (found : Option ShapeId)
+      → this.plan.shapes.shape (Ty.int own) ≡ found
+      → ((layout : Layout)
+          → scalar_layout x86_64 (Ty.int own) ≡ some layout
+          → (layout.size ≡ 16) × (layout.align ≡ 16))
+      → Suits (placing_for this.plan.shapes (long_repr found) written) (scalar (Ty.int own))
+  suits_long _ _ none _ _ = tt
+  suits_long own written (some shape) has_shape is_wide = by_form written
+    where
+      describes : this.Describes shape (scalar (Ty.int own))
+      describes =
+          let (ty, is_ty, it) = this.has_shapes.shape (Ty.int own) shape has_shape in
+          subst (this.Describes shape) (cc only is_ty) it
+
+      measures : (this.plan.shapes.size shape ≡ 16) × (this.plan.shapes.align shape ≡ 16)
+      measures =
+          let (layout, has_layout, has_size, has_align) =
+            this.has_shapes.layout shape _ describes in
+          let (size, align) = is_wide layout (
+            ap (λ target. scalar_layout target (Ty.int own)) (sym this.host.is_linked.is_for_x86)
+            ∙ has_layout) in
+          (sym has_size ∙ size, sym has_align ∙ align)
+
+      in_frame : Suits (in_fixed_part 16 16) (scalar (Ty.int own))
+      in_frame = rw (measures.0, measures.1) at (suits_aligned shape _ describes (rw measures.1))
+
+      by_form : (form : Ty)
+          → Suits (placing_for this.plan.shapes (fixed_repr 16 shape) form) (scalar (Ty.int own))
+      by_form (generic _) = rw measures.1 in_frame
+      by_form _ = in_frame
+
+  suits_own : (own written : Ty) (layout : Layout)
+      → scalar_layout (the_declarations this).target own ≡ some layout
+      → Suits
+          (placing_for this.plan.shapes (repr_of_known this.plan.shapes own) written)
+          (scalar own)
+  suits_own (Ty.array _ _) _ _ _ = tt
+  suits_own (Ty.simd _ _) _ _ _ = tt
+  suits_own (Ty.named _) _ _ _ = tt
+  suits_own (Ty.maybe_uninit _) _ _ _ = tt
+  suits_own (generic _) _ _ _ = tt
+  suits_own (Ty.int u128) written _ _ =
+      suits_long u128 written _ refl λ _ is. rw (← some-injective _ _ is) (refl, refl)
+  suits_own (Ty.int i128) written _ _ =
+      suits_long i128 written _ refl λ _ is. rw (← some-injective _ _ is) (refl, refl)
+  suits_own (Ty.float binary32) _ layout has_layout =
+      suits_scalar (Ty.float binary32) refl layout has_layout
+  suits_own (Ty.maybe_nan binary32) _ layout has_layout =
+      suits_scalar (Ty.maybe_nan binary32) refl layout has_layout
+  suits_own own _ layout has_layout = suits_scalar own refl layout has_layout
+
+  suits_shape : (term : TermIndex) (ty : Concrete) (found : Option ShapeId)
+      → this.plan.shapes.shape (generic term) ≡ found
+      → lookup this.environment term ≡ some ty
+      → Suits
+          (placing_for this.plan.shapes (repr_of_shape this.plan.shapes term found) (generic term))
+          ty
+  suits_shape _ _ none _ is_type = is_type
+  suits_shape term ty (some shape) has_shape is_type = by_kind (shapes.kind shape) refl
+    where
+      shapes : Shapes
+      shapes = this.plan.shapes
+
+      describes : this.Describes shape ty
+      describes =
+          let (own, is_own, it) = this.has_shapes.shape (generic term) shape has_shape in
+          let same : own ≡ ty = cc only (sym is_own ∙ is_type) in
+          subst (this.Describes shape) same it
+
+      by_align : (is_large : Bool)
+          → ltb 16 (shapes.align shape) ≡ is_large
+          → Suits
+              (cond is_large (below_rsp term) (
+                cond
+                  (ltb (2 ^ 16) (shapes.size shape))
+                  (below_rsp term)
+                  (in_fixed_part (shapes.size shape) (shapes.align shape))))
+              ty
+      by_align true _ = is_type
+      by_align false is_small =
+          elim (ltb (2 ^ 16) (shapes.size shape))
+            as (λ is_large.
+              Suits
+                (cond is_large (below_rsp term)
+                  (in_fixed_part (shapes.size shape) (shapes.align shape)))
+                ty) [ true ↦ is_type | false ↦ suits_aligned shape ty describes is_small ]
+
+      by_size : (is_small : Bool)
+          → Suits
+              (placing_for shapes
+                (cond is_small (fixed_repr (shapes.size shape) shape) (open_repr term))
+                (generic term))
+              ty
+      by_size true = by_align (ltb 16 (shapes.align shape)) refl
+      by_size false = is_type
+
+      by_kind : (kind : Kind)
+          → shapes.kind shape ≡ kind
+          → Suits
+              (placing_for shapes
+                (repr_of_shape (record shapes { kind = λ _. kind }) term (some shape))
+                (generic term))
+              ty
+      by_kind (scalar_kind own) has_kind =
+          let is_scalar = (this.has_shapes.scalar_kind shape ty own describes).0 has_kind in
+          let (layout, has_layout, _, _) = this.has_shapes.layout shape ty describes in
+          subst⁻¹ (Suits (placing_for shapes (repr_of_known shapes own) (generic term))) is_scalar (
+            suits_own own (generic term) layout
+              (ap (layout_of (the_declarations this)) (sym is_scalar) ∙ has_layout))
+      by_kind _ _ = by_size (leb (shapes.size shape) largest_fixed)
+
+  suits : (ty : Ty) (own : Concrete)
+      → concrete (the_context this) ty ≡ some own
+      → Suits (placing_of this.plan.shapes ty) own
+  suits (generic term) own is_type =
+      suits_shape term own (this.plan.shapes.shape (generic term)) refl is_type
+  suits (Ty.array _ _) _ _ = tt
+  suits (Ty.simd _ _) _ _ = tt
+  suits (Ty.named _) _ _ = tt
+  suits (Ty.maybe_uninit _) _ _ = tt
+  suits usize own is_type = subst (Suits (in_fixed_part 8 8)) (some-injective _ own is_type) (
+      suits_scalar (Ty.int (unsigned_word (the_declarations this).target))
+        (subst⁻¹ (λ target. FitsWord (Ty.int (unsigned_word target))) this.host.is_linked.is_for_x86
+          refl)
+        _ refl)
+  suits isize own is_type = subst (Suits (in_fixed_part 8 8)) (some-injective _ own is_type) (
+      suits_scalar (Ty.int (signed_word (the_declarations this).target))
+        (subst⁻¹ (λ target. FitsWord (Ty.int (signed_word target))) this.host.is_linked.is_for_x86
+          refl)
+        _ refl)
+  suits ty own is_type =
+      subst (Suits (placing_of this.plan.shapes ty)) (some-injective _ own is_type)
+        (suits_own ty ty _ refl)
+
+-- ## Entering the scope
+
+bind_through : {A B : Type 0} (f : A → Option B) (option : Option A) (a : A) (result : Option B)
+    → option ≡ some a
+    → f a ≡ result
+    → bind option f ≡ result
+bind_through f _ _ _ is_some gives = ap (λ it. bind it f) is_some ∙ gives
+
+pub at_depth : (depth base : ℕ) (s : Core)
+    → s.register Rbp ≡ base
+    → depth ≤ base
+    → AreWords s
+    → effective (below Rbp depth) s ≡ base - depth
+at_depth depth base s is_base is_inside words =
+    effective-below Rbp depth s (omega only (is_inside, is_base), words.register Rbp)
+    ∙ ap (λ it. it - depth) is_base
+
+-- How the scope of a `with_storage`'s body lies in the one around it.
+pub record Inside {linked : Linked} {this : Activation linked} (outer : Scope this) (ty : Ty)
+    (saved : Option ℕ) : Type 0 where
+  pub base : Scope this
+  pub depth : ℕ
+  pub bottom : ℕ
+  pub id : BlockId
+  pub address : ℕ
+  pub layout : Layout
+  pub has_layout : type_layout (the_context this) ty ≡ some layout
+  pub is_scope : IsScope base
+  pub is_new : base.blocks id ≡ none
+  pub same_blocks : base.blocks ≡ outer.blocks
+  pub same_outcome : base.outcome ≡ outer.outcome
+  pub is_lower : bottom ≤ outer.bottom
+  pub restores : Restores (holding base depth bottom id address layout.size) saved outer.bottom
+  pub forget : (locals : Locals) (shared : Shared) (bytes : ℕ → ℕ)
+      → IsFrame base locals shared bytes
+      → IsFrame outer locals shared bytes
+
+mod _ {linked : Linked} {this : Activation linked} {outer : Scope this} {ty : Ty} {saved : Option ℕ}
+    (it : Inside outer ty saved) where
+  abbrev pub inner_scope : Scope this
+  inner_scope = holding it.base it.depth it.bottom it.id it.address it.layout.size
+
+  abbrev pub inner_frames : List Frame → List Frame
+  inner_frames frames = storage_frame it.layout.size it.layout.align ∷ frames
+
+  pub is_its_pointer : {locals : Locals} {shared : Shared} {bytes : ℕ → ℕ}
+      → IsFrame inner_scope locals shared bytes
+      → Represents (PublicIn this shared) it.address (ptr (pointer_into it.id it.address))
+  is_its_pointer {shared} frame =
+      let new = storage_block it.address it.layout.size in
+      let is_slot = with_slot_here it.base.blocks it.id (some new) in
+      let is_low : (0 < it.address) × (it.address < 2 ^ 47) =
+        omega only (frame.is_scope.has_blocks it.id new is_slot, frame.is_scope.has_depth,
+          frame.is_scope.has_bottom, it.base.places.is_ordered, bounds this) in
+      let (block, found, _, is_part) =
+        own_found this.host.setting shared.memory it.id new
+          (slot_found frame.in_frame it.id new is_slot) in
+      let starts : block.addresses.start ≡ it.address =
+        ap (λ (part : Range). part.start)
+          (same_place this.host.setting (is_real block) block new is_part).0 in
+      let real : is_real block ≡ true = grind_qf only (starts, is_low) in
+      (omega only is_low, refl, rw found real)
+
+mod _ {linked : Linked} {this : Activation linked} (goal : Goal (runner_of this.host))
+    (frames : List Frame) (to : ℕ) (scope : Scope this) (locals : Locals)
+    (targets : List ExitTarget) (allocations : List ℕ) (exits : Exits) (ty : Ty)
+    (next : Value → Computation) where
+  abbrev pub Enters : Placing → Type 0
+  Enters placing =
+      let nesting = with_placing placing (record {
+        depth = scope.depth;
+        targets = targets;
+        allocations = allocations;
+        resume_points = λ _. none;
+      }) in
+      (it : Inside scope ty (saved_depth scope.depth placing)) (after : Heap) (t : Core)
+      → it.depth ≡ nesting.depth
+      → CanExit (inner_scope it) nesting.targets nesting.allocations exits
+      → IsInside this (inner_frames it frames)
+      → Ready (inner_scope it) it.bottom locals after.shared (kept t)
+      → t.register Rax ≡ it.address
+      → At (aiming this goal (inner_frames it frames)) (next (ptr (pointer_into it.id it.address)))
+          after to t
+
+mod _ {linked : Linked} (this : Activation linked) (ty : Ty) (next : Value → Computation) where
+  abbrev allocating : Option Layout → Computation
+  allocating (some layout) = node (
+      op (inl (on_memory (allocate_stack layout.size layout.align)))
+        λ pointer. pure (ptr pointer) >>= next)
+  allocating none = run_action (performs (abort type_overflow) absurd) >>= next
+
+  begins : (own : Concrete) (found : Option Layout)
+      → concrete (the_context this) ty ≡ some own
+      → layout_of (the_declarations this) own ≡ found
+      → (run_action (begin_storage (the_context this) ty) >>= next) ≡ allocating found
+  begins own (some layout) is_type has_layout = rw (is_type, has_layout) (node-bind _ next)
+  begins own none is_type has_layout = rw (is_type, has_layout)
+
+  has_no_layout : IsOverflowing (resumed (allocating none) this.site.callers)
+  has_no_layout =
+      subst⁻¹ (λ n. IsOverflowing (at_node n this.site.callers))
+        (ap root (node-bind (map_children or_fault (op (inl (abort type_overflow)) absurd)) next)
+          ∙ root-node _)
+        tt
+
+  overflows :
+      (layout : Layout) (aim : Aim this) (h : Heap) → MayStop aim (allocating (some layout)) h
+  overflows _ _ _ = record { stops = λ _ _ is_at. at_root _ (has_aborted is_at (inr (inl refl))) }
+
+mod _ (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {s : Core} where
+  check_word : (rsp : ℕ)
+      → LowerStack Rcx at from to
+      → (s.register R15 ≡ stack_limit this)
+        × (s.register Rcx ≡ rsp)
+        × (rsp < 2 ^ 64)
+        × ((rsp < 2 ^ 47) ⊎ (2 ^ 63 ≤ rsp))
+      → ((rsp < stack_limit this) ⊎ (2 ^ 63 ≤ rsp) → MayStop aim tree h)
+      → ((flags : Flags)
+          → (stack_limit this ≤ rsp) × (rsp < 2 ^ 47)
+          → At aim tree h to (set_register Rsp (s.register Rcx) (set_flags flags s)))
+      → At aim tree h from s
+  check_word rsp code (has_limit, is_rsp, _, inl is_low) is_full rest =
+      run_lower_stack at to Rcx rsp 0 code (omega only (has_limit, is_rsp, is_low))
+        (λ below_limit. is_full (inl (omega only below_limit)))
+        λ flags has_room. rest flags (omega only (has_room, is_low))
+  check_word rsp code (has_limit, is_rsp, is_word, inr has_wrapped) is_full _ =
+      run_lower_stack at to Rcx 0 (2 ^ 64 - rsp) code
+        (omega only (has_limit, is_rsp, is_word, has_wrapped)) (λ _. is_full (inr has_wrapped))
+        λ _ has_room. absurd (omega only (has_room, is_word))
+
+run_load_extent :
+    (at : Placement) {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from : ℕ} (to : ℕ) {scope : Scope this} {rsp : ℕ} {locals : Locals} (s : Core)
+    → Ready scope rsp locals h.shared (kept s)
+    → (term : TermIndex) (ty : Concrete) (found : Option ShapeId)
+    → this.plan.shapes.shape (generic term) ≡ found
+    → LoadExtent this.plan found term at from to
+    → lookup this.environment term ≡ some ty
+    → (layout_of (the_declarations this) ty ≡ none → MayStop aim tree h)
+    → ((t : Core) (layout : Layout)
+        → kept t ≡ kept s
+        → layout_of (the_declarations this) ty ≡ some layout
+        → (layout.align < 2 ^ 64)
+          × (t.register Rax ≡ layout.size)
+          × (t.register Rdx ≡ 2 ^ 64 - 1 - (layout.align - 1))
+        → At aim tree h to t)
+    → At aim tree h from s
+run_load_extent at {this} to s _ term ty (some shape) has_shape code has_value _ rest =
+    let (own, has_own, describes) = this.has_shapes.shape (generic term) shape has_shape in
+    let (layout, has_layout, has_size, has_align) = this.has_shapes.layout shape own describes in
+    let mask = 2 ^ 64 - 1 - (this.plan.shapes.align shape - 1) in
+    run_load_word at _ Rdx mask code.code.first (omega only) (
+      run_load_word at to Rax _ code.code.rest code.fact.0 (
+        rest (set_register Rax (this.plan.shapes.size shape) (set_register Rdx mask s)) layout refl
+          (ap (layout_of (the_declarations this)) (some-injective ty own (sym has_value ∙ has_own))
+            ∙ has_layout)
+          (omega only (has_size, has_align, code.fact))))
+run_load_extent at {this} {h} _ s ready term ty none _ code has_value may_stop rest =
+    run_lay_out at _ {s = s} ready term ty code.first has_value may_stop λ t is_kept is_laid_out.
+      reading_layout {this = this} {h = h} {s = t} Rax ty is_laid_out λ shows.
+        let is_power = ap (λ info. 2 ^ (info % 64)) shows.has_info.has_word ∙ shows.align in
+        let is_word : (0 < shows.layout.align) × (shows.layout.align ≤ 2 ^ 63) =
+          omega only (shows.align, two-pow-pos (shows.info % 64),
+            power_fits (shows.info % 64) (omega only)) in
+        go code.rest.first tt tt refl (
+          go code.rest.rest.first.first tt shows.has_info.can_read refl (
+            go code.rest.rest.first.rest tt tt refl (
+              go code.rest.rest.rest tt shows.size.can_read refl (
+                rest _ shows.layout is_kept shows.has_layout
+                  (omega only is_word, shows.size.has_word, omega only (is_power, is_word))))))
+
+mod _ (at : Placement) {this : Activation at.image} (goal : Goal (runner_of this.host))
+    (frames : List Frame) {h : Heap} {from : ℕ} (to : ℕ) {s : Core} {scope : Scope this}
+    {locals : Locals} (ready : Ready scope scope.bottom locals h.shared (kept s))
+    (targets : List ExitTarget) (allocations : List ℕ) (exits : Exits)
+    (can_exit : CanExit scope targets allocations exits) (budget : IsInside this frames) (ty : Ty)
+    (next : Value → Computation) where
+  run_in_fixed_part : (size align : ℕ) (own : Concrete)
+      → BeginStorage this.plan scope.depth (in_fixed_part size align) at from to
+      → concrete (the_context this) ty ≡ some own
+      → Suits this (in_fixed_part size align) own
+      → Enters goal frames to scope locals targets allocations exits ty next
+          (in_fixed_part size align)
+      → At
+          (aiming this goal frames)
+          (run_action (begin_storage (the_context this) ty) >>= next)
+          h from s
+  run_in_fixed_part size align own code is_type (layout, has_layout, has_room) rest =
+      assuming λ _ words.
+        let depth = deeper scope.depth size align in
+        let address = frame_base this - depth in
+        let is_inside : depth ≤ frame_base this = omega only (code.fact, scope.places.is_ordered) in
+        let (is_below, is_aligned) = has_room scope.depth is_inside in
+        let is_address : effective (below Rbp depth) s ≡ address =
+          at_depth depth (frame_base this) s ready.has_rbp is_inside words in
+        along (begins this ty next own (some layout) is_type has_layout) (
+          run_allocate goal frames scope depth scope.bottom address layout.size layout.align _
+            ready.frame (can_deepen ready.frame.is_scope depth (omega only is_below) code.fact)
+            (inl (omega only (is_inside, is_below))) is_aligned
+            λ id after is_new frame. along (pure-bind _ next) (
+              go code.code tt tt refl (
+                rest
+                  (record {
+                    base = scope;
+                    depth = depth;
+                    bottom = scope.bottom;
+                    id = id;
+                    address = address;
+                    layout = layout;
+                    has_layout =
+                        bind_through (layout_of (the_declarations this))
+                          (concrete (the_context this) ty) own (some layout) is_type has_layout;
+                    is_scope = ready.frame.is_scope;
+                    is_new = is_new;
+                    same_blocks = refl;
+                    same_outcome = refl;
+                    is_lower = omega only;
+                    restores = refl;
+                    forget = λ _ _ _ same. same;
+                  })
+                  after _ refl (can_exit_from can_exit _ (λ _ _ is_pinned. is_pinned) refl)
+                  (suc budget.0, budget.1)
+                  (record {
+                    frame = frame;
+                    has_rsp = ready.has_rsp;
+                    has_rbp = ready.has_rbp;
+                    keeps_others = ready.keeps_others;
+                  })
+                  is_address)))
+
+  run_below_rsp : (term : TermIndex) (own : Concrete)
+      → BeginStorage this.plan scope.depth (below_rsp term) at from to
+      → concrete (the_context this) ty ≡ some own
+      → lookup this.environment term ≡ some own
+      → Enters goal frames to scope locals targets allocations exits ty next (below_rsp term)
+      → At
+          (aiming this goal frames)
+          (run_action (begin_storage (the_context this) ty) >>= next)
+          h from s
+  run_below_rsp term own code is_type is_term rest = assuming λ well_formed words.
+      let is_scope = ready.frame.is_scope in
+      let depth = deeper scope.depth 8 8 in
+      let slot = effective (below Rbp depth) s in
+      let is_inside : depth ≤ frame_base this =
+        omega only (code.first.fact, scope.places.is_ordered) in
+      let is_slot : slot ≡ frame_base this - depth =
+        at_depth depth (frame_base this) s ready.has_rbp is_inside words in
+      let is_scratch : (a : ℕ) → slot ≤ a → a < slot + 8 → IsScratch scope a =
+        λ a low high. inr (omega only (low, high, is_slot, is_inside, code.first.fact)) in
+      let spilled = set_bytes 8 slot (s.register Rsp) s in
+      let can_widen = can_deepen is_scope depth (omega only) code.first.fact in
+      let base = pinning scope depth scope.bottom spilled.bytes in
+      let is_saved : Ready base scope.bottom locals h.shared (kept spilled) = record {
+        frame =
+            with_pins
+              (with_scratch ready.frame well_formed spilled.bytes λ a.
+                by_test (in_range (range slot 8) a)
+                  (λ inside. inr (is_scratch a (grind_qf only inside) (grind_qf only inside)))
+                  λ outside. inl (
+                    (stored_writes 8 slot (s.register Rsp) s.bytes).keeps a
+                      (grind_qf only outside)))
+              depth scope.bottom can_widen;
+        has_rsp = ready.has_rsp;
+        has_rbp = ready.has_rbp;
+        keeps_others = ready.keeps_others;
+      } in
+      let lowering = code.rest.rest in
+      along (begins this ty next own _ is_type refl) (
+        go code.first.code tt
+          (λ a low high.
+            grind_qf only (is_unreachable ready.frame well_formed a (inr (is_scratch a low high))))
+          refl
+          (run_load_extent at _ spilled is_saved term own _ refl code.rest.first is_term
+            (λ is_none. will_stop (already (inl (
+                subst⁻¹
+                  (λ found.
+                    IsOverflowing (resumed (allocating this ty next found) this.site.callers))
+                  is_none (has_no_layout this ty next)))))
+            λ t layout is_kept has_layout extent.
+              let still = subst⁻¹ (Ready base scope.bottom locals h.shared) is_kept is_saved in
+              let (is_small, k, if_word, is_power) =
+                layout_is_bounded (the_declarations this) own layout this.host.is_linked.is_for_x86
+                  has_layout in
+              let has_power = if_word extent.0 in
+              let has_align : (0 < layout.align) × (layout.align ≤ 2 ^ 63) =
+                omega only (is_power, two-pow-pos k, power_fits k has_power) in
+              let is_low : scope.bottom < 2 ^ 47 =
+                omega only (bounds this, is_scope.has_bottom, scope.places.is_ordered) in
+              let lowered = wrap (scope.bottom + 2 ^ 64 - layout.size) in
+              let (rsp, is_rsp, is_aligned, is_near) = rounding lowered k (omega only) has_power in
+              let computes : bit_and
+                    (bit_and (wrap (t.register Rsp + negate (t.register Rax + 0))) (t.register Rdx))
+                    (2 ^ 64 - 16)
+                  ≡ rsp =
+                let same_start : wrap (t.register Rsp + negate (t.register Rax + 0)) ≡ lowered =
+                  omega only (extent.1, still.has_rsp.0, is_small) in
+                let same_mask : t.register Rdx ≡ 2 ^ 64 - 2 ^ k =
+                  omega only (extent.2, has_align, is_power) in
+                ap₂ (λ a b. bit_and (bit_and a b) (2 ^ 64 - 16)) same_start same_mask ∙ is_rsp in
+              along (ap (allocating this ty next) has_layout) (
+                go lowering.first tt tt refl (
+                  go lowering.rest.first tt tt refl (
+                    go lowering.rest.rest.first tt tt refl (
+                      go lowering.rest.rest.rest.first tt tt refl (
+                        check_word at _ rsp lowering.rest.rest.rest.rest.first
+                          (ap (λ others. get_or others 4 0) still.keeps_others, computes,
+                            omega only is_near, omega only (is_near, is_small, is_low))
+                          (λ _. overflows this ty next layout (aiming this goal frames) _)
+                          λ _ has_room.
+                            let is_below : (rsp + layout.size ≤ scope.bottom)
+                                × (scope.bottom < rsp + layout.size + layout.align + 16) =
+                              omega only (has_room, is_near, is_small, is_low, is_power) in
+                            run_allocate goal frames base depth rsp rsp layout.size layout.align _
+                              still.frame
+                              (can_lower still.frame.is_scope rsp
+                                (has_room.0, omega only is_below, is_near.0))
+                              (inr (omega only is_below))
+                              (ap (λ align. rsp % align) is_power ∙ is_aligned)
+                              λ id after is_new frame.
+                                let saved : HasSaved (holding base depth rsp id rsp layout.size)
+                                    depth scope.bottom =
+                                  record {
+                                    bytes = spilled.bytes;
+                                    is_inside = is_inside;
+                                    is_pinned = λ i inside.
+                                        let is_new_pin : is_added scope depth scope.bottom
+                                              (frame_base this - depth + i)
+                                            ≡ true =
+                                          grind_qf only (inside, is_inside) in
+                                        rw is_new_pin;
+                                    has_word =
+                                        ap (λ a. load 8 a spilled.bytes) (sym is_slot)
+                                        ∙ load-stored 8 slot (s.register Rsp) s.bytes
+                                        ∙ omega only (ready.has_rsp.0, is_low);
+                                  } in
+                                along (pure-bind _ next) (
+                                  go lowering.rest.rest.rest.rest.rest tt tt refl (
+                                    rest
+                                      (record {
+                                        base = base;
+                                        depth = depth;
+                                        bottom = rsp;
+                                        id = id;
+                                        address = rsp;
+                                        layout = layout;
+                                        has_layout =
+                                            bind_through (layout_of (the_declarations this))
+                                              (concrete (the_context this) ty) own (some layout)
+                                              is_type has_layout;
+                                        is_scope = still.frame.is_scope;
+                                        is_new = is_new;
+                                        same_blocks = refl;
+                                        same_outcome = refl;
+                                        is_lower = omega only is_below;
+                                        restores = saved;
+                                        forget = λ _ _ _.
+                                            without_pins is_scope depth scope.bottom spilled.bytes
+                                              can_widen;
+                                      })
+                                      after _ refl
+                                      (can_exit_from_lower can_exit _
+                                        (stays_pinned is_scope depth scope.bottom spilled.bytes
+                                          can_widen)
+                                        depth saved)
+                                      (suc budget.0, budget.1)
+                                      (record {
+                                        frame = frame;
+                                        has_rsp = (computes, has_room.0, omega only);
+                                        has_rbp = still.has_rbp;
+                                        keeps_others = still.keeps_others;
+                                      })
+                                      computes)))))))))
+
+  pub run_begin_storage :
+      BeginStorage this.plan scope.depth (placing_of this.plan.shapes ty) at from to
+      → Enters goal frames to scope locals targets allocations exits ty next
+          (placing_of this.plan.shapes ty)
+      → At
+          (aiming this goal frames)
+          (run_action (begin_storage (the_context this) ty) >>= next)
+          h from s
+  run_begin_storage code rest = by_type (concrete (the_context this) ty) refl
+    where
+      by_placing : (placing : Placing) (own : Concrete)
+          → BeginStorage this.plan scope.depth placing at from to
+          → concrete (the_context this) ty ≡ some own
+          → Suits this placing own
+          → Enters goal frames to scope locals targets allocations exits ty next placing
+          → At
+              (aiming this goal frames)
+              (run_action (begin_storage (the_context this) ty) >>= next)
+              h from s
+      by_placing (in_fixed_part size align) = run_in_fixed_part size align
+      by_placing (below_rsp term) = run_below_rsp term
+      by_placing nowhere = λ _ never. absurd never
+
+      by_type : (found : Option Concrete)
+          → concrete (the_context this) ty ≡ found
+          → At
+              (aiming this goal frames)
+              (run_action (begin_storage (the_context this) ty) >>= next)
+              h from s
+      by_type (some own) is_type =
+          by_placing (placing_of this.plan.shapes ty) own code is_type (suits this ty own is_type)
+            rest
+      by_type none is_type =
+          let faults : (run_action (begin_storage (the_context this) ty) >>= next) ≡ node fault =
+            rw is_type (fault-bind next) in
+          along faults at_fault

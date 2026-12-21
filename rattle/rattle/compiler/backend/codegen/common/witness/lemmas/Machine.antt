@@ -1,0 +1,259 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- With nothing paged out, each request of an instruction that may run has an answer.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.o3_interface.specs.Compiled use IsVersion3
+from Rattle.o3_witness.specs.Witness use IsLive
+from Rattle.x86_processor.specs.Instruction use
+    Attempt, GetsTo, Host, IsAllowed, IsOrdinary, IsSafe, MayRun, Progress, Registers, Translates,
+    at_first, begins, chooses, continues, control_state, fences, fetches, flushes, grants,
+    grants_write, loads, modifies, physical, picks, retires, saves, stores, translates
+from RattleFunction.Processor use Cpu, Image, Rights, plain
+from RattleX86Words.Proofs.Words use toNat-ofNat_of_lt
+from X86.Base.Address use Contents
+from X86.Base.Bits use Bits, ofNat, toNat
+use X86.Base.Table
+from X86.Chip.Claim.Evidence use manual
+use X86.Config.Feature
+from X86.Machine.Prog use Exit, Prog
+from X86.Machine.Request use Req
+use X86.Proofs.Unfold
+from X86.State.Control use SystemFlags-ofBits
+from X86.State.Interrupt use Exception
+use X86.State.Mxcsr
+from X86.State.Regs use HiddenRegs-initial, Regs, UserRegs
+use X86.State.Segment
+from X86.State.Segment use Selector-ofBits
+use X86.State.Tiles
+from X86.State.Translation use
+    Access as PageAccess, AccessKind, PageFaultCause, Privilege, Translation
+use X86.State.X87
+from X86.Std.BitVec use toNat_lt
+use X86.Std.Fin
+from X86User.Exec.PlainHost use plainCpu, plainHost, plainLeaves, plainModel, plainVendor
+from X86User.Exec.SystemRegs use UserConfig-systemRegs
+from X86User.Machine.Entry use inBreakpointGate, nullDataSegments, readsBreakpointGate
+from X86User.Machine.UserConfig use Supports, idtBase
+from X86User.Proofs.Interp use UserConfig-userMode
+from std.Bool use Bool, cond, false, false≢true, true
+from std.List use [], ◌∷◌
+from std.Option use some
+from std.Path use ap, refl, subst, ◌∙◌, ◌≡◌
+
+-- ## A machine
+
+pub has_baseline :
+    Supports
+      (plainHost 0 manual).config
+      [ Feature.cmov, Feature.sse, Feature.sse2, Feature.syscall ]
+unfolding Unfold.all plainVendor plainModel plainLeaves plainCpu plainHost
+has_baseline _ = refl
+
+unfoldable pub plain_machine : Host
+plain_machine = record {
+  config = (plainHost 0 manual).config;
+  has_baseline = has_baseline;
+  uses_avx512 = false;
+  has_avx512 = λ never. absurd (false≢true never);
+}
+
+pub is_version_3 : IsVersion3 plain_machine
+unfolding Unfold.all plain_machine plainVendor plainModel plainLeaves plainCpu plainHost
+is_version_3 = record { has_features = λ _. refl; enables_avx = refl }
+
+-- ## An attempt
+
+-- The other registers are as Linux starts a process.
+abbrev pub in_process : Registers → UserRegs
+in_process registers = record {
+  gpr = registers.gpr;
+  rip = registers.rip;
+  flags = registers.flags;
+  systemFlags = record (SystemFlags-ofBits (ofNat 64 0x202)) { rf = true };
+  es = Segment.null (ofNat 2 0);
+  cs = Segment.flatCode64 (Selector-ofBits (ofNat 16 0x33)) (ofNat 2 3);
+  ss = Segment.flatData (Selector-ofBits (ofNat 16 0x2b)) (ofNat 2 3);
+  ds = Segment.null (ofNat 2 0);
+  fs = Segment.null (ofNat 2 0);
+  gs = Segment.null (ofNat 2 0);
+  vec = registers.vec;
+  mask = registers.mask;
+  x87 = X87.initial;
+  mxcsr = Mxcsr.initial;
+  tiles = Tiles.initial;
+  pkru = ofNat 32 0;
+  ssp = ofNat 64 0;
+}
+
+abbrev pub on_host : Host → Registers → Regs
+on_host host registers = record {
+  user = in_process registers;
+  system = UserConfig-systemRegs host.config 0;
+  hidden = HiddenRegs-initial;
+}
+
+pub is_ordinary :
+    (registers : Registers) → registers.flags.df ≡ false → IsOrdinary (in_process registers)
+unfolding Unfold.all nullDataSegments
+is_ordinary _ copies_forward = record {
+  is_64_bit = (refl, refl);
+  is_flat = refl;
+  has_no_thread_segment = refl;
+  copies_forward = copies_forward;
+  has_no_traps = (refl, refl);
+  has_default_floats = refl;
+  has_default_keys = refl;
+}
+
+abbrev pub contents_of : (bytes : ℕ → ℕ) → Contents
+contents_of bytes = Table.ofFn λ address. ofNat 8 (bytes address)
+
+pub is_identity : (address : ℕ) → physical (λ page. page) address ≡ address
+is_identity _ = omega
+
+pub has_byte : (bytes : ℕ → ℕ) (address : ℕ)
+    → bytes address < 256
+    → toNat (Table.get (contents_of bytes) (physical (λ page. page) address)) ≡ bytes address
+has_byte bytes address is_byte =
+    rw (is_identity address, Table.get_ofFn) (toNat-ofNat_of_lt 8 _ is_byte)
+
+pub record CanAttempt (image : Image) (rights : Rights) (cpu : Cpu Registers) : Type 0 where
+  pub copies_forward : cpu.registers.flags.df ≡ false
+  pub has_bytes : (address : ℕ) → cpu.bytes address < 256
+  pub is_mapped : (address : ℕ)
+      → grants image rights AccessKind.read address ≡ true
+      → 64 ≤ address × address + 64 < 2 ^ 47
+  pub has_image : (address n : ℕ)
+      → image.bytes address ≡ some n
+      → (cpu.bytes address ≡ n) × (grants_write rights address ≡ false)
+
+-- Each page is present, at its own address.
+abbrev pub unpaged : (host : Host) {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    → CanAttempt image rights cpu
+    → Attempt host image rights cpu
+unpaged host {cpu} can = record {
+  core = Fin.first host.config.lastCore;
+  start = on_host host cpu.registers;
+  has_registers = refl;
+  resumes = λ _. refl;
+  is_ordinary =
+      (is_ordinary cpu.registers can.copies_forward, UserConfig-userMode host.config 0, refl);
+  may_page = false;
+  frame_of = λ page. page;
+  contents = contents_of cpu.bytes;
+  has_bytes = λ address granted. (has_byte cpu.bytes address (can.has_bytes address),
+      (can.is_mapped address granted).0, (can.is_mapped address granted).1);
+  has_image = λ address n found _. can.has_image address n found;
+  has_no_aliases = λ a b _ _ same. omega only same;
+}
+
+-- ## Translating
+
+-- Only the breakpoint's gate is missing.
+abbrev pub beside_gate : Bits 64 → PageAccess → (found : ℕ) → Translation
+beside_gate address record { kind = AccessKind.read; privilege = Privilege.implicit; .. } found =
+    cond (inBreakpointGate address) (Translation.pageFault PageFaultCause.notPresent)
+      (Translation.ok found)
+beside_gate _ _ found = Translation.ok found
+
+gate_is_high : (address : Bits 64) → inBreakpointGate address ≡ true → 2 ^ 47 ≤ toNat address
+unfolding inBreakpointGate idtBase
+gate_is_high _ inside = grind_qf only inside
+
+pub translates_beside_gate :
+    {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    (attempt : Attempt host image rights cpu) (address : Bits 64) (access : PageAccess) (found : ℕ)
+    → found ≡ physical attempt.frame_of (toNat address)
+    → Translates attempt address access (beside_gate address access found)
+unfolding readsBreakpointGate
+translates_beside_gate attempt address
+      record { kind = AccessKind.read; privilege = Privilege.implicit; width = width } found same =
+    by_gate (inBreakpointGate address) refl
+  where
+    by_gate : (is_gate : Bool)
+        → inBreakpointGate address ≡ is_gate
+        → Translates attempt address
+            (record { kind = AccessKind.read; privilege = Privilege.implicit; width = width })
+            (cond is_gate (Translation.pageFault PageFaultCause.notPresent) (Translation.ok found))
+    by_gate true inside = λ granted.
+        absurd (omega only (gate_is_high address inside, (attempt.has_bytes _ granted).2))
+    by_gate false outside = (λ _. same, λ reads. cc only (outside, reads.0))
+translates_beside_gate _ _ record { kind = AccessKind.read; .. } _ same =
+    (λ _. same, λ reads. cc only reads.0)
+translates_beside_gate _ _ _ _ same = (λ _. same, λ reads. cc only reads.1)
+
+-- ## Retiring
+
+abbrev pub under_way : Prog Regs → Regs → Contents → Bool → Progress
+under_way rest saved contents has_accessed = record {
+  rest = rest;
+  saved = saved;
+  contents = contents;
+  has_accessed = has_accessed;
+}
+
+mod _ {host : Host} {image : Image} {rights : Rights} {cpu : Cpu Registers}
+    (attempt : Attempt host image rights cpu) (is_present : attempt.may_page ≡ false)
+    (is_safe : (now : Progress) → GetsTo attempt now → IsSafe attempt now) where
+  abbrev Ends : Type 0
+  Ends = (now : Progress) × (last : Regs) × GetsTo attempt now × (now.rest ≡ Prog.ret last)
+
+  ends : (rest : Prog Regs) (saved : Regs) (contents : Contents) (has_accessed : Bool)
+      → GetsTo attempt (under_way rest saved contents has_accessed)
+      → IsAllowed attempt rest
+      → Ends
+  ends (Prog.ret last) _ _ _ gets _ = (_, last, gets, refl)
+  ends (Prog.exit (Exit.raise (Exception.pageFault _ _ _))) _ _ _ _ allowed =
+      absurd (cc only (is_present, allowed.1))
+  ends (Prog.ask (Req.any _) next) _ _ _ gets _ =
+      let later = continues gets (picks {n = 0} omega) in
+      ends (next 0) _ _ _ later (is_safe _ later).1
+  ends (Prog.ask (Req.choice _) next) _ _ _ gets _ =
+      let later = continues gets (chooses {taken = false} λ never. absurd (cc only never)) in
+      ends (next false) _ _ _ later (is_safe _ later).1
+  ends (Prog.ask (Req.translate address access) next) _ _ _ gets _ =
+      let later =
+        continues gets (translates (translates_beside_gate attempt address access _ refl)) in
+      ends (next _) _ _ _ later (is_safe _ later).1
+  ends (Prog.ask (Req.fetch _) next) _ _ _ gets _ =
+      let later = continues gets fetches in ends (next _) _ _ _ later (is_safe _ later).1
+  ends (Prog.ask (Req.load _) next) _ _ _ gets _ =
+      let later = continues gets loads in ends (next _) _ _ _ later (is_safe _ later).1
+  ends (Prog.ask (Req.store _ _) next) _ _ _ gets _ =
+      let later = continues gets stores in ends (next _) _ _ _ later (is_safe _ later).1
+  ends (Prog.ask (Req.rmw _ _ _) next) _ _ _ gets _ =
+      let later = continues gets modifies in ends (next _) _ _ _ later (is_safe _ later).1
+  ends (Prog.ask (Req.fence _) next) _ _ _ gets _ =
+      let later = continues gets fences in ends (next _) _ _ _ later (is_safe _ later).1
+  ends (Prog.ask (Req.persist _) next) _ _ _ gets _ =
+      let later = continues gets saves in ends (next _) _ _ _ later (is_safe _ later).1
+  ends (Prog.ask (Req.changeTlb _) next) _ _ _ gets _ =
+      let later = continues gets flushes in ends (next _) _ _ _ later (is_safe _ later).1
+  ends _ _ _ _ _ never = absurd never
+
+  can_end : Ends
+  can_end = ends _ _ _ _ begins (is_safe _ begins).1
+
+pub is_live : (machine : Host) → IsLive machine
+unfolding MayRun control_state
+is_live machine image readable writable cpu are_mapped has_code runnable may_run =
+    let can : CanAttempt image (plain readable writable) cpu = record {
+      copies_forward = runnable.copies_forward;
+      has_bytes = runnable.has_bytes;
+      is_mapped = λ address granted. grind_qf only (granted, are_mapped address, has_code address);
+      has_image = runnable.has_image;
+    } in
+    let attempt = unpaged machine can in
+    let is_safe = λ (now : Progress). may_run.1 cpu attempt now at_first in
+    let (now, last, gets, is_done) = can_end attempt refl is_safe in
+    let kept = subst (IsAllowed attempt) is_done (is_safe now gets).1 in
+    (_, retires attempt now last at_first gets is_done,
+      record {
+        copies_forward = ap (λ (it : Regs). it.user.flags.df) kept ∙ runnable.copies_forward;
+        has_bytes = λ address. grind_qf only (runnable.has_bytes address,
+            toNat_lt (Table.get now.contents (physical (λ page. page) address)));
+        has_image = λ address n found.
+            let before = runnable.has_image address n found in (rw before.1 before.0, before.1);
+      })

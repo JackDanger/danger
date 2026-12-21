@@ -1,0 +1,179 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Items of three lanes: which of 48 bytes each byte of 16 comes from, and what the loads and the
+-- stores come to.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌
+from Rattle.lanes_theory.specs.Lane use lane, result
+from Rattle.lower_theory.specs.Rules use Below, Computes, straight
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.mid.specs.Graph use Line
+from Rattle.mid.specs.Meaning use Regs, address, operand
+from Rattle.mid.types use Addr, LaneOp, Operand
+from Rattle.simplify_theory.specs.Uses use All, OfReg, of_addr
+from Rattle.vector.specs.Groups use Added, Fine, group_of, regs_of, word_in
+from Rattle.vector.types use
+    groups-Emitter as Emitter, groups-Group as Row, rows-thirds-Made as Made,
+    rows-thirds-Three as Three
+from Rattle.vector_theory.specs.Carries use Carries, word_of
+from Rattle.wide_run.specs.Run use AreBytes, Floats, Mem, perm_of, refill
+from RattleIntegers.Integer use pos, ◌+ℤ◌
+from RattleLemmas.Memory use allowed, can_read, can_write, load_bytes
+from RattleLemmas.Tests use Passes
+from RattleLemmas.Widths use bytes
+from native.Bool use eqb
+from std.Bool use Bool, cond, not, true
+from std.List use List, []
+from std.Logic use ◌⊎◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+-- lanes of one byte or two
+abbrev pub Size : ℕ → Type 0
+Size n = (n ≡ 1) ⊎ (n ≡ 2)
+
+-- the lanes fill pairs of words
+abbrev pub Pairs : Emitter → Width → Type 0
+Pairs e w = e.ok ≡ true → e.turns * bytes (width w) % 16 ≡ 0
+
+abbrev pub nth_of : Made → ℕ
+nth_of (Made.Field nth) = nth
+nth_of (Made.Third nth) = nth
+
+-- which of the three tables' 48 bytes becomes byte k
+abbrev pub source_of : Made → ℕ → ℕ → ℕ
+source_of (Made.Field nth) n k = (3 * (k / n) + nth) * n + k % n
+source_of (Made.Third nth) n k = 16 * ((16 * nth + k) / n % 3) + (16 * nth + k) / n / 3 * n + k % n
+
+-- the place of a byte of the 48 in one table, or 255 if it lies in another
+abbrev pub place_of : ℕ → ℕ → ℕ
+place_of at table = cond (eqb (at / 16) table) (at % 16) 255
+
+abbrev pub place_at : Made → ℕ → ℕ → ℕ → ℕ
+place_at made n table k = place_of (source_of made n k) table
+
+-- the word has these places for the eight bytes from first on
+abbrev pub Places : ℕ → Made → ℕ → ℕ → ℕ → Type 0
+Places x made n table first =
+    (x < 2 ^ 64) × ((i : ℕ) → i < 8 → lane Width.W8 x i ≡ place_at made n table (first + i))
+
+-- which word of a pair a look-up reads
+abbrev pub high_at : Bool → ℕ → Bool
+high_at other q = cond other (eqb (q % 2) 0) (not (eqb (q % 2) 0))
+
+abbrev pub table_at : Bool → ℕ → ℕ
+table_at other q = cond (high_at other q) (q - q % 2 + 1) (q - q % 2)
+
+abbrev pub places_at : ℕ → Operand → Operand → Operand
+places_at q low high = cond (eqb (q % 2) 0) low high
+
+-- each of the first n words of d is its look-up
+abbrev pub LooksUp : ℕ → Operand → Operand → Bool → Row → Row → Floats → Regs → Regs → Type 0
+LooksUp n low high other d a φ ρ ρ' =
+    (q : ℕ)
+    → q < n
+    → ρ' (word_of (group_of d) q)
+      ≡ result φ (LaneOp.Lookup (high_at other q)) Width.W8
+          (operand ρ (word_in a (table_at other q))) (operand ρ (places_at q low high))
+
+-- byte y of a group
+abbrev pub byte_at : Regs → Row → ℕ → ℕ
+byte_at ρ g y = lane Width.W8 (ρ (word_of (group_of g) (y / 8))) (y % 8)
+
+-- where byte y of a pair of words comes from, in its block of three pairs
+abbrev pub source_in : Made → ℕ → ℕ → ℕ
+source_in made n y = source_of made n (y % 16)
+
+abbrev pub byte_in : ℕ → ℕ → ℕ
+byte_in y s = 16 * (y / 16) + s % 16
+
+-- the bytes of these many words of d that come from this table are in place, and the others are 0
+abbrev pub Draws : ℕ → Made → ℕ → ℕ → Regs → Regs → Row → Row → Type 0
+Draws words made n table ρ ρ' d a =
+    (y : ℕ)
+    → y < 8 * words
+    → byte_at ρ' d y
+      ≡ cond (eqb (source_in made n y / 16) table) (byte_at ρ a (byte_in y (source_in made n y))) 0
+
+abbrev pub one_of : Three → ℕ → Row
+one_of x t = cond (eqb t 0) x.a (cond (eqb t 1) x.b x.c)
+
+-- each byte of these many words of d comes from its place in the three tables
+abbrev pub Mixes : ℕ → Made → ℕ → Regs → Regs → Row → Three → Type 0
+Mixes words made n ρ ρ' d x =
+    (y : ℕ)
+    → y < 8 * words
+    → byte_at ρ' d y
+      ≡ byte_at ρ (one_of x (source_in made n y / 16)) (byte_in y (source_in made n y))
+
+-- where word q of the nth third lies, past the address of the items
+abbrev pub third_off : ℕ → ℕ → ℕ
+third_off nth q = 48 * (q / 2) + 16 * nth + 8 * (q % 2)
+
+abbrev pub third_at : Addr → ℕ → ℕ → Addr
+third_at items nth q = record {
+  base = items.base;
+  index = items.index;
+  disp = items.disp +ℤ pos (third_off nth q);
+}
+
+-- n bytes from a on may be read
+abbrev pub Readable : Mem → ℕ → ℕ → Type 0
+Readable m a n = (a + n < 2 ^ 64) × Passes (allowed can_read (perm_of m) n a)
+
+abbrev pub Writable : Mem → ℕ → ℕ → Type 0
+Writable m a n = (a + n < 2 ^ 64) × Passes (allowed can_write (perm_of m) n a)
+
+abbrev pub OlderAt : Emitter → Addr → Type 0
+OlderAt e a = All (OfReg λ r. r < regs_of e) (of_addr a [])
+
+-- the lines load the items, and d has the nth field of each
+abbrev pub LoadsField : Emitter → Emitter → Addr → Width → ℕ → Row → Type 0
+LoadsField e e' items w nth d =
+    (ls : List Line) × Added e e' ls
+    × (Fine e'
+        → (area : ℕ) (ρ : Regs) (m : Mem) → AreBytes m.at
+        → OlderAt e items
+        → Readable m (address area ρ items) (e.turns * (3 * bytes (width w)))
+        → Computes area (regs_of e) ls ρ m λ ρ'. Carries e.turns ρ' (group_of d) λ j.
+          load_bytes m.at (bytes (width w))
+            (address area ρ items + nth * bytes (width w) + j * (3 * bytes (width w))))
+
+-- the byte x of the items that the fields make
+abbrev pub item_byte : ℕ → (ℕ → ℕ → ℕ) → ℕ → ℕ
+item_byte n fs x = fs (x / n % 3) (x / n / 3) / 256 ^ (x % n) % 256
+
+-- the stores go by thirds, and each third by its words
+abbrev pub Done : ℕ → ℕ → ℕ → Type 0
+Done nth q x = (x % 48 / 16 < nth) ⊎ ((x % 48 / 16 ≡ nth) × (2 * (x / 48) + x % 16 / 8 < q))
+
+-- m' is m with the items' bytes so far, of the size bytes from base on
+pub record Swept (m m' : Mem) (base size n : ℕ) (fs : ℕ → ℕ → ℕ) (nth q : ℕ) : Type 0 where
+  pub rest : m' ≡ refill m m'.at m.world
+  pub small : AreBytes m'.at
+  pub stored : (x : ℕ) → x < size → Done nth q x → m'.at (base + x) ≡ item_byte n fs x
+  pub others : (z : ℕ) → ((x : ℕ) → x < size → Done nth q x → z ≡ base + x → ⊥) → m'.at z ≡ m.at z
+
+-- the three fields are at hand
+abbrev pub Fields : ℕ → Regs → Three → (ℕ → ℕ → ℕ) → Type 0
+Fields k ρ x fs =
+    Carries k ρ (group_of x.a) (fs 0)
+    × Carries k ρ (group_of x.b) (fs 1)
+    × Carries k ρ (group_of x.c) (fs 2)
+
+-- the lines store the thirds of the items from `from` up to nth, in a memory that has those below
+-- `from`
+abbrev pub Sweeps : Emitter → Emitter → Addr → Three → ℕ → ℕ → Type 0
+Sweeps e e' items x from nth =
+    (ls : List Line) × Added e e' ls
+    × (Fine e'
+        → (area : ℕ) (ρ : Regs) (m₀ m : Mem) (fs : ℕ → ℕ → ℕ) → OlderAt e items
+        → Fields e.turns ρ x fs
+        → Writable m₀ (address area ρ items) (e.turns * (3 * bytes (width x.a.w)))
+        → Swept m₀ m (address area ρ items) (e.turns * (3 * bytes (width x.a.w)))
+            (bytes (width x.a.w)) fs from 0
+        → (ρ' : Regs) × (m' : Mem) × (straight area ls ρ m ≡ some (ρ', m'))
+          × Below (regs_of e) ρ ρ'
+          × Swept m₀ m' (address area ρ items) (e.turns * (3 * bytes (width x.a.w)))
+              (bytes (width x.a.w)) fs nth 0)

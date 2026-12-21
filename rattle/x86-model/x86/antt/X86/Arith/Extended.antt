@@ -1,0 +1,251 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- The numbers of x87. A register stores the leading bit of its significand; arithmetic uses
+-- `format`, which leaves that bit out like every other format. SDM 1 4.2.2 and 8.2.
+use X86.Arith.Ieee
+use X86.Arith.Ieee.{ExactResult, FloatFormat, FloatFormat-width, FloatValue}
+use X86.Arith.Ieee.ExactResult.{dividedByZero, infinite, ratio}
+use X86.Arith.Ieee.FloatValue.{finite, infinity}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Prelude.{compareNat, ◌<ᵇ◌, ◌≤ᵇ◌}
+use X86.Base.Table
+use X86.Init.{
+  Bool, List, Nat, Option, [], addNat, divNat, eqNat, false, max, min, modNat, mulNat, none, some,
+  subNat, true, !◌, if◌then◌else◌, ◌!=◌, ◌%◌, ◌&&◌, ◌*◌, ◌++◌, ◌+◌, ◌-◌, ◌/◌, ◌<<<◌, ◌==◌, ◌^◌, ◌∷◌,
+}
+use X86.State.Mxcsr
+use X86.State.Mxcsr.{FloatException, RoundMode, eqFloatException}
+use X86.State.Mxcsr.FloatException.{inexact, invalid, overflow, underflow}
+use X86.State.X87.{X87Control}
+use X86.Std.BitVec
+use X86.Std.Bool
+use X86.Std.Int
+use X86.Std.List
+use X86.Std.Nat
+
+-- An operand of arithmetic, in the units of the register format.
+pub data X87Value : Type 0 where
+  number : (v : FloatValue) (denormal : Bool) → X87Value
+  nan : (x : Bits 80) → X87Value
+  unsupported : X87Value
+
+unfoldable pub X87Value-isZero : X87Value → Bool
+X87Value-isZero (number (finite _ u) _) = u == 0
+X87Value-isZero _ = false
+
+unfoldable pub X87Value-isInfinite : X87Value → Bool
+X87Value-isInfinite (number (infinity _) _) = true
+X87Value-isInfinite _ = false
+
+-- A finite number whose magnitude in units is `tooLarge`.
+unfoldable pub X87Value-isBeyond : (tooLarge : Nat → Bool) → X87Value → Bool
+X87Value-isBeyond tooLarge (number (finite _ u) _) = tooLarge u
+X87Value-isBeyond tooLarge _ = false
+
+-- `up` says that rounding increased the magnitude.
+pub record Rounded (n : Nat) : Type 0 where
+  pub value : Bits n
+  pub raised : List FloatException
+  pub up : Bool
+
+abbrev pub format : FloatFormat
+format = record { exponent = 15; fraction = 63 }
+
+unfoldable pub one : Nat
+one = Ieee.one format
+
+abbrev pub quietBit : Nat
+quietBit = 62
+
+abbrev pub integerBit : Nat
+integerBit = 63
+
+abbrev pub signBit : Nat
+signBit = 79
+
+unfoldable pub store : (x : Bits (FloatFormat-width format)) → Bits 80
+store x =
+    Bits.setBit (Bits.splice (Bits.zext 80 x) 64 (Bits.slice x 63 16)) integerBit
+      (Bits.field x 63 15 != 0)
+
+unfoldable pub indefinite : Bits 80
+indefinite = store (Ieee.defaultNan format)
+
+-- The leading bit counts at exponent zero and must be set elsewhere. SDM 1 8.2.2.
+unfoldable pub unpack : (x : Bits 80) → X87Value
+unpack x =
+    let m = Bits.field x 0 64 in
+    let v =
+      Ieee.unpack format Mxcsr.initial
+        (Bits.splice (Bits.zext (FloatFormat-width format) x) 63 (Bits.slice x 64 16)) in
+    if Bits.field x 64 15 == 0 then number (finite (Bits.msb x) m) (m != 0)
+    else if ! Bits.bit x integerBit then unsupported
+    else if Ieee.isNan v then nan x
+    else number v false
+
+unfoldable pub ofFloat : (t : FloatFormat) (x : Bits (FloatFormat-width t)) → X87Value
+ofFloat t x = elim (Ieee.unpack t Mxcsr.initial x) [
+  | finite s u ↦ number (finite s (u * one / Ieee.one t)) (Ieee.subnormal t (finite s u))
+  | infinity s ↦ number (infinity s) false
+  | FloatValue.nan signaling ↦
+      nan (Bits.setBit (store (Ieee.convert t format Mxcsr.initial x).value) quietBit (! signaling))
+]
+
+unfoldable pub ofSigned : {n : Nat} (x : Bits n) → X87Value
+ofSigned x = number (finite (Bits.msb x) (Int.natAbs (Bits.toInt x) * one)) false
+
+unfoldable pub digits : (x : Bits 80) → List Nat
+digits x = List.map (λ i. Bits.field x (4 * i) 4) (List.range 18)
+
+unfoldable pub ofDecimal : (x : Bits 80) → X87Value
+ofDecimal x = number (finite (Bits.msb x) (List.foldr (λ d v. d + 10 * v) 0 (digits x) * one)) false
+
+unfoldable pub distance : (a b : Nat) → Nat
+distance a b = max a b - min a b
+
+unfoldable pub signals : (x : Bits 80) → List FloatException
+signals x = Ieee.raisedIf (! Bits.bit x quietBit) invalid
+
+-- The larger significand wins, and then the positive sign. SDM 1 4.8.3.5.
+unfoldable pub largerNan : (x y : Bits 80) → Bits 80
+largerNan x y =
+    let rank : Bits 80 → Nat = λ z. 2 * Bits.field z 0 64 + Bool.toNat (! Bits.msb z) in
+    if rank x <ᵇ rank y then y else x
+
+-- The result of an operation with an operand that is not a number.
+unfoldable pub propagate : X87Value → X87Value → Rounded 80
+propagate (nan x) (nan y) = record {
+  value = Bits.setBit (largerNan x y) quietBit true;
+  raised = signals x ++ signals y;
+  up = false;
+}
+propagate (nan x) (number _ _) = record {
+  value = Bits.setBit x quietBit true;
+  raised = signals x;
+  up = false;
+}
+propagate (number _ _) (nan x) = record {
+  value = Bits.setBit x quietBit true;
+  raised = signals x;
+  up = false;
+}
+propagate _ _ = record { value = indefinite; raised = [ invalid ]; up = false }
+
+unfoldable pub exceeds : FloatValue → ExactResult → Bool
+exceeds (finite _ u) (ratio _ a b) = a <ᵇ u * b
+exceeds (infinity _) (ratio _ _ _) = true
+exceeds _ _ = false
+
+-- `t` is no wider than `format`, so the division is exact.
+unfoldable pub roundTo :
+    (t : FloatFormat) (c : X87Control) (operands : List FloatException) (e : ExactResult)
+    → Rounded (FloatFormat-width t)
+roundTo t c operands e =
+    let scaled = Ieee.scale 1 (one / Ieee.one t) e in
+    let r =
+      Ieee.finish t (record Mxcsr.initial { masked = c.masked; mode = c.mode }) operands scaled in
+    record {
+      value = r.value;
+      raised = r.raised;
+      up = exceeds (Ieee.unpack t Mxcsr.initial r.value) scaled;
+    }
+
+-- Precision control narrows the fraction and keeps the range of exponents. The reserved
+-- setting acts as the widest. SDM 1 8.1.5.2.
+unfoldable pub roundInRange :
+    (c : X87Control) (operands : List FloatException) (e : ExactResult) → Rounded 80
+roundInRange c operands e =
+    let fraction : Nat = List.getD [ 23, 63, 52 ] (Bits.toNat c.precision) 63 in
+    let r = roundTo (record { exponent = format.exponent; fraction = fraction }) c operands e in
+    record {
+      value = store (Bits.zext (FloatFormat-width format) r.value <<< (format.fraction - fraction));
+      raised = r.raised;
+      up = r.up;
+    }
+
+-- After an unmasked overflow or underflow the register holds the result scaled back into range,
+-- or `limit` if that is not enough. SDM 1 8.5.4 and 8.5.5.
+unfoldable pub rescaled : (cause : FloatException) (limit : Nat) (r : Rounded 80) → Rounded 80
+rescaled cause limit r =
+    if List.contains r.raised cause
+    then record {
+      value = store (Ieee.pack format (Bits.msb r.value) limit);
+      raised = inexact ∷ r.raised;
+      up = limit != 0;
+    }
+    else record r { raised = cause ∷ r.raised }
+
+unfoldable pub round :
+    (c : X87Control) (operands : List FloatException) (e : ExactResult) → Rounded 80
+round c operands e =
+    let r = roundInRange c operands e in
+    let traps : FloatException → Bool = λ x. List.contains r.raised x && ! Table.get c.masked x in
+    let scaled : Nat → Nat → Rounded 80 = λ a b. roundInRange c operands (Ieee.scale a b e) in
+    if traps overflow then rescaled overflow (Ieee.infinityCode format) (scaled 1 (2 ^ 24576))
+    else if traps underflow then rescaled underflow 0 (scaled (2 ^ 24576) 1)
+    else r
+
+unfoldable pub toFloat :
+    (t : FloatFormat) (c : X87Control) → X87Value → Rounded (FloatFormat-width t)
+toFloat t c (number v _) = roundTo t c [] (Ieee.exactly v)
+toFloat t c (nan x) =
+    let payload = Bits.field x (format.fraction - t.fraction) t.fraction in
+    record {
+      value = Ieee.quiet t (Ieee.pack t (Bits.msb x) (Ieee.infinityCode t + payload));
+      raised = signals x;
+      up = false;
+    }
+toFloat t c unsupported = record { value = Ieee.defaultNan t; raised = [ invalid ]; up = false }
+
+-- Round to a whole number, which `encode` may refuse.
+unfoldable pub toWhole :
+    {n : Nat} (mode : RoundMode) (encode : (negative : Bool) → Nat → Option (Bits n))
+    (refused : Bits n)
+    → X87Value
+    → Rounded n
+toWhole mode encode refused (number (finite s u) _) =
+    let whole = Ieee.roundDiv mode s u one in
+    elim (encode s whole) [
+      | some x ↦ record {
+        value = x;
+        raised = Ieee.raisedIf (whole * one != u) inexact;
+        up = u <ᵇ whole * one;
+      }
+      | none ↦ record { value = refused; raised = [ invalid ]; up = false }
+    ]
+toWhole mode encode refused _ = record { value = refused; raised = [ invalid ]; up = false }
+
+unfoldable pub toSigned : (n : Nat) (mode : RoundMode) → X87Value → Rounded n
+toSigned n mode =
+    let encode : Bool → Nat → Option (Bits n) = λ s k.
+      if 2 ^ (n - 1) + Bool.toNat s ≤ᵇ k
+      then none
+      else some (if s then BitVec.neg (Bits.ofNat n k) else Bits.ofNat n k) in
+    toWhole mode encode (Bits.ofNat n (2 ^ (n - 1)))
+
+-- Eighteen decimal digits and a sign. SDM 1 4.7.
+unfoldable pub toDecimal : (mode : RoundMode) → X87Value → Rounded 80
+toDecimal mode =
+    let encode : Bool → Nat → Option (Bits 80) = λ s k.
+      if 10 ^ 18 ≤ᵇ k
+      then none
+      else some (Bits.setBit (Bits.ofLanes 80 4 λ i. Bits.ofNat 4 (k / 10 ^ i % 10)) signBit s) in
+    toWhole mode encode indefinite
+
+-- Counts past 2 ^ 17 all give the same result.
+unfoldable pub scale : FloatValue → FloatValue → ExactResult
+scale x (finite down k) =
+    let factor = 2 ^ min (k / one) (2 ^ 17) in
+    if down then Ieee.scale 1 factor (Ieee.exactly x) else Ieee.scale factor 1 (Ieee.exactly x)
+scale x (infinity true) = Ieee.div format x (infinity false)
+scale x y = Ieee.mul format x y
+
+unfoldable pub significand : FloatValue → ExactResult
+significand (finite s u) = ratio s (u * one) (2 ^ Nat.log2 u)
+significand v = Ieee.exactly v
+
+unfoldable pub exponent : FloatValue → ExactResult
+exponent (finite _ u) = if u == 0 then dividedByZero true else Ieee.logB format u
+exponent _ = infinite false

@@ -1,0 +1,472 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The forms of the typed tree. Each comment on a [`Run`] names its list.
+
+ghost { from Rattle.typeck.specs.Ids use NamesTrait };
+ghost { from RattleLemmas.Options use IfSome };
+
+use crate::{Expr, Pattern, Run, Variable};
+use base::checked::to_u32;
+use base::{ItemId, Span};
+use limits::{MAX_FILE_BYTES, MAX_IDS};
+use types::{Access, LangItem, Ty, WideBits};
+
+#[derive(Clone, Copy)]
+pub enum ExprKind {
+    /// `()`, a `bool`, an integer in two's complement, or a float's bits.
+    Constant(u64),
+    /// A 128-bit integer whose high half isn't 0.
+    WideConstant(WideBits),
+    /// A `&str` or a `&CStr`, with the static that has its bytes, and how many they are.
+    Text(ItemId, u64),
+    /// With its `types`.
+    Const(ItemId, Run),
+    ConstParameter(Ty),
+
+    // Places
+    Variable(Variable),
+    Static(ItemId),
+    ThreadLocal(ItemId),
+    Field(Expr, u32),
+    /// Of a reference or a raw pointer.
+    Deref(Expr),
+    /// Of an array or a slice.
+    Index(Expr, Expr),
+    /// By `Deref`, `DerefMut` or `DerefMove`, depending on how the place is used.
+    OverloadedDeref(Expr),
+    /// Likewise, by `Index` or `IndexMut`.
+    OverloadedIndex(Expr, Expr),
+
+    // Unsized places, which are only under `Reborrow`, `Index` and `Subslice`
+    /// Those of an array, or the unsized place that a trait such as `DerefSlice` gives.
+    Elements(Expr),
+    /// A range of a slice or of text, by `SliceIndex`.
+    Subslice(Expr, Expr),
+
+    /// A shared one whose type is a `PinRef` is a `&pin const`.
+    Borrow(Access, Expr),
+    /// A two-phase `&mut`.
+    Reserve(Expr),
+    Address(Expr),
+
+    // Operators on scalars and pointers
+    Unary(UnaryOp, Expr),
+    Binary(BinaryOp, Expr, Expr),
+    And(Expr, Expr),
+    Or(Expr, Expr),
+    /// It also makes a function pointer of a closure, and upcasts a pointer to a `dyn`.
+    Cast(Expr),
+    /// A cast that is no more than its operand's coercion. It is never a place.
+    Value(Expr),
+    /// Takes apart the value in a place, skipping its written `drop` and leaving its fields there.
+    Unpack(Expr),
+    /// Its operand, which like a call keeps no temporary for a `let`. It is around `Self::A(x)`, `[x; 1]`
+    /// and a method that is built in.
+    Called(Expr),
+    /// The operand's value, which has to fit this written type with its lifetimes.
+    Ascribe(Expr, Ty),
+    /// Its value is evaluated before its place, unless that is a `Deref` of a `Reserve`.
+    Assign(Option<BinaryOp>, Expr, Expr),
+
+    /// With its `exprs`.
+    Call(Callee, Run),
+    /// A pointer to this function, with its `types`.
+    Function(ItemId, Run),
+    /// A variant and its `fields`, in written order. A struct, a tuple or an array is variant 0.
+    Construct(u32, Run),
+    /// A struct with these `fields`, and the others of a base.
+    Update(Run, Expr),
+    /// With the array's length.
+    Repeat(Expr, Ty),
+    Closure(u32),
+    /// With the witness of `Future`.
+    Await(Expr, Ty),
+
+    // Coercions
+    NeverToAny(Expr),
+    /// With the array's length. It takes a `&pin mut` only if a `PinRef` is made of the result.
+    ToSlice(Expr, Ty),
+    /// A slice or a `dyn` pointer, lent as one of this type. Likewise, it may take a pinned slice.
+    Reborrow(Expr),
+    /// With a witness for each of a `dyn`'s bounds, in `types`.
+    Table(Run),
+
+    /// Its `statements` and its value.
+    Block(Run, Expr),
+    Labeled(Label, Expr),
+    If(Expr, Expr, Expr),
+    /// Only in a condition or a guard, perhaps under `And`.
+    Let(Pattern, Expr),
+    /// With its `arms`.
+    Match(Origin, Expr, Run),
+    Loop(Origin, Label, Expr),
+    /// A block, and what runs on each way out of it.
+    Finally(Expr, Expr),
+    Break(Label, Expr),
+    Continue(Label),
+    Return(Expr),
+    /// The end of a block that has already jumped away.
+    Unreachable,
+
+    /// With the span of its clause.
+    Prove(Span),
+}
+
+impl ExprKind {
+    pub fn is_place(self) -> bool {
+        matches!(
+            self,
+            Self::Variable(_)
+                | Self::Static(_)
+                | Self::ThreadLocal(_)
+                | Self::Field(..)
+                | Self::Deref(_)
+                | Self::Index(..)
+                | Self::OverloadedDeref(_)
+                | Self::OverloadedIndex(..)
+        )
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Callee {
+    /// A function or a method, with one of its `types` for each generic parameter.
+    Item(ItemId, Run),
+    /// The same, where `Self` is a `dyn`. That `dyn` also stands in for the trait's witness.
+    Dyn(ItemId, Run),
+    Pointer(Expr),
+    /// By the first of `Fn`, `FnMut` and `FnOnce` that the value implements.
+    Value(Expr),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Rem,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+}
+
+impl BinaryOp {
+    /// The traits behind `a + b` and `a += b`. A comparison has neither.
+    pub fn traits(self) -> Option<(LangItem, LangItem)>
+        ensures { IfSome result (λ it. NamesTrait it.0 × NamesTrait it.1) }
+    {
+        Some(match self {
+            Self::Add => (LangItem::Add, LangItem::AddAssign),
+            Self::Sub => (LangItem::Sub, LangItem::SubAssign),
+            Self::Mul => (LangItem::Mul, LangItem::MulAssign),
+            Self::Div => (LangItem::Div, LangItem::DivAssign),
+            Self::Rem => (LangItem::Rem, LangItem::RemAssign),
+            Self::BitAnd => (LangItem::BitAnd, LangItem::BitAndAssign),
+            Self::BitOr => (LangItem::BitOr, LangItem::BitOrAssign),
+            Self::BitXor => (LangItem::BitXor, LangItem::BitXorAssign),
+            Self::Shl => (LangItem::Shl, LangItem::ShlAssign),
+            Self::Shr => (LangItem::Shr, LangItem::ShrAssign),
+            _ => return None,
+        })
+    }
+
+    pub(crate) fn plain_trait(self) -> Option<LangItem>
+        ensures { IfSome result NamesTrait }
+    {
+        Some(self.traits()?.0)
+    }
+
+    pub(crate) fn assigning_trait(self) -> Option<LangItem>
+        ensures { IfSome result NamesTrait }
+    {
+        Some(self.traits()?.1)
+    }
+}
+
+/// What the source wrote.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Origin {
+    AsIs,
+    While,
+    For,
+    Question,
+}
+
+/// A loop or a labeled block.
+#[derive(Clone, Copy)]
+pub struct Label {
+    id: u32,
+    name: Span,
+}
+
+impl Label {
+    pub fn new(id: u32, name: Span) -> Self
+        ensures { result.id ≡ id }
+    {
+        Label { id, name }
+    }
+
+    pub fn id(&self) -> u32
+        ensures { result ≡ self.now.id }
+    {
+        self.id
+    }
+
+    /// Empty if it has none.
+    pub fn name(&self) -> Span {
+        self.name
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Statement {
+    /// `written` is the annotation, with its lifetimes.
+    Let {
+        pattern: Pattern,
+        written: Option<Ty>,
+        value: Option<Expr>,
+        otherwise: Option<Expr>,
+    },
+    Expr(Expr),
+}
+
+#[derive(Clone, Copy)]
+pub struct Arm {
+    pattern: Pattern,
+    guard: Option<Expr>,
+    body: Expr,
+}
+
+impl Arm {
+    pub fn new(pattern: Pattern, guard: Option<Expr>, body: Expr) -> Self
+        ensures { result ≡ record { pattern = pattern; guard = guard; body = body } }
+    {
+        Arm {
+            pattern,
+            guard,
+            body,
+        }
+    }
+
+    pub fn pattern(&self) -> Pattern
+        ensures { result ≡ self.now.pattern }
+    {
+        self.pattern
+    }
+
+    pub fn guard(&self) -> Option<Expr>
+        ensures { result ≡ self.now.guard }
+    {
+        self.guard
+    }
+
+    pub fn body(&self) -> Expr
+        ensures { result ≡ self.now.body }
+    {
+        self.body
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum PatternKind {
+    Wild,
+    /// By value, or by a reference of this kind. The pattern follows an `@`.
+    Binding(Variable, Option<Access>, Option<Pattern>),
+    Deref(Pattern),
+    /// A variant and its `subpatterns`. A struct, a tuple or an array is variant 0, and
+    /// [`element_index`] says which element of an array each is for, unless it is [`ARRAY_REST`].
+    Construct(u32, Run),
+    /// The elements of a slice, in `subpatterns`, and the position of the `..` among them. That one is
+    /// `Wild`, or a `Binding` whose variable is a slice. The flag says that the subject was written
+    /// as an unsized place, like `list[..]`, and not as a reference.
+    Slice(Run, Option<u32>, bool),
+    /// Equal to a constant.
+    Equal(Expr),
+    /// From one constant to another, and whether it includes the second. It has at least one.
+    Between(Option<Expr>, Option<Expr>, bool),
+    /// Any of its `subpatterns`.
+    Or(Run),
+}
+
+/// A file has room for fewer patterns than this, since each but the last has a comma.
+const MIDDLE: u32 = MAX_FILE_BYTES / 2 + 1;
+
+/// An element's number is its index, unless the array is longer than `MAX_IDS`. Then those from `MIDDLE`
+/// on count back from `MAX_IDS - 1` at the end. That fits every element that a pattern can reach.
+pub(crate) fn element_number(index: usize, length: usize) -> u32 {
+    if index < MIDDLE as usize {
+        return index as u32;
+    }
+    to_u32(index.saturating_sub(length.saturating_sub(MAX_IDS as usize)))
+}
+
+/// The number of an array's `rest @ ..`, which no element has.
+pub const ARRAY_REST: u32 = u32::MAX;
+
+/// Undoes `element_number`.
+pub fn element_index(number: u32, length: u64) -> u64 {
+    if number < MIDDLE {
+        return number as u64;
+    }
+    length
+        .saturating_sub(MAX_IDS as u64)
+        .saturating_add(number as u64)
+}
+
+/// What makes the future of an `async` body.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Maker {
+    /// It is a written block, or this is no `async` body.
+    Any,
+    /// An `async` closure.
+    Closure,
+    /// One that is expected to be `FnOnce`.
+    OnceClosure,
+}
+
+/// A closure, an `async` block, or the function itself.
+#[derive(Clone, Copy)]
+pub struct Closure {
+    ty: Ty,
+    is_move: bool,
+    is_name: bool,
+    maker: Maker,
+    expected: Option<LangItem>,
+    parameters: Run,
+    body: Expr,
+}
+
+impl Closure {
+    pub fn new(
+        ty: Ty,
+        is_move: bool,
+        expected: Option<LangItem>,
+        parameters: Run,
+        body: Expr,
+    ) -> Self
+        ensures { (result.ty ≡ ty) × (result.parameters ≡ parameters) × (result.body ≡ body) }
+    {
+        Closure {
+            ty,
+            is_move,
+            is_name: false,
+            maker: Maker::Any,
+            expected,
+            parameters,
+            body,
+        }
+    }
+
+    pub fn unwritten(ty: Ty, is_name: bool, parameters: Run, body: Expr) -> Self
+        ensures { (result.ty ≡ ty) × (result.parameters ≡ parameters) × (result.body ≡ body) }
+    {
+        Closure {
+            ty,
+            is_move: false,
+            is_name,
+            maker: Maker::Any,
+            expected: None,
+            parameters,
+            body,
+        }
+    }
+
+    pub fn made_by(self, maker: Maker) -> Self
+        ensures {
+            (result.ty ≡ self.ty)
+            × (result.parameters ≡ self.parameters)
+            × (result.body ≡ self.body)
+        }
+    {
+        Closure { maker, ..self }
+    }
+
+    pub fn maker(&self) -> Maker {
+        self.maker
+    }
+
+    /// Whether it stands for a function's name, and so may never be called.
+    pub fn is_name(&self) -> bool {
+        self.is_name
+    }
+
+    pub fn ty(&self) -> Ty
+        ensures { result ≡ self.now.ty }
+    {
+        self.ty
+    }
+
+    pub fn is_move(&self) -> bool {
+        self.is_move
+    }
+
+    /// The `Fn` trait that its signature came from.
+    pub fn expected(&self) -> Option<LangItem> {
+        self.expected
+    }
+
+    /// In `subpatterns`.
+    pub fn parameters(&self) -> Run
+        ensures { result ≡ self.now.parameters }
+    {
+        self.parameters
+    }
+
+    pub fn body(&self) -> Expr
+        ensures { result ≡ self.now.body }
+    {
+        self.body
+    }
+}
+
+/// A literal, which gets its bits once its type is known.
+#[derive(Clone, Copy)]
+pub(crate) struct Number {
+    pub(crate) expr: Expr,
+    pub(crate) is_negative: bool,
+    pub(crate) digits: Digits,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum Digits {
+    Integer(u128),
+    Decimal(Span),
+}
+
+/// A call through a `dyn` that needs a name for the type that it hides.
+///
+/// It adds generic parameters to the body: that type, and then a witness for each of the `dyn`'s bounds.
+#[derive(Clone, Copy)]
+pub struct Opening {
+    pub call: base::Span,
+    /// The name of its receiver, if that is shared and an immutable variable. All of that variable's
+    /// openings are the same from here on.
+    pub variable: Option<base::Span>,
+    /// A copy of the `dyn` that nothing else mentions. It has no unknowns.
+    pub object: Ty,
+    /// Its parameters are those from `start` up to `end`.
+    pub start: u32,
+    pub end: u32,
+}
+
+impl Opening {
+    pub fn has(self, parameter: u32) -> bool {
+        self.start <= parameter && parameter < self.end
+    }
+}

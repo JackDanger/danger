@@ -1,0 +1,400 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A program that is built again from another, operation by operation.
+
+from Prim.Native.Nat use suc, ℕ, ◌%◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat_ir.specs.Meaning use State, computed, is_as, is_float_value, value
+from Rattle.flat_ir.specs.Operators use is_wide, is_width, widened
+from Rattle.flat_ir.specs.Program use
+    Binds, Program, gives_value, is_jump_to, kind_at, mentions, nothing, op_at, target, third
+from Rattle.flat_ir.specs.Words use Word, low_part, plain, unknown
+from Rattle.flat_ir.types use Kind, Op, Room
+from Rattle.flat_rules.specs.Cells use
+    Cells, ClearsIn, IsWhole, ReadsIn, ReadsVectorIn, WritesIn, WritesVectorIn, loaded
+from Rattle.flat_rules.specs.Knowing use IsKnown
+from Rattle.flat_stages.specs.Building use
+    GivesIn, IsQuiet, IsSound, Reading, falls_through, is_pure, is_quiet, result_of, the_value_as
+from RattleLanguage.Options use only_if, ◌>>=◌
+from native.Bool use eqb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, not, true, ◌||◌
+from std.Logic use ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ◌≡◌
+
+-- What is decided before anything is built.
+pub record Choice : Type 0 where
+  pub is_used : (position : ℕ) → Bool
+  pub is_read : (variable : ℕ) → Bool
+  pub cells : (object : ℕ) → Option Cells
+
+-- Where everything went.
+pub record Plan : Type 0 where
+  pub value : ℕ → ℕ
+  pub place : (position : ℕ) → ℕ  -- where its operations start
+  pub is_reached : (position : ℕ) → Bool
+
+abbrev pub missing : ℕ
+missing = 2 ^ 32 - 1
+
+abbrev pub may_be_dropped : Kind → Bool
+may_be_dropped Kind.Nothing = true
+may_be_dropped Kind.Constant = true
+may_be_dropped Kind.Atomic = false
+may_be_dropped kind = gives_value kind
+
+abbrev pub may_be_copied : Kind → Bool
+may_be_copied Kind.Get = false
+may_be_copied Kind.Address = false
+may_be_copied Kind.Alu = false
+may_be_copied Kind.Multiply = false
+may_be_copied Kind.Shift = false
+may_be_copied Kind.Divide = false
+may_be_copied Kind.Extend = false
+may_be_copied Kind.Insert = false
+may_be_copied Kind.Compare = false
+may_be_copied Kind.ToFloat = false
+may_be_copied Kind.FromFloat = false
+may_be_copied Kind.Load = false
+may_be_copied Kind.Store = false
+may_be_copied Kind.Set = false
+may_be_copied Kind.Loop = false
+may_be_copied Kind.EndLoop = false
+may_be_copied Kind.Label = false
+may_be_copied Kind.Jump = false
+may_be_copied Kind.Branch = false
+may_be_copied _ = true
+
+-- A copy has a new third operand.
+abbrev pub copies_third : Kind → Bool
+copies_third Kind.Select = true
+copies_third Kind.FloatMulAdd = true
+copies_third Kind.DivideLong = true
+copies_third Kind.Carry = true
+copies_third Kind.Atomic = true
+copies_third _ = false
+
+abbrev pub is_mark : Kind → Bool
+is_mark Kind.Set = true
+is_mark Kind.Loop = true
+is_mark Kind.EndLoop = true
+is_mark _ = false
+
+abbrev pub address_in : Op → Op
+address_in op = record nothing { kind = Kind.Address; x = op.x; a = op.a; b = op.b; d = op.d }
+
+-- What a `Load` makes of the bytes.
+abbrev pub made_by : Op → Word → Word
+made_by op it =
+    cond (eqb op.class 16) (low_part op.width it unknown) (loaded op.width (not (eqb op.c 0)) it)
+
+-- What a `Store` of this width takes from the value.
+abbrev pub taken_from : (index width : ℕ) → Reading
+taken_from index width program placement _ now =
+    only_if (cond (is_float_value program placement index) (is_wide width) (is_width width)) tt
+    >>= λ _. value program placement now index >>= λ it. some (low_part width it unknown)
+
+-- What a `Compare` or a `Constant` would give if it came next.
+abbrev pub answer_of : Op → Reading
+answer_of op = elim op.kind [ Kind.Constant ↦ λ _ _ _ _. some (plain op.c) | _ ↦ result_of op ]
+
+-- A count or an index that is `ANY` would read as none, but the old operation is stuck on it.
+abbrev pub keeps_index : Op → (second : ℕ) → Bool
+keeps_index op second = eqb op.b 0 || not (eqb second 0)
+
+abbrev pub keeps_second : Op → (second : ℕ) → Bool
+keeps_second op second = elim op.kind [
+  | Kind.Shift ↦ keeps_index op second
+  | Kind.Address ↦ keeps_index op second
+  | _ ↦ true
+]
+
+abbrev pub if_so : Bool → Reading → Reading
+if_so test reading program placement symbol now =
+    only_if test tt >>= λ _. reading program placement symbol now
+
+pub record GivesBetween (whole : Program) (from to : ℕ) (given wanted : Reading) : Type 0 where
+  pub in_order : from ≤ to
+  pub are_quiet :
+      (position : ℕ) → from ≤ position → position < to → is_quiet (op_at whole position) ≡ true
+  pub gives : (placement : _) (symbol : ℕ → ℕ)
+      → GivesIn whole placement symbol from to
+          (given whole placement symbol)
+          (wanted whole placement symbol)
+
+-- Where a run comes to this position, the one has all the bytes of the other's vector.
+abbrev pub GivesAsMuch : Program → (position : ℕ) (given wanted : Op) → Type 0
+GivesAsMuch whole position given wanted =
+    (placement : _) (symbol : ℕ → ℕ) (now : State) (less : Word)
+    → (now.position ≡ position)
+      × IsQuiet whole placement symbol now
+      × IsSound whole placement symbol now
+    → computed whole placement now symbol wanted ≡ some less
+    → (more : Word) × (computed whole placement now symbol given ≡ some more) × IsWhole less more
+
+abbrev pub HasWord : Program → (index : ℕ) → Type 0
+HasWord old index =
+    (gives_value (kind_at old index) ≡ true)
+    ⊎ (kind_at old index ≡ Kind.Constant)
+    ⊎ (kind_at old index ≡ Kind.Frame)
+
+mod _ (old : Program) (choice : Choice) where
+  abbrev pub IsPromoted : (index : ℕ) → Cells → Type 0
+  IsPromoted index cells =
+      (kind_at old index ≡ Kind.Frame) × (choice.cells (op_at old index).c ≡ some cells)
+
+  -- The new program has this value.
+  abbrev pub Matters : (index : ℕ) → Type 0
+  Matters index =
+      (index ≡ 0) ⊎ ((choice.is_used index ≡ true) × ((cells : Cells) → ¬ (IsPromoted index cells)))
+
+  abbrev pub IsOutside : Cells → (variable : ℕ) → Type 0
+  IsOutside cells variable = (variable < cells.first) ⊎ (cells.end ≤ variable)
+
+  pub record AreCells : Type 0 where
+    pub fit : (object : ℕ) (cells : Cells)
+        → choice.cells object ≡ some cells
+        → (room : Room) × (get_elem? old.objects object ≡ some room) × (cells.size ≡ room.size)
+    pub are_new : (object variable : ℕ) (cells : Cells)
+        → choice.cells object ≡ some cells
+        → choice.is_read variable ≡ true
+        → IsOutside cells variable
+    pub are_apart : (object other offset : ℕ) (cells others : Cells)
+        → (choice.cells object ≡ some cells) × (choice.cells other ≡ some others)
+        → offset < others.size
+        → (object ≡ other) ⊎ IsOutside cells (others.variable offset)
+    pub are_inside : (object offset : ℕ) (cells : Cells)
+        → choice.cells object ≡ some cells
+        → offset < cells.size
+        → ¬ (IsOutside cells (cells.variable offset))
+
+  -- An access of these bytes of a promoted object.
+  pub record IsInCells (op : Op) (cells : Cells) (offset : ℕ) : Type 0 where
+    pub is_promoted : IsPromoted op.a cells
+    pub has_no_index : op.b ≡ 0
+    pub is_at : (widened (op_at old op.a).d + widened op.d) % 2 ^ 64 ≡ offset
+    pub is_inside : offset + op.width ≤ cells.size
+
+  mod _ (whole : Program) (plan : Plan) where
+    abbrev pub Stays : (index : ℕ) → Type 0
+    Stays index = Matters index × ¬ (plan.value index ≡ missing)
+
+    abbrev pub anew : Op → Op
+    anew op = record op {
+      a = plan.value op.a;
+      b = plan.value op.b;
+      c = cond (copies_third op.kind) (plan.value op.c) op.c;
+    }
+
+    abbrev pub marked : Op → Op
+    marked op = record nothing { kind = op.kind; a = plan.value op.a; c = op.c }
+
+    -- Where the jump at this position of the new program leads.
+    abbrev pub Resolves : (label at : ℕ) → Type 0
+    Resolves label at =
+        (binder : ℕ)
+        → Binds old binder label
+        → (plan.is_reached (suc binder) ≡ true)
+          × (((to : ℕ) × (is_jump_to label (op_at whole at) ≡ true)
+                × (target whole at label ≡ some to)
+                × (kind_at whole to ≡ kind_at old binder)
+                × (plan.place binder ≤ to)
+                × (plan.place (suc binder) ≡ suc to))
+              ⊎ ((kind_at whole at ≡ Kind.Nothing)
+                  × (kind_at old binder ≡ Kind.Label)
+                  × ((plan.place (suc binder) ≡ suc at)
+                      ⊎ ((plan.place (suc binder) ≡ suc (suc at))
+                          × (kind_at whole (suc at) ≡ Kind.Label)))))
+
+    abbrev pub Leaps : (label at : ℕ) → Type 0
+    Leaps label at =
+        ((kind_at whole at ≡ Kind.Jump) ⊎ (kind_at whole at ≡ Kind.Nothing))
+        × (at < length whole.ops)
+        × Resolves label at
+
+    mod _ (position : ℕ) where
+      abbrev op : Op
+      op = op_at old position
+
+      abbrev from : ℕ
+      from = plan.place position
+
+      abbrev to : ℕ
+      to = plan.place (suc position)
+
+      abbrev result : ℕ
+      result = plan.value position
+
+      abbrev GoesOn : Type 0
+      GoesOn = plan.is_reached (suc position) ≡ true
+
+      pub data IsIdle : Type 0 where
+        is_unused : may_be_dropped op.kind ≡ true → ¬ (Matters position) → IsIdle
+        is_unread : op.kind ≡ Kind.Set → choice.is_read op.c ≡ false → IsIdle
+        is_unframed : op.kind ≡ Kind.Frame → (op.x ≡ 0) ⊎ (choice.cells op.c ≡ none) → IsIdle
+        is_marker : op.kind ≡ Kind.EndLoop → IsIdle
+
+      -- The address is ready at `middle`.
+      pub record Reaches (address : Op) (middle : ℕ) : Type 0 where
+        pub stay : Stays op.a × Stays op.b
+        pub is_address : address.kind ≡ Kind.Address
+        pub gives :
+            GivesBetween whole from middle
+              (result_of address)
+              (if_so (keeps_index op (plan.value op.b)) (result_of (address_in (anew op))))
+
+      pub data Decides (test : Op) (middle : ℕ) : Type 0 where
+        at_run_time :
+            test.kind ≡ Kind.Compare
+            → get_elem? whole.ops middle ≡ some (record test { kind = Kind.Branch; c = op.c })
+            → (to ≡ suc middle) × GoesOn × Resolves op.c middle
+            → Decides test middle
+        always :
+            test.kind ≡ Kind.Constant
+            → ¬ (test.c ≡ 0) × (test.c < 2 ^ 32)
+            → Leaps op.c middle
+            → Decides test middle
+        never :
+            test.kind ≡ Kind.Constant → test.c ≡ 0 → (to ≡ middle) × GoesOn → Decides test middle
+
+      pub data IsRebuilt : Type 0 where
+        skips : IsIdle → (to ≡ from) × GoesOn → IsRebuilt
+        copies :
+            may_be_copied op.kind ≡ true
+            → Stays op.a × Stays op.b × Stays (third op)
+            → (get_elem? whole.ops from ≡ some (anew op)) × (to ≡ suc from)
+            → (gives_value op.kind ≡ true → result ≡ from)
+            → (falls_through op ≡ true → GoesOn)
+            → (op.kind ≡ Kind.Frame → choice.cells op.c ≡ none)
+            → IsRebuilt
+        marks :
+            is_mark op.kind ≡ true
+            → Stays op.a × Stays op.b × Stays (third op)
+            → (get_elem? whole.ops from ≡ some (marked op)) × (to ≡ suc from)
+            → GoesOn
+            → (op.kind ≡ Kind.Set → choice.is_read op.c ≡ true)
+            → IsRebuilt
+        computes :
+            (is_pure op.kind ≡ true) × (may_be_copied op.kind ≡ false)
+            → Stays op.a × Stays op.b
+            → GivesBetween whole from to
+                (the_value_as (eqb op.class 16) result)
+                (if_so (keeps_second op (plan.value op.b)) (result_of (anew op)))
+            → GoesOn
+            → IsRebuilt
+        weaves : (fresh : Op)
+            → (op.kind ≡ Kind.SetLane) × (fresh.kind ≡ Kind.SetLane) × (fresh.class ≡ op.class)
+            → Stays op.a × Stays op.b × Stays (third op)
+            → (get_elem? whole.ops from ≡ some fresh) × (to ≡ suc from) × (result ≡ from)
+            → GivesAsMuch whole from fresh (anew op)
+            → GoesOn
+            → IsRebuilt
+        gets :
+            (op.kind ≡ Kind.Get) × (choice.is_read op.c ≡ true)
+            → IsKnown whole op.c result to
+            → ((placement : _) → is_as whole placement (eqb op.class 16) result ≡ true)
+            → (to ≡ from)
+              ⊎ ((kind_at whole from ≡ Kind.Get) × (from < length whole.ops) × (to ≡ suc from))
+            → GoesOn
+            → IsRebuilt
+        loads : (address : Op) (middle class is_signed : ℕ)
+            → op.kind ≡ Kind.Load
+            → Reaches address middle
+            → get_elem? whole.ops middle
+              ≡ some (record address {
+                kind = Kind.Load;
+                width = op.width;
+                class = class;
+                c = is_signed;
+              })
+            → (eqb op.class 16 ≡ false → eqb is_signed 0 ≡ eqb op.c 0)
+              × (class ≡ cond (eqb op.class 16) 16 (cond (eqb op.c 0) op.width 8))
+            → (result ≡ middle) × (to ≡ suc middle) × GoesOn
+            → IsRebuilt
+        stores : (address : Op) (middle source : ℕ)
+            → (op.kind ≡ Kind.Store) × Stays op.c
+            → Reaches address middle
+            → ((op.width ≤ 8)
+                × GivesBetween whole middle middle
+                    (taken_from source op.width)
+                    (taken_from (plan.value op.c) op.width))
+              ⊎ ((op.width ≡ 16) × (source ≡ plan.value op.c))
+            → ((source ≡ 0) × (to ≡ middle))
+              ⊎ ((get_elem? whole.ops middle
+                    ≡ some (record address { kind = Kind.Store; width = op.width; c = source }))
+                  × (to ≡ suc middle))
+            → GoesOn
+            → IsRebuilt
+        reads_cells : (cells : Cells) (offset : ℕ)
+            → (op.kind ≡ Kind.Load) × (op.width ≤ 8)
+            → IsInCells op cells offset
+            → ((eqb op.class 16 ≡ true → is_wide op.width ≡ true)
+                → (placement : _) (symbol : ℕ → ℕ)
+                → ReadsIn whole placement symbol from to cells offset
+                    (made_by op)
+                    (the_value_as (eqb op.class 16) result whole placement symbol))
+            → GoesOn
+            → IsRebuilt
+        writes_cells : (cells : Cells) (offset : ℕ)
+            → (op.kind ≡ Kind.Store) × Stays op.c × (op.width ≤ 8)
+            → IsInCells op cells offset
+            → ((placement : _) (symbol : ℕ → ℕ)
+                → WritesIn whole placement symbol from to cells offset op.width (plan.value op.c))
+            → GoesOn
+            → IsRebuilt
+        reads_vector : (cells : Cells) (offset : ℕ)
+            → (op.kind ≡ Kind.Load) × (op.width ≡ 16)
+            → IsInCells op cells offset
+            → ((placement : _) (symbol : ℕ → ℕ)
+                → ReadsVectorIn whole placement symbol from to cells offset
+                    (the_value_as true result whole placement symbol))
+            → GoesOn
+            → IsRebuilt
+        writes_vector : (cells : Cells) (offset : ℕ)
+            → (op.kind ≡ Kind.Store) × Stays op.c × (op.width ≡ 16)
+            → IsInCells op cells offset
+            → ((placement : _) (symbol : ℕ → ℕ)
+                → WritesVectorIn whole placement symbol from to cells offset (plan.value op.c))
+            → GoesOn
+            → IsRebuilt
+        clears_cells : (cells : Cells)
+            → IsPromoted position cells × ¬ (op.x ≡ 0)
+            → ((placement : _) (symbol : ℕ → ℕ) → ClearsIn whole placement symbol from to cells)
+            → GoesOn
+            → IsRebuilt
+        jumps : op.kind ≡ Kind.Jump → Leaps op.c from → IsRebuilt
+        branches : (test : Op) (middle : ℕ)
+            → op.kind ≡ Kind.Branch
+            → Stays op.a × Stays op.b
+            → GivesBetween whole from middle
+                (answer_of test)
+                (result_of (record (anew op) { kind = Kind.Compare }))
+            → Decides test middle
+            → IsRebuilt
+        binds :
+            op.kind ≡ Kind.Label
+            → (to ≡ from) ⊎ ((kind_at whole from ≡ Kind.Label) × (to ≡ suc from))
+            → GoesOn
+            → IsRebuilt
+
+    pub record IsRebuilding : Type 0 where
+      pub are_cells : AreCells
+      pub starts : (plan.place 0 ≡ 0) × (plan.value 0 ≡ 0) × (plan.is_reached 0 ≡ true)
+      pub each : (position : ℕ)
+          → position < length old.ops
+          → plan.is_reached position ≡ true
+          → IsRebuilt position
+      -- These have their values wherever the run is.
+      pub statics : (index : ℕ)
+          → Stays index × (0 < index)
+          → (kind_at old index ≡ Kind.Constant) ⊎ (kind_at old index ≡ Kind.Frame)
+          → (op_at whole (plan.value index) ≡ op_at old index) × (0 < plan.value index)
+      pub are_early : (index later : ℕ)
+          → Stays index × HasWord old index
+          → index < later
+          → later ≤ length old.ops
+          → plan.value index < plan.place later
+      pub are_gone : (object : ℕ) (cells : Cells)
+          → choice.cells object ≡ some cells
+          → mentions whole object ≡ false

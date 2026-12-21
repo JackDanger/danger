@@ -1,0 +1,215 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- The state of one logical processor, and the events it exchanges with memory and the platform.
+-- Its rules are in `Step`.
+use X86.Base.Address.{PAddr}
+use X86.Config.Config.{CpuModel}
+use X86.Init.{
+  Bool, List, Option, [], eqBits, false, none, some, true, !◌, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌==◌,
+  ◌||◌, ◌∷◌,
+}
+use X86.Machine.Accept.{Accepted}
+use X86.Machine.Accept.Accepted.{deliver, diverted, ignoredInit, init, sipi, user}
+use X86.Machine.Guest.Arrival.{Arrival, eqArrival}
+use X86.Machine.Guest.Arrival.Arrival.{doorbell, init, nmi, preemption, sipi, virtualNmi}
+use X86.Machine.Guest.GuestTlb
+use X86.Machine.Memory.{MemEvent, RmwKind}
+use X86.Machine.Memory.MemEvent.{load, rmw, walkUpdate}
+use X86.Machine.Mmu
+use X86.Machine.Mmu.{Mmu}
+use X86.Machine.Prog.{Exit, Prog, Stop, Unmodelled}
+use X86.Machine.Prog.Stop.{halted, shutdown, waitForSipi, waiting}
+use X86.Machine.ReadAhead.{ReadAhead}
+use X86.Machine.Request.{PlatformReq, PlatformReq-Ans, Req, VirtReq, VirtReq-Ans}
+use X86.Machine.Request.VirtReq.{caches, logged, notify, unflushed}
+use X86.State.Apic.{Apic, ApicSignal}
+use X86.State.Interrupt
+use X86.State.Interrupt.{Exception}
+use X86.State.Mode.{Regs-paging}
+use X86.State.Regs.{Regs}
+use X86.State.Segment.{ring0}
+use X86.State.Translation.{Lookup, TlbOp}
+use X86.State.Virt
+use X86.State.Virt.{Lease, Lease-admits, Lease-afterWrite, Lease-brokenBy}
+use X86.Std.List
+
+-- ## State
+
+-- What a processor begins.
+pub data EntryPoint : Type 0 where
+  instruction : EntryPoint
+  -- The response to an exception just raised. A pending INIT may replace a single-step trap.
+  exception : (e : Exception) → EntryPoint
+  -- The response to an interrupt, which may have ended a stop.
+  accepted : (e : Accepted) (stopped : Option Stop) → EntryPoint
+
+-- An instruction set: what a processor with these registers does at each entry point.
+abbrev pub Isa : Type 0
+Isa = CpuModel → Regs → EntryPoint → Prog Regs
+
+pub data Status : Type 0 where
+  ready : Status
+  stopped : (s : Stop) → Status
+  running : (entry : EntryPoint) (rest : Prog Regs) → Status
+
+-- The processor has requests left to make.
+unfoldable pub Status-asking : Status → Bool
+Status-asking (running _ (Prog.ask _ _)) = true
+Status-asking _ = false
+
+unfoldable pub Status-stop? : Status → Option Stop
+Status-stop? (stopped s) = some s
+Status-stop? ready = none
+Status-stop? (running _ _) = none
+
+pub record Processor : Type 0 where
+  pub mmu : Mmu
+  pub open mmu use *
+  -- The registers as last saved. A fault restores them, and paging and `Accept` read them.
+  pub regs : Regs
+  pub status : Status
+  pub apic : Apic
+  -- What was read ahead of a page walk.
+  pub readAhead : Option ReadAhead
+
+unfoldable pub enter : (c : Processor) (isa : Isa) (cpu : CpuModel) (entry : EntryPoint) → Processor
+enter c isa cpu entry = record c { status = running entry (isa cpu c.regs entry) }
+
+-- ## Events
+
+pub data ProcessorEvent : Type 0 where
+  tau : ProcessorEvent
+  memory : (e : MemEvent) → ProcessorEvent
+  -- A request to the platform, with its answer.
+  platform : (q : PlatformReq) (a : PlatformReq-Ans q) → ProcessorEvent
+  receive : (m : ApicSignal) → ProcessorEvent
+  -- What began at `entry` ends, and `r` is saved. The processor may then stop, as after HLT, a
+  -- triple fault or INIT. Each round of a repeated instruction and each refetch also commits.
+  commit : (entry : EntryPoint) (r : Regs) → ProcessorEvent
+  -- What began ends in an exception.
+  raise : (e : Exception) → ProcessorEvent
+  interrupt : (e : Accepted) → ProcessorEvent
+  -- An access the hardware makes unasked.
+  speculative : (e : MemEvent) → ProcessorEvent
+  -- Bytes read earlier take the place of this access.
+  early : (e : MemEvent) → ProcessorEvent
+  -- A cached walk is dropped.
+  evict : ProcessorEvent
+
+unfoldable pub ProcessorEvent-ofTranslation : Option MemEvent → ProcessorEvent
+ProcessorEvent-ofTranslation (some e) = memory e
+ProcessorEvent-ofTranslation none = tau
+
+unfoldable pub ProcessorEvent-access : ProcessorEvent → Option MemEvent
+ProcessorEvent-access (memory e) = some e
+ProcessorEvent-access (speculative e) = some e
+ProcessorEvent-access tau = none
+ProcessorEvent-access (platform _ _) = none
+ProcessorEvent-access (receive _) = none
+ProcessorEvent-access (commit _ _) = none
+ProcessorEvent-access (raise _) = none
+ProcessorEvent-access (interrupt _) = none
+ProcessorEvent-access (early _) = none
+ProcessorEvent-access evict = none
+
+unfoldable pub ProcessorEvent-isLocal : ProcessorEvent → Bool
+ProcessorEvent-isLocal tau = true
+ProcessorEvent-isLocal (commit _ _) = true
+ProcessorEvent-isLocal (raise _) = true
+ProcessorEvent-isLocal (interrupt _) = true
+ProcessorEvent-isLocal (early _) = true
+ProcessorEvent-isLocal evict = true
+ProcessorEvent-isLocal (memory _) = false
+ProcessorEvent-isLocal (platform _ _) = false
+ProcessorEvent-isLocal (receive _) = false
+ProcessorEvent-isLocal (speculative _) = false
+
+unfoldable pub ProcessorEvent-isWalkUpdate : ProcessorEvent → Bool
+ProcessorEvent-isWalkUpdate (memory (walkUpdate _)) = true
+ProcessorEvent-isWalkUpdate tau = false
+ProcessorEvent-isWalkUpdate (memory _) = false
+ProcessorEvent-isWalkUpdate (platform _ _) = false
+ProcessorEvent-isWalkUpdate (receive _) = false
+ProcessorEvent-isWalkUpdate (commit _ _) = false
+ProcessorEvent-isWalkUpdate (raise _) = false
+ProcessorEvent-isWalkUpdate (interrupt _) = false
+ProcessorEvent-isWalkUpdate (speculative _) = false
+ProcessorEvent-isWalkUpdate (early _) = false
+ProcessorEvent-isWalkUpdate evict = false
+
+-- ## When an interrupt is let in
+
+-- The events for guest mode that end a stop. SDM 3C 29.7.2.
+unfoldable pub Stop-endedBy : Stop → Arrival → Bool
+Stop-endedBy halted x = x != sipi
+Stop-endedBy (waiting _) x = x != sipi
+Stop-endedBy shutdown x = List.contains [ init, nmi, virtualNmi, preemption ] x
+Stop-endedBy waitForSipi x = x == sipi
+
+unfoldable pub Stop-accepts : Stop → Accepted → Bool
+Stop-accepts s (diverted x) = Stop-endedBy s x
+Stop-accepts _ init = true
+Stop-accepts halted (deliver _) = true
+Stop-accepts (waiting _) (deliver _) = true
+Stop-accepts waitForSipi (sipi _) = true
+Stop-accepts shutdown ignoredInit = true
+Stop-accepts shutdown (deliver e) = Interrupt.isNmi e
+Stop-accepts waitForSipi (deliver _) = false
+Stop-accepts _ user = false
+Stop-accepts _ ignoredInit = false
+Stop-accepts _ (sipi _) = false
+
+-- Whether the event is let in. Between instructions only the listed events are handed to guest
+-- mode, whose virtual events and timer wait for the start of the next instruction.
+unfoldable pub Status-accepts : Status → Accepted → Bool
+Status-accepts ready (diverted x) = List.contains [ init, nmi, Arrival.interrupt, doorbell ] x
+Status-accepts ready init = true
+Status-accepts ready (deliver _) = true
+Status-accepts ready user = true
+Status-accepts ready ignoredInit = false
+Status-accepts ready (sipi _) = false
+Status-accepts (running _ _) _ = false
+Status-accepts (stopped s) e = Stop-accepts s e
+
+-- ## Translations and virtual machines
+
+unfoldable pub Req-lookup : Req → Option Lookup
+Req-lookup (Req.translate la acc) = some (Lookup.linear la acc)
+Req-lookup (Req.translatePhysical a kind) = some (Lookup.physical a kind)
+Req-lookup _ = none
+
+unfoldable pub changeTlb : (c : Processor) (v : TlbOp) → Processor
+changeTlb c v = record c { mmu = Mmu.change (Regs-paging c.regs) c.mmu v }
+
+unfoldable pub answerVirt : (c : Processor) (isRam : PAddr → Bool) (q : VirtReq) → VirtReq-Ans q
+answerVirt c isRam (notify _) = tt
+answerVirt c isRam (VirtReq.isRam a) = isRam a
+answerVirt c isRam unflushed = GuestTlb.clashes c.guestTlb (Regs-paging c.regs)
+answerVirt c isRam (caches asid) = List.any c.guestTlb.linear λ x. x.0.asid == asid
+answerVirt c isRam logged = c.guestTlb.log
+
+-- The leases that the processor may use now: only between instructions, and only in a guest or
+-- in the kernel of an Intel host.
+unfoldable pub leases : (c : Processor) → List Lease
+leases c = elim c.status [
+  | running _ _ ↦ []
+  | _ ↦
+      if Virt.inGuest c.regs.virt || (c.regs.cpl == ring0 && ! Virt.isBare c.regs.virt)
+      then c.regs.virt.leases
+      else []
+]
+
+-- Two accesses may come unasked. An implicit write to a leased byte updates the lease. A load that
+-- finds leased bytes changed leaves the processor stuck. SDM 3C 27.11, APM 2 15.5.1.
+unfoldable pub useLease : (c : Processor) → MemEvent → Option Processor
+useLease c (rmw RmwKind.implicit [ y ]) =
+    let virt = record c.regs.virt { leases = List.map (λ x. Lease-afterWrite x y) (leases c) } in
+    if List.any (leases c) (λ x. Lease-admits x y.addr)
+    then some (record c { regs.virt = virt })
+    else none
+useLease c (load bytes) =
+    if List.any (leases c) (λ x. Lease-brokenBy x bytes)
+    then some
+        (record c { status = running instruction (Prog.exit (Exit.stuck Unmodelled.controlBlock)) })
+    else none
+useLease c _ = none

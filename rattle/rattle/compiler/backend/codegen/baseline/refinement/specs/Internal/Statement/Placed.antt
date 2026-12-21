@@ -1,0 +1,126 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code that `src/statement/placed.rt` emits, to build a value where it is to go.
+
+from Prim.Native.Nat use suc, ℕ, ◌<◌
+from Rattle.assembler.specs.Assembler use Fragment, Given, Is, Nothing, ◌▹◌
+from Rattle.x64_refinement.specs.Convention use padded
+from Rattle.x64_refinement.specs.Instructions use Address, Lea, Mem, Mov, R11, Rbp, Rdi, Rdx, Rsi
+from Rattle.x64_refinement.specs.Internal.Call use CallInto, Leave
+from Rattle.x64_refinement.specs.Internal.Codegen use
+    CallCopy, IsReadable, Never, Using, Write, small
+from Rattle.x64_refinement.specs.Internal.Frame use
+    Plan, Repr, above, below, deeper, fits_result, fixed_repr, home, is_fixed, is_placed, is_result,
+    result_home, source_repr, type_repr
+from Rattle.x64_refinement.specs.Internal.Memory.Repeat use RepeatAt
+from Rattle.x64_refinement.specs.Internal.Place use
+    FieldCode, InSource, Known, PlaceCode, WriteAnyTag, field_address, known_shape, place_address
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use
+    FunctionRef, Intrinsic, Local, Operand, Place, Rvalue, Statement, Ty, assign, call, construct,
+    copy, deref, extract, intrinsic, load, return
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+-- The value's address is in `word`.
+mod _ (plan : Plan) (word : Address) (whole : Known) where
+  abbrev pub FieldAt : (variant index : ℕ) → Operand → Fragment
+  FieldAt variant index value =
+      Is (Mov Rdi (Mem word))
+      ▹ FieldCode plan (above Rdi 0) whole variant index
+      ▹ Write plan (field_address plan (above Rdi 0) whole variant index) value
+
+  abbrev pub FieldsAt : (variant : ℕ) → List Operand → (index : ℕ) → Fragment
+  FieldsAt _ [] _ = Nothing
+  FieldsAt variant (value ∷ rest) index =
+      FieldAt variant index value ▹ FieldsAt variant rest (suc index)
+
+  abbrev pub ConstructAt : (variant : ℕ) → List Operand → Fragment
+  ConstructAt variant fields =
+      FieldsAt variant fields 0
+      ▹ Is (Mov Rsi (Mem word))
+      ▹ WriteAnyTag plan (above Rsi 0) whole variant
+
+abbrev pub CopyTo : (word : Address) (size : ℕ) (from : Address) → Fragment
+CopyTo word size from =
+    Is (Mov Rdi (Mem word)) ▹ Is (Mov Rdx (small size)) ▹ CallCopy (above Rdi 0) from
+
+abbrev pub PointAtOwnResult : Fragment
+PointAtOwnResult = Is (Mov R11 (Mem result_home))
+
+abbrev pub temporary : (depth size : ℕ) → Address
+temporary depth size = below Rbp (deeper depth (padded size) 8)
+
+mod _ (plan : Plan) (depth : ℕ) where
+  abbrev pub BuildAs : Repr → (word : Address) → Rvalue → Fragment
+  BuildAs (fixed_repr size shape) word (construct _ variant fields) =
+      Given (0 < size) (ConstructAt plan word (known_shape shape) variant fields)
+  BuildAs (fixed_repr size shape) word (intrinsic (Intrinsic.repeat _) (source ∷ _)) =
+      Given (0 < size)
+        (RepeatAt plan depth (fixed_repr size shape) (Is (Mov Rdi (Mem word))) source)
+  BuildAs (fixed_repr size _) word (extract (copy whole) variant index) =
+      Given ((0 < size) × (is_fixed (source_repr plan whole) ≡ true))
+        (InSource plan Rsi whole variant index (CopyTo word size))
+  BuildAs _ _ _ = Never
+
+  abbrev pub GoesBehind : (local pointer : Local) → Ty → (source : Operand) → Type 0
+  GoesBehind local pointer ty source =
+      (is_placed plan local ≡ true)
+      × (is_result plan local ≡ false)
+      × (source ≡ copy local)
+      × IsReadable plan pointer
+      × (is_some (plan.shapes.shape ty) ≡ true)
+
+  -- An assignment to `local`, and a store of `source`.
+  abbrev pub BuildBehind : Local → Rvalue → Place → (source : Operand) → Fragment
+  BuildBehind local rvalue (deref (copy pointer) ty) source =
+      Given (GoesBehind local pointer ty source)
+        (BuildAs (type_repr plan local) (home plan pointer) rvalue)
+  BuildBehind _ _ _ _ = Never
+
+  -- The callee can't be lent MIR's memory, so such calls share a temporary.
+  abbrev pub CallAside : Repr → Local → FunctionRef → List Operand → (word : Address) → Fragment
+  CallAside (fixed_repr size _) local callee arguments word = Given (56 < size) (
+      Using plan (deeper depth (padded size) 8) (
+        CallInto plan (deeper depth (padded size) 8) local (Is (Lea R11 (temporary depth size)))
+          callee arguments
+        ▹ CopyTo word size (temporary depth size)))
+  CallAside _ _ _ _ _ = Never
+
+  abbrev pub CallBehind : Local → FunctionRef → List Operand → Place → (source : Operand) → Fragment
+  CallBehind local callee arguments (deref (copy pointer) ty) source =
+      Given (GoesBehind local pointer ty source)
+        (CallAside (type_repr plan local) local callee arguments (home plan pointer))
+  CallBehind _ _ _ _ _ = Never
+
+  -- Memory that MIR reads can't be the caller's place for the result.
+  abbrev pub ResultAs : Repr → Rvalue → Fragment
+  ResultAs (fixed_repr size _) (load place) =
+      PlaceCode plan Rsi place true ▹ CopyTo result_home size (place_address plan Rsi place)
+  ResultAs repr rvalue = BuildAs repr result_home rvalue
+
+  -- An assignment to `local`, and a return of `source`.
+  abbrev pub BuildResult : Local → Rvalue → (source : Operand) → Fragment
+  BuildResult local rvalue source =
+      Given
+        ((is_placed plan local ≡ true) × (source ≡ copy local) × (fits_result plan local ≡ true))
+        (ResultAs (type_repr plan local) rvalue ▹ Leave)
+
+  abbrev pub CallResult :
+      Local → FunctionRef → (arguments : List Operand) (source : Operand) → Fragment
+  CallResult local callee arguments source =
+      Given
+        ((is_placed plan local ≡ true) × (source ≡ copy local) × (fits_result plan local ≡ true))
+        (CallInto plan depth local PointAtOwnResult callee arguments ▹ Leave)
+
+  -- A statement on the variable that stays in the caller's place.
+  abbrev pub OnResult : Statement → Fragment
+  OnResult (assign local rvalue) =
+      Given (is_result plan local ≡ true) (ResultAs (type_repr plan local) rvalue)
+  OnResult (call local callee arguments) =
+      Given (is_result plan local ≡ true)
+        (CallInto plan depth local PointAtOwnResult callee arguments)
+  OnResult (return (copy local)) = Given (is_result plan local ≡ true) Leave
+  OnResult _ = Never

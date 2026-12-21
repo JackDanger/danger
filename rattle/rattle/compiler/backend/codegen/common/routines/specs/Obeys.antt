@@ -1,0 +1,113 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means for a chip to run an `asm fn`'s instructions as the small machine does.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.assembler.specs.Follows use Chip
+from Rattle.x64_refinement.specs.Convention use float_register
+from Rattle.x64_refinement.specs.Instructions use
+    R10, R11, R12, R13, R14, R15, R8, R9, Rax, Rbp, Rbx, Rcx, Rdi, Rdx, Register, Rsi, Rsp
+from RattleAssembly.Calls use Entry, registers_at
+use RattleAssembly.Machine as Asm
+from RattleAssembly.Machine use Instruction, Takes, after_label, jump, jump_if, label, perform
+use RattleAssembly.Operations
+from RattleAssembly.Operations use Condition, Operation, step_of
+use RattleAssembly.State as Regs
+from RattleAssembly.State use Registers
+from RattleFunction.Processor use Cpu, Image, plain
+from RattleLanguage.Bytes use in_range
+from std.Bool use Bool, cond, true
+from std.List use List, ◌∷◌
+from std.Option use some
+from std.Path use ◌≡◌
+
+abbrev pub ours : Register → Regs.Register
+ours Rax = Regs.rax
+ours Rcx = Regs.rcx
+ours Rdx = Regs.rdx
+ours Rbx = Regs.rbx
+ours Rsp = Regs.rsp
+ours Rbp = Regs.rbp
+ours Rsi = Regs.rsi
+ours Rdi = Regs.rdi
+ours R8 = Regs.r8
+ours R9 = Regs.r9
+ours R10 = Regs.r10
+ours R11 = Regs.r11
+ours R12 = Regs.r12
+ours R13 = Regs.r13
+ours R14 = Regs.r14
+ours R15 = Regs.r15
+
+-- The next instruction keeps to its rights, and leaves this memory.
+abbrev pub Leads : (chip : Chip)
+    → Image
+    → (readable writable : ℕ → Bool) → Cpu chip.Registers
+    → (Then : chip.Registers → Type 0) → Asm.Memory
+    → Type 0
+Leads chip image readable writable cpu Then m =
+    chip.MayRun image (plain readable writable) cpu
+    × ((after : Cpu chip.Registers)
+        → chip.Step image (plain readable writable) cpu after
+        → Then after.registers × (after.bytes ≡ m))
+
+abbrev pub AreBytes : Image → Type 0
+AreBytes image = (address n : ℕ) → image.bytes address ≡ some n → n < 256
+
+abbrev pub HasReturn : Image → (address : ℕ) → Type 0
+HasReturn image address =
+    (image.bytes address ≡ some 0xc3) × (in_range image.code address ≡ true) × address + 1 < 2 ^ 47
+
+pub record Obeys (chip : Chip) (image : Image) (start : ℕ) (code : List Instruction) : Type 1 where
+  -- The chip has these registers, and this much of the code is left.
+  pub Before : List Instruction → Registers → chip.Registers → Type 0
+  -- The masks follow the general registers.
+  pub begins : (real : chip.Registers)
+      → chip.program_counter real ≡ start
+      → (general : ℕ → ℕ) × (vector : ℕ → ℕ) × ((k : ℕ) → general k < 2 ^ 64 × vector k < 2 ^ 512)
+        × ((entry : Entry)
+            → ((r : Regs.Register) → entry.general r ≡ general (Regs.number r))
+            → ((n : ℕ) → n < 32 → entry.vector n ≡ vector n)
+            → ((n : ℕ) → n < 8 → entry.mask n ≡ general (16 + n))
+            → Before code (registers_at entry) real)
+  pub general : (rest : List Instruction) (s : Registers) (real : chip.Registers)
+      → Before rest s real
+      → (r : Register) → chip.register real r ≡ s.general (ours r)
+  pub vector : (rest : List Instruction) (s : Registers) (real : chip.Registers)
+      → Before rest s real
+      → (n : ℕ) → n < 8
+      → chip.xmm real (float_register n) ≡ s.vector n % 2 ^ 64
+  pub skips : (n : ℕ) (rest : List Instruction) (s : Registers) (real : chip.Registers)
+      → AreBytes image
+      → Before (label n ∷ rest) s real
+      → Before rest s real
+  pub jumps :
+      (readable writable : ℕ → Bool) (cpu : Cpu chip.Registers) (rest : List Instruction)
+      (s : Registers) (n : ℕ)
+      → AreBytes image
+      → Before (jump n ∷ rest) s cpu.registers
+      → Leads chip image readable writable cpu (Before (after_label n code) s) cpu.bytes
+  pub branches :
+      (readable writable : ℕ → Bool) (cpu : Cpu chip.Registers) (rest : List Instruction)
+      (s : Registers) (c : Condition) (n : ℕ) (is_taken : Bool)
+      → AreBytes image
+      → Before (jump_if c n ∷ rest) s cpu.registers
+      → Operations.test c s.flags ≡ some is_taken
+      → Leads chip image readable writable cpu
+          (Before (cond is_taken (after_label n code) rest) s)
+          cpu.bytes
+  pub performs :
+      (readable writable : ℕ → Bool) (cpu : Cpu chip.Registers) (rest : List Instruction)
+      (s : Registers) (it : Operation) (rights : Asm.Rights) (next : Registers) (m : Asm.Memory)
+      → AreBytes image
+      → Before (perform it ∷ rest) s cpu.registers
+      → ((address : ℕ) → cpu.bytes address < 256)
+      → ((address : ℕ) → rights.Reads address → (readable address ≡ true) × address < 2 ^ 63)
+      → ((address : ℕ) → rights.Writes address → (writable address ≡ true) × address < 2 ^ 63)
+      → Takes rights (step_of it s) cpu.bytes next m
+      → Leads chip image readable writable cpu (Before rest next) m
+  pub returns : (rest : List Instruction) (s : Registers) (real : chip.Registers)
+      → AreBytes image
+      → Before (Asm.ret ∷ rest) s real
+      → HasReturn image (chip.program_counter real)

@@ -1,0 +1,185 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Managing the shadow stack. To switch stacks, RSTORSSP takes a token from the new stack and
+-- SAVEPREVSSP leaves one on the old. In a token, bit 0 marks 64-bit mode, and bit 1 marks the token
+-- that RSTORSSP leaves for SAVEPREVSSP. SDM 1 18.2.5, APM 2 18.10.
+use X86.Base.Address.{Size32Up-wrap}
+use X86.Base.Bits
+use X86.Base.Bits.{Bits}
+use X86.Base.Size.{Size, Size32Up-bits, Size32Up-bytes, Size32Up-size}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  clrssbsyAlignedFirst, clrssbsyKeepsStack, rdsspIn8086Mode, rstorsspAlignedFirst,
+  saveprevsspChecksMode, shadowOrderFree, wrssAlignedFirst, wrussAlignedFirst,
+}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{
+  Bool, Nat, [], addBits, eqBits, eqBool, eqNat, false, modNat, mulNat, subBits, subNat, true, !◌,
+  if◌then◌else◌, ~~~◌, ◌!=◌, ◌#◌, ◌%◌, ◌&&&◌, ◌&&◌, ◌*◌, ◌+◌, ◌-◌, ◌==◌, ◌||◌, ◌∷◌,
+}
+use X86.Insn.ReadWrite.{effectiveAddress, linearStart, readGpr, writeGpr}
+use X86.Machine.Prog.{Unmodelled}
+use X86.Sem.Access.{linearAddress, lockedRmw}
+use X86.Sem.ControlFlow.{
+  addSsp, loadShadow, locateShadow, mayNarrow, setSsp, setTracker, storeShadow,
+}
+use X86.Sem.Fault.{gp, gpIf, mayGpIf, requireCpl0, udIf, udIn8086Mode}
+use X86.Sem.Order.{inTurn, readingAhead}
+use X86.Sem.Registers.{setOnlyFlag}
+use X86.Sem.Segmentation
+use X86.Sem.Sem.{
+  Sem, anyOf, maybe, pure, quirk, raise, raiseIf, regs, scratch, shows, showsIf, stuck,
+  unlessShownIf, void, when, whenShown, withRegs, ◌>>=◌, ◌>>◌,
+}
+use X86.Sem.ShadowFrame.{markToken, takeToken}
+use X86.State.Cet.{Tracker}
+use X86.State.Control.{Flag}
+use X86.State.Interrupt.{ControlFault, Exception}
+use X86.State.Mode.{
+  Regs-addressWidth, Regs-cetControl, Regs-in64BitMode, Regs-in8086Mode, Regs-shadowActive,
+  Regs-shadowEnabled,
+}
+use X86.State.Regs
+use X86.State.Regs.{Regs, Seg}
+use X86.State.Segment
+use X86.State.Segment.{ring0, ring3}
+use X86.State.Translation.AccessKind.{shadowWrite}
+use X86.Syntax.Operand.{Address}
+use X86.Syntax.System.{CetInstr}
+use X86.Syntax.System.CetInstr.{
+  clrssbsy, endbr32, endbr64, incssp, rdssp, rstorssp, saveprevssp, setssbsy, wrss, wruss,
+}
+
+unfoldable pub requireShadowStack : Sem Unit
+requireShadowStack = do udIf (! Regs-shadowActive (← regs))
+
+-- SDM 2B RDSSP does not exclude the 8086 modes.
+unfoldable pub readsShadow : Sem Bool
+readsShadow = do
+  r ← regs
+  if Regs-shadowEnabled r && Regs-in8086Mode r
+      then shows rdsspIn8086Mode
+      else pure (Regs-shadowActive r)
+
+unfoldable pub requireSupervisorShadowStack : Sem Unit
+requireSupervisorShadowStack = do
+  r ← regs
+  udIf (r.cr4.fred || ! Regs-shadowActive (record r { cpl = ring0 }))
+  requireCpl0
+
+-- AMD may raise #GP, even for SS, if the segment cannot be written or has a system type. A writable
+-- one that a host left absent is not modelled. `spareBits` has the present bit (7) and the write
+-- bit (1) only for system and unusable segments.
+unfoldable pub checkOperandSegment : (seg : Seg) → Sem Unit
+checkOperandSegment seg = do
+  r ← regs
+  let s = Regs.segment r seg
+  when (! Regs-in64BitMode r && (← quirk Quirk.narrowCetDiffers)) do
+    let system = Bits.bit s.spareBits 7
+    let absentWritable = ! Segment.readable s && Bits.bit s.spareBits 1
+    mayGpIf (! Segment.writable s || system)
+    when absentWritable (maybe (stuck Unmodelled.system))
+
+-- Alignment is checked first under `first`, else after the first byte or the whole operand. A tag
+-- may be dropped, kept or refused.
+unfoldable pub alignedAddress : (first : Choice) (a : Address) (bytes : Nat) → Sem (Bits 64)
+alignedAddress first a bytes = do
+  checkOperandSegment a.seg
+  whole ← linearStart a
+  when (Bits.toNat whole % bytes != 0) do
+    whenShown first gp
+    void (linearAddress a.seg (← effectiveAddress a) 1 shadowWrite)
+    maybe gp
+  la ← linearAddress a.seg (← effectiveAddress a) bytes shadowWrite
+  when (whole != la) (maybe (raise (Segmentation.fault a.seg)))
+  gpIf (Bits.toNat la % bytes != 0)
+  if whole == la then pure la else anyOf la [ whole ]
+
+-- Where the token that restores `ssp` is kept.
+unfoldable pub tokenSlot : (ssp : Bits 64) → Bits 64
+tokenSlot ssp = (ssp &&& ~~~ 7 # 64) - 8 # 64
+
+unfoldable pub restoreToken : (r : Regs) (ssp : Bits 64) → Bits 64
+restoreToken r ssp = Bits.splice ssp 0 (Bits.ofBool 2 (Regs-in64BitMode r))
+
+unfoldable pub previousToken : (r : Regs) → Bits 64
+previousToken r = Bits.setBit (restoreToken r r.ssp) 1 true
+
+-- CF reports four bytes of padding, which 64-bit code never has.
+unfoldable pub popPadding : Sem Unit
+popPadding = do
+  r ← regs
+  when r.flags.cf
+      do gpIf (Regs-in64BitMode r); gpIf ((← loadShadow 32 r.ssp) != 0 # 32); addSsp (4 # 64)
+
+-- Only APM 3 SAVEPREVSSP checks the mode bit.
+unfoldable pub checkPrevious : (token : Bits 64) → Sem Unit
+checkPrevious token = do
+  r ← regs
+  gpIf (! Bits.bit token 1 || Size32Up-wrap (Regs-addressWidth r) token != token)
+  gpIf (← showsIf saveprevsspChecksMode (Bits.bit token 0 != Regs-in64BitMode r))
+
+unfoldable pub execClrssbsy : (token : Address) → Sem Unit
+execClrssbsy token = do
+  valid ← markToken (← alignedAddress clrssbsyAlignedFirst token 8) false
+  setOnlyFlag Flag.cf (! valid)
+  unlessShownIf clrssbsyKeepsStack (! valid) (setSsp (0 # 64))
+
+unfoldable pub run : CetInstr → Sem Unit
+run endbr32 = do when (! Regs-in64BitMode (← regs)) (setTracker Tracker.idle)
+run endbr64 = do when (Regs-in64BitMode (← regs)) (setTracker Tracker.idle)
+run (rdssp size dst) = do
+  when (← readsShadow)
+      (writeGpr (Size32Up-size size) dst (Bits.zext (Size32Up-bits size) (← regs).ssp))
+run (incssp size count) = do
+  requireShadowStack
+  let ssp = (← regs).ssp
+  let distance = Bits.toNat (← readGpr Size.b8 count) * Size32Up-bytes size
+  let last = ssp + Bits.ofNat 64 (distance - Size32Up-bytes size)
+  void (
+      inTurn shadowOrderFree (loadShadow (Size32Up-bits size) ssp)
+        (loadShadow (Size32Up-bits size) last))
+  addSsp (Bits.ofNat 64 distance)
+run (rstorssp token) = do
+  requireShadowStack
+  la ← alignedAddress rstorsspAlignedFirst token 8
+  r ← regs
+  let previous = previousToken r
+  let valid : Bits 64 → Bool =
+      λ t. Size32Up-wrap (Regs-addressWidth r) t == restoreToken r t && tokenSlot t == la
+  old ← lockedRmw (← locateShadow la 8 shadowWrite) λ t. if valid t then previous else t
+  raiseIf (! valid old) (Exception.controlProtection ControlFault.rstorssp)
+  setSsp la
+  setOnlyFlag Flag.cf (Bits.bit old 2)
+run saveprevssp = do
+  requireShadowStack
+  r ← regs
+  gpIf (Bits.toNat r.ssp % 8 != 0)
+  addSsp (8 # 64)
+  readingAhead [ scratch popPadding ] do
+    token ← loadShadow 64 r.ssp
+    popPadding
+    checkPrevious token
+    storeShadow (Bits.splice token 0 (0 # 2) - 4 # 64) (0 # 32)
+    storeShadow (tokenSlot token) (restoreToken r token)
+run (wrss size dst src) = do
+  requireShadowStack
+  udIf (! (Regs-cetControl (← regs)).wrShStkEn)
+  storeShadow (← alignedAddress wrssAlignedFirst dst (Size32Up-bytes size))
+      (← readGpr (Size32Up-size size) src)
+run (wruss size dst src) = do
+  udIn8086Mode
+  udIf (! (← regs).cr4.cet)
+  requireCpl0
+  withRegs (record (← regs) { cpl = ring3 })
+      do
+        la ← alignedAddress wrussAlignedFirst dst (Size32Up-bytes size)
+        storeShadow la (← readGpr (Size32Up-size size) src)
+run setssbsy = do
+  requireSupervisorShadowStack
+  ssp ← mayNarrow (Table.get (← regs).cet.plSsp ring0)
+  gpIf (Bits.toNat ssp % 8 != 0)
+  takeToken ssp false (Exception.controlProtection ControlFault.setssbsy)
+run (clrssbsy token) = do requireSupervisorShadowStack; execClrssbsy token

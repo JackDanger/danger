@@ -1,0 +1,514 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a use of a constant stands for, and what a constant's own body may do.
+
+ghost {
+  from Rattle.typeck.specs.Ids use Grows, HasCallee, HasError, HasExpr, HasKind, HasSource, HasTys
+};
+ghost { from RattleLemmas.Options use IfSome };
+
+mod blocks;
+mod promotion;
+
+use super::Checker;
+use super::literals::constant_of;
+use crate::context::Context;
+use crate::tree::is_in;
+use crate::{Callee, Error, Expr, ExprKind, Feature, PatternKind};
+use base::{ItemId, SmallVec, Span};
+use types::{
+    Head, Implementation, Initializer, IntTy, ItemKind, Items, LangItem, Origin, Owner, Scalar, Ty,
+    WideBits,
+};
+use walk::{Preorder, Seen};
+
+/// What a body is the body of.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Purpose {
+    Function,
+    /// A constant or a static.
+    Value,
+    /// A const argument or a discriminant.
+    Number,
+}
+
+/// Where following a constant through impls ends.
+#[derive(Clone, Copy)]
+enum Source {
+    Bits(WideBits),
+    /// At a body that depends on no parameter.
+    Written,
+    /// At the method of a returned `impl Trait` that has the caller's parameters.
+    Generic,
+    Parameter(Ty),
+    /// At a trait's constant, whose witness only the caller knows.
+    Witness(ItemId, Ty),
+}
+
+impl Checker<'_> {
+    /// Replaces a constant by its bits or by a parameter, now that its witnesses are known.
+    pub(super) fn settle_constant(&mut self, expr: Expr)
+        requires { HasExpr self.old.cx expr }
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        if matches!(self.cx.kind(expr), ExprKind::Const(id, _) if self.cx.item(id).literal().is_none())
+        {
+            match self.source_of(expr) {
+                Source::Bits(bits) => self.cx.set_kind(expr, constant_of(bits)),
+                Source::Parameter(it) => self.cx.set_kind(expr, ExprKind::ConstParameter(it)),
+                Source::Written | Source::Generic | Source::Witness(..) => {}
+            }
+        }
+    }
+
+    /// A constant or a `const fn` calls only `const fn`s. A constant also depends on no generic
+    /// parameter, unless all that it does is forward one of its impl's, or a constant of a bound.
+    pub(super) fn check_purpose(&mut self, purpose: Purpose, value: Expr)
+        requires { HasExpr self.old.cx value }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        if purpose == Purpose::Function && (!self.is_const_function() || self.is_librarys_own()) {
+            return;
+        }
+        if purpose == Purpose::Value
+            && let Some((Owner::Impl(_), _)) = self.cx.item(self.cx.own_id()).constant()
+            && let Some(initializer) = self.forwarded(value)
+        {
+            return self.cx.set_forwarded(initializer);
+        }
+
+        if let Some((span, error)) = self.first_uncomputable(purpose, Span::new(0, u32::MAX)) {
+            return self.report(span, error);
+        }
+
+        if purpose == Purpose::Value {
+            self.promote_pointed(value);
+            self.promote_kept(value);
+            if self.is_const_function() {
+                self.promote_result(value);
+            }
+        } else if purpose == Purpose::Number {
+            self.cx.add_promoted(self.cx.own_id(), value);
+        }
+    }
+
+    fn first_uncomputable(&mut self, purpose: Purpose, within: Span) -> Option<(Span, Error)>
+        ensures { (self.new.cx ≡ self.old.cx) × IfSome result (λ it. HasError self.new.cx it.1) }
+    {
+        let (mut searched, uncomputed) = (Seen::new(), self.uncomputed_parts(within));
+        for index in 0..self.cx.len() {
+            let expr = self.cx.nth(index);
+            if !is_in(self.cx.span(expr), within) || self.is_plain_number(expr) {
+                continue;
+            }
+            if purpose != Purpose::Function && self.is_generic(expr, &mut searched) {
+                return Some((self.cx.span(expr), Error::GenericConstant));
+            }
+            if purpose == Purpose::Number
+                && matches!(self.cx.kind(expr), ExprKind::Closure(_))
+                && !self.replaced_names.contains(&expr)
+            {
+                return Some((
+                    self.cx.span(expr),
+                    Error::Unsupported(Feature::ClosureInNumber),
+                ));
+            }
+            if is_in_any(self.cx.span(expr), &uncomputed) {
+                continue;
+            }
+            if self.looks_at_address(expr) {
+                return Some((self.cx.span(expr), Error::AddressInConstant));
+            }
+            if needs_run_time(&self.cx, self.cx.kind(expr)) {
+                return Some((self.cx.span(expr), Error::NotConstant));
+            }
+        }
+
+        // Such a pattern calls `PartialEq`.
+        for &(kind, ty, span) in self.cx.all_patterns() {
+            if matches!(kind, PatternKind::Equal(_))
+                && !matches!(self.cx.head(ty), Head::Scalar(_))
+                && is_in(span, within)
+                && !is_in_any(span, &uncomputed)
+            {
+                return Some((span, Error::NotConstant));
+            }
+        }
+        None
+    }
+
+    fn is_plain_number(&self, expr: Expr) -> bool
+        requires { HasExpr self.now.cx expr }
+    {
+        matches!(self.cx.kind(expr), ExprKind::Constant(_))
+            && matches!(self.cx.head(self.cx.ty(expr)), Head::Scalar(_))
+    }
+
+    /// The closures, which nothing calls at compile time, and the calls that never return, such as a
+    /// panic's. Nothing in those can reach a value, so they may do anything.
+    fn uncomputed_parts(&self, within: Span) -> Vec<Span> {
+        let (mut parts, mut endings, mut jumps) = (Vec::new(), Vec::new(), Vec::new());
+        for index in 0..self.cx.len() {
+            let expr = self.cx.nth(index);
+            let span = self.cx.span(expr);
+            match self.cx.kind(expr) {
+                _ if !is_in(span, within) => {}
+                ExprKind::Closure(_) => parts.push(span),
+                ExprKind::Call(..) if self.cx.head(self.cx.ty(expr)) == Head::Never => {
+                    endings.push(span)
+                }
+                ExprKind::Break(..) | ExprKind::Continue(_) | ExprKind::Return(_) => {
+                    jumps.push(span)
+                }
+                _ => {}
+            }
+        }
+
+        for &call in &endings {
+            if !jumps.iter().any(|jump| is_in(*jump, call)) {
+                parts.push(call);
+            }
+        }
+        parts
+    }
+
+    /// The library's private `const fn` may have a path that no constant can take, such as the
+    /// allocator's for a block that isn't empty.
+    fn is_librarys_own(&self) -> bool {
+        self.cx.is_in_library() && !self.cx.item(self.cx.own_id()).is_public()
+    }
+
+    /// Whether this is directly in a static's value or that of a constant with no generics, and not in
+    /// a closure there.
+    pub(super) fn is_in_value(&self) -> bool {
+        let item = self.cx.item(self.cx.own_id());
+        !self.cx.frame().may_return
+            && item.generics().parameters().is_empty()
+            && (item.constant().is_some() || !matches!(item.kind(), ItemKind::Function(_)))
+    }
+
+    fn is_const_function(&self) -> bool {
+        matches!(self.cx.item(self.cx.own_id()).kind(), ItemKind::Function(it) if it.is_const())
+    }
+
+    /// The interpreter's addresses aren't those of the program.
+    fn looks_at_address(&self, expr: Expr) -> bool
+        requires { HasExpr self.now.cx expr }
+    {
+        let (ExprKind::Cast(operand) | ExprKind::Binary(_, operand, _)) = self.cx.kind(expr) else {
+            return false;
+        };
+        let (from, to) = (
+            self.cx.head(self.cx.ty(operand)),
+            self.cx.head(self.cx.ty(expr)),
+        );
+        matches!(from, Head::Pointer { .. } | Head::Function { .. })
+            && matches!(to, Head::Scalar(_))
+    }
+
+    fn forwarded(&mut self, value: Expr) -> Option<Initializer>
+        requires { HasExpr self.old.cx value }
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        match self.source_of(self.without_reborrow(value)) {
+            Source::Parameter(_) if !self.may_forward_parameter(value) => None,
+            Source::Parameter(it) if let Head::Parameter(index) = self.cx.head(it) => Some(
+                Initializer::Parameter(index),
+            ),
+            Source::Witness(id, it) if let Head::Parameter(index) = self.cx.head(it) => Some(
+                Initializer::Forwarded(id, index),
+            ),
+            _ => None,
+        }
+    }
+
+    /// A slice or a `dyn` pointer that is lent as one of its own kind has the same value.
+    fn without_reborrow(&self, value: Expr) -> Expr
+        requires { HasExpr self.now.cx value }
+        ensures { HasExpr self.now.cx result }
+    {
+        match self.cx.kind(value) {
+            ExprKind::Reborrow(lender)
+                if self.cx.head(self.cx.ty(lender)) == self.cx.head(self.cx.ty(value)) => lender,
+            _ => value,
+        }
+    }
+
+    /// A table forwards a const parameter only as a `usize`.
+    fn may_forward_parameter(&self, value: Expr) -> bool
+        requires { HasExpr self.now.cx value }
+    {
+        let item = self.cx.item(self.cx.own_id());
+        let (ItemKind::Const(_), Some((owner, _))) = (item.kind(), item.constant()) else {
+            return true;
+        };
+        !self.cx.items().is_in_table(owner)
+            || self.cx.head(self.cx.ty(value)) == Head::Scalar(Scalar::Int(IntTy::Usize))
+    }
+
+    fn source_of(&mut self, expr: Expr) -> Source
+        requires { HasExpr self.old.cx expr }
+        ensures { (self.new.cx ≡ self.old.cx) × HasSource self.new.cx result }
+    {
+        match self.cx.kind(expr) {
+            ExprKind::ConstParameter(it) => Source::Parameter(it),
+            ExprKind::Const(id, types) => {
+                let arguments = SmallVec::from_slice(self.cx.types(types));
+                self.follow(id, arguments)
+            }
+            _ => Source::Written,
+        }
+    }
+
+    /// A trait's constant needs only its last argument, which is the witness. Forwarding goes to a
+    /// smaller witness, so this ends.
+    fn follow(&mut self, mut id: ItemId, mut arguments: SmallVec<Ty>) -> Source
+        requires { HasTys self.old.cx arguments }
+        ensures { (self.new.cx ≡ self.old.cx) × HasSource self.new.cx result }
+    {
+        'constants: loop {
+            self.cx.note_read(id);
+            if !self.cx.is_item(id) {
+                self.cx.note_flaw();
+                return Source::Written;
+            }
+            let item = self.cx.item(id);
+            let Some((owner, initializer)) = item.constant() else {
+                return self.called_with(arguments.as_slice());
+            };
+
+            if matches!(owner, Owner::Trait(..))
+                && let Some(&witness) = arguments.as_slice().last()
+            {
+                let Head::Impl(impl_id) = self.cx.head(witness) else {
+                    return Source::Witness(id, witness);
+                };
+                if self.cx.items().is_returned_impl(impl_id) {
+                    return Source::Witness(id, witness);
+                }
+                let member = impl_id.child(item.name());
+                self.cx.note_read(member);
+                if !keeps_default(self.cx.items(), impl_id, item.name()) {
+                    id = member;
+                    arguments = SmallVec::from_slice(self.cx.children(witness));
+                    continue;
+                }
+            }
+
+            match initializer {
+                Initializer::Required | Initializer::Written | Initializer::AtEachUse => {
+                    return Source::Written;
+                }
+                Initializer::Bits(bits) | Initializer::Computed(bits) => return Source::Bits(bits),
+                Initializer::Forwarded(other, index) => {
+                    let witness = self.cx.type_at(arguments.as_slice(), index as usize);
+                    id = other;
+                    arguments = SmallVec::from_slice(&[witness]);
+                }
+                Initializer::Parameter(index) => {
+                    let argument = self.cx.type_at(arguments.as_slice(), index as usize);
+                    return match self.cx.head(argument) {
+                        Head::Number(number) => Source::Bits(WideBits::new(number as u128)),
+                        _ => Source::Parameter(argument),
+                    };
+                }
+            }
+        }
+    }
+
+    fn called_with(&self, arguments: &[Ty]) -> Source
+        requires { HasTys self.now.cx arguments.now }
+        ensures { HasSource self.now.cx result }
+    {
+        if self.has_parameter(arguments, &mut Seen::new()) {
+            Source::Generic
+        } else {
+            Source::Written
+        }
+    }
+
+    /// `searched` has the types that earlier calls searched. Drop it once a call says yes.
+    pub(super) fn is_generic(&mut self, expr: Expr, searched: &mut Seen<Ty>) -> bool
+        requires { HasExpr self.old.cx expr }
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        if let ExprKind::Call(Callee::Item(_, types) | Callee::Dyn(_, types), _)
+        | ExprKind::Function(_, types)
+        | ExprKind::Table(types) = self.cx.kind(expr)
+            && self.has_parameter(self.cx.types(types), searched)
+        {
+            return true;
+        }
+        if self.points_to_closure(expr) {
+            return !self
+                .cx
+                .item(self.cx.own_id())
+                .generics()
+                .parameters()
+                .is_empty();
+        }
+        matches!(
+            self.source_of(expr),
+            Source::Generic | Source::Parameter(_) | Source::Witness(..)
+        ) || self.has_parameter(&[self.cx.ty(expr)], searched)
+    }
+
+    /// A closure may depend on the parameters of the function around it, though its type doesn't show them.
+    fn is_generic_by_closure(&mut self, expr: Expr) -> bool
+        requires { HasExpr self.old.cx expr }
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        if !self.involves_closure(expr) {
+            return false;
+        }
+        if self.has_generic_closure.is_none() {
+            self.has_generic_closure = Some(self.find_generic_closure());
+        }
+        self.has_generic_closure == Some(true)
+    }
+
+    fn involves_closure(&self, expr: Expr) -> bool
+        requires { HasExpr self.now.cx expr }
+    {
+        if let ExprKind::Call(Callee::Item(_, types), _)
+        | ExprKind::Function(_, types)
+        | ExprKind::Table(types) = self.cx.kind(expr)
+            && self.any_names_closure(self.cx.types(types))
+        {
+            return true;
+        }
+        self.names_closure(self.cx.ty(expr))
+    }
+
+    /// Any of them counts, since one may capture another.
+    fn find_generic_closure(&mut self) -> bool
+        ensures { self.new.cx ≡ self.old.cx }
+    {
+        let (mut searched, closures) = (Seen::new(), self.closure_spans());
+        for index in 0..self.cx.len() {
+            let expr = self.cx.nth(index);
+            if is_in_any(self.cx.span(expr), &closures)
+                && !self.points_to_closure(expr)
+                && self.is_generic(expr, &mut searched)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn closure_spans(&self) -> Vec<Span> {
+        let mut spans = Vec::new();
+        for index in 0..self.cx.len() {
+            let expr = self.cx.nth(index);
+            if matches!(self.cx.kind(expr), ExprKind::Closure(_)) {
+                spans.push(self.cx.span(expr));
+            }
+        }
+        spans
+    }
+
+    pub(super) fn points_to_closure(&self, expr: Expr) -> bool
+        requires { HasExpr self.now.cx expr }
+    {
+        let ExprKind::Cast(operand) = self.cx.kind(expr) else {
+            return false;
+        };
+        matches!(self.cx.head(self.cx.ty(operand)), Head::Closure(_))
+    }
+
+    fn has_parameter(&self, types: &[Ty], searched: &mut Seen<Ty>) -> bool
+        requires { HasTys self.now.cx types.now }
+    {
+        let mut parts = Preorder::over(types);
+        while let Some(part) = parts.next() {
+            if let Head::Parameter(_) = self.cx.head(part) {
+                return true;
+            }
+            let children = self.cx.children(part);
+            if !children.is_empty() && searched.is_new(self.cx.resolve(part)) {
+                parts.enter(children);
+            }
+        }
+        false
+    }
+}
+
+/// If the constant is a method, the impl then has a function that only calls the default.
+fn keeps_default(items: &Items, impl_id: ItemId, name: &str) -> bool {
+    let (Some(owner), Some(member)) = (items.find(impl_id), items.find_child(impl_id, name)) else {
+        return true;
+    };
+    member.constant().is_none()
+        && matches!(owner.kind(), ItemKind::Impl(it) if it.origin() == Origin::Written)
+}
+
+fn is_in_any(inner: Span, parts: &[Span]) -> bool {
+    parts.iter().any(|outer| is_in(inner, *outer))
+}
+
+/// The calls that make a `&dyn`, a `&mut dyn` or an `extern "C" fn` only put their operands together.
+pub(super) fn is_constructor(cx: &Context, callee: Callee) -> bool
+    requires { HasCallee cx.now callee }
+{
+    let Callee::Item(id, types) = callee else {
+        return false;
+    };
+    if cx.lang(LangItem::ExternFnNew) == Some(id) {
+        return true;
+    }
+    let (method, signature) = cx.signature(id);
+    matches!(signature.owner(), Owner::Trait(owner, _) if cx.lang(LangItem::FromSized) == Some(owner))
+        && is_impl_from(cx, cx.types(types), method.krate())
+}
+
+/// Whether the last argument is an impl that this crate has. Another crate's `from_sized` may do anything.
+fn is_impl_from(cx: &Context, arguments: &[Ty], krate: &str) -> bool
+    requires { HasTys cx.now arguments.now }
+{
+    let Some(&witness) = arguments.last() else {
+        return false;
+    };
+    let Head::Impl(id) = cx.head(witness) else {
+        return false;
+    };
+    matches!(cx.items().find(id), Some(item) if item.krate() == krate)
+}
+
+/// The library is trusted with every intrinsic.
+fn is_const(cx: &Context, callee: Callee) -> bool
+    requires { HasCallee cx.now callee }
+{
+    let Callee::Item(id, _) = callee else {
+        return false;
+    };
+    let (_, signature) = cx.signature(id);
+    if !matches!(signature.implementation(), Implementation::Intrinsic(_)) {
+        return signature.is_const();
+    }
+    cx.is_in_library() || !matches!(cx.items().find(id), Some(item) if sees_memory(item))
+}
+
+/// Whether this is a public operation on addresses or memory, which differ in the interpreter.
+fn sees_memory(intrinsic: &types::Item) -> bool {
+    intrinsic.path().as_str().starts_with("core::operations::")
+        && !matches!(
+            intrinsic.name(),
+            "align_of" | "field_offset" | "forget" | "select" | "size_of" | "transmute"
+        )
+}
+
+fn needs_run_time(cx: &Context, kind: ExprKind) -> bool
+    requires { HasKind cx.now kind }
+{
+    match kind {
+        ExprKind::Call(callee, _) => !is_constructor(cx, callee) && !is_const(cx, callee),
+        ExprKind::OverloadedDeref(_)
+        | ExprKind::OverloadedIndex(..)
+        | ExprKind::Elements(_)
+        | ExprKind::Subslice(..)
+        | ExprKind::ThreadLocal(_) => true,
+        _ => false,
+    }
+}

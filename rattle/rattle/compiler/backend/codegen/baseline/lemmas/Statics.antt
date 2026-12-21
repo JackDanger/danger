@@ -1,0 +1,401 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The steps of writing a static.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Machine use stored
+from Rattle.layout.specs.Shape use multiples
+from Rattle.mir.specs.Parts use fields_before, parts_before
+from Rattle.object.types use contents-Pointer as Pointer
+from Rattle.x64_backend.specs.Statics use
+    Finishes, IsNumberFor, IsRow, Shows, Writes, WritesAlike, WritesFrom, copied_bytes, copies,
+    fields_of, low_bytes, stored_copies, with_copies, with_numbers, with_pointers, with_tag,
+    written_of
+from Rattle.x64_backend.types use
+    statics-Aggregate as Aggregate, statics-Number as Number, statics-Writer as Writer
+from Rattle.x64_refinement.specs.Internal.Frame use ShapeId, Shapes
+from Rattle.x64_refinement.specs.Internal.Statics use
+    AreZero, Holder, IsZero, Reference, WritesConstant, WritesEach, WritesFields, Written,
+    write_number
+from RattleLanguage.Syntax use
+    Constant, Constants, Ty, aggregate_constant, next_constant, no_constants, repeat_constant,
+    scalar_constant
+from RattleLemmas.Proofs.Lists.Appending use get_or-append_from
+from RattleLemmas.Proofs.Quantifiers use
+    All-cons, All-head, All-nil, All-pop, All-push, All-tail, All_weaken
+from RattleLemmas.Proofs.Sorting use All-permutation, IsPermutation-sym
+from RattleLemmas.Quantifiers use All
+from RattleLemmas.Sorting use IsPermutation
+from native.List use
+    get_elem?, get_or, get_or-append, get_or-eq_default, get_or-replicate, length, length-append,
+    length-replicate, replicate
+from native.Nat use suc-mul, zero-mul
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some, some as Some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## Bytes
+
+length-low_bytes : (count n : ℕ) → length (low_bytes count n) ≡ count
+unfolding low_bytes
+length-low_bytes zero _ = refl
+length-low_bytes (suc count) n = ap suc (length-low_bytes count (n / 256))
+
+stored-low_bytes : (count offset n : ℕ) (earlier : ℕ → ℕ) (i j : ℕ)
+    → j < count
+    → i ≡ offset + j
+    → stored count offset n earlier i ≡ get_or (low_bytes count n) j 0
+unfolding stored low_bytes
+stored-low_bytes zero _ _ _ _ _ inside _ = absurd omega
+stored-low_bytes (suc count) offset n earlier i zero _ at = grind_qf only at
+stored-low_bytes (suc count) offset n earlier i (suc j) inside at =
+    grind_qf only (at, stored-low_bytes count (offset + 1) (n / 256) earlier i j omega omega)
+
+length-copied_bytes : (size bits count : ℕ) → length (copied_bytes size bits count) ≡ count * size
+unfolding copied_bytes
+length-copied_bytes size _ zero = sym (zero-mul size)
+length-copied_bytes size bits (suc count) =
+    omega only (length-append (copied_bytes size bits count) (low_bytes size bits),
+      length-copied_bytes size bits count, length-low_bytes size bits, suc-mul count size)
+
+mod _ (size offset bits : ℕ) (earlier : ℕ → ℕ) where
+  copies_keep : (count i : ℕ)
+      → (i < offset) ⊎ (offset + count * size ≤ i)
+      → stored_copies size offset bits count earlier i ≡ earlier i
+  unfolding stored_copies
+  copies_keep zero _ _ = refl
+  copies_keep (suc count) i outside =
+      (stored_writes size (offset + count * size) bits _).keeps i
+        (omega only (outside, suc-mul count size))
+      ∙ copies_keep count i (omega only (outside, suc-mul count size))
+
+  stored-copied_bytes : (count i j : ℕ)
+      → j < count * size
+      → i ≡ offset + j
+      → stored_copies size offset bits count earlier i ≡ get_or (copied_bytes size bits count) j 0
+  unfolding stored_copies copied_bytes
+  stored-copied_bytes zero _ _ inside _ = absurd (omega only (inside, zero-mul size))
+  stored-copied_bytes (suc count) i j inside at =
+      let front = copied_bytes size bits count in
+      let has_length = length-copied_bytes size bits count in
+      let cases : (j < count * size) ⊎ (count * size ≤ j) = omega only in
+      elim cases [
+        | inl before ↦
+            (stored_writes size (offset + count * size) bits _).keeps i (omega only (before, at))
+            ∙ stored-copied_bytes count i j before at
+            ∙ sym (get_or-append front _ 0 j (omega only (before, has_length)))
+        | inr past ↦
+            stored-low_bytes size (offset + count * size) bits _ i (j - count * size)
+              (omega only (inside, past, suc-mul count size)) (omega only (past, at))
+            ∙ sym (get_or-append_from front _ (count * size) j 0 has_length past)
+      ]
+
+zeros_are_zero : (count i : ℕ) → get_or {A = ℕ} (replicate count 0) i 0 ≡ 0
+zeros_are_zero count i =
+    let cases : (i < count) ⊎ (count ≤ i) = omega in
+    elim cases [
+      | inl inside ↦ get_or-replicate 0 0 {i = i} count inside
+      | inr past ↦
+          get_or-eq_default _ 0 {n = i} (omega only (past, length-replicate {A = ℕ} count 0))
+    ]
+
+abbrev Misses : (i : ℕ) → Number → Type 0
+Misses i it = (i < it.offset) ⊎ (it.offset + it.count * it.size ≤ i)
+
+record IsIn (bytes : List ℕ) (it : Number) : Type 0 where
+  fits : it.offset + it.count * it.size ≤ length bytes
+  each : (earlier : ℕ → ℕ) (i : ℕ)
+      → it.offset ≤ i
+      → i < it.offset + it.count * it.size
+      → stored_copies it.size it.offset it.bits it.count earlier i ≡ get_or bytes i 0
+
+-- Unlike `Shows`, this doesn't depend on the numbers' order.
+pub record HasOnly (numbers : List Number) (bytes : List ℕ) : Type 0 where
+  has_each : All (IsIn bytes) numbers
+  has_zeros : (i : ℕ) → All (Misses i) numbers → get_or bytes i 0 ≡ 0
+
+still_in : (bytes more : List ℕ) (numbers : List Number)
+    → All (IsIn bytes) numbers
+    → All (IsIn (bytes ++ more)) numbers
+still_in bytes more = All_weaken (IsIn bytes) (IsIn (bytes ++ more)) λ _ was. record {
+  fits = omega only (was.fits, length-append bytes more);
+  each = λ earlier i low high.
+      was.each earlier i low high
+      ∙ sym (get_or-append bytes more 0 i (omega only (high, was.fits)));
+}
+
+pub has_none : HasOnly [] []
+has_none = record { has_each = All-nil (IsIn []); has_zeros = λ _ _. refl }
+
+pub has_more_zeros : {numbers : List Number} {bytes : List ℕ} (count : ℕ)
+    → HasOnly numbers bytes
+    → HasOnly numbers (bytes ++ replicate count 0)
+has_more_zeros {numbers} {bytes} count was = record {
+  has_each = still_in bytes (replicate count 0) numbers was.has_each;
+  has_zeros = λ i misses.
+      let cases : (i < length bytes) ⊎ (length bytes ≤ i) = omega in
+      elim cases [
+        | inl inside ↦ get_or-append bytes _ 0 i inside ∙ was.has_zeros i misses
+        | inr past ↦ get_or-append_from bytes _ _ i 0 refl past ∙ zeros_are_zero count _
+      ];
+}
+
+pub has_one_more : {numbers : List Number} {bytes : List ℕ} (it : Number)
+    → length bytes ≡ it.offset
+    → HasOnly numbers bytes
+    → HasOnly (numbers ++ [ it ]) (bytes ++ copied_bytes it.size it.bits it.count)
+has_one_more {numbers} {bytes} it is_next was =
+    let more = copied_bytes it.size it.bits it.count in
+    let size : length (bytes ++ more) ≡ it.offset + it.count * it.size =
+      omega only
+        (is_next, length-append bytes more, length-copied_bytes it.size it.bits it.count) in
+    record {
+      has_each =
+          All-push (IsIn (bytes ++ more)) numbers it (still_in bytes more numbers was.has_each)
+            (record {
+              fits = omega only size;
+              each = λ earlier i low high.
+                  stored-copied_bytes it.size it.offset it.bits earlier it.count i (i - it.offset)
+                    (omega only (low, high)) (omega only low)
+                  ∙ sym (get_or-append_from bytes more it.offset i 0 is_next low);
+            });
+      has_zeros = λ i misses.
+          let (earlier, last) =
+            All-pop (Misses i) (numbers ++ [ it ]) numbers (Some it) refl misses in
+          elim last [
+            | inl before ↦
+                get_or-append bytes more 0 i (omega only (before, is_next))
+                ∙ was.has_zeros i earlier
+            | inr past ↦ get_or-eq_default _ 0 {n = i} (omega only (past, size))
+          ];
+    }
+
+shows_over : (bytes : List ℕ) (i : ℕ) (numbers : List Number) (earlier : ℕ → ℕ)
+    → All (IsIn bytes) numbers
+    → (All (Misses i) numbers → earlier i ≡ get_or bytes i 0)
+    → with_numbers numbers earlier i ≡ get_or bytes i 0
+shows_over _ i [] _ _ otherwise = otherwise (All-nil (Misses i))
+shows_over bytes i (it ∷ rest) earlier each otherwise =
+    let cases : Misses i it ⊎ ((it.offset ≤ i) × (i < it.offset + it.count * it.size)) = omega in
+    shows_over bytes i rest (stored_copies it.size it.offset it.bits it.count earlier)
+      (All-tail (IsIn bytes) it rest each)
+      λ misses. elim cases [
+        | inl outside ↦
+            copies_keep it.size it.offset it.bits earlier it.count i outside
+            ∙ otherwise (All-cons (Misses i) it rest outside misses)
+        | inr inside ↦ (All-head (IsIn bytes) it rest each).each earlier i inside.0 inside.1
+      ]
+
+pub shows : {numbers sorted : List Number} {bytes : List ℕ}
+    → IsPermutation numbers sorted
+    → HasOnly sorted bytes
+    → Shows numbers bytes
+shows {numbers} {sorted} {bytes} same has = record {
+  each = λ i. sym (
+      shows_over bytes i numbers (λ _. 0)
+        (All-permutation (IsIn bytes) sorted numbers (IsPermutation-sym same) has.has_each)
+        λ misses. sym (has.has_zeros i (All-permutation (Misses i) numbers sorted same misses)));
+}
+
+one_more_number : (numbers : List Number) (last : Number) (earlier : ℕ → ℕ)
+    → with_numbers (numbers ++ [ last ]) earlier
+      ≡ stored_copies last.size last.offset last.bits last.count (with_numbers numbers earlier)
+one_more_number [] _ _ = refl
+one_more_number (_ ∷ rest) last _ = one_more_number rest last _
+
+pub no_copy_writes : (numbers : List Number) (last : Number)
+    → last.count ≡ 0
+    → WritesAlike (numbers ++ [ last ]) numbers
+unfolding stored_copies
+no_copy_writes numbers last none = record { same = rw (one_more_number numbers last, none) }
+
+pub one_more_copy : (numbers : List Number) (last : Number) (earlier : ℕ → ℕ)
+    → with_numbers (numbers ++ [ record last { count = last.count + 1 } ]) earlier
+      ≡ stored last.size
+          (last.offset + last.count * last.size)
+          last.bits
+          (with_numbers (numbers ++ [ last ]) earlier)
+unfolding stored_copies
+one_more_copy numbers last _ =
+    let more : last.count + 1 ≡ suc last.count = omega in
+    rw (one_more_number numbers (record last { count = last.count + 1 }),
+      one_more_number numbers last, more)
+
+pub one_more_pointer : (pointers : List Pointer) (last : Pointer) (earlier : List Reference)
+    → with_pointers (pointers ++ [ last ]) earlier
+      ≡ record { offset = last.offset; target = last.target; addend = last.addend }
+        ∷ with_pointers pointers earlier
+one_more_pointer [] _ _ = refl
+one_more_pointer (_ ∷ rest) last _ = one_more_pointer rest last _
+
+-- ## Constants
+
+pub one_copy_less : (count less : ℕ) (element : Constant)
+    → count ≡ suc less
+    → copies count element ≡ next_constant element (copies less element)
+unfolding copies
+one_copy_less _ _ element is_more = ap (λ n. copies n element) is_more
+
+pub no_copies : (count : ℕ) (element : Constant) → count ≡ 0 → copies count element ≡ no_constants
+unfolding copies
+no_copies _ element is_zero = ap (λ n. copies n element) is_zero
+
+mod _ (shapes : Shapes) where
+  mutual
+    pub zero_by_parts : (it : Constant) (later : Constants)
+        → AreZero shapes (parts_before it later)
+        → IsZero shapes it × AreZero shapes later
+    zero_by_parts (aggregate_constant _ _ fields) later (outside, parts) =
+        let inside = zero_by_fields fields later parts in ((outside.0, inside.0), inside.1)
+    zero_by_parts (repeat_constant _ _ element) later (outside, parts) =
+        let inside = zero_by_parts element later parts in ((outside.0, inside.0), inside.1)
+    zero_by_parts _ _ parts = parts
+
+    zero_by_fields : (fields later : Constants)
+        → AreZero shapes (fields_before fields later)
+        → AreZero shapes fields × AreZero shapes later
+    zero_by_fields no_constants _ parts = (tt, parts)
+    zero_by_fields (next_constant first rest) later parts =
+        let one = zero_by_parts first (fields_before rest later) parts in
+        let others = zero_by_fields rest later one.1 in ((one.0, others.0), others.1)
+
+  writes_each :
+      (holder : Holder) (element : Constant) (count : ℕ) (offsets : ℕ → Option ℕ) (offset : ℕ)
+      (old new : Written)
+      → WritesFields shapes holder (copies count element) offsets offset old new
+      → WritesEach (WritesConstant shapes holder element) count offsets offset old new
+  unfolding copies
+  writes_each _ _ zero _ _ _ _ same = same
+  writes_each holder element (suc count) offsets offset _ new
+        (inner, middle, has_inner, first, rest) =
+      (inner, middle, has_inner, first,
+        writes_each holder element count (λ index. offsets (suc index)) offset middle new rest)
+
+mod _ {shapes : Shapes} {holder : Holder} where
+  pub writes_zero : {it : Writer} {ty : Ty} {bits offset : ℕ}
+      → bits ≡ 0
+      → Writes shapes holder it it (scalar_constant ty bits) offset
+  writes_zero is_zero = record { writes = inl (is_zero, refl) }
+
+  mod _ {old new : Writer} {offset : ℕ} where
+    pub writes_scalar : {ty : Ty} {bits : ℕ} (shape : ShapeId) (size : ℕ)
+        → shapes.shape ty ≡ some shape
+        → size ≡ shapes.size shape
+        → written_of new ≡ write_number offset size (some bits) (written_of old)
+        → Writes shapes holder old new (scalar_constant ty bits) offset
+    writes_scalar {bits} shape size has_shape is_size wrote = record {
+      writes = inr (shape, has_shape,
+          ap (λ n. write_number offset n (some bits) (written_of old)) (sym is_size) ∙ sym wrote);
+    }
+
+    writes_next :
+        {middle : Writer} {first : Constant} {rest : Constants} {shape : ShapeId}
+        {variant place next : ℕ} (index inner : ℕ)
+        → shapes.offset shape variant index ≡ some inner
+        → place ≡ offset + inner
+        → next ≡ index + 1
+        → Writes shapes holder old middle first place
+        → WritesFrom shapes holder middle new rest offset shape variant next
+        → WritesFrom shapes holder old new (next_constant first rest) offset shape variant index
+    writes_next {middle} {first} index inner has_offset is_place is_next one others = record {
+      writes = λ _ are_offsets. (inner, written_of middle, are_offsets 0 index omega ∙ has_offset,
+          subst (λ at. WritesConstant shapes holder first at (written_of old) (written_of middle))
+            is_place one.writes,
+          others.writes _ λ more other at. are_offsets (suc more) other (omega only (at, is_next)));
+    }
+
+  writes_none : {it : Writer} {offset variant index : ℕ} {shape : ShapeId}
+      → WritesFrom shapes holder it it no_constants offset shape variant index
+  writes_none = record { writes = λ _ _. refl }
+
+  pub writes_repeat : {old new : Writer} {it : Aggregate} {ty : Ty} {count : ℕ} {element : Constant}
+      → Finishes shapes holder old new it
+      → shapes.shape ty ≡ some it.shape
+      → (it.variant ≡ 0) × (it.index ≡ 0) × (fields_of it.fields ≡ copies count element)
+      → Writes shapes holder old new (repeat_constant ty count element) it.offset
+  writes_repeat {it} {count} {element} finishes has_shape (variant, index, are_copies) = record {
+    writes = inr (it.shape, written_of finishes.untagged, has_shape,
+        writes_each shapes holder element count _ _ _ _ (
+          (rw (are_copies, variant, index) at finishes.fields).writes _ λ more other at.
+            let is_more : more ≡ other = omega only at in ap (shapes.offset it.shape 0) is_more),
+        sym (rw variant at finishes.tag));
+  }
+
+  pub finishes_with_tag : {old new : Writer} (it : Aggregate)
+      → fields_of it.fields ≡ no_constants
+      → written_of new ≡ with_tag shapes it.shape it.variant it.offset (written_of old)
+      → Finishes shapes holder old new it
+  finishes_with_tag {old} _ is_empty wrote = record {
+    untagged = old;
+    fields = rw is_empty writes_none;
+    tag = wrote;
+  }
+
+  pub finishes_after_field :
+      {old middle new : Writer} {first : Constant} {place : ℕ} (it : Aggregate) (rest : _)
+      (inner next : ℕ)
+      → fields_of it.fields ≡ next_constant first (fields_of rest)
+      → shapes.offset it.shape it.variant it.index ≡ some inner
+      → place ≡ it.offset + inner
+      → next ≡ it.index + 1
+      → Writes shapes holder old middle first place
+      → Finishes shapes holder middle new (record it { index = next; fields = rest })
+      → Finishes shapes holder old new it
+  finishes_after_field it _ inner _ is_next has_offset is_place is_index one others = record {
+    untagged = others.untagged;
+    fields = rw is_next (writes_next it.index inner has_offset is_place is_index one others.fields);
+    tag = others.tag;
+  }
+
+-- ## An array of one scalar
+
+pub with_last : (numbers : List Number) (last : Number) (earlier : ℕ → ℕ)
+    → with_numbers (numbers ++ [ last ]) earlier
+      ≡ stored_copies last.size last.offset last.bits last.count (with_numbers numbers earlier)
+with_last [] _ _ = refl
+with_last (_ ∷ rest) last _ = with_last rest last _
+
+mod _ (it : Number) (Each : (offset : ℕ) (before after : Written) → Type 0)
+    (writes_one : (offset : ℕ) (before : Written)
+      → Each offset before (write_number offset it.size (some it.bits) before)) where
+  writes_copies : (before : Written) (count done start : ℕ) (offsets : ℕ → Option ℕ)
+      → (done + count ≡ it.count) × (start ≡ done * it.size)
+      → ((index : ℕ) → offsets index ≡ get_elem? (multiples it.size start count) index)
+      → WritesEach Each count offsets it.offset
+          (with_copies it done before)
+          (with_copies it it.count before)
+  unfolding stored_copies
+  writes_copies before zero done _ _ so_far _ =
+      ap (λ n. with_copies it n before) {x = done} {y = it.count} (omega only so_far.0)
+  writes_copies before (suc count) done start offsets so_far are_these = (done * it.size,
+      with_copies it (suc done) before, are_these 0 ∙ ap some so_far.1,
+      writes_one (it.offset + done * it.size) (with_copies it done before),
+      writes_copies before count (suc done) (start + it.size) (λ index. offsets (suc index))
+        (omega only (so_far, suc-mul done it.size)) λ index. are_these (suc index))
+
+pub is_number_for :
+    {shapes : Shapes} {ty scalar : Ty} {shape own : ShapeId} {size count : ℕ} (it : Number)
+    → shapes.shape ty ≡ some shape
+    → shapes.shape scalar ≡ some own
+    → IsRow shapes shape size count
+    → (size ≡ shapes.size own) × (size ≡ it.size) × (count ≡ it.count)
+    → IsNumberFor shapes (repeat_constant ty count (scalar_constant scalar it.bits)) it.offset it
+unfolding stored_copies
+is_number_for {shapes} {scalar = scalar} {shape = shape} {own = own} {count = count} it has_shape
+      has_own row same =
+    record {
+      writes = λ holder before.
+          let after = with_copies it it.count before in
+          let tag = shapes.tag shape in
+          inr (shape, after, has_shape,
+            writes_copies it (WritesConstant shapes holder (scalar_constant scalar it.bits))
+              (λ offset old. inr (own, has_own,
+                ap (λ n. write_number offset n (some it.bits) old) (sym same.0 ∙ same.1)))
+              before count 0 0 (shapes.offset shape 0) (omega only (same.2, zero-mul it.size))
+              λ index. row.offsets index ∙ ap (λ n. get_elem? (multiples n 0 count) index) same.1,
+            ap (λ number. write_number (it.offset + tag.start) tag.size number after)
+              row.has_no_tag);
+    }

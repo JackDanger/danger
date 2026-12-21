@@ -1,0 +1,171 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A row that stays says what it said.
+
+from Prim.Native.Nat use ℕ
+from Rattle.specializer_passes.specs.Sinking use Sinks, returns_here, returns_next, stays, was_exit
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Operand, Place, Rvalue, Statement
+from RattleSpecializer.Code use Instruction, Listing, Op
+from RattleSpecializer.Meaning use
+    Acts, AreOperands, CanRun, Closes, Computes, Copies, Frame, IsOperand, Leaves, Names, PointsTo,
+    Ready, Steps, Target, aborts, an_instance, at, by_folding, by_pointer, calls, computes, copies,
+    exits, faults, local_of, of_constant, of_position, operands_of, returns, sets, steps, stored_to,
+    stores, the_function, to_element, to_field, to_further, variable
+from RattleSpecializer.Proofs.Pairs use each_more
+from RattleTables.Table use IsIn
+from std.Bool use Bool, false, true
+from std.List use List
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+abbrev pub may_change : Op → Bool
+may_change Op.set = true
+may_change Op.exit = true
+may_change _ = false
+
+pub record Sinking : Type 0 where
+  pub old : Frame
+  pub rows : Listing
+  pub sinks : Sinks old.listing rows
+
+mod _ (s : Sinking) where
+  abbrev pub new : Frame
+  new = record s.old { listing = s.rows }
+
+  pub same_row : (here : ℕ) → may_change (at s.old here).op ≡ false → at new here ≡ at s.old here
+  same_row here fixed = elim (s.sinks.rows here) [
+    | stays same ↦ same
+    | returns_here last _ ↦ absurd (grind_qf only (ap may_change last.0, fixed))
+    | returns_next last _ _ ↦ absurd (grind_qf only (ap may_change last.0, fixed))
+    | was_exit _ is _ ↦ absurd (grind_qf only (ap may_change is, fixed))
+  ]
+
+  pub same_as : (here : ℕ) (op : Op)
+      → (at s.old here).op ≡ op
+      → may_change op ≡ false
+      → at new here ≡ at s.old here
+  same_as here _ is fixed = same_row here (ap may_change is ∙ fixed)
+
+  still_plain : (here : ℕ) → (at s.old here).folds ≡ false → (at new here).folds ≡ false
+  still_plain here plain = elim (s.sinks.rows here) [
+    | stays same ↦ ap (λ (it : Instruction). it.folds) same ∙ plain
+    | returns_here _ it ↦ it.2
+    | returns_next _ it _ ↦ it.1
+    | was_exit _ _ it ↦ it.1
+  ]
+
+  pub operand_again : (value : ℕ) (a : Operand) → IsOperand s.old value a → IsOperand new value a
+  operand_again value _ (of_position below plain) = of_position below (still_plain value plain)
+  operand_again _ _ (of_constant own ty found is) = of_constant own ty found is
+
+  operands_again : (start count : ℕ) (operands : List Operand)
+      → AreOperands s.old start count operands
+      → AreOperands new start count operands
+  operands_again _ _ operands (inside, each) = (inside, each_more _ _ _ operands operand_again each)
+
+  step_stays : {value : ℕ} {place : Place}
+      → Steps s.old (at s.old value) place
+      → at new value ≡ at s.old value
+  step_stays {value} (to_field is _) = same_as value _ is refl
+  step_stays {value} (to_element is _ _) = same_as value _ is refl
+  step_stays {value} (to_further is _ _) = same_as value _ is refl
+
+  mutual
+    pointing_again : {value term : ℕ} {place : Place}
+        → PointsTo s.old value term place
+        → PointsTo new value term place
+    pointing_again (by_pointer {value} {pointer = pointer} operand is) =
+        by_pointer (operand_again value pointer operand) is
+    pointing_again (by_folding {value} {place} below folded step typed) =
+        let same = step_stays step in
+        subst (λ (it : Instruction). PointsTo new value it.ty place) same
+          (by_folding below (ap (λ (it : Instruction). it.folds) same ∙ folded)
+            (subst (λ it. Steps new it place) (sym same) (step_again step)) (rw same typed))
+
+    step_again :
+        {step : Instruction} {place : Place} → Steps s.old step place → Steps new step place
+    step_again (to_field p base) = to_field p (pointing_again base)
+    step_again (to_element p base index) =
+        to_element p (pointing_again base) (operand_again _ _ index)
+    step_again (to_further p base count) =
+        to_further p (pointing_again base) (operand_again _ _ count)
+
+  computes_again :
+      (i : Instruction) (op : Op) (e : Rvalue) → Computes s.old i op e → Computes new i op e
+  computes_again _ Op.literal _ it = it
+  computes_again _ Op.size_of _ it = it
+  computes_again _ Op.align_of _ it = it
+  computes_again _ Op.const_value _ it = it
+  computes_again _ Op.get _ it = it
+  computes_again i (Op.unary _) _ (ty, a, is, first, same) =
+      (ty, a, is, operand_again i.a a first, same)
+  computes_again i (Op.binary _) _ (b, second, (ty, a, is, first, same)) =
+      (b, operand_again i.b b second, (ty, a, is, operand_again i.a a first, same))
+  computes_again i Op.cast _ (to, result, (ty, a, is, first, same)) =
+      (to, result, (ty, a, is, operand_again i.a a first, same))
+  computes_again i Op.truncating_cast _ (to, result, (ty, a, is, first, same)) =
+      (to, result, (ty, a, is, operand_again i.a a first, same))
+  computes_again i Op.addr _ (a, first, same) = (a, operand_again i.a a first, same)
+  computes_again i Op.with_addr _ (b, second, (a, first, same)) =
+      (b, operand_again i.b b second, (a, operand_again i.a a first, same))
+  computes_again i Op.construct _ (ty, fields, is, operands, same) =
+      (ty, fields, is, operands_again i.a i.b fields operands, same)
+  computes_again i Op.extract _ (a, first, same) = (a, operand_again i.a a first, same)
+  computes_again i Op.variant_of _ (a, first, same) = (a, operand_again i.a a first, same)
+  computes_again _ Op.load _ (place, points, same) = (place, pointing_again points, same)
+  computes_again _ Op.variant_at _ (place, points, same) = (place, pointing_again points, same)
+  computes_again _ _ _ never = absurd never
+
+  mod _ {here : ℕ} (same : at new here ≡ at s.old here) where
+    copy_again : {it : Statement} → Copies s.old here it → Copies new here it
+    copy_again it = record {
+      source = it.source;
+      old_parts = it.old_parts;
+      new_parts = it.new_parts;
+      is_listed = rw same it.is_listed;
+      are_parts = it.are_parts;
+      same_form = it.same_form;
+      same_counts = it.same_counts;
+      operands = rw same (operands_again _ _ it.new_parts.operands it.operands);
+      is_inside = rw same it.is_inside;
+      mentions = rw same it.mentions;
+      target = it.target;
+    }
+
+    pub act_again : {it : Statement} → Acts s.old here it → Acts new here it
+    act_again (computes {e} it typed) =
+        computes (rw same (computes_again (at s.old here) _ e it)) (rw same typed)
+    act_again (steps it reach typed) = steps (rw same (step_again it)) (rw same reach) typed
+    act_again (sets {a} p inside given) =
+        subst
+          (λ (row : Instruction). Acts new here (Mir.assign (variable new row.c) (Mir.operand a)))
+          same (sets (rw same p) (rw same inside) (rw same (operand_again _ _ given)))
+    act_again (stores {place} {b} p points given) =
+        subst (λ (row : Instruction). Acts new here (Mir.store (stored_to row place) b)) same
+          (stores (rw same p) (rw same (pointing_again points)) (rw same (operand_again _ _ given)))
+    act_again (calls {name} {arguments} p named operands typed) =
+        calls (rw same p) (rw same (name_again named))
+          (rw same (operands_again _ _ arguments operands)) (rw same typed)
+      where
+        name_again : {term : ℕ} {it : _} → Names s.old term it → Names new term it
+        name_again (an_instance id callee p q) = an_instance id callee p q
+        name_again (the_function callee arguments p q each) = the_function callee arguments p q each
+    act_again (copies p it typed) = copies (rw same p) (copy_again it) (rw same typed)
+
+    pub leaving_again : {around : List Target} {ready : Ready} {it : Statement}
+        → Leaves s.old around ready here it
+        → Leaves new around ready here it
+    leaving_again (exits p found among) = exits (rw same p) (rw same found) among
+    leaving_again (returns p a) = returns (rw same p) (rw same (operand_again _ _ a))
+    leaving_again (aborts p) = aborts (rw same p)
+    leaving_again (faults p) = faults (rw same p)
+
+    pub ready_again : (ready : Ready) → CanRun s.old ready here → CanRun new ready here
+    ready_again _ can value listed = can value (rw same at listed)
+
+  pub closes_again : (op : Op) (start position : ℕ)
+      → may_change op ≡ false
+      → Closes s.old op start position
+      → Closes new op start position
+  closes_again op _ position fixed closed = rw (same_as position op closed.0 fixed) closed

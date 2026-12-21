@@ -1,0 +1,275 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Steps that both sides take alike, as they name no private block.
+
+from Prim.Native.Nat use ℕ
+from Rattle.specializer_rules.specs.Following use Side, Widens
+from Rattle.specializer_rules.specs.Lemmas.Steps use source_finishes, source_reserves
+from RattleDenotation.Context use Action, Context
+from RattleDenotation.Denotation use
+    Flow, choose_nans, finish_with, normally, or_fault, reserving, run_action
+from RattleDenotation.Expressions use Locals, holds_of, update
+from RattleDenotation.Operations use Call, Op, abort, for_tables
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use Local, Statement, Ty
+from RattleLanguage.Value use Value, has_nan
+from RattleMirOptimizer.Proofs.Hiding.Confined use
+    Confined, KnowsFlow, KnowsLocals, StaysIn, statement_is_confined
+from RattleMirOptimizer.Proofs.Hiding.Laws use
+    acting, by_one_step, hides_at, hides_bind, hides_fault, hides_pure, keeps_at
+from RattleMirOptimizer.Proofs.Hiding.Relation use
+    Carries, Grows, Hides, Keeps, Known, KnowsValue, Relation, Secrets, Stored, both_choose,
+    both_perform, both_return, knowing, source_faults, stored_after
+from RattleMirOptimizer.Proofs.Locals.Simulation use Fits, finish_with-fits
+from RattleMirOptimizer.Proofs.Promote.Assignments use update-same
+from RattleMirOptimizer.Proofs.Promote.Leaves use assigned, ending, is_leaf, leaf_runs, value_of
+from RattleMirOptimizer.Proofs.Refinement use then
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code, Root, Setting
+from RattleTrees.Node use Choice, choose, fault, map_children, op, ret, ω, ◌⊕◌
+from RattleTrees.Proofs.Tree use fault-bind, node-bind, pure-bind, root-bind, root-node
+from RattleTrees.Tree use node, pure, root, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List
+from std.Logic use inl
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+pub widens_refl : (now : Secrets) → Widens now now.known
+widens_refl _ = record { keeps = λ _ p. p; hides = λ sound. sound }
+
+pub widens_further : {now : Secrets} {more most : Known}
+    → Widens now more
+    → Grows (knowing now more) most
+    → Widens now most
+widens_further first grows = record {
+  keeps = λ id p. grows.keeps id (first.keeps id p);
+  hides = λ _. grows.hides;
+}
+
+-- ## Confined trees
+
+-- The first part of a confined tree is confined, and what follows it starts so.
+confined_first :
+    {A B : Type 0} {P : Known → B → Type 0} {Q : Known → A → Type 0} {known : Known} {t : Code A}
+    (next : A → Code B) (whole : Confined P known (t >>= next))
+    → ((more : Known) (a : A) → StaysIn P whole.Holds more (root (next a)) → Q more a)
+    → Confined Q known t
+confined_first {A} {P} {Q} next whole result = record {
+  Holds = Holds;
+  start = whole.start;
+  stays = λ now u h.
+      by_root now (root u)
+        (subst (StaysIn P whole.Holds now) (root-bind u next) (whole.stays now (u >>= next) h));
+}
+  where
+    Holds : Known → Code A → Type 0
+    Holds now u = whole.Holds now (u >>= next)
+
+    by_root :
+        (now : Known) (n : Root A) → StaysIn P whole.Holds now (then n next) → StaysIn Q Holds now n
+    by_root now (ret a) h = result now a h
+    by_root _ fault _ = tt
+    by_root _ (choose _ _) h = h
+    by_root _ (op _ _) h = h
+
+mod _ (context : Context) (types : List Ty) where
+  -- The value names only known blocks, if it can be assigned.
+  abbrev pub KnowsResult : Option Local → Known → Value → Type 0
+  KnowsResult (some x) known value = Fits context types x value → KnowsValue known value
+  KnowsResult none _ _ = Unit
+
+  pub value_is_confined : (it : Statement) (locals : Locals) (known : Known)
+      → is_leaf it ≡ true
+      → KnowsLocals known locals
+      → Confined
+          (KnowsResult (assigned it))
+          known
+          (value_of context (bind (assigned it) (get_elem? types)) it locals)
+  value_is_confined it locals known leaf h =
+      let whole =
+        subst (Confined KnowsFlow known) (leaf_runs context types it locals leaf)
+          (statement_is_confined context types it locals known h) in
+      confined_first (ending context types (assigned it) locals) whole
+        (at_end whole.Holds (assigned it))
+    where
+      at_end :
+          (Holds : Known → Code Flow → Type 0) (target : Option Local) (more : Known)
+          (value : Value)
+          → StaysIn KnowsFlow Holds more (root (ending context types target locals value))
+          → KnowsResult target more value
+      at_end _ none _ _ _ = tt
+      at_end Holds (some x) more value stays = λ fit.
+          subst (StaysIn KnowsFlow Holds more)
+            (ap root (finish_with-fits context types locals x value fit) ∙ root-node _) stays x
+            value (update-same locals x x value refl)
+
+abbrev Later : {A : Type 0} → Secrets → (Known → A → Type 0) → Relation A A
+Later now Holds it a b =
+    (a ≡ b) × (more : Known) × (it ≡ knowing now more) × Widens now more × Holds more b
+
+mod _ {setting : Setting} {A : Type 0} {P : Known → A → Type 0} {now : Secrets} {t : Code A}
+    (confined : Confined P now.known t) where
+  keeps_itself : (more : Known) (n : Root A)
+      → Widens now more
+      → StaysIn P confined.Holds more n
+      → Keeps setting (Later now P) (Later now confined.Holds) (knowing now more) n n
+  keeps_itself _ fault _ _ = source_faults _ fault
+  keeps_itself more (ret a) widens h = both_return _ a a (refl, more, refl, widens, h)
+  keeps_itself more (choose arity next) widens h =
+      both_choose _ arity arity next next (λ c. c) λ c. (refl, more, refl, widens, h c)
+  keeps_itself _ (op o next) widens h = both_perform _ o next next h.0 λ most answer grows known.
+      (refl, most, refl, widens_further widens grows, h.1 most answer grows.keeps known)
+
+  hides_itself : Hides setting (Later now P) now t t
+  hides_itself = record {
+    Related = Later now confined.Holds;
+    start = (refl, now.known, refl, widens_refl now, confined.start);
+    keeps = λ _ _ u (same, more, is, widens, h).
+        subst (λ it. Keeps setting (Later now P) (Later now confined.Holds) it _ (root u)) (sym is)
+          (keeps_at (ap root same) refl
+            (keeps_itself more (root u) widens (confined.stays more u h)));
+  }
+
+  -- Both start with the same tree.
+  pub both_run : {B C : Type 0} {Q : Relation B C} (f : A → Code B) (g : A → Code C)
+      → ((more : Known) (a : A)
+          → Widens now more
+          → P more a
+          → Hides setting Q (knowing now more) (f a) (g a))
+      → Hides setting Q now (t >>= f) (t >>= g)
+  both_run {Q} f g next = hides_bind hides_itself λ _ _ b (same, more, is, widens, h).
+      subst₂ (λ it a. Hides setting Q it (f a) (g b)) (sym is) (sym same) (next more b widens h)
+
+mod _ {setting : Setting} {A B C : Type 0} {P : Known → A → Type 0} {Q : Relation B C}
+    {now : Secrets} (k : ℕ → Code A) (f : ℕ → Code B) (g : ℕ → Code C)
+    (next : (nans : ℕ)
+      → Confined P now.known (k nans)
+      → Hides setting Q now (f nans) (g nans)) where
+  choosing : (chooses : Bool)
+      → let first : Code ℕ = cond chooses (node (choose ω pure)) (pure 0) in
+        Confined P now.known (first >>= k) → Hides setting Q now (first >>= f) (first >>= g)
+  choosing false whole =
+      hides_at (pure-bind 0 f) (pure-bind 0 g)
+        (next 0 (subst (Confined P now.known) (pure-bind 0 k) whole))
+  choosing true whole =
+      let stays =
+        subst (StaysIn P whole.Holds now.known)
+          (root-bind (node (choose ω pure)) k ∙ ap (λ n. then n k) (root-node (choose ω pure)))
+          (whole.stays now.known _ whole.start) in
+      by_one_step {w = λ _. now}
+        (λ (nans : ℕ). hides_at (pure-bind nans f) (pure-bind nans g) (
+          next nans (
+            subst (Confined P now.known) (pure-bind nans k)
+              (record { Holds = whole.Holds; start = stays nans; stays = whole.stays }))))
+        (root-bind _ f ∙ ap (λ n. then n f) (root-node (choose ω pure)))
+        (root-bind _ g ∙ ap (λ n. then n g) (root-node (choose ω pure)))
+        λ _ later _. both_choose now ω ω _ _ (λ c. c) later
+
+  -- Both choose the same bits for a value's NaNs.
+  pub both_choose_nans : (found : Option Value)
+      → Confined P now.known (choose_nans found >>= k)
+      → Hides setting Q now (choose_nans found >>= f) (choose_nans found >>= g)
+  both_choose_nans found = choosing (holds_of found has_nan)
+
+-- ## One action
+
+abbrev pub aborts : Option Action → Bool
+aborts (some (op (inl (abort _)) _)) = true
+aborts _ = false
+
+abbrev pub left_by : Option Action → Secrets → Option Stored
+left_by (some (op o _)) now = stored_after o now
+left_by _ now = now.known.stored
+
+mod _ {P : Known → Value → Type 0} {known : Known} where
+  pub action_stays : (action : Action) (confined : Confined P known (run_action (some action)))
+      → StaysIn P confined.Holds known (map_children or_fault action)
+  action_stays action confined =
+      subst (StaysIn P confined.Holds known) (root-node (map_children or_fault action))
+        (confined.stays known _ confined.start)
+
+  pub result_stays :
+      {t : Code Value} (confined : Confined P known t) (more : Known) (found : Option Value)
+      (value : Value)
+      → confined.Holds more (or_fault found)
+      → found ≡ some value
+      → P more value
+  result_stays confined more _ value h is =
+      subst (StaysIn P confined.Holds more)
+        (ap (λ it. root (or_fault it)) is ∙ root-node (ret value)) (confined.stays more _ h)
+
+mod _ {setting : Setting} {B C : Type 0} {Q : Relation B C} (f : Value → Code B)
+    (g : Value → Code C) where
+  both_get : {now : Secrets} (found : Option Value)
+      → ((value : Value) → found ≡ some value → Hides setting Q now (f value) (g value))
+      → Hides setting Q now (or_fault found >>= f) (or_fault found >>= g)
+  both_get none _ = hides_at refl (fault-bind g) hides_fault
+  both_get (some value) next = hides_at (pure-bind value f) (pure-bind value g) (next value refl)
+
+  pub both_act_once : {P : Known → Value → Type 0} {now : Secrets} (action : Option Action)
+      → Confined P now.known (run_action action)
+      → ((more : Known) (value : Value)
+          → Widens now more
+          → P more value
+          → aborts action ≡ false
+          → Carries (left_by action now) more
+          → Hides setting Q (knowing now more) (f value) (g value))
+      → Hides setting Q now (run_action action >>= f) (run_action action >>= g)
+  both_act_once none _ _ = hides_at refl (fault-bind g) hides_fault
+  both_act_once (some fault) _ _ = hides_at refl (fault-bind g) hides_fault
+  both_act_once {now} (some (ret value)) confined next =
+      hides_at (pure-bind value f) (pure-bind value g)
+        (next now.known value (widens_refl now) (action_stays (ret value) confined) refl λ _ p. p)
+  both_act_once {now} (some (choose arity k)) confined next =
+      let first : Root Value = choose arity λ c. or_fault (k c) in
+      by_one_step {w = λ _. now}
+        (λ (c : Choice arity). both_get (k c) λ value is.
+          next now.known value (widens_refl now)
+            (result_stays confined now.known (k c) value (action_stays (choose arity k) confined c)
+              is)
+            refl λ _ p. p)
+        (root-bind _ f ∙ ap (λ n. then n f) (root-node first))
+        (root-bind _ g ∙ ap (λ n. then n g) (root-node first))
+        λ _ later _. both_choose now arity arity _ _ (λ c. c) later
+  both_act_once {now} (some (op o k)) confined next =
+      let first : Root Value = op o λ answer. or_fault (k answer) in
+      let stays = action_stays (op o k) confined in
+      hides_at (node-bind first f) (node-bind first g) (
+        acting o _ _ stays.0 λ more answer grows replied carries. both_get (k answer) λ value is.
+          next more value (widens_further (widens_refl now) grows)
+            (result_stays confined more (k answer) value (stays.1 more answer grows.keeps replied)
+              is)
+            (is_answered o k answer) carries)
+    where
+      is_answered : (it : (Op ⊕ Call).Operation) (result : (Op ⊕ Call).Answer it → Option Value)
+          → (Op ⊕ Call).Answer it
+          → aborts (some (op it result)) ≡ false
+      is_answered (inl (abort _)) _ never = absurd never
+      is_answered _ _ _ = refl
+
+-- ## Ends
+
+-- The old side faults, perhaps once it has asked for tables.
+pub faults_after_asking :
+    {setting : Setting} {A B : Type 0} {Q : Relation A B} {now : Secrets} {t : Code A} {s : Code B}
+    (needed : Bool)
+    → s ≡ node fault
+    → Hides setting Q now t (reserving needed for_tables s)
+faults_after_asking false faults = hides_at refl faults hides_fault
+faults_after_asking true faults =
+    source_reserves for_tables refl λ _ _ _. hides_at refl faults hides_fault
+
+pub both_finish :
+    {setting : Setting} {Q : Relation Flow Flow} {now : Secrets} (new old : Side) (l m : Locals)
+    (x y : Local) (value : Value)
+    → (Fits old.context old.types y value
+        → Fits new.context new.types x value
+          × Q now (normally (update l x value)) (normally (update m y value)))
+    → Hides setting Q now
+        (finish_with new.context new.types l x value)
+        (finish_with old.context old.types m y value)
+both_finish new old l m x y value next = source_finishes old m y value λ fit.
+    hides_at (finish_with-fits new.context new.types l x value (next fit).0) refl
+      (hides_pure _ _ (next fit).1)

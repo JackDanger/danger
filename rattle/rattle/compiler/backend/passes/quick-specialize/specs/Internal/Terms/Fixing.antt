@@ -1,0 +1,147 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The code of a function that reads a trait's constant, at a known impl.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌
+use Rattle.mir.specs.Items
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.specs.Types.Items.ItemDeclaration use Declaration
+from Rattle.mir.specs.Types.Items.ItemFunction use Function
+from Rattle.mir.specs.Types.Items.ItemStatic use Static
+from Rattle.mir.types use item-Declaration as Declaration-variants, ty-Ty as Ty
+from Rattle.mir_library.specs.Reader use IsReader
+from Rattle.mir_library.types use reader-Reader as Reader
+from Rattle.specializer.specs.Internal.Core use Core, Seen, a_static, bodies_of
+from Rattle.specializer.specs.Internal.Graph use
+    CanOpen, Follows, HasCode, HasTemplate, HasValues, Holds, IsFixedIfReader
+from Rattle.specializer.specs.Internal.Ready use own_program
+from Rattle.specializer.specs.Internal.Results use Becomes
+from Rattle.specializer.specs.Internal.Terms.Constants use IsWord, held_of
+from Rattle.specializer.specs.Internal.Terms.Table use IsTable, function_of, no_index
+from Rattle.specializer.specs.Types.CodeStore use Store
+from Rattle.specializer.specs.Types.Graph use Graph
+from Rattle.specializer.specs.Types.Terms use Terms
+from Rattle.specializer.types use
+    code-Code as Code, code-Op as Op, graph-Record as Record, graph-constants-Settled as Settled,
+    graph-constants-Value as Value, lender-Lender as Lender, table-Span as Span,
+    terms-constants-Held as Held
+from RattleDenotation.Constants use constant_of
+from RattleDenotation.Program use Program
+from RattleLanguage.Options use bind
+from RattleLanguage.Syntax use skip
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Callee
+from RattleLemmas.Options use IfSome, MatchOption
+from RattleMirOptimizer.Constants use HoldsConstant
+from RattleTables.Table use IsIn
+from native.List use get_elem?, length
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Option use Option as Maybe, none as None, some, some as Some
+from std.Path use ◌≡◌
+
+pub record IsEmptied (written decoded : Function) (reader : Reader) : Type 0 where
+  pub only_reads : IsReader written reader
+  pub is_generic : ¬ (written.generics.parameter_count ≡ 0)
+  pub same_generics : decoded.generics ≡ written.generics
+  pub is_emptied : Items.function_of decoded ≡ record (Items.function_of written) { body = skip }
+
+abbrev pub IsToDecode : (written plain decoded : Function) → Maybe Reader → Type 0
+IsToDecode written plain decoded reader =
+    MatchOption reader (decoded ≡ plain) (IsEmptied written decoded)
+
+-- ## Steps
+
+pub record IsHeldFor (terms : Terms) (instance : ℕ) (reader : Reader) (it : Held) : Type 0 where
+  pub is_found : (declarations : Declarations) (callee : Callee)
+      → IsTable declarations terms
+      → function_of terms instance ≡ some callee
+      → bind
+          (get_elem? callee.generic_args reader.witness)
+          (λ witness. constant_of declarations witness reader.trait_id reader.index)
+        ≡ some (held_of it)
+  pub is_word : IsWord it
+
+abbrev pub IsValueFor : List (ℕ × Seen) → Held → Value → Type 0
+IsValueFor _ (Held.Number n) it = (it.ty ≡ Ty.Usize) × (it.bits ≡ n)
+IsValueFor read (Held.Static id) it =
+    (item : Static) × IsIn (id, a_static (Declaration-variants.Static item)) read
+    × (item.id ≡ id)
+    × HoldsConstant (Items.static_of item) (ty_of it.ty) it.bits
+
+abbrev pub MayAddStatic : (old new : List (ℕ × Seen)) → Type 0
+MayAddStatic old new =
+    (new ≡ old) ⊎ ((id : ℕ) × (it : Declaration) × (new ≡ old ++ [ (id, a_static it) ]))
+
+pub record Fetches (old new : Graph) (held : Held) (result : Maybe Value) : Type 0 where
+  pub is : Becomes old new λ it. record it { read = bodies_of new }
+  pub adds : MayAddStatic (bodies_of old) (bodies_of new)
+  pub value : IfSome result (IsValueFor (bodies_of new) held)
+
+pub record IsReturn (old new : Store) (ty bits : ℕ) (code : Code) : Type 0 where
+  pub has_room : length old.constants < 2 ^ 31
+  pub is : new ≡ record old {
+    constants = old.constants ++ [ record { bits = bits; ty = ty; size_of = no_index } ];
+    instructions = old.instructions ++ [
+      record { op = Op.Return; flags = 1; ty = 0; a = 2 ^ 31 + length old.constants; b = 0; c = 0 },
+    ];
+  }
+  pub rows : (code.instructions.start ≡ length old.instructions) × (code.instructions.len ≡ 1)
+  pub variables : (code.variables.start ≡ 0) × (code.variables.len ≡ 0)
+  pub header : (code.parameter_count ≡ 0) × (code.result ≡ ty)
+  pub quiet : code.sleeps ≡ false
+
+abbrev pub WritesReturn : (old new : Store) (ty bits : ℕ) → Maybe Code → Type 0
+WritesReturn old new ty bits result = MatchOption result (new ≡ old) (IsReturn old new ty bits)
+
+pub record AddsCode (old new : Graph) (code : Code) (index : ℕ) : Type 0 where
+  pub is_last : index ≡ length old.codes
+  pub is_index : ¬ (index ≡ no_index)
+  pub is : Becomes old new λ it. record it { codes = it.codes ++ [ code ] }
+
+-- ## Records
+
+abbrev pub CanFix : Core → Program → (id : ℕ) → Span → Type 0
+CanFix it program id values =
+    (own : Record)
+    → get_elem? it.records id ≡ some own
+    → HasValues it program.declarations (record own { values = values })
+
+abbrev pub CanSettle : Lender → Core → (id : ℕ) (has_values : Bool) → Span → Type 0
+CanSettle lender it id has_values values =
+    has_values ≡ true → CanFix it (own_program lender) id values
+
+abbrev pub OnlyReads : Core → (id : ℕ) → Reader → Type 0
+OnlyReads it id reader =
+    (own : Record) (found : HasTemplate it own.instance)
+    → get_elem? it.records id ≡ some own
+    → found.template.reader ≡ Some reader
+
+-- As `GoesIf`, for a claim about code.
+pub record Makes (lender : Lender) (old new : Core) (Premise : Program → Type 0)
+    (P : Program → Type 1) : Type 1 where
+  pub at : (program : Program)
+      → Holds old program
+      → CanOpen lender old program × Premise program
+      → P program × Holds new program × Follows old new × (new.rest.lasting ≡ None)
+
+pub record Fixes (old new : Core) (id : ℕ) (result : Maybe ℕ) (program : Program) : Type 1 where
+  pub evaluated : new.evaluated ≡ old.evaluated
+  pub code : (own : Record)
+      → get_elem? old.records id ≡ some own
+      → IfSome result λ code. HasCode new program (record own { code = code }) × ¬ (code ≡ no_index)
+
+pub record Settles (old new : Core) (id : ℕ) (has_values : Bool) (it : Settled) (program : Program)
+    : Type 1 where
+  pub evaluated : new.evaluated ≡ old.evaluated
+  pub usable : it.is_usable ≡ true → has_values ≡ true
+  pub code : (own : Record)
+      → get_elem? old.records id ≡ some own
+      → ¬ (it.code ≡ no_index)
+      → HasCode new program (record own { code = it.code })
+  pub fixed : (own : Record)
+      → get_elem? old.records id ≡ some own
+      → it.is_usable ≡ true
+      → IsFixedIfReader new (record own { code = it.code; is_fixed = it.is_fixed })

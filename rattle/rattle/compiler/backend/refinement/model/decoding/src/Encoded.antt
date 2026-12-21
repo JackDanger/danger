@@ -1,0 +1,87 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the readers work on: an instruction's fields, and what AVX-512 adds to them.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌≤◌
+from RattleX86Decoding.Addresses use ReadsAddress, decoder_state
+from RattleX86Decoding.Fields use
+    Fields, IsEncodedBy, Operand, has_modrm, in_memory, in_register, no_modrm
+from RattleX86Decoding.Heads use IsPlain
+from X86.Config.Config use CpuModel-has
+from X86.Decode.DecodeM use ModrmAddress, PrefixField, TupleType, TupleType-unscaled, eqTupleType
+from X86.Decode.Head use Head, modOf, regOf, rmOf
+from X86.Init use Bool, List, false, none, some, true, if◌then◌else◌, ◌==◌, ◌||◌, ◌≡◌
+from X86.Std.List use all
+from X86.Syntax.Operand use Address, Encoding, eqEncoding
+from native.Bool use ltb
+from std.Logic use ◌≢◌
+
+pub record Encoded : Type 0 where
+  pub fields : Fields
+  -- The register in VEX or EVEX.
+  pub vvvv : ℕ
+  -- Each register's number is below its limit, which has to compute: 8 for a mask, 16 for a
+  -- general register and 32 for a vector.
+  pub reg_limit : ℕ
+  pub vvvv_limit : ℕ
+  pub operand_limit : ℕ
+  -- Whether the address is known to be the same however a displacement of one byte is scaled.
+  pub is_never_scaled : Bool
+
+-- An instruction without EVEX, which may still name masks.
+abbrev pub with_limits : (reg vvvv operand : ℕ) → Fields → Encoded
+with_limits reg vvvv operand fields = record {
+  fields = fields;
+  vvvv = fields.head.vvvv;
+  reg_limit = reg;
+  vvvv_limit = vvvv;
+  operand_limit = operand;
+  is_never_scaled = false;
+}
+
+-- ## When it agrees with the bytes
+
+abbrev pub IsBelow : Head → (number limit : ℕ) (is_low : Bool) → Type 0
+IsBelow head number limit is_low =
+    number < limit × (is_low ≡ true → (head.rex || ltb number 4) ≡ true)
+
+mod _ (it : Encoded) where
+  abbrev pub NamesReg : Type 0
+  NamesReg =
+      (regOf it.fields.modrm ≡ it.fields.reg % 8)
+      × (regOf it.fields.modrm + it.fields.head.r ≡ it.fields.reg)
+      × IsBelow it.fields.head it.fields.reg it.reg_limit it.fields.is_reg_low
+
+  abbrev pub suits : TupleType → Bool
+  suits tuple = it.is_never_scaled || tuple == TupleType-unscaled
+
+  abbrev pub NamesAddress : ModrmAddress → Address → Type 0
+  NamesAddress parts address =
+      let fields = it.fields in
+      let state = decoder_state fields.cpu fields.has_apx fields.head (some fields.modrm) none in
+      (tuple : TupleType) (unused : List PrefixField)
+      → suits tuple ≡ true
+      → ReadsAddress (record (state unused) { tuple = tuple }) fields.after_modrm parts address
+          fields.immediate_bytes
+
+  -- EVEX has a vector's fifth bit in `x`.
+  abbrev pub NamesOperand : Operand → Type 0
+  NamesOperand no_modrm = Unit
+  NamesOperand (in_register number) =
+      let head = it.fields.head in
+      (modOf it.fields.modrm ≡ 3)
+      × (rmOf it.fields.modrm + head.b ≡ number % 16)
+      × ((if head.encoding == Encoding.evex then 2 * head.x else 0) ≡ number / 16 * 16)
+      × (it.operand_limit ≤ 8 → rmOf it.fields.modrm ≡ number)
+      × IsBelow head number it.operand_limit it.fields.is_operand_low
+      × (it.fields.after_modrm ≡ it.fields.immediate_bytes)
+  NamesOperand (in_memory parts address) = (modOf it.fields.modrm ≢ 3) × NamesAddress parts address
+
+pub record IsReadable (it : Encoded) : Type 0 where
+  pub features : all it.fields.features (CpuModel-has it.fields.cpu) ≡ true
+  pub head : IsPlain it.fields.head
+  pub vvvv : (it.fields.head.vvvv + it.fields.head.v4 ≡ it.vvvv) × it.vvvv < it.vvvv_limit
+  pub reg : has_modrm it.fields.operand ≡ true → NamesReg it
+  pub operand : NamesOperand it it.fields.operand
+  pub immediate : IsEncodedBy it.fields.immediate it.fields.immediate_bytes

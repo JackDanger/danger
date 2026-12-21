@@ -1,0 +1,167 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Each argument takes one slot, so its index says which.
+
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Instructions use Rsp
+from Rattle.assembler.specs.Machine use Core, load
+from Rattle.x64_refinement.specs.Convention use
+    HasArgument, HasArguments, Signature, Taken, after_argument, after_arguments, by_address,
+    in_word, next_word, slot_word, type_of, word_passing, word_register
+from RattleDenotation.Context use Context, has_type, have_types
+from RattleFunction.Processor use Encoding, Setting
+from RattleFunction.Proofs.Blocks use by_test
+from RattleLanguage.Layout use scalar_layout
+from RattleLanguage.Syntax use Ty, i128, u128
+from RattleLanguage.Target use x86_64
+from RattleLanguage.Types use Concrete, Declarations, scalar
+from RattleLanguage.Value use Value
+from RattleMini.Objects use size
+from RattleMini.Statements.Calls use is_word
+from RattleMiniProof.Objects.Layouts use size_found
+from native.Bool use ltb
+from native.List use get_elem?, length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+pub passing_of : (ty : Concrete) → word_passing ty ≡ cond (is_word ty) in_word by_address
+passing_of (scalar (Ty.int u128)) = refl
+passing_of (scalar (Ty.int i128)) = refl
+passing_of (scalar (Ty.int _)) = refl
+passing_of (scalar _) = refl
+passing_of _ = refl
+
+scalar_is_small : (ty : Ty) (layout : RattleLanguage.Layout.Layout)
+    → is_word (scalar ty) ≡ true
+    → scalar_layout x86_64 ty ≡ some layout
+    → layout.size ≤ 8
+scalar_is_small (Ty.int own) layout is found =
+    let same =
+      ap (λ (it : RattleLanguage.Layout.Layout). it.size) (some-injective _ layout found) in
+    grind_qf only (is, same)
+scalar_is_small (Ty.float _) layout is found =
+    let same =
+      ap (λ (it : RattleLanguage.Layout.Layout). it.size) (some-injective _ layout found) in
+    grind_qf only same
+scalar_is_small (Ty.maybe_nan _) layout is found =
+    let same =
+      ap (λ (it : RattleLanguage.Layout.Layout). it.size) (some-injective _ layout found) in
+    grind_qf only same
+scalar_is_small _ layout is found = grind_qf only found
+
+pub word_is_small : (declarations : Declarations)
+    → declarations.target ≡ x86_64
+    → (ty : Concrete) (n : ℕ) → is_word ty ≡ true
+    → size declarations ty ≡ some n
+    → n ≤ 8
+word_is_small declarations is_for_x86 (scalar ty) n is found =
+    let (layout, has_layout, same) = size_found declarations (scalar ty) n found in
+    omega only (same,
+      scalar_is_small ty layout is
+        (ap (λ target. scalar_layout target ty) (sym is_for_x86) ∙ has_layout))
+word_is_small _ _ _ _ never _ = absurd (cc only never)
+
+abbrev pub taken_at : (index : ℕ) → Taken
+taken_at index = record { words = min index 6; floats = 0; stack = index - 6 }
+
+abbrev pub passings : List Value → List Rattle.x64_refinement.specs.Convention.Passing
+passings = map λ value. word_passing (type_of value)
+
+takes_word : (index : ℕ) → after_argument in_word (taken_at index) ≡ taken_at (suc index)
+takes_word index =
+    let with = λ (words stack : ℕ). record (taken_at 0) { words = words; stack = stack } in
+    by_test (ltb (min index 6) 6)
+      (λ holds.
+        let words : min index 6 + 1 ≡ min (suc index) 6 = grind_qf only holds in
+        let stack : index - 6 ≡ suc index - 6 = grind_qf only holds in
+        rw holds λ i. with (words i) (stack i))
+      λ fails.
+        let words : min index 6 ≡ min (suc index) 6 = grind_qf only fails in
+        let stack : index - 6 + 1 ≡ suc index - 6 = grind_qf only fails in
+        rw fails λ i. with (words i) (stack i)
+
+takes_one : (ty : Concrete) (index : ℕ)
+    → after_argument (word_passing ty) (taken_at index) ≡ taken_at (suc index)
+takes_one ty index =
+    ap (λ it. after_argument it (taken_at index)) (passing_of ty) ∙ either (is_word ty)
+  where
+    either : (test : Bool)
+        → after_argument (cond test in_word by_address) (taken_at index) ≡ taken_at (suc index)
+    either true = takes_word index
+    either false = takes_word index
+
+pub takes_all : (values : List Value) (index : ℕ)
+    → after_arguments (passings values) (taken_at index) ≡ taken_at (index + length values)
+takes_all [] index = ap taken_at {x = index} {y = index + 0} (omega only)
+takes_all (first ∷ rest) index =
+    ap (after_arguments (passings rest)) (takes_one (type_of first) index)
+    ∙ takes_all rest (suc index)
+    ∙ ap taken_at {x = suc index + length rest} {y = index + suc (length rest)} (omega only)
+
+mod _ (setting : Setting) (signature : Signature) (start : Core) where
+  pub word_in_slot : (index : ℕ)
+      → slot_word setting signature start (next_word (taken_at index))
+        ≡ cond
+            (ltb index 6)
+            (start.register (word_register index))
+            (load 8 (start.register Rsp + 8 + 8 * (index - 6)) start.bytes)
+  word_in_slot index =
+      by_test (ltb index 6)
+        (λ holds.
+          let test : ltb (min index 6) 6 ≡ true = grind_qf only holds in
+          let same : min index 6 ≡ index = grind_qf only holds in rw (test, holds, same))
+        λ fails. let test : ltb (min index 6) 6 ≡ false = grind_qf only fails in rw (test, fails)
+
+  pub argument_at :
+      (Stands : Encoding) (is_private : ℕ → Bool) (values : List Value) (first index : ℕ)
+      (value : Value)
+      → HasArguments setting signature start Stands is_private
+          (passings values)
+          values
+          (taken_at first)
+      → get_elem? values index ≡ some value
+      → HasArgument setting signature start Stands is_private
+          (word_passing (type_of value))
+          value
+          (taken_at (first + index))
+  argument_at _ _ [] _ _ _ _ never = absurd (cc only never)
+  argument_at Stands is_private (own ∷ _) first zero value has found =
+      let Has = λ (it : Value) (n : ℕ).
+        HasArgument setting signature start Stands is_private (word_passing (type_of it)) it
+          (taken_at n) in
+      subst (Has value) {x = first} (omega only)
+        (subst (λ it. Has it first) (some-injective own value found) has.0)
+  argument_at Stands is_private (own ∷ rest) first (suc index) value has found =
+      subst
+        (λ n.
+          HasArgument setting signature start Stands is_private (word_passing (type_of value)) value
+            (taken_at n))
+        {x = suc first + index} (omega only)
+        (argument_at Stands is_private rest (suc first) index value
+          (subst (HasArguments setting signature start Stands is_private (passings rest) rest)
+            (takes_one (type_of own) first) has.1)
+          found)
+
+mod _ (context : Context) where
+  pub same_count : (values : List Value) (types : List Ty)
+      → have_types context values types ≡ true
+      → length values ≡ length types
+  same_count [] [] _ = refl
+  same_count [] (_ ∷ _) never = absurd (cc only never)
+  same_count (_ ∷ _) [] never = absurd (cc only never)
+  same_count (_ ∷ values) (_ ∷ types) typed = ap suc (same_count values types (grind_qf only typed))
+
+  pub typed_at : (values : List Value) (types more : List Ty) (index : ℕ)
+      → have_types context values types ≡ true
+      → index < length types
+      → (value : Value) × (ty : Ty) × (get_elem? values index ≡ some value)
+        × (get_elem? (types ++ more) index ≡ some ty)
+        × (has_type context value ty ≡ true)
+  typed_at _ [] _ _ _ never = absurd (omega only never)
+  typed_at [] (_ ∷ _) _ _ never _ = absurd (cc only never)
+  typed_at (value ∷ _) (ty ∷ _) _ zero typed _ = (value, ty, refl, refl, grind_qf only typed)
+  typed_at (_ ∷ values) (_ ∷ types) more (suc index) typed inside =
+      typed_at values types more index (grind_qf only typed) (omega only inside)

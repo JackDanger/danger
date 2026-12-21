@@ -1,0 +1,187 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Jumps, calls, returns, pushes, pops, `lea` from rip, and instructions that change nothing.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌
+from Rattle.machine.types use Reg
+from Rattle.x64.specs.Exec use distance, exec, goto, pop, push
+from Rattle.x64.specs.Instr use instr
+from Rattle.x64.specs.State use Core, State
+from Rattle.x64.specs.Values use holds
+from Rattle.x64.types use Cond, Inst, Rel
+from Rattle.x64_performs.specs.Lemmas.General.Scalar use ea_past, view
+from Rattle.x64_theory.specs.Lemmas.Conds use holds-Known
+from RattleIntegers.Integer use ℤ
+from RattleLanguage.Proofs.Options use only_if_found
+from RattleLemmas.Processor use at, load, set_gpr
+from RattleLemmas.Proofs.Options use by_bind
+from RattleLemmas.Proofs.Tests use lt_of_ltb
+from RattleLemmas.Words use displace
+from RattleLists.Cases use not_none, same_some
+from RattleX86Execution.Proofs.Representation use
+    Represents_gpr_fits, Represents_is_user, Represents_of_state
+from RattleX86Execution.Proofs.Rules use Wp-bind, Wp-pure, Wp-regs, Wp-when, Wp-when_false
+from RattleX86Execution.Proofs.User use IsUserState-in64BitMode
+from RattleX86Execution.Representation use Executes
+from RattleX86Instructions.Proofs.Addresses use Wp-effectiveAddress
+from RattleX86Instructions.Proofs.Jumps use
+    Wp-Branch-ret, Wp-Tracking-apply, Wp-callTo, Wp-jumpTo, Wp-popValue, Wp-pushValue,
+    Wp-relativeTarget
+from RattleX86Instructions.Proofs.Registers use IsRegister-ofNumber, Wp-readGpr, Wp-writeGpr
+from RattleX86Words.Proofs.Words use toNat-mod, toNat-ofNat_of_lt, zext_self
+from X86.Base.Bits use toNat
+use X86.Base.Size as Z
+use X86.Insn.General.Arithmetic
+use X86.Insn.General.BitOps
+use X86.Insn.General.Branch
+use X86.Insn.General.CacheInstr
+use X86.Insn.General.Exchange
+use X86.Insn.General.Move
+use X86.Insn.General.PortInstr
+use X86.Insn.General.SegmentInstr
+use X86.Insn.General.Shift
+use X86.Insn.General.StackInstr
+use X86.Insn.Instr
+from X86.Insn.ReadWrite use AddrOrigin-value, RegMem-read, RegMemImm-read, readReg, writeReg
+use X86.Insn.System.FarInstr
+use X86.Insn.System.FlagInstr
+use X86.Insn.System.SystemInstr
+from X86.State.Regs use Seg
+from X86.Syntax.Operand use AddrOrigin, Encoding
+from native.Bool use ltb
+from std.Bool use Bool, cond
+from std.Option use Option, some
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+abbrev pub Steps : Inst → Type 1
+Steps i = Executes view Encoding.legacy (exec i) (instr i)
+
+went : (a : ℕ) (c : Core) {s : State} → goto a c ≡ some s → (a < 2 ^ 47) × (some (at a c) ≡ some s)
+went a c e = let x = only_if_found (ltb a (2 ^ 47)) (at a c) e in (lt_of_ltb _ _ x.0, ap some x.1)
+
+rows : Unit {0}
+unfolding exec Instr.exec Branch.run StackInstr.run Move.run RegMem-read readReg
+rows = tt
+
+pub jmp : (t : Rel) → Steps (Inst.Jmp t)
+unfolding rows
+jmp t = record {
+  out = λ E on c pc r m s h fr e _.
+      let x = went (displace pc (distance t)) c e in
+      Wp-bind (Wp-relativeTarget h _ λ v q. Wp-jumpTo h v q x.0 λ r' k. Represents_of_state x.1 k);
+}
+
+pub jcc : (k : Cond) (t : Rel) → Steps (Inst.Jcc k t)
+unfolding rows Branch.taken Branch.jumpIf
+jcc k t = record {
+  out = λ E on c pc r m s h fr e _.
+      let by : Bool → Option State =
+        λ b. cond b (goto (displace pc (distance t)) c) (some (at pc c)) in
+      by_bind (holds k c.flags) by e λ b y z.
+        let is = holds-Known k h.flags y in
+        Wp-bind (Wp-bind (Wp-regs (
+          Wp-pure _ (
+            Wp-bind (Wp-regs (
+              Wp-when _
+                (λ u.
+                  let x = went (displace pc (distance t)) c (ap by (sym u ∙ is) ∙ z) in
+                  Wp-bind (
+                    Wp-when_false _ (rw (IsUserState-in64BitMode (Represents_is_user h))) (
+                      Wp-bind (
+                        Wp-relativeTarget h _
+                          λ v q. Wp-jumpTo h v q x.0 λ r' j. Represents_of_state x.1 j))))
+                λ u. Represents_of_state (ap by (sym u ∙ is) ∙ z) h))))));
+}
+
+pub jmp_to : (g : Reg) → g.n < 16 → Steps (Inst.JmpTo g)
+unfolding rows
+jmp_to g hg = record {
+  out = λ E on c pc r m s h fr e _.
+      let x = went (c.gpr g.n) c e in
+      Wp-bind (
+        Wp-readGpr Z.Size.b64 h (IsRegister-ofNumber hg) refl (
+          Wp-bind (
+            Wp-jumpTo h _ (toNat-ofNat_of_lt 64 _ (Represents_gpr_fits h g.n hg)) x.0
+              λ r' k. Wp-Tracking-apply k _ (Represents_of_state x.1 k))));
+}
+
+pub call : (z : ℤ) → Steps (Inst.Call z)
+unfolding rows
+call z = record {
+  out = λ E on c pc r m s h fr e _. by_bind (push c pc) (goto (displace pc z)) e λ d y u.
+      let x = went (displace pc z) d u in
+      Wp-bind (
+        Wp-relativeTarget h _
+          λ v q. Wp-callTo h fr v _ q x.0 refl y λ r' m' k. Represents_of_state x.1 k);
+}
+
+pub call_to : (g : Reg) → g.n < 16 → Steps (Inst.CallTo g)
+unfolding rows
+call_to g hg = record {
+  out = λ E on c pc r m s h fr e _. by_bind (push c pc) (goto (c.gpr g.n)) e λ d y u.
+      let x = went (c.gpr g.n) d u in
+      Wp-bind (
+        Wp-readGpr Z.Size.b64 h (IsRegister-ofNumber hg) refl (
+          Wp-bind (
+            Wp-callTo h fr _ _ (toNat-ofNat_of_lt 64 _ (Represents_gpr_fits h g.n hg)) x.0 refl y
+              λ r' m' k. Wp-Tracking-apply k _ (Represents_of_state x.1 k))));
+}
+
+pub ret : Steps Inst.Ret
+unfolding exec Instr.exec
+ret = record {
+  out = λ E on c pc r m s h fr e _.
+      by_bind (pop c) (λ p. goto p.0 p.1) e
+        λ p y u.
+          by_bind (load c 8 (c.gpr 4)) (λ v. some (v, set_gpr c 4 ((c.gpr 4 + 8) % 2 ^ 64))) y
+            λ v z q.
+              let x =
+                went v (set_gpr c 4 ((c.gpr 4 + 8) % 2 ^ 64))
+                  (ap (λ (t : ℕ × Core). goto t.0 t.1) (same_some q) ∙ u) in
+              Wp-Branch-ret h fr z x.0 λ r' k. Represents_of_state x.1 k;
+}
+
+pub lea_rip : (g : Reg) (z : ℤ) → g.n < 16 → Steps (Inst.LeaRip g z)
+unfolding exec Instr.exec Move.run Arithmetic.run Shift.run Exchange.run BitOps.run FlagInstr.run
+    AddrOrigin-value
+lea_rip g z hg = record {
+  out = λ E on c pc r m s h fr e _. Wp-bind (
+      Wp-effectiveAddress _ (
+        Wp-writeGpr Z.Size.b64 h (IsRegister-ofNumber hg) _
+          (ap toNat (zext_self _)
+            ∙ ea_past Seg.ds AddrOrigin.rip z r pc (rw (← h.rip) (sym (toNat-mod r.rip))))
+          λ _ k. Represents_of_state e k));
+}
+
+pub ud2 : Steps Inst.Ud2
+unfolding exec
+ud2 = record { out = λ E on c pc r m s h fr e _. absurd (not_none e) }
+
+pub pause : Steps Inst.Pause
+unfolding exec Instr.exec CacheInstr.run SystemInstr.run FlagInstr.run SegmentInstr.run FarInstr.run
+    PortInstr.run
+pause = record { out = λ E on c pc r m s h fr e _. Wp-pure tt (Represents_of_state e h) }
+
+pub pushes : (g : Reg) → g.n < 16 → Steps (Inst.Push g)
+unfolding exec Instr.exec StackInstr.run RegMemImm-read readReg
+pushes g hg = record {
+  out = λ E on c pc r m s h fr e _.
+      by_bind (push c (c.gpr g.n)) (λ d. some (at pc d)) e
+        λ d y u. Wp-bind (
+          Wp-readGpr Z.Size.b64 h (IsRegister-ofNumber hg) refl (
+            Wp-pushValue h fr _ refl (rw (toNat-ofNat_of_lt 64 _ (Represents_gpr_fits h g.n hg)) y)
+              λ r' m' k. Represents_of_state u k));
+}
+
+pub pops : (g : Reg) → g.n < 16 → Steps (Inst.Pop g)
+unfolding exec Instr.exec StackInstr.run StackInstr.popInto writeReg
+pops g hg = record {
+  out = λ E on c pc r m s h fr e _.
+      let ending = λ (p : ℕ × Core). some (at pc (set_gpr p.1 g.n p.0)) in
+      by_bind (pop c) ending e λ p y u.
+        by_bind (load c 8 (c.gpr 4)) (λ v. some (v, set_gpr c 4 ((c.gpr 4 + 8) % 2 ^ 64))) y
+          λ v z q. Wp-bind (
+            Wp-popValue h fr z λ _ _ moved is_word.
+              Wp-writeGpr Z.Size.b64 moved (IsRegister-ofNumber hg) _ is_word
+                λ _ k. Represents_of_state (ap ending (same_some q) ∙ u) k);
+}

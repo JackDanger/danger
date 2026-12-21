@@ -1,0 +1,236 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the moves of values do to a core.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Effects use
+    AreApart, CanMove, CanRead, IsMoved, KeepsBut, May, Runs, Spares, Writes, room_for, word_at
+from Rattle.flat.specs.Internal.Writing.Forms use IsMemory, IsSize, IsWidth, mem_of
+from Rattle.flat.types use emit-Place as Place, encode-Encoder as Encoder, encode-Rm as Rm
+from Rattle.flat_machine.specs.Internal.Shows use register_word
+from Rattle.flat_machine.specs.Lines use Line
+from Rattle.x64.specs.State use Core, address
+from RattleLanguage.Bits use bit_at
+from RattleLemmas.Memory use allowed, can_write, load_bytes, store_bytes
+from RattleTables.Table use IsIn
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, not, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+from std.Path use ◌≡◌
+
+abbrev pub FetchesLow : (to : ℕ) (from : Place) (bytes : ℕ) → List Line → Type 0
+FetchesLow to from bytes =
+    Runs (λ _ core. CanRead core from)
+      λ _ old new.
+        Spares [ to ] old new
+        × (IsMoved to from → register_word new to % 256 ^ bytes ≡ word_at old from % 256 ^ bytes)
+
+abbrev pub FetchesQuietly : (to : ℕ) (from : Place) → List Line → Type 0
+FetchesQuietly to from =
+    Runs (λ _ core. CanRead core from)
+      λ _ old new.
+        Spares [ to ] old new × (register_word new to ≡ word_at old from) × (new.flags ≡ old.flags)
+
+-- ## Operands
+
+abbrev pub holder : Place → (scratch : ℕ) → ℕ
+holder (Place.Register own) _ = own
+holder _ scratch = scratch
+
+-- The registers that change as the word is put in its holder.
+abbrev pub spent : Place → (scratch : ℕ) → List ℕ
+spent (Place.Register _) _ = []
+spent _ scratch = [ scratch ]
+
+abbrev pub Holds : (from : Place) (scratch : ℕ) → List Line → Type 0
+Holds from scratch =
+    Runs (λ _ core. CanRead core from)
+      λ _ old new.
+        Spares (spent from scratch) old new
+        × (IsMoved scratch from → register_word new (holder from scratch) ≡ word_at old from)
+
+-- Where an instruction finds the word.
+abbrev pub offered : Place → (scratch : ℕ) → Place
+offered (Place.Slot offset) _ = Place.Slot offset
+offered from scratch = Place.Register (holder from scratch)
+
+abbrev pub Offers : (from : Place) (scratch : ℕ) → List Line → Type 0
+Offers from scratch =
+    Runs (λ _ core. CanRead core from)
+      λ _ old new.
+        Spares (spent from scratch) old new
+        × CanRead new (offered from scratch)
+        × (IsMoved scratch from → word_at new (offered from scratch) ≡ word_at old from)
+
+abbrev pub OffersQuietly : (from : Place) (scratch : ℕ) → List Line → Type 0
+OffersQuietly from scratch =
+    Runs (λ _ core. CanRead core from)
+      λ _ old new.
+        Spares [ scratch ] old new
+        × CanRead new (offered from scratch)
+        × (word_at new (offered from scratch) ≡ word_at old from)
+        × (new.flags ≡ old.flags)
+
+-- ## Stores
+
+abbrev pub address_in : Core → Rm → ℕ
+address_in core it = address core.gpr (mem_of it)
+
+abbrev pub IsStorable : (width : ℕ) → Place → Type 0
+IsStorable width (Place.Register own) = (own < 16) ⊎ (own < 32) × IsSize width
+IsStorable _ _ = Unit
+
+pub record CanStore (to : Rm) (width : ℕ) (from : Place) (scratch : ℕ) : Type 0 where
+  pub is_memory : IsMemory to
+  pub is_width : IsWidth width
+  pub is_storable : IsStorable width from
+  pub is_apart : (scratch < 16) × ¬ (to.base ≡ scratch) × ¬ (to.index ≡ scratch)
+
+abbrev pub StoresTo : (to : Rm) (width : ℕ) (from : Place) (scratch : ℕ) → List Line → Type 0
+StoresTo to width from scratch =
+    Runs
+      (λ _ core.
+        CanRead core from × (allowed can_write core.perm width (address_in core to) ≡ true))
+      λ _ old new.
+        KeepsBut (spent from scratch) old new
+        × (new.mem ≡ store_bytes old.mem width (address_in old to) (word_at old from % 256 ^ width))
+
+-- ## Homes
+
+-- `own` is the slot that already has the word.
+abbrev pub is_stored : (slot own : ℕ) → Bool
+is_stored slot own = not (eqb slot 0xffffffff) && not (eqb slot own)
+
+abbrev pub CanWrite : Core → (slot : ℕ) → Type 0
+CanWrite core slot = (slot < 2 ^ 31) × May can_write core 8 (core.gpr 4 + slot)
+
+pub record Assigned (register slot : ℕ) (from : Place) (own : ℕ) (old new : Core) : Type 0 where
+  pub keeps : KeepsBut [ register, 0 ] old new
+  pub word : ℕ
+  pub fits : word < 2 ^ 64
+  pub is_moved : (register ≡ 255) ⊎ IsMoved register from → word ≡ word_at old from % 2 ^ 64
+  pub in_register : register < 32 → register_word new register ≡ word
+  pub in_slot :
+      new.mem ≡ cond (is_stored slot own) (store_bytes old.mem 8 (old.gpr 4 + slot) word) old.mem
+
+abbrev pub Assigns : (register slot : ℕ) (from : Place) (own : ℕ) → List Line → Type 0
+Assigns register slot from own =
+    Runs (λ _ core. CanRead core from × (is_stored slot own ≡ true → CanWrite core slot))
+      λ _. Assigned register slot from own
+
+-- The word goes to the slot, if there is one.
+abbrev pub Spills : (slot : ℕ) (from : Place) → List Line → Type 0
+Spills slot from =
+    Runs (λ _ core. CanRead core from × (¬ (slot ≡ 0xffffffff) → CanWrite core slot))
+      λ _ old new.
+        KeepsBut (spent from 0) old new
+        × (new.mem ≡ cond (eqb slot 0xffffffff) old.mem
+              (store_bytes old.mem 8 (old.gpr 4 + slot) (word_at old from % 2 ^ 64)))
+
+abbrev pub room_from : Place → ℕ
+room_from (Place.Register own) = room_for own
+room_from _ = 8
+
+pub record Received (slot : ℕ) (from : Place) (old new : Core) : Type 0 where
+  pub keeps : KeepsBut (spent from 0) old new
+  pub bytes : (address : ℕ)
+      → (new.mem address ≡ old.mem address)
+        ⊎ ¬ (slot ≡ 0xffffffff)
+          × (old.gpr 4 + slot ≤ address)
+          × (address < old.gpr 4 + slot + room_from from)
+  pub in_slot :
+      ¬ (slot ≡ 0xffffffff) → load_bytes new.mem 8 (old.gpr 4 + slot) ≡ word_at old from % 2 ^ 64
+
+-- The same, but all of a float's register goes there.
+abbrev pub Receives : (slot : ℕ) (from : Place) → List Line → Type 0
+Receives slot from =
+    Runs
+      (λ _ core.
+        CanRead core from
+        × (¬ (slot ≡ 0xffffffff)
+            → (slot < 2 ^ 31) × May can_write core (room_from from) (core.gpr 4 + slot)))
+      λ _. Received slot from
+
+-- ## Moves that are made all at once
+
+abbrev pub Moves : Type 0
+Moves = List (ℕ × Place)
+
+abbrev pub targets : Moves → List ℕ
+targets = map λ (it : ℕ × Place). it.0
+
+abbrev pub source : Place → ℕ
+source (Place.Register own) = own % 32
+source _ = 32
+
+abbrev pub sources : Moves → List ℕ
+sources = map λ (it : ℕ × Place). source it.1
+
+pub record AreSound (moves : Moves) : Type 0 where
+  pub are_apart : AreApart moves
+  pub each : (to : ℕ) (from : Place) → IsIn (to, from) moves → CanMove to from × ¬ IsIn to [ 4, 31 ]
+
+-- The set has the registers that are read by a move to another.
+pub record AreNeeded (needed : ℕ) (moves : Moves) : Type 0 where
+  pub covers : (to own : ℕ)
+      → IsIn (to, Place.Register own) moves
+      → ¬ (own ≡ to)
+      → bit_at needed (own % 32) ≡ true
+  pub exact : (register : ℕ) → bit_at needed register ≡ true → IsIn register (sources moves)
+
+pub record AreBlocked (needed : ℕ) (moves left : Moves) : Type 0 where
+  pub are_old : (it : ℕ × Place) → IsIn it left → IsIn it moves
+  pub are_needed : (to : ℕ) (from : Place)
+      → IsIn (to, from) left
+      → (bit_at needed (to % 32) ≡ true) × ¬ (from ≡ Place.Register to)
+  pub are_fewer : (length left < length moves) ⊎ (left ≡ moves)
+
+abbrev pub AreCycles : Moves → Type 0
+AreCycles moves =
+    (to : ℕ) (from : Place)
+    → IsIn (to, from) moves
+    → (own : ℕ) × (from ≡ Place.Register own) × IsIn own (targets moves)
+
+-- One of them can be made now.
+abbrev pub HasFree : Moves → Type 0
+HasFree moves =
+    (to : ℕ) × (from : Place) × IsIn (to, from) moves
+    × ((from ≡ Place.Register to) ⊎ ((other : ℕ) → ¬ IsIn (other, Place.Register to) moves))
+
+abbrev pub Nears : (moves left : Moves) → Type 0
+Nears moves left =
+    (length left < length moves) ⊎ (length left ≡ length moves) × HasFree left × ¬ HasFree moves
+
+abbrev pub AreReadable : Core → Moves → Type 0
+AreReadable core moves = (to : ℕ) (from : Place) → IsIn (to, from) moves → CanRead core from
+
+-- What is left of the moves would finish them.
+pub record Remain (moves left : Moves) (old new : Core) : Type 0 where
+  pub spares : Spares (31 ∷ targets moves) old new
+  pub are_readable : AreReadable new left
+  pub each : (to : ℕ) (from : Place)
+      → IsIn (to, from) moves
+      → IsMoved to from
+      → (¬ IsIn to (targets left) × (register_word new to ≡ word_at old from))
+        ⊎ (other : Place) × IsIn (to, other) left
+          × IsMoved to other
+          × (word_at new other ≡ word_at old from)
+
+abbrev pub Reduces : (moves left : Moves) → List Line → Type 0
+Reduces moves left = Runs (λ _ core. AreReadable core moves) λ _. Remain moves left
+
+pub record Leaves (old new : Encoder) (moves left : Moves) : Type 1 where
+  pub writes : Writes old new (Reduces moves left)
+  pub are_sound : AreSound left
+  pub are_fewer : (to : ℕ) → IsIn to (targets left) → IsIn to (targets moves)
+
+abbrev pub swapped : (first second : ℕ) → Place → Place
+swapped first second (Place.Register own) =
+    Place.Register (cond (eqb own first) second (cond (eqb own second) first own))
+swapped _ _ place = place
+
+abbrev pub renamed : (first second : ℕ) → Moves → Moves
+renamed first second = map λ (it : ℕ × Place). (it.0, swapped first second it.1)

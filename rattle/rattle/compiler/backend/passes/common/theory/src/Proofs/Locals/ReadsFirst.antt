@@ -1,0 +1,220 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A statement that reads an unassigned local first faults.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from RattleDenotation.Context use
+    Action, Context, as_pointer, as_usize, concrete, gives, performs, type_layout, with_layout
+from RattleDenotation.Denotation use
+    aborting, choose_nans, finish_with, normally, or_fault, returning, run_action, run_statement
+from RattleDenotation.Expressions use
+    Locals, callee_too_deep, needed_align, offset_by, read, read_callee, with_field, with_place
+from RattleDenotation.Intrinsics use as_word, intrinsic_action, moved_by
+from RattleDenotation.Operations use on_memory
+from RattleIntegers.Integer use pos, ◌*ℤ◌
+from RattleLanguage.Layout use layout_of, shape_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Options use bind, is_some, traverse
+from RattleLanguage.Syntax use
+    FunctionRef, Local, Operand, Place, Statement, Ty, construct, copy, deref, element_of, field_of,
+    further, intrinsic, method, operand, type_overflow, unaligned, unit
+from RattleLanguage.Target use has_intrinsic
+from RattleLanguage.Types use Concrete, array_of, simd_of, variants_of
+from RattleLanguage.Value use Callee, Pointer, Value, unit
+from RattleMirOptimizer.Operands use root_type
+from RattleMirOptimizer.Proofs.Locals.Aggregates use IsLaidOut, field_is_laid_out, some_of_is_some
+from RattleMirOptimizer.Proofs.Locals.Numbers use and_true
+from RattleMirOptimizer.Proofs.Locals.Operands use Next
+from RattleMirOptimizer.Proofs.Locals.Running use assign_faults
+from RattleMirOptimizer.Proofs.Refinement.Relation use Code
+from RattleMirOptimizer.Split use
+    ReadsFirst, is_method, to_call, to_construct, to_copy, to_intrinsic, to_return, to_store
+from RattleTrees.Node use fault
+from RattleTrees.Proofs.Tree use fault-bind, pure-bind
+from RattleTrees.Tree use node, pure, trigger, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inr
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+bind_none : {A B : Type 0} (first : Option A) (rest : A → Option B)
+    → ((a : A) → first ≡ some a → rest a ≡ none)
+    → bind first rest ≡ none
+bind_none none _ _ = refl
+bind_none (some a) _ each = each a refl
+
+traverse_none : {A B : Type 0} (f : A → Option B) (a : A)
+    → f a ≡ none
+    → (list : List A) (index : ℕ) → get_elem? list index ≡ some a
+    → traverse f list ≡ none
+traverse_none _ a _ [] _ found = absurd (none-ne-some a found)
+traverse_none f a fails (first ∷ _) zero found =
+    bind_none (f first) _
+      λ b h. absurd (none-ne-some b (sym fails ∙ ap f (sym (some-injective first a found)) ∙ h))
+traverse_none f a fails (first ∷ rest) (suc index) found =
+    let later = traverse_none f a fails rest index found in
+    bind_none (f first) _
+      λ _ _. bind_none (traverse f rest) _ λ others h. absurd (none-ne-some others (sym later ∙ h))
+
+faults_after : {A B : Type 0} (first : Option A) (rest : A → Code B)
+    → ((a : A) → first ≡ some a → rest a ≡ node fault)
+    → (or_fault first >>= rest) ≡ node fault
+faults_after none rest _ = fault-bind rest
+faults_after (some a) rest each = pure-bind a rest ∙ each a refl
+
+mod _ (context : Context) (locals : Locals) where
+  abbrev FaultsIfLaidOut : Next → Type 0
+  FaultsIfLaidOut next =
+      (pointer : Pointer) (ty : Concrete)
+      → IsLaidOut context.declarations ty
+      → next pointer ty ≡ none
+
+  layout_faults : (ty : Concrete) (rest : Layout → Option Action)
+      → IsLaidOut context.declarations ty
+      → ((layout : Layout) → rest layout ≡ none)
+      → with_layout context ty rest ≡ none
+  layout_faults _ rest it each =
+      ap
+        (λ (found : Option Layout). elim found as (λ _. Option Action) [
+          | some layout ↦ rest layout
+          | none ↦ performs (RattleDenotation.Operations.abort type_overflow) absurd
+        ])
+        it.found
+      ∙ each it.layout
+
+  field_faults : (variant index : ℕ) (next : Next)
+      → FaultsIfLaidOut next
+      → FaultsIfLaidOut (with_field context locals variant index next)
+  field_faults variant index next faults pointer ty it = layout_faults ty _ it λ _.
+      bind_none (shape_of context.declarations ty) _ λ shape _.
+        bind_none (bind (get_elem? shape.variants variant) λ fields. get_elem? fields index) _
+          λ field _. bind_none (variants_of context.declarations ty) _ λ variants has_variants.
+            bind_none (bind (get_elem? variants variant) λ types. get_elem? types index) _
+              λ own has_own. faults (offset_by pointer field.offset) own (
+                field_is_laid_out context variant index ty own it (
+                  ap
+                    (λ (found : Option (List (List Concrete))).
+                      bind found
+                        λ each. bind (get_elem? each variant) λ types. get_elem? types index)
+                    has_variants
+                  ∙ has_own))
+
+  place_faults : (place : Place)
+      → is_some (type_layout context (root_type place)) ≡ true
+      → (next : Next) → FaultsIfLaidOut next
+      → with_place context locals place next ≡ none
+  place_faults (deref a ty) has_layout next faults =
+      bind_none (bind (read context locals a) as_pointer) _ λ pointer _.
+        bind_none (concrete context ty) (next pointer) λ own has_own.
+          let (layout, found) = some_of_is_some (type_layout context ty) has_layout in
+          faults pointer own (record {
+            layout = layout;
+            found =
+                sym
+                  (ap (λ (it : Option Concrete). bind it (layout_of context.declarations)) has_own)
+                ∙ found;
+          })
+  place_faults (field_of place variant index) h next faults =
+      place_faults place h _ (field_faults variant index next faults)
+  place_faults (unaligned place) h next faults = place_faults place h next faults
+  place_faults (further place a) h next faults =
+      let inner = place_faults place h in
+      bind_none (bind (read context locals a) (as_word context)) _ λ count _.
+        let moving = λ (pointer : Pointer) (ty : Concrete) (layout : Layout).
+          next (moved_by context pointer (count *ℤ pos layout.size)) ty in
+        inner (λ pointer ty. with_layout context ty (moving pointer ty))
+          λ pointer ty it. layout_faults ty (moving pointer ty) it λ _. faults _ ty it
+  place_faults (element_of place a) h next faults =
+      let inner = place_faults place h in
+      bind_none (bind (read context locals a) (as_usize context)) _
+        λ index _. inner (element index) (by_cases index)
+    where
+      element : ℕ → Next
+      element index pointer ty = elim ty [
+        | array_of own count ↦ with_field context locals 0 index next pointer (array_of own count)
+        | simd_of own count ↦ with_field context locals 0 index next pointer (simd_of own count)
+        | _ ↦ none
+      ]
+
+      by_cases : (index : ℕ) → FaultsIfLaidOut (element index)
+      by_cases index pointer (array_of own count) it =
+          field_faults 0 index next faults pointer (array_of own count) it
+      by_cases index pointer (simd_of own count) it =
+          field_faults 0 index next faults pointer (simd_of own count) it
+      by_cases _ _ _ _ = refl
+
+  mod _ (types : List Ty) (x : Local) (is_unassigned : locals x ≡ none) where
+    unread : {B : Type 0} (list : List Operand) (index : ℕ)
+        → get_elem? list index ≡ some (copy x)
+        → (values : List Value) → traverse (read context locals) list ≡ some values
+        → B
+    unread list index found values h = absurd (
+        none-ne-some values
+          (sym (traverse_none (read context locals) (copy x) is_unassigned list index found) ∙ h))
+
+    pub reads_first_faults : {statement : Statement}
+        → ReadsFirst context x statement
+        → run_statement context types statement locals ≡ node fault
+    reads_first_faults to_return =
+        ap (λ (it : Option Value). or_fault (bind it λ value. some (returning value))) is_unassigned
+    reads_first_faults (to_copy y) =
+        assign_faults context types locals y (operand (copy x))
+          (ap (λ (it : Option Value). bind it gives) is_unassigned)
+    reads_first_faults (to_construct y ty variant index fields found) =
+        assign_faults context types locals y (construct ty variant fields) (
+          bind_none (concrete context ty) _ λ _ _.
+            bind_none (traverse (read context locals) fields) _
+              λ values h. unread fields index found values h)
+    reads_first_faults (to_intrinsic y name index operands found) =
+        assign_faults context types locals y (intrinsic name operands) (
+          ap (λ it. cond (has_intrinsic context.declarations.target name) it none)
+            (bind_none (traverse (read context locals) operands) (intrinsic_action context name)
+              λ values h. unread operands index found values h)
+          ∙ elim (has_intrinsic context.declarations.target name)
+              as (λ it. cond {A = Option Action} it none none ≡ none) [
+                | true ↦ refl
+                | false ↦ refl
+              ])
+    reads_first_faults (to_store place has_layout) =
+        let writing = λ (value : Option Value) (nans : ℕ) (pointer : Pointer) (layout : Layout).
+          bind (bind value (layout.encode nans)) λ bytes.
+            performs
+              (on_memory (
+                RattleLanguage.MemoryOp.store pointer layout.size (needed_align place layout.align)
+                  bytes))
+              λ _. some unit in
+        let action = λ (value : Option Value) (nans : ℕ).
+          with_place context locals place
+            λ pointer ty. with_layout context ty (writing value nans pointer) in
+        let after = λ (it : Option Action). run_action it >>= λ _. pure (normally locals) in
+        ap (λ (value : Option Value). choose_nans value >>= λ nans. after (action value nans))
+          is_unassigned
+        ∙ pure-bind 0 (λ nans. after (action none nans))
+        ∙ ap after (
+            place_faults place
+              (and_true (is_some (type_layout context (root_type place))) true has_layout).0
+              (λ pointer ty. with_layout context ty (writing none 0 pointer))
+              λ pointer ty it. layout_faults ty (writing none 0 pointer) it λ _. refl)
+        ∙ fault-bind {A = Value} λ _. pure (normally locals)
+    reads_first_faults (to_call y callee index arguments is_direct found) =
+        let rest = λ (it : Callee).
+          or_fault (traverse (read context locals) arguments) >>= λ values.
+          or_fault (bind (get_elem? types y) (concrete context)) >>= λ result.
+          trigger (inr (RattleDenotation.Operations.call it values result))
+          >>= finish_with context types locals y in
+        ap
+          (λ (deep : Bool).
+            cond deep (aborting type_overflow) (or_fault (read_callee context locals callee))
+            >>= rest)
+          (never_deep callee is_direct)
+        ∙ faults_after (read_callee context locals callee) rest λ _ _.
+          faults_after (traverse (read context locals) arguments) _
+            λ values h. unread arguments index found values h
+      where
+        never_deep :
+            (f : FunctionRef) → is_method f ≡ false → callee_too_deep context locals f ≡ false
+        never_deep (method _ _ _ _) h = absurd (std.Bool.true≢false h)
+        never_deep _ _ = refl

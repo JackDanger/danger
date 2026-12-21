@@ -1,0 +1,99 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Clauses about IO. They are sugar for a resource: some of the program's system calls, and the right to
+-- start sessions.
+
+mod Io {𝓁} where
+from Prim.Native.Nat use ℕ
+from RattleDenotation.Platform use Exchange
+from RattleDescriptions.Callable {𝓁} use Callable, Over, Regions, callable, on_models, with_starred
+from RattleDescriptions.Calls use Receiver, ThisCall
+from RattleDescriptions.Io.Known use MayEndAs
+from RattleDescriptions.Io.Sessions use Log, Step
+from RattleDescriptions.Io.Tokens {𝓁} use fown_calls
+from RattleDescriptions.Mode {𝓁} use Effects
+from RattleOwnership.Ends use Ends
+from RattleOwnership.Formula {𝓁} use ◌⋆◌
+from RattleOwnership.Formula.Binders use fobservation, fsome
+from RattleOwnership.Lifetime use Lifetime
+from RattleOwnership.Source {𝓁} use SourceType
+from std.List use List, [], ◌∷◌
+
+pub mod Codec
+pub mod Inputs
+pub mod Known
+pub mod Launched
+pub mod Models
+pub mod Owning
+pub mod Sessions
+pub mod Started
+pub mod Tokens
+
+-- What an `ensures` has as `this-call`.
+pub record AtReturn : Type 0 where
+  pub ends : Ends
+
+abbrev pub with_ends : Ends → AtReturn
+with_ends ends = record { ends = ends }
+
+-- The plain clauses, and `always`. All of them are also given the function's own calls so far.
+pub record WrittenWithIo (parameters : List SourceType) (result : SourceType) : Type (𝓁 + 1) where
+  pub requires : ThisCall → Over parameters (Type 𝓁)
+  -- It holds of the function's own calls, and of those in the sessions that it starts. It says nothing
+  -- of a session that the function is handed, as in a `File`.
+  pub always : ThisCall → Step → Over parameters (Type 𝓁)
+  pub ensures : AtReturn → (new : List Exchange) → Over parameters (result.Value → Type 𝓁)
+  pub total_if : ThisCall → Over parameters (Type 𝓁)
+  pub allows : ThisCall → Over parameters Effects
+
+abbrev pub for_all_arguments {ℓ} : (types : List SourceType) (A : Type ℓ) → A → Over types A
+for_all_arguments [] _ x = x
+for_all_arguments (_ ∷ rest) A x = λ _. for_all_arguments rest A x
+
+-- What `requires` says, and that the program allows whatever `always` does.
+abbrev pub and_allowing :
+    (Allowed : Step → Type 𝓁) (types : List SourceType) (requires : Over types (Type 𝓁))
+    (always : Step → Over types (Type 𝓁))
+    → Over types (Type 𝓁)
+and_allowing Allowed [] requires always = requires × ((now : Step) → always now → Allowed now)
+and_allowing Allowed (_ ∷ rest) requires always =
+    λ x. and_allowing Allowed rest (requires x) λ now. always now x
+
+-- What `main` ensures of the log. Other threads may still be adding to it.
+abbrev pub AtTheEnd {κ μ} : (always : Log → Type κ) (ensures : Log → Type μ)
+    → AtReturn
+    → (own : List Exchange) → Type (κ ⊔ μ)
+AtTheEnd always ensures this own = (log : Log) → MayEndAs always this.ends own log → ensures log
+
+-- These clauses are sugar for starred ones, which own the events. `Allowed` is what the whole program
+-- keeps, and the function's generics range over every such predicate.
+-- They are only for a confined function, since any body meets them in an unconfined one.
+abbrev pub callable_with_io : (Allowed : Step → Type 𝓁)
+    → Receiver
+    → (lifetime_count : ℕ) (outlives : Regions → List (Lifetime × Lifetime))
+      (parameters : Regions → List SourceType) (result : Regions → SourceType) (Ghost : Type 𝓁)
+    → ((κ : Regions) → Ghost → (old : List Exchange) → WrittenWithIo (parameters κ) (result κ))
+    → Callable
+callable_with_io Allowed receiver lifetime_count outlives parameters result Ghost written =
+    let so_far = fown_calls Allowed in
+    let clauses = λ (g : Regions × (Ghost × List Exchange)). written g.0 (g.1).0 (g.1).1 in
+    let plain =
+      callable receiver lifetime_count outlives parameters result (Ghost × List Exchange) λ κ g.
+        record {
+          requires = λ this.
+              let it = written κ g.0 g.1 in
+              and_allowing Allowed (parameters κ) (it.requires this) (it.always this);
+          ensures = λ _. for_all_arguments (parameters κ) ((result κ).Value → Type 𝓁) λ _. Unit {𝓁};
+          total_if = (written κ g.0 g.1).total_if;
+          allows = (written κ g.0 g.1).allows;
+        } in
+    with_starred plain (record {
+      pre = λ a. so_far (a.ghost.1).1;
+      post = λ a r _. fsome (List Exchange) λ new.
+          so_far new
+          ⋆ fobservation λ π.
+            let T = result a.ghost.0 in
+            on_models (parameters a.ghost.0) (T.Value → Type 𝓁)
+              ((clauses a.ghost).ensures (with_ends π) new) π a.models (T.decode π r);
+    })

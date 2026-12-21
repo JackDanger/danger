@@ -1,0 +1,128 @@
+// Modified by Anthropic, 2026-12-14
+
+//! More ways to add elements, and to choose the capacity.
+
+use super::Vec;
+use super::gap::replace_with;
+use crate::alloc::out_of_memory;
+use crate::boxed::Box;
+use core::alloc::{AllocError, Allocator};
+use core::ops::{DerefSliceMut, Range, RangeBounds};
+use core::slice::{self, checked_index_mut};
+use core::slot;
+
+impl<T, A: Allocator> Vec<T, A> {
+    /// Makes room for `additional` more elements, and for no more if it has to grow.
+    pub fn reserve_exact(&mut self, additional: usize)
+        ensures keeps { self.new ≡ self.old }
+        ensures fits { 2 * (length self.old + additional) < 2 ^ usize_bits }
+    {
+        if let Err(_) = self.try_reserve_exact(additional) {
+            out_of_memory();
+        }
+    }
+
+    pub fn try_reserve_exact(&mut self, additional: usize) -> Result<(), AllocError>
+        ensures keeps { self.new ≡ self.old }
+        ensures fits { result ≡ Ok tt → 2 * (length self.old + additional) < 2 ^ usize_bits }
+    {
+        let len = self.len();
+        if additional <= self.capacity() - len {
+            return Ok(());
+        }
+        let Some(needed) = len.checked_add(additional) else { return Err(AllocError) };
+        self.set_capacity(needed)
+    }
+
+    /// Keeps its capacity if the allocator refuses a smaller buffer.
+    pub fn shrink_to(&mut self, capacity: usize)
+        ensures { self.new ≡ self.old }
+    {
+        if capacity < self.len() {
+            return self.shrink_to_fit();
+        }
+        if capacity < self.capacity() {
+            let _ = self.set_capacity(capacity);
+        }
+    }
+
+    pub fn insert_mut<'a>(&'a mut self, index: usize, value: T) -> &'a mut T
+    where
+        A: 'a,
+        ensures value { result.old ≡ value }
+        ensures writes_back { self.new ≡ take index self.old ++ result.new ∷ drop index self.old }
+        panics_only_if {
+            length self.old < index
+            ⊎ specs.vec.InSomeCall A-Allocator.allocate-allows A-Allocator.deallocate-allows
+                A-Allocator.allocate_zeroed-allows A-Allocator.reallocate-allows
+        }
+    {
+        self.insert(index, value);
+        checked_index_mut(self.as_mut_slice(), index)
+    }
+
+    pub fn extend_from_within<R: RangeBounds<usize> + Drop>(&mut self, source: R)
+    where
+        T: Clone,
+        ensures {
+            specs.bound.Picks (R-RangeBounds.starts_at source) (R-RangeBounds.ends_at source) (length self.old)
+                λ start end.
+                    specs.clone.Appends T-Clone.is_clone self.old (specs.slice.between self.old start end) self.new
+        }
+        panics_only_if {
+            specs.bound.Misses (R-RangeBounds.starts_at source) (R-RangeBounds.ends_at source) (length self.old) (λ _ _. ⊤)
+            ⊎ R-RangeBounds.start_bound-allows this-call (record { now = source }) panic
+            ⊎ R-RangeBounds.end_bound-allows this-call (record { now = source }) panic
+            ⊎ R-Drop.drop-allows this-call source panic
+            ⊎ bounds-panic
+        }
+    {
+        let Range { start, end } = slice::range(source, ..self.len());
+        replace_with(
+            self,
+            move |all: Vec<T, A>| -> Vec<T, A>
+                requires { start ≤ end × end ≤ length all }
+                ensures { specs.clone.Appends T-Clone.is_clone all (specs.slice.between all start end) result }
+            { extended_within(all, start, end) },
+        );
+    }
+}
+
+#[inline]
+fn extended_within<T: Clone, A: Allocator>(all: Vec<T, A>, start: usize, end: usize) -> Vec<T, A>
+    requires { start ≤ end × end ≤ length all }
+    ensures { specs.clone.Appends T-Clone.is_clone all (specs.slice.between all start end) result }
+{
+    let len = all.len();
+    let mut slots = all.into_slots();
+    slots.add_slots(end - start);
+    let (front, room) = slots.deref_mut().split_at_mut(len);
+    let source = slot::values(front).split_at(end).0.split_at(start).1;
+    slot::clone_from(room, source);
+    slots.into_values()
+}
+
+impl<T> Vec<T> {
+    pub fn leak<'a>(self) -> &'a mut [T]
+    where
+        T: Drop,
+        ensures { result.old ≡ self }
+    {
+        Box::leak(Box::new(self)).as_mut_slice()
+    }
+}
+
+impl<T: Drop, const N: usize> Vec<[T; N]> {
+    /// It moves the elements to a new buffer.
+    pub fn into_flattened(self) -> Vec<T>
+        panics_only_if { 2 ^ usize_bits ≤ length self * N ⊎ bounds-panic }
+    {
+        let mut all = Vec::with_capacity(self.len().checked_mul(N).unwrap());
+        for array in self {
+            for element in array {
+                all.push(element);
+            }
+        }
+        all
+    }
+}

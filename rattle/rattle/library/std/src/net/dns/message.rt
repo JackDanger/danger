@@ -1,0 +1,253 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Writing a question and reading its answer. No bytes can make the reading panic or go on forever.
+
+#![dialect(Rattle)]
+
+use crate::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use crate::vec::Vec;
+
+const HEADER_BYTES: usize = 12;
+const MAX_LABEL_BYTES: usize = 63;
+const MAX_NAME_BYTES: usize = 255;
+
+/// How many pointers may come one after another, which keeps a hostile answer from taking long to read.
+const MAX_JUMPS: u32 = 8;
+
+const INTERNET: u16 = 1;
+const ALIAS: u16 = 5;
+pub const IPV4: u16 = 1;
+pub const IPV6: u16 = 28;
+
+/// How many questions there are, and how many records of each sort.
+const ONE_QUESTION: [u8; 8] = [0, 1, 0, 0, 0, 0, 0, 0];
+
+const IS_ANSWER: u16 = 0x8000;
+const IS_TRUNCATED: u16 = 0x200;
+const WANTS_RECURSION: u16 = 0x100;
+const SERVER_FAILURE: u16 = 2;
+const NO_SUCH_NAME: u16 = 3;
+
+/// Each label after its length, and then a zero.
+#[derive(Drop)]
+pub struct Name(Vec<u8>);
+
+impl Name {
+    /// `None` if a label is empty, or anything is too long.
+    #[partial]
+    #[never_panics]
+    pub fn new(host: &[u8], domain: &[u8]) -> Option<Name> {
+        let mut bytes = Vec::new();
+        push_labels(&mut bytes, host)?;
+        if !domain.is_empty() {
+            push_labels(&mut bytes, domain.strip_suffix(b".").unwrap_or(domain))?;
+        }
+        bytes.push(0);
+        if bytes.len() <= MAX_NAME_BYTES { Some(Name(bytes)) } else { None }
+    }
+
+    pub fn question(&self, id: u16, kind: u16) -> Vec<u8> {
+        let mut message = Vec::new();
+        push_u16(&mut message, id);
+        push_u16(&mut message, WANTS_RECURSION);
+        message.extend_from_slice(&ONE_QUESTION);
+        message.extend_from_slice(self.0.as_slice());
+        push_u16(&mut message, kind);
+        push_u16(&mut message, INTERNET);
+        message
+    }
+}
+
+#[partial]
+#[never_panics]
+fn push_labels(bytes: &mut Vec<u8>, text: &[u8]) -> Option<()> {
+    for label in text.split(|byte| *byte == b'.') {
+        if label.len() == 0 || label.len() > MAX_LABEL_BYTES {
+            return None;
+        }
+        bytes.push(label.len() as u8);
+        bytes.extend_from_slice(label);
+    }
+    Some(())
+}
+
+fn push_u16(bytes: &mut Vec<u8>, number: u16) {
+    bytes.push((number / 0x100) as u8);
+    bytes.push((number % 0x100) as u8);
+}
+
+#[derive(Drop)]
+pub enum Answer {
+    /// It may be empty, if the name has none of this kind.
+    Addresses(Vec<IpAddr>),
+    NoSuchName,
+    /// It didn't fit in a datagram.
+    Truncated,
+    /// The server tried, and couldn't find out.
+    ServerFailure,
+    /// The server wouldn't say, or what it said is malformed.
+    Failed,
+}
+
+/// `None` if the message doesn't answer this question.
+pub fn answer_to(question: &[u8], message: &[u8]) -> Option<Answer> {
+    let flags = u16_at(message, 2)?;
+    if u16_at(message, 0)? != u16_at(question, 0)? || flags & IS_ANSWER == 0 || u16_at(message, 4)? != 1 {
+        return None;
+    }
+    if !repeats_question(question, message) {
+        return None;
+    }
+
+    Some(if flags & IS_TRUNCATED != 0 {
+        Answer::Truncated
+    } else if flags % 16 == NO_SUCH_NAME {
+        Answer::NoSuchName
+    } else if flags % 16 == SERVER_FAILURE {
+        Answer::ServerFailure
+    } else if flags % 16 != 0 {
+        Answer::Failed
+    } else {
+        match addresses(message, question.len(), u16_at(question, question.len().checked_sub(4)?)?) {
+            Some(found) => Answer::Addresses(found),
+            None => Answer::Failed,
+        }
+    })
+}
+
+/// A server may change the case of the name's letters.
+fn repeats_question(question: &[u8], message: &[u8]) -> bool {
+    let mut index = HEADER_BYTES;
+    while index < question.len() {
+        if index >= message.len() || lowered(question[index]) != lowered(message[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+/// The records start at `start`. An alias comes before the records of the name that it leads to.
+fn addresses(message: &[u8], start: usize, kind: u16) -> Option<Vec<IpAddr>> {
+    let (mut found, mut wanted, mut position) = (Vec::new(), HEADER_BYTES, start);
+    let mut left = u16_at(message, 6)?;
+    while left > 0 {
+        let record = Record::at(message, position)?;
+        if record.class == INTERNET && are_same_names(message, position, wanted)? {
+            if record.kind == ALIAS {
+                wanted = record.start;
+            } else if record.kind == kind && let Some(address) = address(kind, record.data) {
+                found.push(address);
+            }
+        }
+        position = record.end;
+        left -= 1;
+    }
+    Some(found)
+}
+
+fn address(kind: u16, data: &[u8]) -> Option<IpAddr> {
+    match kind {
+        IPV4 => Some(IpAddr::V4(Ipv4Addr::from_octets(*data.as_array()?))),
+        IPV6 => Some(IpAddr::V6(Ipv6Addr::from_octets(*data.as_array()?))),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Record<'a> {
+    kind: u16,
+    class: u16,
+    data: &'a [u8],
+    /// Where the data starts and ends in the message.
+    start: usize,
+    end: usize,
+}
+
+impl<'a> Record<'a> {
+    /// After its name come its kind, its class, how long it may be kept, and the data's length.
+    fn at(message: &'a [u8], position: usize) -> Option<Record<'a>> {
+        let fields = after_name(message, position)?;
+        let start = fields.checked_add(10)?;
+        let end = start.checked_add(u16_at(message, start - 2)? as usize)?;
+        let data = message.get(start..end)?;
+        Some(Record { kind: u16_at(message, fields)?, class: u16_at(message, fields + 2)?, data, start, end })
+    }
+}
+
+/// A name ends with a zero, or with two bytes that point to the rest of it.
+fn after_name(message: &[u8], mut position: usize) -> Option<usize> {
+    while position < message.len() {
+        let first = message[position] as usize;
+        if first == 0 {
+            return Some(position + 1);
+        }
+        if first > MAX_LABEL_BYTES {
+            return position.checked_add(2);
+        }
+        position = position.checked_add(first + 1)?;
+    }
+    None
+}
+
+/// `None` if either is malformed.
+fn are_same_names(message: &[u8], mut first: usize, mut second: usize) -> Option<bool> {
+    let mut room = MAX_NAME_BYTES;
+    loop {
+        let (one, other) = (label_at(message, first)?, label_at(message, second)?);
+        if !are_same_labels(one.0, other.0) {
+            return Some(false);
+        }
+        if one.0.len() == 0 {
+            return Some(true);
+        }
+        if one.0.len() >= room {
+            return None;
+        }
+        room -= one.0.len() + 1;
+        (first, second) = (one.1, other.1);
+    }
+}
+
+/// The label that is next from here, and what follows it. A pointer has to lead backward.
+fn label_at(message: &[u8], mut position: usize) -> Option<(&[u8], usize)> {
+    let mut jumps = MAX_JUMPS;
+    loop {
+        let first = *message.get(position)? as usize;
+        if first <= MAX_LABEL_BYTES {
+            let end = position.checked_add(first + 1)?;
+            return Some((message.get(position + 1..end)?, end));
+        }
+
+        let pointer = u16_at(message, position)? as usize;
+        if jumps == 0 || pointer < 0xc000 || pointer - 0xc000 >= position {
+            return None;
+        }
+        position = pointer - 0xc000;
+        jumps -= 1;
+    }
+}
+
+fn are_same_labels(one: &[u8], other: &[u8]) -> bool {
+    if one.len() != other.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < one.len() {
+        if lowered(one[index]) != lowered(other[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn lowered(byte: u8) -> u8 {
+    if byte >= b'A' && byte <= b'Z' { byte + 32 } else { byte }
+}
+
+fn u16_at(message: &[u8], position: usize) -> Option<u16> {
+    let (high, low) = (*message.get(position)?, *message.get(position.checked_add(1)?)?);
+    Some(high as u16 * 0x100 + low as u16)
+}

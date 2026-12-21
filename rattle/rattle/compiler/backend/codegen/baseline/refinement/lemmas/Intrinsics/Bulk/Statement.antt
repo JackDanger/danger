@@ -1,0 +1,342 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- MIR loads and stores the bytes first, and the code catches up.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌-◌, ◌<◌
+from Rattle.assembler.specs.Assembler use Placement
+from Rattle.assembler.specs.Lemmas.Bytes use stored_writes
+from Rattle.assembler.specs.Machine use Core, wrap
+from Rattle.object.types use symbol-Runtime as Runtime
+from Rattle.x64_refinement.specs.Instructions use Rax, Rdi, Rdx, Rsi, Rsp
+from Rattle.x64_refinement.specs.Internal.Codegen use CallRuntime
+from Rattle.x64_refinement.specs.Internal.Frame use is_lent
+use Rattle.x64_refinement.specs.Internal.Memory.Bulk as Code
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, Aim, At, CanRead, DescribedIn, Heap, PublicIn, advances_reflexive, along, assuming,
+    no_reserves, readable_is_low, the_context, unless_fault
+from Rattle.x64_refinement.specs.Lemmas.Changes use
+    Performs, is_unreachable, with_changes, with_scratch, with_value
+from Rattle.x64_refinement.specs.Lemmas.Copies use
+    CanCallOn, CanPush, IsClearOfCalls, OnlyWrites, entered, only_writes_after, placement_of,
+    run_call_fill, run_call_runtime, run_copy_routine_call
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Arguments use
+    InRegisters, giving, if_found, no_answer, number_found, run_load_operands, usize_found
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Assignment use assigning, has_local_repr
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Bulk.Comparing use
+    Decide, decide_moves, order_word, run_compare_routine
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Bulk.Ordering use are_digits, gives_order
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Locked use with_frame
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    IsOwn, IsScratch, Kept, Ready, Scope, bounds, kept
+from Rattle.x64_refinement.specs.Lemmas.Operands use finishing, run_store_scalar
+from Rattle.x64_refinement.specs.Lemmas.Places.Accesses use
+    HasStored, after_loading, after_store, can_read_touched
+from Rattle.x64_refinement.specs.Lemmas.Places.Loads use mirs_are_clear
+from Rattle.x64_refinement.specs.Lemmas.Reprs use HasRepr
+from Rattle.x64_refinement.specs.Lemmas.Values use Represents
+from RattleDenotation.Bulk use Transfer, bulk_transfer, loading, storing, transfer_of
+from RattleDenotation.Denotation use Flow, normally, run_transfer
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, update
+from RattleFunction.Agreement use Encodes, is_private
+from RattleFunction.Cache use no_updates
+from RattleIntegers.Integer use pos
+from RattleLanguage.Bytes use Bytes, overlap, range, read_number
+from RattleLanguage.Operators use ordering
+from RattleLanguage.Options use traverse
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use fits_iff
+from RattleLanguage.Syntax use
+    BulkOp, Local, Operand, bulk, compare_bytes, copy_bytes, copy_nonoverlapping, fill_bytes, i8,
+    u64, u8
+from RattleLanguage.Target use big_endian
+from RattleLanguage.Value use Pointer, Value, byte, int, no_provenance, ptr, unit
+from RattleMachine.Thread use Computation
+from RattleTrees.Proofs.Tree use bind_assoc, node-bind
+from RattleTrees.Tree use ◌>>=◌
+from std.Bool use false, not, true
+from std.List use List, [], take, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use some, some-injective
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+run_call_compare :
+    {at : Placement} {this : Activation at.image} {aim : Aim this} {tree : Computation} {h : Heap}
+    {from to : ℕ} (s : Core) (left right size : ℕ)
+    → CallRuntime Runtime.Compare at from to
+    → (s.register Rdi ≡ left) × (s.register Rsi ≡ right) × (s.register Rdx ≡ size)
+    → CanPush this h (s.register Rsp)
+    → CanRead this h left size × CanRead this h right size
+    → IsClearOfCalls left size (s.register Rsp) × IsClearOfCalls right size (s.register Rsp)
+    → ((t : Core) (a b : ℕ)
+        → OnlyWrites left 0 s t
+        → Decide left right s.bytes size a b
+        → t.register Rax ≡ order_word a b
+        → At aim tree h to t)
+    → At aim tree h from s
+run_call_compare {this} {h} {to} s left right size code has_ranges can_push can_read are_clear
+      rest =
+    assuming λ well_formed _.
+      let found = this.host.has_compare_routine in
+      let pushes = stored_writes 8 (s.register Rsp - 8) to s.bytes in
+      run_call_runtime code can_push λ junk returns can_return. assuming λ pushed _.
+        let first = entered to s junk in
+        record {
+          from =
+              run_compare_routine (placement_of found) _ _ first left right size to _ found.to
+                found.meets
+                (record {
+                  has_ranges = has_ranges;
+                  can_load =
+                      (record {
+                        can_read = can_read.0;
+                        is_low = readable_is_low this h well_formed left size can_read.0;
+                      },
+                        record {
+                          can_read = can_read.1;
+                          is_low = readable_is_low this h well_formed right size can_read.1;
+                        });
+                  are_bytes = pushed.has_bytes;
+                  returns = returns;
+                  can_return = can_return;
+                })
+                λ t a b keeps decide gives.
+                  let same = ap (λ (k : Kept). k.bytes) keeps in
+                  (rest t a b
+                    (only_writes_after to junk left 0 s t can_push.has_room
+                      (keeps
+                        ∙ ap
+                            (λ bytes. record (kept first) {
+                              bytes = bytes;
+                              rsp = s.register Rsp - 8 + 8;
+                            })
+                            (sym same))
+                      (record { keeps = λ address _. ap (λ bytes. bytes address) same }))
+                    (decide_moves left right size a b first.bytes s.bytes
+                      (λ i inside.
+                        (pushes.keeps (left + i)
+                            (omega only (are_clear.0, can_push.has_room, inside)),
+                          pushes.keeps (right + i)
+                            (omega only (are_clear.1, can_push.has_room, inside))))
+                      decide)
+                    gives).from;
+        }
+
+mod _ (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (target : Local) (locals : Locals) (rest : Flow → Computation)
+    (afterwards : (changed : Locals) (after : Heap) (t : Core)
+      → Ready scope scope.bottom changed after.shared (kept t)
+      → At aim (rest (normally changed)) after to t)
+    (s : Core) (first : Pointer) (size : ℕ) (has_first : s.register Rdi ≡ wrap first.address)
+    (has_size : s.register Rdx ≡ size) (unlent : is_lent this.plan target ≡ false) where
+  abbrev Goes : Heap → Transfer → Type 0
+  Goes h transfer = At aim (run_transfer transfer >>= assigning this locals target rest) h from s
+
+  abbrev IsReady : Heap → Type 0
+  IsReady h = Ready scope scope.bottom locals h.shared (kept s)
+
+  gives_unit : (h : Heap) (t : Core)
+      → Ready scope scope.bottom locals h.shared (kept t)
+      → At aim (assigning this locals target rest unit) h to t
+  gives_unit h t ready = finishing locals target unit rest λ can_hold.
+      let emptied =
+        with_changes ready.frame target h.shared t.bytes advances_reflexive ready.frame.in_frame
+          no_updates λ _ _ _. refl in
+      afterwards (update locals target unit) h t (
+        with_frame ready (
+          with_value locals target unit emptied (record {
+            can_hold = can_hold;
+            holds = λ _. no_answer this h.shared _;
+            is_out = λ _. no_answer this h.shared _;
+            is_away = λ lent. absurd (cc only (lent, unlent));
+            is_extended = λ is_scalar _. absurd (
+                cc only
+                  (subst (λ repr. HasRepr this repr unit) is_scalar (has_local_repr can_hold)));
+          })))
+
+  can_push_from : (h after : Heap)
+      → IsReady h
+      → ((a : ℕ)
+          → IsOwn scope a ⊎ IsScratch scope a
+          → is_private this.host.setting after.shared.memory a ≡ true)
+      → CanPush this after (s.register Rsp)
+  can_push_from _ _ ready is_hidden = record {
+    has_room = omega only (ready.has_rsp, (bounds this).0);
+    is_hidden = λ a low high.
+        is_hidden a (inr (inl (omega only (low, high, ready.has_rsp, (bounds this).0))));
+  }
+
+  -- The code writes what MIR has stored.
+  by_writing :
+      (h : Heap) (stored : Bytes) (ready : IsReady h)
+      (is_public : PublicIn this h.shared first.provenance)
+      → ((well_formed : _) (after : Heap) (tree : Computation)
+          → HasStored h s ready.frame well_formed first is_public size 1 stored after.shared.memory
+              after.touched
+          → CanCallOn this after (wrap first.address) size (s.register Rsp)
+          → ((t : Core)
+              → OnlyWrites (wrap first.address) size s t
+              → ((i : ℕ)
+                  → i < size
+                  → Encodes
+                      (DescribedIn this h.shared.tables)
+                      h.shared.memory
+                      (stored i)
+                      (t.bytes (wrap first.address + i)))
+              → At aim tree after to t)
+          → At aim tree after from s)
+      → Goes h (storing first size stored)
+  by_writing h stored ready is_public writes = assuming λ well_formed _.
+      after_store h s ready.frame well_formed first is_public size 1
+        (assigning this locals target rest) stored
+        λ memory touched done_it.
+          let after : Heap = record h {
+            shared.memory = memory;
+            touched = touched;
+            reserves = no_reserves;
+          } in
+          writes well_formed after _ done_it
+            (record {
+              can_push = can_push_from h after ready done_it.keeps_private;
+              can_write = done_it.can_write;
+              is_clear =
+                  omega only
+                    (ready.has_rsp.0, mirs_are_clear ready.frame well_formed done_it.are_mirs);
+            })
+            λ t (is_kept, elsewhere) stands. gives_unit after t (
+              subst⁻¹ (Ready scope scope.bottom locals after.shared) is_kept (
+                with_frame ready (
+                  done_it.catches_up t.bytes stands
+                    λ a. omega only (elsewhere a, ready.has_rsp, (bounds this).0))))
+
+  by_copying : (h : Heap) (source : Pointer)
+      → CallRuntime Runtime.Copy at from to
+      → IsReady h
+      → PublicIn this h.shared first.provenance
+      → Represents (PublicIn this h.shared) (s.register Rsi) (ptr source)
+      → Goes h (loading source size (storing first size))
+  by_copying h source code ready is_public given = assuming λ well_formed _. along (node-bind _ _) (
+      after_loading h s ready.frame well_formed source given.2 size 1 _ λ loaded touched it.
+        by_writing (record h { touched = touched; reserves = no_reserves }) loaded ready is_public
+          λ _ after _ done_it can_call next.
+            run_copy_routine_call at to s _ size (has_first, has_size) (wrap source.address) code
+              (omega only (given.0, given.1))
+              (record {
+                can_call = can_call;
+                can_read =
+                    can_read_touched this after
+                      (record {
+                        each = λ a low high. done_it.keeps_bytes a ∙ it.are_mirs.each a low high;
+                      })
+                      λ a low high. done_it.keeps_touched a (it.are_touched a low high);
+                is_clear =
+                    omega only
+                      (ready.has_rsp.0, mirs_are_clear ready.frame well_formed it.are_mirs);
+              })
+              λ t (only_writes, same). next t only_writes λ i inside.
+                subst⁻¹ (Encodes (DescribedIn this h.shared.tables) h.shared.memory (loaded i))
+                  (same i inside) (it.stands i inside).0)
+
+  mod _ (h : Heap) (ready : IsReady h) (is_public : PublicIn this h.shared first.provenance) where
+    transfers : (operation : BulkOp) (second : Value) (transfer : Transfer)
+        → Code.Transfer this.plan target operation at from to
+        → Represents (PublicIn this h.shared) (s.register Rsi) second
+        → transfer_of operation first second size ≡ some transfer
+        → Goes h transfer
+    transfers copy_bytes (ptr source) transfer code given found =
+        subst (Goes h) (some-injective _ transfer found)
+          (by_copying h source code ready is_public given)
+    transfers copy_nonoverlapping (ptr source) transfer code given found =
+        let (_, same) =
+          only_if_found (not (overlap (range first.address size) (range source.address size))) _
+            found in
+        subst (Goes h) same (by_copying h source code ready is_public given)
+    transfers fill_bytes second transfer code given found =
+        let (n, is_number, same) = bind_found _ _ found in
+        let is_byte =
+          subst (Represents (PublicIn this h.shared) (s.register Rsi))
+            (number_found u8 second n is_number) given in
+        let is_small : n < 256 = omega only ((fits_iff u8 (pos n)).0 is_byte.0) in
+        subst (Goes h) (some-injective _ transfer same) (
+          by_writing h (λ _. byte n no_provenance) ready is_public
+            λ _ _ _ _ can_call next.
+              run_call_fill at to s _ size (has_first, has_size) n code
+                (omega only (is_byte.1, is_small), is_small) can_call
+                λ t only_writes each. next t only_writes λ i inside. (each i inside, tt))
+    transfers compare_bytes (ptr second) transfer code given found =
+        let next = assigning this locals target rest in
+        subst (Goes h) (some-injective _ transfer found) (
+          assuming λ well_formed _. along (node-bind _ _) (
+            after_loading h s ready.frame well_formed first is_public size 1 _ λ x early one.
+              let between : Heap = record h { touched = early; reserves = no_reserves } in
+              along (node-bind _ _) (
+                after_loading between s ready.frame well_formed second given.2 size 1 _
+                  λ y late other.
+                    let after : Heap = record h { touched = late; reserves = no_reserves } in
+                    let digits =
+                      are_digits (DescribedIn this h.shared.tables) h.shared.memory size in
+                    if_found next (read_number big_endian size x) _ λ m is_m.
+                      if_found next (read_number big_endian size y) _ λ n is_n.
+                        let value = int i8 (ordering (pos m) (pos n)) in
+                        giving next value (
+                          finishing locals target value rest λ can_hold.
+                            run_call_compare s _ _ size code.first
+                              (has_first, omega only (given.0, given.1), has_size)
+                              (can_push_from h after ready (is_unreachable ready.frame well_formed))
+                              (can_read_touched this after one.are_mirs
+                                  λ a low high. other.keeps_touched a (one.are_touched a low high),
+                                can_read_touched this after other.are_mirs other.are_touched)
+                              (omega only (ready.has_rsp.0,
+                                mirs_are_clear ready.frame well_formed one.are_mirs,
+                                mirs_are_clear ready.frame well_formed other.are_mirs))
+                              λ t a b (is_kept, elsewhere) decide gives.
+                                run_store_scalar at to
+                                  (subst⁻¹ (Ready scope scope.bottom locals h.shared) is_kept (
+                                    with_frame ready (
+                                      with_scratch ready.frame well_formed t.bytes λ address.
+                                        omega only
+                                          (elsewhere address, ready.has_rsp, (bounds this).0))))
+                                  target value code.rest can_hold
+                                  (subst⁻¹ (λ word. Represents (PublicIn this h.shared) word value)
+                                    gives
+                                    (gives_order (PublicIn this h.shared) size _ _ s.bytes x y m n a
+                                      b (digits x _ one.stands, digits y _ other.stands)
+                                      (is_m, is_n) decide))
+                                  λ _. afterwards _ after _))))
+    transfers _ _ _ _ _ found = absurd (cc only found)
+
+pub bulk_performs :
+    (at : Placement) {this : Activation at.image} (aim : Aim this) (scope : Scope this)
+    (from to : ℕ) (target : Local) (operation : BulkOp) (sources : List Operand)
+    → Code.BulkCode this.plan target operation sources at from to
+    → Performs aim scope from to (bulk target operation sources)
+bulk_performs at {this} aim scope from to target operation sources code locals h s rest _ ready
+      afterwards =
+    along (bind_assoc _ _ rest) (
+      unless_fault _ λ transfer found.
+        let (values, has_values, is_transfer) = bind_found (traverse _ sources) _ found in
+        along (bind_assoc _ _ rest) (
+          run_load_operands at sources values 0 6 from code.code.middle s refl ready code.code.first
+            has_values
+            λ t facts _ given.
+              by_values values transfer t
+                (subst⁻¹ (Ready scope scope.bottom locals h.shared) facts.0 ready) given
+                is_transfer))
+  where
+    by_values : (values : List Value) (transfer : Transfer) (t : Core)
+        → Ready scope scope.bottom locals h.shared (kept t)
+        → InRegisters (PublicIn this h.shared) t.register 0 (take 6 values)
+        → bulk_transfer (the_context this) operation values ≡ some transfer
+        → At aim (run_transfer transfer >>= assigning this locals target rest) h code.code.middle t
+    by_values [ ptr first, second, count ] transfer t is_ready given found =
+        let (size, is_size, gives) = bind_found _ _ found in
+        let (is_word, is_address, is_public) = given.0.represents in
+        let has_size =
+          subst (Represents (PublicIn this h.shared) (t.register Rdx))
+            (usize_found this count size is_size) given.1.1.0.represents in
+        transfers at aim scope code.code.middle to target locals rest afterwards t first size
+          (omega only (is_word, is_address))
+          (omega only (has_size.1, (fits_iff u64 (pos size)).0 has_size.0)) code.fact h is_ready
+          is_public operation second transfer code.code.rest given.1.0.represents gives
+    by_values _ _ _ _ _ found = absurd (cc only found)

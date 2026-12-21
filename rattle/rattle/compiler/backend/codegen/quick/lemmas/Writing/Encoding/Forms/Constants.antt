@@ -1,0 +1,219 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The forms on words that hold a constant.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Writing.Bytes use laid, laid_in_opcode
+from Rattle.flat.specs.Internal.Writing.Forms use IsSize, IsSmall, imm_of, shift_of, signed, size_of
+from Rattle.flat.specs.Lemmas.Writing.Encoding.Forms.Sizes use by_size
+from Rattle.flat.specs.Lemmas.Writing.Encoding.Putting use signed_bits, signed_fits
+from Rattle.flat_emission.specs.Lemmas.Encoding.Covered use IsForm, usual
+from Rattle.flat_emission.specs.Lemmas.Forms.Decoding use on_byte_with_rex
+from Rattle.flat_machine.specs.Internal.Selected use register
+from Rattle.parts.specs.Lay use fits8, lay_head, little
+from Rattle.parts.specs.Spells use RealMem, RealRm
+from Rattle.parts.specs.Table use alu_digit, needs_rex
+from Rattle.x64.types use AluOp, Coding, Inst, Mem-Type as Mem, Op-Type as Op, Rm
+from RattleLemmas.Widths use of_ℤ, w8
+from RattleLists.Cases use by_test
+from RattleTables.Table use IsIn
+from native.Bool use leb, ltb
+from std.Bool use Bool, false, true, ◌||◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Path use refl, ◌≡◌
+
+abbrev Is : Op → List ℕ → Type 0
+Is op = IsForm (Inst.Op Coding.Plain op)
+
+-- ## A signed number of 8 bits
+
+abbrev pub IsTiny : (word : ℕ) → Type 0
+IsTiny word = (word < 2 ^ 7) ⊎ (2 ^ 64 ≤ word + 2 ^ 7)
+
+record Tests (word : ℕ) (answer : Bool) : Type 0 where
+  as_bits : (ltb (word % 2 ^ 32) 0x80 || leb 0xffffff80 (word % 2 ^ 32)) ≡ answer
+  as_signed : fits8 (signed word) ≡ answer
+
+mod _ (word : ℕ) (is_word : word < 2 ^ 64) where
+  tiny_passes : IsTiny word → Tests word true
+  tiny_passes tiny = grind_qf only (is_word, tiny)
+
+  larger_fails : IsSmall word → ¬ IsTiny word → Tests word false
+  larger_fails small larger = grind_qf only (is_word, small, larger)
+
+  tiny_bits : IsTiny word → of_ℤ w8 (signed word) ≡ word % 2 ^ 32 % 256
+  tiny_bits tiny = grind_qf only (is_word, tiny)
+
+-- ## A constant in a register
+
+mod _ (to word : ℕ) (small : to < 16) (is_word : word < 2 ^ 64) where
+  unfolding laid laid_in_opcode little
+
+  pub sets_extended :
+      2 ^ 64 ≤ word + 2 ^ 31
+      → Is
+          (Op.Const (register to) word)
+          (laid 8 0xC7 0 (Rm.Reg (register to)) (little 4 (word % 2 ^ 32) []))
+  sets_extended high =
+      let (is_long, is_high) : (leb word 0xffffffff ≡ false)
+          × (leb 0xffffffff80000000 word ≡ true) =
+        grind_qf only high in
+      usual is_word (rw (is_long, is_high) (omega only small)) refl (rw (is_long, is_high))
+
+  pub sets_short :
+      word < 2 ^ 32
+      → Is (Op.Const (register to) word) (laid_in_opcode 4 0xB8 to (little 4 (word % 2 ^ 32) []))
+  sets_short low =
+      let is_short : leb word 0xffffffff ≡ true = grind_qf only low in
+      let same : word % 2 ^ 32 ≡ word = omega only low in
+      usual is_word (rw is_short small) refl (rw (is_short, same))
+
+  halves : little 8 word [] ≡ little 4 (word % 2 ^ 32) [] ++ little 4 (word / 2 ^ 32 % 2 ^ 32) []
+  halves = grind_qf only
+
+  pub sets_long :
+      (2 ^ 32 ≤ word) × (word + 2 ^ 31 < 2 ^ 64)
+      → Is (Op.Const (register to) word) (
+          laid_in_opcode 8 0xB8 to
+            (little 4 (word % 2 ^ 32) [] ++ little 4 (word / 2 ^ 32 % 2 ^ 32) []))
+  sets_long between =
+      let (is_long, is_low) : (leb word 0xffffffff ≡ false)
+          × (leb 0xffffffff80000000 word ≡ false) =
+        grind_qf only between in
+      usual is_word (rw (is_long, is_low) small) refl (rw (is_long, is_low, ← halves))
+
+-- ## A constant in memory
+
+mod _ (place : Mem) (is_real : RealMem place) (word : ℕ) where
+  unfolding laid
+
+  pub stores_byte :
+      Is (Op.StoreImm place (imm_of 1 word)) (laid 4 0xC6 0 (Rm.Mem place) [ word % 2 ^ 32 % 256 ])
+  stores_byte =
+      let same : word % 2 ^ 32 % 256 ≡ word % 2 ^ 8 = omega only in
+      usual (omega only) (omega only, is_real) refl (rw same)
+
+  pub stores_word : (width : ℕ)
+      → IsSize width
+      → Is
+          (Op.StoreImm place (imm_of width word))
+          (laid width 0xC7 0 (Rm.Mem place) (little 4 (word % 2 ^ 32) []))
+  stores_word =
+      by_size _ (usual (omega only) (omega only, is_real) refl refl)
+        (usual (signed_fits word) (omega only, is_real) refl (rw signed_bits))
+
+-- ## A constant operand
+
+digit_is_small : (operator : AluOp) → alu_digit operator < 16
+digit_is_small AluOp.Add = omega only
+digit_is_small _ = omega only
+
+mod _ (operator : AluOp) (to : Rm) (is_real : RealRm to) (word : ℕ) where
+  unfolding laid lay_head
+
+  given : (alu_digit operator < 16) × RealRm to
+  given = (digit_is_small operator, is_real)
+
+  low_byte : word % 2 ^ 32 % 256 ≡ word % 2 ^ 8
+  low_byte = omega only
+
+  pub on_low_byte :
+      needs_rex to ≡ false
+      → Is
+          (Op.AluImm operator to (imm_of 1 word))
+          (laid 4 0x80 (alu_digit operator) to [ word % 2 ^ 32 % 256 ])
+  on_low_byte plain = usual (omega only) given refl (rw (plain, low_byte))
+
+  pub on_any_byte :
+      Is
+        (Op.AluImm operator to (imm_of 1 word))
+        (laid 1 0x80 (alu_digit operator) to [ word % 2 ^ 32 % 256 ])
+  on_any_byte =
+      by_test (leb 4 (alu_digit operator))
+        (λ high. record {
+          fit = omega only;
+          is_real = given;
+          covered = refl;
+          encoded = rw (high, low_byte) (on_byte_with_rex operator to _ is_real);
+          has_bytes = grind_qf only;
+        })
+        λ low. usual (omega only) given refl (rw (low, low_byte))
+
+  mod _ (is_word : word < 2 ^ 64) where
+    pub with_tiny :
+        IsTiny word
+        → (width : ℕ) → IsSize width
+        → Is
+            (Op.AluImm operator to (imm_of width word))
+            (laid width 0x83 (alu_digit operator) to [ word % 2 ^ 32 % 256 ])
+    with_tiny tiny =
+        let tests = tiny_passes word is_word tiny in
+        by_size _ (usual (omega only) (rw tests.as_bits given) refl (rw tests.as_bits)) (
+          usual (signed_fits word) (rw tests.as_signed given) refl
+            (rw (tests.as_signed, tiny_bits word is_word tiny)))
+
+    pub with_small :
+        IsSmall word
+        → ¬ IsTiny word
+        → (width : ℕ) → IsSize width
+        → Is
+            (Op.AluImm operator to (imm_of width word))
+            (laid width 0x81 (alu_digit operator) to (little 4 (word % 2 ^ 32) []))
+    with_small small larger =
+        let tests = larger_fails word is_word small larger in
+        by_size _ (usual (omega only) (rw tests.as_bits given) refl (rw tests.as_bits)) (
+          usual (signed_fits word) (rw tests.as_signed given) refl
+            (rw (tests.as_signed, signed_bits)))
+
+mod _ (to : ℕ) (from : Rm) (is_real : (to < 16) × RealRm from) (word : ℕ)
+    (is_word : word < 2 ^ 64) where
+  unfolding laid
+
+  pub multiplies_by_tiny :
+      IsTiny word
+      → (width : ℕ) → IsSize width
+      → Is
+          (Op.ImulImm (size_of width) (register to) from (signed word))
+          (laid width 0x6B to from [ word % 2 ^ 32 % 256 ])
+  multiplies_by_tiny tiny =
+      let test = (tiny_passes word is_word tiny).as_signed in
+      let bits = tiny_bits word is_word tiny in
+      by_size _ (usual (signed_fits word) (rw test is_real) refl (rw (test, bits)))
+        (usual (signed_fits word) (rw test is_real) refl (rw (test, bits)))
+
+  pub multiplies_by_small :
+      IsSmall word
+      → ¬ IsTiny word
+      → (width : ℕ) → IsSize width
+      → Is
+          (Op.ImulImm (size_of width) (register to) from (signed word))
+          (laid width 0x69 to from (little 4 (word % 2 ^ 32) []))
+  multiplies_by_small small larger =
+      let test = (larger_fails word is_word small larger).as_signed in
+      by_size _ (usual (signed_fits word) (rw test is_real) refl (rw (test, signed_bits)))
+        (usual (signed_fits word) (rw test is_real) refl (rw (test, signed_bits)))
+
+pub shifts : (own count : ℕ)
+    → (own < 16) × (count < 256)
+    → (operator : ℕ) → IsIn operator [ 0, 4, 5, 7 ]
+    → (width : ℕ) → IsSize width
+    → let it = Rm.Reg (register own) in
+      Is
+        (Op.Shift (shift_of operator) (size_of width) it count)
+        (laid width 0xC1 operator it [ count ])
+unfolding laid
+shifts _ _ small _ (inl same) = rw same (
+    by_size _ (usual small.1 (omega only small) refl refl)
+      (usual small.1 (omega only small) refl refl))
+shifts _ _ small _ (inr (inl same)) = rw same (
+    by_size _ (usual small.1 (omega only small) refl refl)
+      (usual small.1 (omega only small) refl refl))
+shifts _ _ small _ (inr (inr (inl same))) = rw same (
+    by_size _ (usual small.1 (omega only small) refl refl)
+      (usual small.1 (omega only small) refl refl))
+shifts _ _ small _ (inr (inr (inr (inl same)))) = rw same (
+    by_size _ (usual small.1 (omega only small) refl refl)
+      (usual small.1 (omega only small) refl refl))
+shifts _ _ _ _ (inr (inr (inr (inr never)))) = absurd never

@@ -1,0 +1,265 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- The rules for trees that share memory.
+
+from Prim.Native.Nat use ℕ
+from RattleX86Execution.Environment use Environment, IsPaging, Post, Wp
+from RattleX86Execution.Proofs.Rules use Wp-lift
+from RattleX86Execution.Proofs.Trees use TreeWp-ask, TreeWp-raise, TreeWp-ret
+from RattleX86Execution.Sharing use
+    Becomes, Finds, FromNowOn, PagesOr, Rely, SharedWp, asks, pages, read_only, returns
+from RattleX86Execution.Trees use TreeWp
+from X86.Base.Address use Contents
+from X86.Config.Choice use Choice
+from X86.Init use Bool, List, [], false, refl, true, if◌then◌else◌, ◌∷◌, ◌≡◌
+use X86.Machine.Prog
+from X86.Machine.Prog use Prog
+from X86.Sem.Interleave use
+    Prog-interleave, Prog-interleaveAll, Prog-overtake, Prog-par, Prog-parAll, Prog-reorders
+use X86.Sem.Sem
+from X86.State.Regs use Regs
+from X86.Std.List use length, map
+from native.Bool use eqb, leb
+from std.Path use subst
+
+mod _ {rely : Rely} where
+  pub Becomes_refl : (memory : Contents) → Becomes rely memory memory
+  Becomes_refl memory = record { out = rely.stays memory }
+
+  pub Becomes_trans : {a b c : Contents} → Becomes rely a b → Becomes rely b c → Becomes rely a c
+  Becomes_trans {a} {b} {c} first second = record { out = rely.chains a b c first.out second.out }
+
+pub FromNowOn-read_only :
+    (Fact : Contents → Type 0) {now : Contents} → Fact now → FromNowOn read_only now Fact
+FromNowOn-read_only Fact holds _ unchanged = subst Fact unchanged.out holds
+
+mod _ {env : Environment} {rely : Rely} {A : Type 0} {Then : A → Contents → Type 0} where
+  pub SharedWp_later : {tree : Prog A} {now later : Contents}
+      → SharedWp env rely Then tree now
+      → Becomes rely now later
+      → SharedWp env rely Then tree later
+  SharedWp_later (returns holds) step = returns λ last more. holds last (Becomes_trans step more)
+  SharedWp_later (pages holds) step = pages λ last more. holds last (Becomes_trans step more)
+  SharedWp_later (asks allowed guarantee rest) step =
+      asks allowed guarantee λ last more. rest last (Becomes_trans step more)
+
+  pub SharedWp_weaken : {Old : A → Contents → Type 0} {tree : Prog A} {now : Contents}
+      → SharedWp env rely Old tree now
+      → ((result : A) → FromNowOn rely now λ last. Old result last → Then result last)
+      → SharedWp env rely Then tree now
+  SharedWp_weaken (returns holds) implies =
+      returns λ last step. implies _ last step (holds last step)
+  SharedWp_weaken (pages holds) _ = pages holds
+  SharedWp_weaken (asks allowed guarantee rest) implies =
+      asks allowed guarantee λ later step answer fits.
+        SharedWp_weaken (rest later step answer fits) λ result last more.
+          implies result last (Becomes_trans step (Becomes_trans (guarantee later) more))
+
+  -- ## Sequencing
+
+  pub SharedWp-bind :
+      {B : Type 0} {Between : B → Contents → Type 0} {first : Prog B} {second : B → Prog A}
+      {now : Contents}
+      → SharedWp env rely Between first now
+      → ((result : B)
+          → FromNowOn rely now λ later.
+            FromNowOn rely later (Between result) → SharedWp env rely Then (second result) later)
+      → SharedWp env rely Then (Prog.bind first second) now
+  unfolding Prog.bind
+  SharedWp-bind {now} (returns holds) goes_on = goes_on _ now (Becomes_refl now) holds
+  SharedWp-bind (pages holds) _ = pages holds
+  SharedWp-bind (asks allowed guarantee rest) goes_on =
+      asks allowed guarantee λ later step answer fits.
+        SharedWp-bind (rest later step answer fits) λ result last more.
+          goes_on result last (Becomes_trans step (Becomes_trans (guarantee later) more))
+
+mod _ {env : Environment} {rely : Rely} {A : Type 0} {Then : A → Contents → Type 0}
+    {now : Contents} where
+  -- What the first tree brings about still holds after the second.
+  pub SharedWp_in_order :
+      {B : Type 0} {Between : B → Contents → Type 0} {Last : B → A → Contents → Type 0}
+      {first : Prog B} {second : B → Prog A}
+      → SharedWp env rely Between first now
+      → ((b : B) → SharedWp env rely (Last b) (second b) now)
+      → ((b : B) (a : A) (last : Contents) → Between b last → Last b a last → Then a last)
+      → SharedWp env rely Then (Prog.bind first second) now
+  SharedWp_in_order first second combine = SharedWp-bind first λ b _ step lasts.
+      SharedWp_weaken (SharedWp_later (second b) step)
+        λ a last more. combine b a last (lasts last more)
+
+  pub SharedWp-Finds : {B : Type 0} {Fact : B → Type 0} {first : Prog B} {second : B → Prog A}
+      → Finds env rely now first Fact
+      → ((found : B) → Fact found → SharedWp env rely Then (second found) now)
+      → SharedWp env rely Then (Prog.bind first second) now
+  SharedWp-Finds finds rest =
+      SharedWp-bind finds λ found later step lasts.
+        SharedWp_later (rest found (lasts later (Becomes_refl later))) step
+
+  pub SharedWp-if : (test : Bool) {yes no : Prog A}
+      → (test ≡ true → SharedWp env rely Then yes now)
+      → (test ≡ false → SharedWp env rely Then no now)
+      → SharedWp env rely Then (if test then yes else no) now
+  SharedWp-if true on_true _ = on_true refl
+  SharedWp-if false _ on_false = on_false refl
+
+-- ## Choices
+
+mod _ {env : Environment} {rely : Rely} {now : Contents} where
+  pub Finds-ret : {A : Type 0} {Fact : A → Type 0} {result : A}
+      → Fact result
+      → Finds env rely now (Prog.ret result) Fact
+  Finds-ret holds = returns λ _ _. holds
+
+  pub Finds-shows : (choice : Choice) → Finds env rely now (Prog.shows choice) λ _. Unit
+  unfolding Prog.shows Prog.request
+  Finds-shows _ = asks tt Becomes_refl λ _ _ _ _. returns λ _ _. tt
+
+  pub Finds-showsIf : (choice : Choice) (matters : Bool)
+      → Finds env rely now (Prog.showsIf choice matters) λ _. Unit
+  Finds-showsIf choice true = Finds-shows choice
+  Finds-showsIf _ false = Finds-ret tt
+
+  pub Finds-anyUpTo : (bound : ℕ) → Finds env rely now (Prog.anyUpTo bound) λ _. Unit
+  unfolding Prog.anyUpTo Prog.request
+  Finds-anyUpTo bound =
+      SharedWp-if (eqb bound 0) (λ _. Finds-ret tt)
+        λ _. asks tt Becomes_refl λ _ _ _ _. returns λ _ _. tt
+
+  pub Finds-anyBool : Finds env rely now Prog.anyBool λ _. Unit
+  unfolding Prog.anyBool
+  Finds-anyBool = SharedWp-Finds (Finds-anyUpTo 1) λ _ _. Finds-ret tt
+
+  pub Finds-reorders : {A : Type 0} (choice : Choice) (items : List A)
+      → Finds env rely now (Prog-reorders choice items) λ _. Unit
+  unfolding Prog-reorders
+  Finds-reorders choice items =
+      SharedWp-if (leb (length items) 1) (λ _. Finds-ret tt) λ _. Finds-shows choice
+
+  pub SharedWp_either_way :
+      {A : Type 0} {Then : A → Contents → Type 0} {choose : Prog Bool} {next : Bool → Prog A}
+      → Finds env rely now choose (λ _. Unit)
+      → SharedWp env rely Then (next true) now
+      → SharedWp env rely Then (next false) now
+      → SharedWp env rely Then (Prog.bind choose next) now
+  SharedWp_either_way chooses on_true on_false =
+      SharedWp-Finds chooses (elim [ true ↦ λ _. on_true | false ↦ λ _. on_false ])
+
+-- ## Interleaving
+
+mod _ {env : Environment} {rely : Rely} {A B : Type 0} {Second : B → Contents → Type 0} where
+  SharedWp-overtake :
+      {Then : A → Contents → Type 0} {resume : Prog B → Prog A} {tree : Prog B} {now : Contents}
+      → SharedWp env rely Second tree now
+      → ((left : Prog B)
+          → FromNowOn rely now λ later.
+            SharedWp env rely Second left later → SharedWp env rely Then (resume left) later)
+      → SharedWp env rely Then (Prog-overtake resume tree) now
+  unfolding Prog-overtake
+  SharedWp-overtake {now} (returns holds) resumes = resumes _ now (Becomes_refl now) (returns holds)
+  SharedWp-overtake {now} (pages holds) resumes =
+      SharedWp_either_way Finds-anyBool (pages holds)
+        (resumes _ now (Becomes_refl now) (pages holds))
+  SharedWp-overtake {now} (asks allowed guarantee rest) resumes =
+      SharedWp_either_way Finds-anyBool
+        (asks allowed guarantee λ later step answer fits.
+          SharedWp-overtake (rest later step answer fits) λ left last more.
+            resumes left last (Becomes_trans step (Becomes_trans (guarantee later) more)))
+        (resumes _ now (Becomes_refl now) (asks allowed guarantee rest))
+
+mod _ {env : Environment} {rely : Rely} {A B : Type 0} {First : A → Contents → Type 0}
+    {Second : B → Contents → Type 0} where
+  SharedWp-interleave : {first : Prog A} {second : Prog B} {now : Contents}
+      → SharedWp env rely First first now
+      → SharedWp env rely Second second now
+      → SharedWp env rely
+          (λ both last. First both.0 last × Second both.1 last)
+          (Prog-interleave first second)
+          now
+  unfolding Prog-interleave
+  SharedWp-interleave (returns holds) other =
+      SharedWp-bind other λ _ _ step lasts.
+        returns λ last more. (holds last (Becomes_trans step more), lasts last more)
+  SharedWp-interleave (pages holds) other =
+      SharedWp-overtake other λ _ _ step _. SharedWp_later (pages holds) step
+  SharedWp-interleave (asks allowed guarantee rest) other = SharedWp-overtake other λ _ _ step left.
+      asks allowed guarantee λ last more answer fits.
+        SharedWp-interleave (rest last (Becomes_trans step more) answer fits)
+          (SharedWp_later left (Becomes_trans more (guarantee last)))
+
+  pub SharedWp-par : (choice : Choice) {first : Prog A} {second : Prog B} {now : Contents}
+      → SharedWp env rely First first now
+      → SharedWp env rely Second second now
+      → SharedWp env rely
+          (λ both last. First both.0 last × Second both.1 last)
+          (Prog-par choice first second)
+          now
+  unfolding Prog-par Prog-interleave
+  SharedWp-par choice one other =
+      SharedWp_either_way (Finds-shows choice) (SharedWp-interleave one other) (
+        SharedWp-bind one
+          λ _ _ step lasts. SharedWp-interleave (returns lasts) (SharedWp_later other step))
+
+mod _ {env : Environment} {rely : Rely} {A : Type 0} where
+  pub Finds-parAll_pair : (choice : Choice) {first second : Prog A} {a b : A} {now : Contents}
+      → Finds env rely now first (◌≡ a)
+      → Finds env rely now second (◌≡ b)
+      → Finds env rely now (Prog-parAll choice [ first, second ]) (◌≡ [ a, b ])
+  unfolding Prog-parAll Prog-interleaveAll Prog.mapM Prog.bind
+  Finds-parAll_pair choice {b} one other =
+      SharedWp_either_way (Finds-reorders choice _)
+        (SharedWp-Finds
+          (SharedWp-interleave one (
+            SharedWp-Finds {Then = λ rest _. rest ≡ [ b ]}
+              (SharedWp-interleave other (Finds-ret {Fact = ◌≡ []} refl))
+              λ _ same. Finds-ret (rw (same.0, same.1))))
+          λ _ same. Finds-ret (rw (same.0, same.1)))
+        (SharedWp-Finds one λ _ is_a.
+          SharedWp-Finds {Fact = ◌≡ [ b ]} (SharedWp-Finds other λ _ is_b. Finds-ret (rw is_b))
+            λ _ rest. Finds-ret (rw (is_a, rest)))
+
+  pub Finds-interleaveAll_copies :
+      {B : Type 0} {tree : Prog A} {result : A} {now : Contents} (items : List B)
+      → Finds env rely now tree (◌≡ result)
+      → Finds env rely now (Prog-interleaveAll (map (λ _. tree) items)) (◌≡ map (λ _. result) items)
+  unfolding Prog-interleaveAll
+  Finds-interleaveAll_copies [] _ = Finds-ret refl
+  Finds-interleaveAll_copies (_ ∷ others) finds =
+      SharedWp-Finds (SharedWp-interleave finds (Finds-interleaveAll_copies others finds))
+        λ _ found. Finds-ret (rw (found.0, found.1))
+
+  pub SharedWp-attempt : {Then : A → Contents → Type 0} {tree : Prog A} {now : Contents}
+      → SharedWp env rely Then tree now
+      → SharedWp env rely (PagesOr env Then) (Prog.attempt tree) now
+  unfolding Prog.attempt
+  SharedWp-attempt (returns holds) = returns holds
+  SharedWp-attempt (pages holds) = returns holds
+  SharedWp-attempt (asks allowed guarantee rest) =
+      asks allowed guarantee
+        λ later step answer fits. SharedWp-attempt (rest later step answer fits)
+
+  -- ## Running alone
+
+  TreeWp-SharedWp : {Then : A → Contents → Type 0} {tree : Prog A} {now : Contents}
+      → SharedWp env rely Then tree now
+      → TreeWp env.space (λ fault last. IsPaging env last fault) tree now Then
+  TreeWp-SharedWp {now} (returns holds) = TreeWp-ret (holds now (Becomes_refl now))
+  TreeWp-SharedWp {now} (pages holds) = TreeWp-raise (holds now (Becomes_refl now))
+  TreeWp-SharedWp {now} (asks allowed _ rest) =
+      TreeWp-ask allowed λ answer fits. TreeWp-SharedWp (rest now (Becomes_refl now) answer fits)
+
+  pub Wp-SharedWp :
+      {Last : A → Contents → Type 0} {tree : Prog A} {regs : Regs} {memory : Contents}
+      {Then : Post A}
+      → SharedWp env rely Last tree memory
+      → ((result : A) → FromNowOn rely memory λ last. Last result last → Then result regs last)
+      → Wp env (Sem.lift tree) regs memory Then
+  Wp-SharedWp holds rest = Wp-lift (TreeWp-SharedWp (SharedWp_weaken holds rest))
+
+pub Wp-Finds :
+    {env : Environment} {A : Type 0} {tree : Prog A} {result : A} {regs : Regs} {memory : Contents}
+    {Then : Post A}
+    → Finds env read_only memory tree (◌≡ result)
+    → Then result regs memory
+    → Wp env (Sem.lift tree) regs memory Then
+Wp-Finds finds rest = Wp-SharedWp finds λ _ _ unchanged same. rw (same, ← unchanged.out) rest

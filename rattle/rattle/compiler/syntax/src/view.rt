@@ -1,0 +1,694 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Typed views of the packed tree. Each is a small handle that borrows from a `File` or a `Body`.
+//!
+//! Spans count from the start of the text that was parsed.
+
+ghost { from Rattle.limits.specs.TheConstants use MAX_FILE_BYTES };
+ghost { from Rattle.syntax.specs.Ast use Sort };
+ghost { from Rattle.syntax.specs.Input use from_source, joined };
+ghost { from Rattle.syntax.specs.Internal.Cursor use input_of };
+ghost { from Rattle.syntax.specs.Internal.Entries use is_laid, lay };
+ghost {
+  from Rattle.syntax.specs.Internal.Meaning use child, is_literal, read, read_all, same_form
+};
+ghost { from Rattle.syntax.specs.Internal.Nodes use are_packed };
+ghost { from Rattle.syntax.specs.Internal.Roles use has_part, is_word_text };
+ghost { from Rattle.syntax.specs.Internal.Spans use AreNested };
+ghost {
+  from Rattle.syntax.specs.Internal.Subtree use
+    AllPlay, ArePlaced, IsListOf, IsPacked, IsPlaced, IsSource, Plays, can_play, child_at,
+    children_of, entries_of, is_owned, node_at, offset_of, root_of, sibling, subtrees, text_of,
+    tree_at, tree_input
+};
+ghost {
+  from Rattle.syntax.specs.Internal.Tree use Of, Role, Shape, form_in, input_in, kind_in, text_in
+};
+ghost { from Rattle.syntax.specs.Lookahead use same_kind };
+ghost { from RattleLanguage.Options use is_some };
+ghost { from RattleLemmas.Options use IfSome };
+ghost { from RattleLemmas.Tests use ◌==◌ };
+ghost { from native.Bool use ltb as nat_lt };
+ghost { from std.Option use map as option_map };
+
+pub(crate) mod any;
+pub(crate) mod blocks;
+pub(crate) mod compare;
+pub(crate) mod expressions;
+pub(crate) mod imports;
+pub(crate) mod items;
+pub(crate) mod macros;
+pub(crate) mod patterns;
+pub(crate) mod raw;
+pub(crate) mod reader;
+pub(crate) mod signatures;
+mod tree;
+pub(crate) mod types;
+pub(crate) mod walk;
+
+use crate::error::Error;
+use crate::form::Form;
+use crate::input::{Entry, Input};
+use crate::scan;
+use crate::token::TokenKind;
+use crate::tree::{Node, Scratch};
+use crate::view::any::AnyNode;
+use crate::view::expressions::Block;
+use crate::view::items::{Item, ItemHandle};
+pub(crate) use crate::view::tree::Tree;
+use base::{SourceFile, Span};
+
+#[derive(Drop)]
+pub(crate) enum TreeText<'a> {
+    Borrowed(&'a str),
+    Owned(SourceFile),
+}
+
+/// The tokens that macros wrote in a text.
+#[derive(Drop)]
+pub(crate) enum TreeTokens<'a> {
+    /// With where the text starts in their buffer.
+    Borrowed(&'a [Entry], usize),
+    Owned(Vec<Entry>),
+}
+
+impl<'a> Tree<'a> {
+    pub(crate) fn new(text: TreeText<'a>, tokens: TreeTokens<'a>, nodes: Vec<Node>) -> Self
+        requires laid { is_laid (entries_of tokens) (offset_of tokens) (text_of text) ≡ true }
+        requires packed { are_packed (text_of text) nodes ≡ true }
+        requires nested { AreNested nodes }
+        ensures text { result.text ≡ text }
+        ensures input {
+            tree_input result
+            ≡ lay 0 (entries_of tokens) (offset_of tokens) (text_of text)
+        }
+        ensures nodes { (result.nodes ≡ nodes) × IsPacked result }
+    {
+        Tree {
+            text,
+            tokens,
+            nodes,
+        }
+    }
+
+    pub(crate) fn of_file(text: TreeText<'a>, nodes: Vec<Node>) -> Self
+        requires fits { length (text_of text) ≤ MAX_FILE_BYTES }
+        requires packed { are_packed (joined (from_source (text_of text))) nodes ≡ true }
+        requires nested { AreNested nodes }
+        ensures text { result.text ≡ text }
+        ensures input { tree_input result ≡ from_source (text_of text) }
+        ensures nodes { (result.nodes ≡ nodes) × IsPacked result }
+    {
+        Tree::new(text, TreeTokens::Owned(Vec::new()), nodes)
+    }
+
+    pub(crate) fn of_input(input: Input<'a>, nodes: Vec<Node>) -> Self
+        requires {
+            (are_packed (joined (input_of input)) nodes ≡ true) × AreNested nodes
+        }
+        ensures input { tree_input result ≡ input_of input }
+        ensures text { text_of result.text ≡ input.text.now }
+        ensures nodes { (result.nodes ≡ nodes) × IsPacked result }
+    {
+        let (entries, offset) = input.entries_and_offset();
+        Tree::new(
+            TreeText::Borrowed(input.as_str()),
+            TreeTokens::Borrowed(entries, offset),
+            nodes,
+        )
+    }
+
+    #[inline]
+    fn input(&self) -> Input<'_>
+        requires { IsPacked self.now }
+        ensures {
+            (input_of result ≡ tree_input self.now) × (result.text.now ≡ text_of self.now.text)
+        }
+    {
+        match &self.tokens {
+            TreeTokens::Borrowed(entries, offset) => Input::new(self.text(), *entries, *offset),
+            TreeTokens::Owned(entries) => Input::new(self.text(), entries.as_slice(), 0),
+        }
+    }
+
+    #[inline(always)]
+    fn text(&self) -> &str
+        ensures { result.now ≡ text_of self.now.text }
+    {
+        match &self.text {
+            TreeText::Borrowed(text) => *text,
+            TreeText::Owned(source) => source.as_str(),
+        }
+    }
+
+    fn root(&self) -> Subtree<'_>
+        requires { 0 < length self.now.nodes }
+        ensures {
+            (tree_at result ≡ root_of self.now)
+            × (IsPacked self.now → IsPlaced result)
+            × (result.tree.now ≡ self.now)
+        }
+    {
+        Subtree {
+            tree: self,
+            index: self.nodes.len() - 1,
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct File<'a> {
+    tree: Tree<'a>,
+    errors: Vec<(Span, Error)>,
+    ghost is_sound: { IsListOf tree Sort.item },
+}
+
+impl<'a> File<'a> {
+    ghost { from Rattle.syntax.specs.Views use errors_of, items_of, many_of };
+
+    pub(crate) fn new(tree: Tree<'a>, errors: Vec<(Span, Error)>) -> Self
+        requires { IsListOf tree Sort.item }
+        ensures errors { result.errors ≡ errors }
+        ensures tree { result.tree ≡ tree }
+    {
+        File { tree, errors }
+    }
+
+    pub fn items(&self) -> List<'_, Item<'_>>
+        ensures { many_of Sort.item result ≡ items_of self.now }
+    {
+        List::of(self.tree.root())
+    }
+
+    pub fn root(&self) -> AnyNode<'_>
+        ensures { tree_at result.node ≡ root_of self.now.tree }
+    {
+        AnyNode::new(self.tree.root())
+    }
+
+    /// It is `None` if the handle names no item of this file.
+    pub fn find_item(&self, handle: ItemHandle) -> Option<Item<'_>> {
+        handle.find_in(self.items())
+    }
+
+    #[inline]
+    pub fn errors(&self) -> &[(Span, Error)]
+        ensures { result.now ≡ errors_of self.now }
+    {
+        self.errors.as_slice()
+    }
+}
+
+/// A `File` that owns its text, so that it can be kept between builds.
+#[derive(Drop)]
+pub struct ParsedFile {
+    file: File<'static>,
+    ghost owns_text: { is_owned file.tree.text ≡ true },
+}
+
+impl ParsedFile {
+    ghost { from Rattle.syntax.specs.Views use file_in };
+
+    pub(crate) fn new(file: File<'static>) -> Self
+        requires { is_owned file.tree.text ≡ true }
+        ensures { result.file ≡ file }
+    {
+        ParsedFile { file }
+    }
+
+    #[inline]
+    pub fn file(&self) -> &File<'static>
+        ensures { result.now ≡ file_in self.now }
+    {
+        &self.file
+    }
+
+    pub fn source(&self) -> &SourceFile {
+        match &self.file.tree.text {
+            TreeText::Owned(source) => source,
+            TreeText::Borrowed(_) => unreachable!(),
+        }
+    }
+}
+
+#[derive(Drop)]
+pub struct Body<'a> {
+    tree: Tree<'a>,
+    /// The tree's, which outlives it.
+    input: Input<'a>,
+    ghost is_sound: { IsListOf tree Sort.statement },
+    ghost has_its_text: { input.text.now ≡ text_of tree.text },
+}
+
+impl<'a> Body<'a> {
+    ghost { from Rattle.syntax.specs.Views use body_of, statements_of };
+
+    pub(crate) fn new(tree: Tree<'a>, input: Input<'a>) -> Self
+        requires { IsListOf tree Sort.statement × (input.text.now ≡ text_of tree.text) }
+        ensures { result.tree ≡ tree }
+    {
+        Body { tree, input }
+    }
+
+    pub fn recycle(self, scratch: &mut Scratch) {
+        let Body { tree, .. } = self;
+        let Tree { nodes, .. } = tree;
+        scratch.give_back(nodes);
+    }
+
+    pub fn root(&self) -> AnyNode<'_>
+        ensures { tree_at result.node ≡ root_of self.now.tree }
+    {
+        AnyNode::new(self.tree.root())
+    }
+
+    #[inline]
+    pub fn block(&self) -> Block<'_>
+        ensures { statements_of result ≡ body_of self.now }
+    {
+        Block::of(self.tree.root())
+    }
+}
+
+/// A node of a tree, with no type.
+#[derive(Clone, Copy)]
+pub struct Subtree<'a> {
+    tree: &'a Tree<'a>,
+    index: usize,
+}
+
+impl<'a> Subtree<'a> {
+    #[inline(always)]
+    fn node(self) -> &'a Node
+        requires { IsPlaced self }
+        ensures { result.now ≡ node_at self }
+    {
+        &self.tree.nodes[self.index]
+    }
+
+    #[inline]
+    fn form(self) -> Form
+        requires { IsPlaced self }
+        ensures { result ≡ form_in (tree_at self) }
+    {
+        self.node().form
+    }
+
+    #[inline]
+    fn has_form(self, form: Form) -> bool
+        requires { IsPlaced self }
+        ensures { result ≡ same_form (form_in (tree_at self)) form }
+    {
+        self.node().form == form
+    }
+
+    #[inline]
+    fn token(self) -> TokenKind
+        requires { IsPlaced self }
+        ensures { result ≡ kind_in (tree_at self) }
+    {
+        self.node().token
+    }
+
+    #[inline]
+    fn is(self, kind: TokenKind) -> bool
+        requires { IsPlaced self }
+        ensures { result ≡ same_kind (kind_in (tree_at self)) kind }
+    {
+        self.node().token == kind
+    }
+
+    #[inline]
+    fn is_literal(self) -> bool
+        requires { IsPlaced self }
+        ensures { result ≡ is_literal (kind_in (tree_at self)) }
+    {
+        self.is(TokenKind::Number)
+            || self.is(TokenKind::Quoted)
+            || self.is(TokenKind::True)
+            || self.is(TokenKind::False)
+    }
+
+    #[inline]
+    fn span(self) -> Span
+        requires { IsPlaced self }
+    {
+        Span::new(self.node().start, self.node().len)
+    }
+
+    /// All that the node covers, with any space and comments inside it.
+    #[inline]
+    fn written(self) -> Input<'a>
+        requires { IsPlaced self }
+        ensures { length result.text.now ≤ MAX_FILE_BYTES }
+    {
+        let node = self.node();
+        self.tree.input().piece(Span::new(node.start, node.len))
+    }
+
+    /// A leaf's text.
+    #[inline]
+    fn text(self) -> &'a str
+        requires { IsPlaced self × (is_word_text (text_in (tree_at self)) ≡ true) }
+        ensures {
+            (result.now ≡ text_in (tree_at self)) × (length result.now ≤ MAX_FILE_BYTES)
+        }
+    {
+        let node = self.node();
+        let start = node.start as usize;
+        scan::part(self.tree.text(), start, start + node.len as usize)
+    }
+
+    #[inline]
+    fn input(self) -> Input<'a>
+        requires { IsPlaced self × (is_word_text (text_in (tree_at self)) ≡ true) }
+        ensures pieces { input_of result ≡ input_in (tree_at self) }
+        ensures text { result.text.now ≡ text_in (tree_at self) }
+        ensures fits { length result.text.now ≤ MAX_FILE_BYTES }
+    {
+        self.tree
+            .input()
+            .part_spelled(self.node().start as usize, self.text())
+    }
+
+    /// Whether it is in a file, so that its text is all there is to it.
+    #[inline]
+    fn is_source(self) -> bool
+        requires { IsPlaced self }
+        ensures { result ≡ true → IsSource (tree_at self) }
+    {
+        self.tree.input().is_source()
+    }
+
+    /// The text of any node, which is empty unless it is a leaf.
+    #[inline]
+    fn bytes(self) -> &'a [u8]
+        requires { IsPlaced self }
+        ensures { result.now ≡ text_in (tree_at self) }
+    {
+        let node = self.node();
+        if !node.is_leaf {
+            return &[];
+        }
+        let start = node.start as usize;
+        &self.tree.text().as_bytes()[start..start + node.len as usize]
+    }
+
+    /// The node that lies `count` further on in the array.
+    #[inline(always)]
+    fn sibling(self, count: usize) -> Subtree<'a>
+        requires { ArePlaced self count }
+        ensures { result ≡ sibling self count }
+    {
+        Subtree {
+            tree: self.tree,
+            index: self.index + count,
+        }
+    }
+
+    /// The first child, and how many there are.
+    #[inline(always)]
+    fn children(self) -> (Subtree<'a>, usize)
+        requires { IsPlaced self }
+        ensures {
+            (children_of self ≡ subtrees result.0 result.1)
+            × ArePlaced result.0 result.1
+            × (result.1 ≡ length (children_of self))
+            × (result ≡ (child_at self 0, (node_at self).child_count))
+        }
+    {
+        let node = self.node();
+        (
+            Subtree {
+                tree: self.tree,
+                index: node.first_child,
+            },
+            node.child_count,
+        )
+    }
+
+    #[inline(always)]
+    fn child(self, index: usize) -> Subtree<'a>
+        requires { IsPlaced self × (index < length (children_of self)) }
+        ensures {
+            (tree_at result ≡ child (children_of self) index)
+            × IsPlaced result
+            × (result ≡ child_at self index)
+        }
+    {
+        let (first, count) = self.children();
+        first.sibling(index)
+    }
+
+    #[inline(always)]
+    fn get<T: View<'a>>(self, index: usize) -> T
+        requires { IsPlaced self × (has_part (children_of self) index T-HasRole.role ≡ true) }
+        ensures { T-View.denotes result ≡ read (child (children_of self) index) T-View.shape }
+    {
+        T::of(self.child(index))
+    }
+}
+
+/// What a view needs of its node.
+pub trait HasRole {
+    ghost role: { Role };
+}
+
+/// A way to read a node.
+pub trait View<'a>: Copy + HasRole {
+    /// What a view stands for in the abstract syntax.
+    ghost shape: { Shape };
+
+    ghost denotes: { Self → Of shape };
+
+    fn of(node: Subtree<'a>) -> Self
+        requires { Plays node Self-HasRole.role }
+        ensures { denotes result ≡ read (tree_at node) shape };
+}
+
+impl HasRole for bool {
+    ghost role = { Role.any };
+}
+
+/// Whether an optional token is there.
+impl<'a> View<'a> for bool {
+    ghost shape = { Shape.flag };
+
+    ghost denotes = { λ it. it };
+
+    #[inline]
+    fn of(node: Subtree<'a>) -> Self {
+        !node.has_form(Form::Absent)
+    }
+}
+
+impl<T: HasRole> HasRole for Option<T> {
+    ghost role = { Role.option T-HasRole.role };
+}
+
+impl<'a, T: View<'a>> View<'a> for Option<T> {
+    ghost shape = { Shape.option T-View.shape };
+
+    ghost denotes = { option_map T-View.denotes };
+
+    #[inline]
+    fn of(node: Subtree<'a>) -> Self {
+        if node.has_form(Form::Absent) {
+            None
+        } else {
+            Some(T::of(node))
+        }
+    }
+}
+
+#[keyed_by(HasRole)]
+pub struct List<'a, T: HasRole> {
+    first: Subtree<'a>,
+    len: usize,
+    /// Always `None`. It stands in for a `PhantomData`.
+    element: Option<&'a T>,
+    ghost is_sound: { AllPlay first len T-HasRole.role },
+}
+
+impl<T: HasRole> Clone for List<'_, T> {
+    #[inline]
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T: HasRole> Copy for List<'_, T> {}
+
+impl<T: HasRole> HasRole for List<'_, T> {
+    ghost role = { Role.list T-HasRole.role };
+}
+
+impl<'a, T: View<'a>> View<'a> for List<'a, T> {
+    ghost { from Rattle.syntax.specs.Views use elements };
+
+    ghost shape = { Shape.list T-View.shape };
+
+    ghost denotes = { elements T-View.shape };
+
+    #[inline]
+    fn of(node: Subtree<'a>) -> Self {
+        let (first, len) = node.children();
+        List::new(first, len)
+    }
+}
+
+impl<'a, T: View<'a>> List<'a, T> {
+    ghost { from Rattle.syntax.specs.Views use IsElement, elements };
+
+    fn new(first: Subtree<'a>, len: usize) -> Self
+        requires { AllPlay first len T-HasRole.role }
+        ensures { elements T-View.shape result ≡ read_all (subtrees first len) T-View.shape }
+    {
+        List {
+            first,
+            len,
+            element: None,
+        }
+    }
+
+    #[inline]
+    pub fn len(self) -> usize
+        ensures { result ≡ length (elements T-View.shape self) }
+    {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(self) -> bool
+        ensures { result ≡ (length (elements T-View.shape self) == 0) }
+    {
+        self.len() == 0
+    }
+
+    #[inline(always)]
+    pub fn element(self, index: usize) -> T
+        requires { index < length (elements T-View.shape self) }
+        ensures { IsElement (elements T-View.shape self) index (T-View.denotes result) }
+    {
+        T::of(self.first.sibling(index))
+    }
+
+    #[inline(always)]
+    pub fn get(self, index: usize) -> Option<T>
+        ensures found { is_some result ≡ nat_lt index (length (elements T-View.shape self)) }
+        ensures element {
+            IfSome result (λ it. IsElement (elements T-View.shape self) index (T-View.denotes it))
+        }
+    {
+        if index < self.len() {
+            Some(self.element(index))
+        } else {
+            None
+        }
+    }
+}
+
+/// A name, a keyword, a tuple field's number, or a lifetime or label with its `'`.
+#[derive(Clone, Copy)]
+pub struct Ident<'a> {
+    node: Subtree<'a>,
+    ghost is_sound: { can_play node Role.word ≡ true },
+}
+
+impl HasRole for Ident<'_> {
+    ghost role = { Role.word };
+}
+
+impl<'a> View<'a> for Ident<'a> {
+    ghost { from Rattle.syntax.specs.Views use ident_of };
+
+    ghost shape = { Shape.text };
+
+    ghost denotes = { ident_of };
+
+    #[inline]
+    fn of(node: Subtree<'a>) -> Self {
+        Ident { node }
+    }
+}
+
+impl<'a> Ident<'a> {
+    ghost { from Rattle.syntax.specs.Views use ident_of };
+
+    #[inline(always)]
+    fn node(self) -> Subtree<'a>
+        ensures { (result ≡ self.node) × Plays result Role.word }
+    {
+        self.node
+    }
+
+    #[inline]
+    pub fn span(self) -> Span {
+        self.node().span()
+    }
+
+    #[inline]
+    pub fn as_str(self) -> &'a str
+        ensures { result.now ≡ ident_of self }
+    {
+        self.node().text()
+    }
+
+    /// With no `r#`, as a file, a symbol or a printed name has it.
+    pub fn bare(self) -> &'a str {
+        self.as_str().strip_prefix("r#").unwrap_or(self.as_str())
+    }
+}
+
+/// A piece of antt text, without its braces.
+#[derive(Clone, Copy)]
+pub struct Term<'a> {
+    node: Subtree<'a>,
+    ghost is_sound: { can_play node Role.braces ≡ true },
+}
+
+impl HasRole for Term<'_> {
+    ghost role = { Role.braces };
+}
+
+impl<'a> View<'a> for Term<'a> {
+    ghost { from Rattle.syntax.specs.Views use term_of };
+
+    ghost shape = { Shape.text };
+
+    ghost denotes = { term_of };
+
+    #[inline]
+    fn of(node: Subtree<'a>) -> Self {
+        Term { node }
+    }
+}
+
+impl<'a> Term<'a> {
+    ghost { from Rattle.syntax.specs.Views use between_braces, term_of };
+
+    #[inline(always)]
+    fn node(self) -> Subtree<'a>
+        ensures { (result ≡ self.node) × Plays result Role.braces }
+    {
+        self.node
+    }
+
+    #[inline]
+    pub fn span(self) -> Span {
+        let braced = self.node().span();
+        Span::new(
+            braced.start().saturating_add(1),
+            braced.len().saturating_sub(2),
+        )
+    }
+
+    #[inline]
+    pub fn as_str(self) -> &'a str
+        ensures { result.now ≡ between_braces (term_of self) }
+    {
+        let braced = self.node().text();
+        scan::part(braced, 1, braced.len() - 1)
+    }
+}

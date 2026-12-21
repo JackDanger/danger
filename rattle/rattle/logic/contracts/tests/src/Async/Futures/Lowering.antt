@@ -1,0 +1,89 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How an async function is lowered to MIR.
+mod Lowering {𝓁} where
+from Prim.Native.Nat use ℕ, ◌+◌
+from RattleContractsTests.Async.Futures.Code use returns_nothing
+from RattleMachineTests.Build use Named, numbered, ◌≔◌
+from RattleCoroutines.Frames {𝓁} use FrameCode, Kept, restore_all, set_state, whole_frame
+from RattleCoroutines.Labels {𝓁} use checkpoint
+from RattleDenotation.Coroutine use resumed
+from RattleLanguage.Syntax use
+    Arms, Body, Function, FunctionRef, Generics, Local, Operand, Place, Ty, arm, call, construct,
+    copy, extract, field_of, int, label, load, non_null, otherwise, return, skip, switch, u32, unit,
+    variant_of, ◌⨾◌
+from std.List use List, [], ◌∷◌
+
+-- What `poll` and the drop share. Their locals are the frame, the context, a tag, a cursor and the
+-- result, and then these variables, from 5 on.
+pub record AsyncCode : Type 0 where
+  pub generics : Generics
+  pub frame : Ty
+  pub poll : Ty
+  pub state_count : ℕ
+  pub variables : List Ty
+
+abbrev pub state_arms : (state : ℕ) → List Body → Arms
+state_arms _ [] = otherwise returns_nothing
+state_arms k (body ∷ rest) = arm [ k ] body (state_arms (k + 1) rest)
+
+mod _ (it : AsyncCode) where
+  abbrev pub frame_code : FrameCode
+  frame_code = record { ty = it.frame; cursor = 3 }
+
+  abbrev pub state_place : Place
+  state_place = field_of (whole_frame frame_code) 0 0
+
+  abbrev pub async_poll : (parameters : List Kept) → Named it.variables → Function
+  async_poll parameters body = resumed (record {
+    function = record {
+      generics = it.generics;
+      parameters = [ non_null, non_null ];
+      result = it.poll;
+      variables = int u32 ∷ non_null ∷ it.poll ∷ it.variables;
+      body = label 0 ⨾ restore_all frame_code parameters (numbered it.variables 5 body);
+    };
+    tag = state_place;
+    tag_local = 2;
+    label_count = it.state_count;
+  })
+
+  abbrev pub async_drop : Named it.variables → Function
+  async_drop body = record {
+    generics = it.generics;
+    parameters = [ non_null ];
+    result = unit;
+    variables = non_null ∷ int u32 ∷ non_null ∷ it.poll ∷ it.variables;
+    body = numbered it.variables 5 body;
+  }
+
+  -- The drop's body, given what it does in each unfinished state.
+  abbrev pub by_state : List Body → Body
+  by_state bodies = 2 ≔ load state_place ⨾ switch (copy 2) (state_arms 0 bodies) ⨾ skip
+
+  abbrev pub unless_pending : (polled destination : Local) (rest : Body) → Body
+  unless_pending polled destination rest =
+      2 ≔ variant_of (copy polled)
+      ⨾ switch (copy 2)
+          (arm [ 0 ] (4 ≔ construct it.poll 0 [] ⨾ return (copy 4) ⨾ skip) (otherwise skip))
+      ⨾ destination ≔ extract (copy polled) 1 0
+      ⨾ rest
+
+  abbrev pub poll_once :
+      (poll : FunctionRef) (future polled destination : Local) (rest : Body) → Body
+  poll_once poll future polled destination rest =
+      call polled poll [ copy future, copy 1 ] ⨾ unless_pending polled destination rest
+
+  abbrev pub await : (state : ℕ)
+      → List Kept
+      → (poll : FunctionRef) (future polled destination : Local) (rest : Body) → Body
+  await k kept poll future polled destination rest =
+      checkpoint frame_code k kept (poll_once poll future polled destination rest)
+
+  abbrev pub complete : Operand → Body
+  complete value =
+      set_state frame_code it.state_count
+      ⨾ 4 ≔ construct it.poll 1 [ value ]
+      ⨾ return (copy 4)
+      ⨾ skip

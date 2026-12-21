@@ -1,0 +1,195 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What it means to compile a statement in parts, which stop at each body inside it.
+
+from Prim.Native.Nat use ℕ
+from Rattle.assembler.specs.Assembler use Binds, Fragment, Label, RefersToLabel, When
+from Rattle.assembler.specs.Labels use Closes
+from Rattle.assembler.types use instruction-Address as Address, instruction-RelativeOp as RelativeOp
+use Rattle.mir.specs.Bodies
+from Rattle.mir.specs.Bodies use arms_with, body_of, statement_of
+from Rattle.mir.specs.Meaning use operand_of, place_of
+from Rattle.mir.specs.Types.BodyStatement use Statement as Written
+from Rattle.x64_backend.specs.Emits use Adds, Agrees, Writes
+from Rattle.x64_backend.specs.Labels use HasTargets, Holds, Resumes, Shifts
+from Rattle.x64_backend.specs.Statements.Scopes use
+    CompilesArms, CompilesBody, CompilesKeyed, CompilesStatement, CompilesStorage, RestoreFrom,
+    Scopes
+from Rattle.x64_backend.specs.Statements.Witness use Resuming
+from Rattle.x64_backend.specs.Types.Codegen use Codegen
+from Rattle.x64_backend.specs.Types.ScopesWitnessOutside use Outside
+from Rattle.x64_backend.specs.Types.StatementAfter use After
+from Rattle.x64_backend.specs.Types.StatementInner use Inner
+from Rattle.x64_backend.specs.Types.StatementSwitch use Switch
+from Rattle.x64_backend.types use
+    statement-After as After-variants, statement-storage-Placing as Placing,
+    statement-storage-Storage as Storage, statement-variants-Keyed as Keyed,
+    statement-variants-Whole as Whole
+from Rattle.x64_refinement.specs.Internal.Frame use Plan, is_kept, is_lent
+from Rattle.x64_refinement.specs.Internal.Statement use has_statements
+from Rattle.x64_refinement.specs.Internal.Witness use LeaveFrom
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Arms, Body, Local, Rvalue, Statement, ◌⨾◌
+from native.List use length
+from std.Bool use false
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none as None, some as Some
+from std.Path use ◌≡◌
+
+-- ## Steps
+
+abbrev pub Step : Type 1
+Step = (old new : Codegen) → Type 0
+
+infixr 20 ◌⋙◌
+pub record ◌⋙◌ (First Rest : Step) (old new : Codegen) : Type 0 where
+  pub middle : Codegen
+  pub first : First old middle
+  pub rest : Rest middle new
+
+abbrev pub Adding : Fragment → Step
+Adding fragment old new = Adds old new fragment
+
+abbrev pub JumpingTo : Label → Step
+JumpingTo label = Adding (RefersToLabel RelativeOp.Jump label)
+
+abbrev pub Binding : Label → Step
+Binding label old new = record {
+  writes : Writes old new (Binds label);
+  labels : Closes old.asm new.asm label;
+}
+
+abbrev pub Freeing : (depth : ℕ) → Step
+Freeing depth old new = new ≡ record old { depth = depth }
+
+abbrev pub Runs : (Compiles : Step) → Step
+Runs Compiles old new = record { compiles : Compiles old new; labels : Resumes old new }
+
+abbrev pub RunsBody : Body → Scopes → Step
+RunsBody body scopes = Runs λ old new. CompilesBody scopes old new body
+
+abbrev pub RunsStatement : Statement → Scopes → Step
+RunsStatement statement scopes = Runs λ old new. CompilesStatement scopes old new statement
+
+abbrev pub RunsKeyed : Rvalue → Arms → Scopes → Step
+RunsKeyed rvalue arms scopes = Runs λ old new. CompilesKeyed scopes old new rvalue arms
+
+-- The code for `first`, and for what comes before `later` in `rest`.
+abbrev pub RunsFront : (first : Statement) (rest later : Body) → Scopes → Step
+RunsFront first rest later scopes = Runs λ old new.
+    (last : Codegen)
+    → CompilesBody scopes new last later
+    → CompilesBody scopes old last (first ⨾ rest)
+
+abbrev pub variant_in : Whole → Rvalue
+variant_in (Whole.Value value) = Mir.variant_of (operand_of value)
+variant_in (Whole.At place) = Mir.variant_at (place_of place)
+
+pub record IsKeyed (pass : Codegen) (first : Written) (rest : Bodies.Body) (it : Keyed)
+    : Type 0 where
+  pub assigns : statement_of first ≡ Mir.assign it.key (variant_in it.whole)
+  pub switches :
+      body_of rest
+      ≡ (Mir.switch (Mir.copy it.key) (arms_with body_of it.arms it.otherwise) ⨾ body_of it.rest)
+  pub is_elided : (plan : Plan)
+      → Agrees plan pass
+      → (is_kept plan it.key ≡ false) × (is_lent plan it.key ≡ false)
+
+-- ## The rest of a statement
+
+abbrev pub FinishesSwitch : Switch → Scopes → Step
+FinishesSwitch it scopes =
+    (λ old new. record {
+      compiles :
+          CompilesArms scopes old new it.default it.done (arms_with body_of it.arms.0 it.otherwise)
+            it.arms.1;
+      labels : Shifts (it.arms.1 ++ [ it.default, it.done ]) [ it.done ] old new;
+    })
+    ⋙ Binding it.done
+
+abbrev pub EndsStorage : Storage → Step
+EndsStorage it = Adding (RestoreFrom it.saved) ⋙ Freeing it.depth ⋙ λ old new.
+    new ≡ record old { resume_points = it.resume_points }
+
+abbrev pub EndsScope : Outside → Step
+EndsScope it = Resuming it.pass ⋙ Adding (LeaveFrom it.saved.rsp it.saved.table) ⋙ Freeing it.depth
+
+-- What is left once the body ends. The scopes are those around the statement.
+abbrev pub Rest : After → Scopes → Step
+Rest (After-variants.OnTrue it) scopes =
+    Adding (When (has_statements (body_of it.on_false)) (RefersToLabel RelativeOp.Jump it.done))
+    ⋙ Binding it.otherwise
+    ⋙ RunsBody (body_of it.on_false) scopes
+    ⋙ Binding it.done
+Rest (After-variants.Arm switch) scopes = JumpingTo switch.done ⋙ FinishesSwitch switch scopes
+Rest (After-variants.LastBranch done) _ = Binding done
+Rest (After-variants.Block done) _ = Binding done
+Rest (After-variants.Loop start) _ = JumpingTo start
+Rest (After-variants.Storage it) _ = EndsStorage it
+Rest (After-variants.Witness it) _ = EndsScope it
+
+-- The labels that the rest binds, newest first.
+abbrev pub held : After → List Label
+held (After-variants.OnTrue it) = [ it.done, it.otherwise ]
+held (After-variants.Arm switch) = switch.arms.1 ++ [ switch.default, switch.done ]
+held (After-variants.LastBranch done) = [ done ]
+held (After-variants.Block done) = [ done ]
+held _ = []
+
+abbrev pub with_exit : Label → Scopes → Scopes
+with_exit label outer =
+    (outer.0 ++ [ record { label = label; allocations = length outer.1 } ], outer.1)
+
+abbrev pub with_allocation : (saved : Option Address) → Scopes → Scopes
+with_allocation (Some saved) outer = (outer.0, outer.1 ++ [ saved ])
+with_allocation None outer = outer
+
+-- The scopes of the body, from those around the statement.
+abbrev pub inside : After → (outer : Scopes) → Scopes
+inside (After-variants.Block done) = with_exit done
+inside (After-variants.Loop start) = with_exit start
+inside (After-variants.Storage it) = with_allocation it.saved
+inside _ = λ outer. outer
+
+-- A `with_witness` sets the scopes around it aside.
+abbrev pub IsInside : After → (outer scopes : Scopes) → Type 0
+IsInside (After-variants.Witness it) outer _ = it.scopes ≡ outer
+IsInside after outer scopes = scopes ≡ inside after outer
+
+pub record CanContinue (after : After) (scopes : Scopes) (pass : Codegen) : Type 0 where
+  pub outer : Scopes
+  pub is_inside : IsInside after outer scopes
+  pub holds : Holds (held after) pass
+  pub targets : HasTargets scopes pass
+
+-- ## Stopping at a body
+
+mod _ (outer : Scopes) (IsDone : Codegen → Type 0) (scopes : Scopes) (pass : Codegen) where
+  -- The work is done once the body and the rest of its statement are.
+  pub record Enters (inner : Inner) : Type 0 where
+    pub is_inside : IsInside inner.after outer scopes
+    pub holds : Holds (held inner.after) pass
+    pub targets : HasTargets scopes pass
+    pub finishes : {ended last : Codegen}
+        → RunsBody (body_of inner.body) scopes pass ended
+        → Rest inner.after outer ended last
+        → IsDone last
+
+  abbrev pub Goes : Option Inner → Type 0
+  Goes (Some inner) = Enters inner
+  Goes None = (scopes ≡ outer) × IsDone pass
+
+-- `Enters`, for code that doesn't look at the scopes.
+abbrev pub Branches : (old new : Codegen) → (Scopes → Step) → Inner → Type 0
+Branches old new Whole inner =
+    (scopes : Scopes) → HasTargets scopes old → Enters scopes (Whole scopes old) scopes new inner
+
+abbrev pub BeginsStorage :
+    Scopes → (old new : Codegen) (pointer : Local) → Placing → (saved : Option Address) → Type 0
+BeginsStorage scopes old new pointer placing saved =
+    (body : Body) (ended restored freed : Codegen)
+    → CompilesBody (with_allocation saved scopes) new ended body
+    → Adding (RestoreFrom saved) ended restored
+    → Freeing old.depth restored freed
+    → CompilesStorage scopes old freed pointer placing body

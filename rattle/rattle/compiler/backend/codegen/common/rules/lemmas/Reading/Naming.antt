@@ -1,0 +1,110 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- How code comes to have the word through which it calls.
+
+from Prim.Native.Nat use ℕ
+from Rattle.o3_interface.specs.Lowered use MirState
+from Rattle.o3_rules.specs.Lemmas.Calls.Entries use c_callee_pointer
+from Rattle.o3_rules.specs.Lemmas.Reading.Builtins.Generic.Arguments use FindsSite, ReadsPointer
+from Rattle.o3_rules.specs.Lemmas.Reading.Following use unless_fault
+from Rattle.o3_rules.specs.Lemmas.Reading.Within use finds_less, operand_lasts
+from Rattle.o3_rules.specs.Lemmas.Runtime.Atomics use still_public
+from Rattle.o3_tracking.specs.Activation use Public
+from Rattle.o3_tracking.specs.Known use Known, Scope
+from Rattle.o3_tracking.specs.Reading.Invoking use naming
+from Rattle.o3_tracking.specs.Reading.Laws use Obeys
+from Rattle.o3_tracking.specs.Reading.Reader use Facts, Reader, Taken
+from Rattle.o3_tracking.specs.Reading.Within use Finds, Lasts
+from RattleDenotation.Expressions use read, read_callee, read_known
+from RattleDenotation.Intrinsics use as_c_callee
+from RattleLanguage.Options use traverse
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Value use BlockId, Callee, Provenance, no_provenance, to_block, to_c_function
+from RattleMachine.Thread use Computation
+from RattleTables.Table use descriptor
+from std.List use List
+from std.Option use some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+abbrev pub HasWord : (it : Reader)
+    → it.Word
+    → (Holds : Callee → ℕ → MirState → Type 0) → Callee × ℕ
+    → MirState
+    → Facts it
+HasWord it word Holds answer now regs _ =
+    (it.operand regs word ≡ answer.1) × Holds answer.0 answer.1 now
+
+abbrev pub Names : (it : Reader)
+    → Taken
+    → (from to : it.Code) → Mir.FunctionRef
+    → it.Word
+    → (Holds : Callee → ℕ → MirState → Type 0) → Type 1
+Names it taken from to name word Holds =
+    (known : Known) (now : MirState) (next : Callee → Computation)
+    → Finds it taken from to known now (naming it known name next) (λ _ _. Unit)
+        (λ (answer : Callee × ℕ). next answer.0)
+        (λ answer _. read_callee it.context known.locals name ≡ some answer.0)
+        (HasWord it word Holds)
+
+abbrev pub IsPointer :
+    Reader → (provenance : Callee → ℕ → Provenance) → Callee → ℕ → MirState → Type 0
+IsPointer it provenance callee address now = Public it.call now (provenance callee address)
+
+abbrev pub IsSite : Callee → ℕ → MirState → Type 0
+IsSite callee address now = now.tables.view.table_at address ≡ some (descriptor callee)
+
+mod _ (it : Reader) ⦃laws : Obeys it⦄ (scope : Scope) (taken : Taken) (word : it.Word)
+    (early : it.IsEarly taken word) (answer : Callee × ℕ) where
+  pub pointer_lasts : (provenance : Callee → ℕ → Provenance)
+      → Lasts it scope taken (HasWord it word (IsPointer it provenance) answer)
+  pointer_lasts _ now regs bytes later new_regs new leaves has =
+      (operand_lasts it scope taken word answer.1 early now regs bytes later new_regs new leaves
+          has.0,
+        still_public it.call now later leaves.memory leaves.tables _ has.1)
+
+  pub site_lasts : Lasts it scope taken (HasWord it word IsSite answer)
+  site_lasts now regs bytes later new_regs new leaves has =
+      (operand_lasts it scope taken word answer.1 early now regs bytes later new_regs new leaves
+          has.0,
+        leaves.tables.table_at _ _ has.1)
+
+pub is_of_code : (origin : ℕ) (id : Mir.FunctionId)
+    → ¬ (to_c_function origin id ≡ no_provenance)
+      × ((block : BlockId) → ¬ (to_c_function origin id ≡ to_block block))
+is_of_code _ _ = (λ never. cc only never, λ _ never. cc only never)
+
+mod _ {it : Reader} {taken : Taken} {from to : it.Code} {word : it.Word} where
+  pub names_site : (id : Mir.FunctionId) (arguments : List Mir.GenericArg)
+      → FindsSite it taken from to id arguments word
+      → Names it taken from to (Mir.function id arguments) word IsSite
+  names_site id arguments code known now next points scope Extra fits lasts settled given rest =
+      unless_fault (read_callee it.context known.locals (Mir.function id arguments)) next
+        λ callee found.
+          let (values, have_values, same) =
+            bind_found (traverse (read_known it.context known.locals) arguments) _ found in
+          let is_callee : record { id = id; generic_args = values } ≡ callee = cc only same in
+          finds_less (code.finds known now (next callee) values have_values).finds (λ _ _ _ _. tt)
+            (λ address _ _ _.
+              ((callee, address), refl, found, λ _ _ _ has. (has.0, rw (← is_callee) has.2)))
+            points scope Extra fits lasts settled given rest
+
+  pub names_c_pointer : (source : Mir.Operand)
+      → ReadsPointer it taken from to source word
+      → Names it taken from to
+          (Mir.indirect_c source)
+          word
+          (IsPointer it λ callee address. to_c_function address callee.id)
+  names_c_pointer source code known now next points scope Extra fits lasts settled given rest =
+      unless_fault (read_callee it.context known.locals (Mir.indirect_c source)) next
+        λ callee found.
+          let (value, is_read, is_callee) =
+            bind_found (read it.context known.locals source) as_c_callee found in
+          let (origin, id, is_pointer, same) = c_callee_pointer value callee is_callee in
+          finds_less
+            (code.reads known now (next callee) _ (is_read ∙ ap some is_pointer)
+              (is_of_code origin id))
+            (λ _ _ _ _. tt)
+            (λ _ _ _ _. ((callee, origin), refl, found, λ _ _ _ has. (has.0.0, rw same has.1)))
+            points scope Extra fits lasts settled given rest

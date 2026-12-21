@@ -1,0 +1,385 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Blocks, loops and the exits from them follow rules of `Propagated`.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌<◌
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Facts use
+    forget_all_keeps, forgets_some, implies_both, implies_by, implies_each, implies_itself,
+    implies_second, implies_twice, in_forget_all
+from Rattle.mir_optimizer.specs.Lemmas.Locals.Propagation use
+    assigned_since, covers_less, ends_if, ends_with, expects_less, follows_instead, suits_anyway
+from Rattle.mir_optimizer.specs.Propagating.Facts use Among, facts_of, forget_all
+from Rattle.mir_optimizer.specs.Propagating.Propagation use
+    Expects, Follows, Forgets, Inside, Regains, State, Steps, facts_at, with_events
+use Rattle.mir_optimizer.specs.Terms
+from Rattle.mir_optimizer.specs.Terms use Learns
+from Rattle.mir_optimizer.specs.Types.Propagating.PassesPropagateFactsEvent use Event
+from RattleLanguage.Options use only_if
+from RattleLanguage.Syntax use Body, Local, block, exit, loop, skip, ◌⨾◌
+from RattleMirOptimizer.Propagate use
+    Covers, Ending, Facts, Implies, forgetting, of_block, of_exit, of_loop
+from native.Bool use eqb
+from native.List use drop, get_elem?, get_or, length, length-append, set, take
+from std.Bool use Bool, cond, false, true, true≢false
+from std.List use List, [], append-nil, append_assoc, ◌++◌, ◌∷◌
+from std.Option use Option as Maybe, none, none as None, some, some as Some, some-injective
+from std.Path use ap, refl, subst, subst₂, sym, ◌∙◌, ◌≡◌
+
+raised : (flags : List Bool) (level other : ℕ)
+    → (length (set flags level true) ≡ length flags)
+      × (get_or flags other false ≡ true → get_or (set flags level true) other false ≡ true)
+      × (level < length flags → get_or (set flags level true) level false ≡ true)
+raised [] _ _ = (refl, λ h. h, λ h. absurd (omega only h))
+raised (_ ∷ _) zero zero = (refl, λ _. refl, λ _. refl)
+raised (_ ∷ _) zero (suc _) = (refl, λ h. h, λ _. refl)
+raised (_ ∷ rest) (suc level) zero =
+    let it = raised rest level 0 in (ap suc it.0, λ h. h, λ h. it.2 (omega only h))
+raised (_ ∷ rest) (suc level) (suc other) =
+    let it = raised rest level other in (ap suc it.0, it.1, λ h. it.2 (omega only h))
+
+pub exiting_steps : (s : State) (depth level : ℕ) (fresh : Maybe ℕ) (kept : ℕ → Facts)
+    → level + depth + 1 ≡ length s.exited
+    → ((it : ℕ) → fresh ≡ Some it → (it ≡ level) × (get_or s.exited level false ≡ false))
+    → Implies (facts_at s) (kept level)
+    → ((other : ℕ)
+        → (other ≡ level → get_or s.exited level false ≡ true)
+        → Implies (s.kept other) (kept other))
+    → Steps s
+        (record s { exited = set s.exited level true; fresh = fresh; kept = kept })
+        false
+        (exit depth ⨾ skip)
+        (exit depth ⨾ skip)
+exiting_steps s depth level _ _ is_level is_fresh holds less =
+    let it = raised s.exited level in
+    record {
+      by = record {
+        more = [];
+        follows = record {
+          fits = λ _ h. h;
+          types = refl;
+          later = [];
+          events = refl;
+          assigned = sym (append-nil s.assigned);
+          survive = implies_itself;
+          depth = (it 0).0;
+          exited = λ other. (it other).1;
+          kept = λ other h. less other λ same. rw same at h;
+        };
+        holds = λ _ _ _ _ expects. of_exit depth λ wanted found.
+            covers_less true wanted (implies_both holds implies_itself) (
+              expects.each depth level wanted (is_level ∙ sym (it 0).0)
+                ((it 0).2 (omega only is_level)) found);
+      };
+      at_exit = λ _ other is _ _ _ _.
+          let (same, is_first) = is_fresh other is in
+          record {
+            is_first = rw same is_first;
+            is_noted = rw same ((it 0).2 (omega only is_level));
+            holds = λ _ awaits.
+                of_exit depth λ wanted. awaits depth wanted (rw same (is_level ∙ sym (it 0).0));
+          };
+    }
+
+with_flag : (flags : List Bool) (last : Bool) (level : ℕ)
+    → get_or (flags ++ [ last ]) level false
+      ≡ cond (eqb level (length flags)) last (get_or flags level false)
+with_flag [] _ zero = refl
+with_flag [] _ (suc _) = grind_qf
+with_flag (_ ∷ _) _ zero = grind_qf
+with_flag (_ ∷ rest) last (suc level) = grind_qf only (with_flag rest last level)
+
+flag_is_inside :
+    (flags : List Bool) (level : ℕ) → get_or flags level false ≡ true → level < length flags
+flag_is_inside [] _ h = absurd (std.Bool.false≢true h)
+flag_is_inside (_ ∷ _) zero _ = omega
+flag_is_inside (_ ∷ rest) (suc level) h = omega only (flag_is_inside rest level h)
+
+expects_inside :
+    (flags : List Bool) (is_exited : Bool) (exits : List Ending) (first : Ending) (facts : Facts)
+    {kept : ℕ → Facts}
+    → Expects exits flags kept facts
+    → Covers (only_if is_exited (kept (length flags) ++ facts)) first
+    → Expects (first ∷ exits) (flags ++ [ is_exited ]) kept facts
+expects_inside flags is_exited exits first facts {kept} expects covers = record { each = by_depth }
+  where
+    by_depth : (depth level : ℕ) (wanted : Ending)
+        → level + depth + 1 ≡ length (flags ++ [ is_exited ])
+        → get_or (flags ++ [ is_exited ]) level false ≡ true
+        → get_elem? (first ∷ exits) depth ≡ some wanted
+        → Covers (some (kept level ++ facts)) wanted
+    by_depth zero level wanted p q found =
+        let is_last : level ≡ length flags = omega only (p, length-append flags [ is_exited ]) in
+        subst₂ (λ a. Covers (only_if a (kept level ++ facts)))
+          (let same : is_exited ≡ true =
+              grind_qf only
+                (p, q, length-append flags [ is_exited ], with_flag flags is_exited level) in
+            same)
+          (some-injective first wanted found) (rw is_last covers)
+    by_depth (suc depth) level wanted p q found =
+        expects.each depth level wanted (omega only (p, length-append flags [ is_exited ]))
+          (grind_qf only (p, q, length-append flags [ is_exited ], with_flag flags is_exited level))
+          found
+
+lowered_before : (flags : List Bool) (last : Bool) (level : ℕ)
+    → level < length flags
+    → set flags level false ++ [ last ] ≡ set (flags ++ [ last ]) level false
+lowered_before [] _ _ h = absurd (omega only h)
+lowered_before (_ ∷ _) _ zero _ = refl
+lowered_before (first ∷ rest) last (suc level) h =
+    ap (λ (it : List Bool). first ∷ it) (lowered_before rest last level (omega only h))
+
+lowered_last : (flags : List Bool) (last : Bool)
+    → flags ++ [ false ] ≡ set (flags ++ [ last ]) (length flags) false
+lowered_last [] _ = refl
+lowered_last (first ∷ rest) last = ap (λ (it : List Bool). first ∷ it) (lowered_last rest last)
+
+pub inside_of_steps : (s t : State) (is_exited : Bool) {goes_on : Bool} {old new : Body}
+    → Steps
+        (record s { exited = s.exited ++ [ false ] })
+        (record t { exited = t.exited ++ [ is_exited ] })
+        goes_on old new
+    → Inside s t goes_on is_exited old new
+inside_of_steps s t is_exited inner = record {
+  by = record {
+    more = inner.by.more;
+    follows = record {
+      fits = it.fits;
+      types = it.types;
+      later = it.later;
+      events = it.events;
+      assigned = it.assigned;
+      survive = it.survive;
+      depth = same_depth;
+      exited = λ level h.
+          let is_inside = flag_is_inside s.exited level h in
+          grind_qf only
+            (it.exited level (grind_qf only (h, is_inside, with_flag s.exited false level)),
+              is_inside, same_depth, with_flag t.exited is_exited level);
+      kept = λ level h.
+          it.kept level
+            (grind_qf only (h, flag_is_inside s.exited level h, with_flag s.exited false level));
+    };
+    holds = λ c types exits h expects wanted covers.
+        inner.by.holds c types (wanted ∷ exits)
+          (record { terms = h.terms; word = h.word; locals = h.locals })
+          (expects_inside t.exited is_exited exits wanted _ expects covers);
+  };
+}
+  where
+    it :
+        Follows
+          (record s { exited = s.exited ++ [ false ] })
+          (record t { exited = t.exited ++ [ is_exited ] })
+          inner.by.more
+    it = inner.by.follows
+
+    same_depth : length t.exited ≡ length s.exited
+    same_depth =
+        omega only
+          (it.depth, length-append s.exited [ false ], length-append t.exited [ is_exited ])
+
+mod _ {s t : State} {goes_on : Bool} {old new : Body} where
+  pub plain_block :
+      Steps
+        (record s { exited = s.exited ++ [ false ] })
+        (record t { exited = t.exited ++ [ false ] })
+        goes_on old new
+      → Steps s t goes_on (block old ⨾ skip) (block new ⨾ skip)
+  unfolding inside_of_steps
+  plain_block steps =
+      let inner = inside_of_steps s t false steps in
+      record {
+        by = record {
+          more = inner.by.more;
+          follows = inner.by.follows;
+          holds = λ c types exits suits expects.
+              of_block (inner.by.holds c types exits suits expects _ tt);
+        };
+        at_exit = λ stops level is c types exits h.
+            let after = only_if goes_on (facts_at t) in
+            let only =
+              steps.at_exit stops level is c types (after ∷ exits)
+                (record { terms = h.terms; word = h.word; locals = h.locals }) in
+            let is_noted : get_or t.exited level false ≡ true =
+              grind_qf only (only.is_noted, with_flag t.exited false level) in
+            let is_outer = flag_is_inside t.exited level is_noted in
+            record {
+              is_first =
+                  grind_qf only (only.is_first, with_flag s.exited false level, is_outer,
+                    inner.by.follows.depth);
+              is_noted = is_noted;
+              holds = λ expects awaits. of_block (
+                  only.holds
+                    (subst
+                      (λ flags.
+                        Expects (after ∷ exits) flags t.kept
+                          (forget_all steps.by.more (facts_at s)))
+                      (lowered_before t.exited false level is_outer)
+                      (expects_inside _ false exits after _ expects tt))
+                    (elim [
+                      | zero ↦
+                          λ _ p. absurd (omega only (p, is_outer, length-append t.exited [ false ]))
+                      | suc depth ↦ λ wanted p.
+                          awaits depth wanted (omega only (p, length-append t.exited [ false ]))
+                    ]));
+            };
+      }
+
+  -- What follows the block has the facts of its only exit.
+  pub left_block : (is_exited : Bool)
+      → Steps
+          (record s { exited = s.exited ++ [ false ] })
+          (record t { exited = t.exited ++ [ is_exited ] })
+          goes_on old new
+      → goes_on ≡ false
+      → t.fresh ≡ Some (length t.exited)
+      → Steps s t true (block old ⨾ skip) (block new ⨾ skip)
+  unfolding inside_of_steps
+  left_block is_exited steps stops is_fresh =
+      let inner = inside_of_steps s t is_exited steps in
+      let after = some (facts_at t) in
+      record {
+        by = record {
+          more = inner.by.more;
+          follows = inner.by.follows;
+          holds = λ c types exits h expects.
+              let only =
+                steps.at_exit stops _ is_fresh c types (after ∷ exits)
+                  (record { terms = h.terms; word = h.word; locals = h.locals }) in
+              of_block (
+                forgetting implies_itself
+                  (only.holds
+                    (subst
+                      (λ flags.
+                        Expects (after ∷ exits) flags t.kept
+                          (forget_all steps.by.more (facts_at s)))
+                      (lowered_last t.exited is_exited)
+                      (expects_inside _ false exits after _ expects tt))
+                    (elim [
+                      | zero ↦ λ wanted _ found.
+                          subst (Covers after) (some-injective after wanted found) implies_itself
+                      | suc _ ↦ λ _ p. absurd (omega only (p, length-append t.exited [ is_exited ]))
+                    ]))
+                  (ends_with goes_on implies_itself));
+        };
+        at_exit = λ never. absurd (true≢false never);
+      }
+
+  pub exited_block :
+      (inner : Inside s t goes_on true old new) (lasting events : List Event) (kept : Facts)
+      → Forgets s.knowledge.facts lasting (drop (length s.assigned) t.assigned)
+      → Regains lasting events kept
+      → Implies (t.kept (length t.exited)) kept
+      → (goes_on ≡ true → Implies (facts_at t) kept)
+      → Steps s (with_events t events) true (block old ⨾ skip) (block new ⨾ skip)
+  exited_block inner lasting events kept forgets regains less holds =
+      let follows = inner.by.follows in
+      let same : facts_of lasting ≡ forget_all inner.by.more (facts_at s) =
+        forgets.facts ∙ ap (λ it. forget_all it (facts_at s)) (assigned_since follows) in
+      let fewer : Implies (forget_all inner.by.more (facts_at s)) (facts_of lasting) =
+        subst (λ it. Implies it (facts_of lasting)) same implies_itself in
+      record {
+        by = record {
+          more = inner.by.more;
+          follows =
+              follows_instead follows events (regains.later ++ forgets.later)
+                (regains.events
+                  ∙ ap (λ it. regains.later ++ it) forgets.events
+                  ∙ sym (append_assoc regains.later forgets.later s.knowledge.facts))
+                (subst (Implies (facts_of events)) same regains.keeps);
+          holds = λ c types exits suits expects. of_block (
+              forgetting implies_itself
+                (inner.by.holds c types exits (suits_anyway t events suits) expects
+                  (some (facts_of events)) (implies_twice (implies_each less fewer) regains.within))
+                (ends_if goes_on λ goes.
+                  implies_twice (implies_both (holds goes) (implies_twice follows.survive fewer))
+                    regains.within));
+        };
+        at_exit = λ never. absurd (true≢false never);
+      }
+
+pub take_joined :
+    {A : Type 0} (first second : List A) → take (length first) (first ++ second) ≡ first
+take_joined [] [] = refl
+take_joined [] (_ ∷ _) = refl
+take_joined {A} (item ∷ rest) second = ap (λ (it : List A). item ∷ it) (take_joined rest second)
+
+pub looping :
+    (s t : State) (events : List Event) (targets assigned : List Local) (terms : Terms.Known)
+    {goes_on is_exited : Bool} {old new : Body}
+    → Forgets s.knowledge.facts events targets
+    → Inside (with_events s events) t goes_on is_exited old new
+    → Learns t.terms terms
+        (λ _. (x : Local) → Among x (drop (length s.assigned) t.assigned) → Among x targets)
+    → assigned ≡ take (length s.assigned) t.assigned ++ targets
+    → Steps s
+        (record (with_events t events) { assigned = assigned; fresh = None; terms = terms })
+        false
+        (loop old ⨾ skip)
+        (loop new ⨾ skip)
+looping s t events targets _ _ {goes_on} {is_exited} forgets inner learns is_assigned =
+    let it = inner.by.follows in
+    record {
+      by = record {
+        more = targets;
+        follows = record {
+          fits = λ c h. it.fits c (learns c h).0;
+          types = it.types;
+          later = forgets.later;
+          events = forgets.events;
+          assigned =
+              is_assigned
+              ∙ ap (λ list. list ++ targets)
+                  (ap (take (length s.assigned)) it.assigned
+                    ∙ take_joined s.assigned inner.by.more);
+          survive = subst (Implies (facts_of events)) forgets.facts implies_itself;
+          depth = it.depth;
+          exited = it.exited;
+          kept = it.kept;
+        };
+        holds = λ c types exits suits expects.
+            let (fits, foreseen) = learns c suits.terms in
+            let unharmed : Implies (forget_all inner.by.more (facts_of events)) (facts_of events) =
+              implies_by _ _ λ fact h.
+                forget_all_keeps fact inner.by.more (facts_of events)
+                  (λ x is_target.
+                    (in_forget_all fact targets (facts_at s) (subst (Among fact) forgets.facts h)).1
+                      x (foreseen x (subst (Among x) (sym (assigned_since it)) is_target)))
+                  h in
+            forgetting {more = none}
+              (subst (Implies (facts_at s)) (sym forgets.facts) (forgets_some targets (facts_at s)))
+              (of_loop (
+                forgetting implies_itself
+                  (inner.by.holds c types exits
+                    (record { terms = fits; word = suits.word; locals = suits.locals })
+                    (expects_less unharmed
+                      (subst (Expects exits t.exited t.kept) (sym forgets.facts) expects))
+                    (some (facts_of events))
+                    (ends_with is_exited (implies_twice (implies_second _ _) unharmed)))
+                  (ends_with goes_on (implies_twice it.survive unharmed))))
+              tt;
+      };
+      at_exit = λ _ _ is. absurd (cc only is);
+    }
+
+pub regains_nothing : (events : List Event) (kept : Facts) → Regains events events kept
+regains_nothing _ kept = record {
+  later = [];
+  events = refl;
+  within = implies_second kept _;
+  keeps = implies_itself;
+}
+
+pub regains_both : {a b d : List Event} {first second : Facts}
+    → Regains a b second
+    → Regains b d first
+    → Regains a d (first ++ second)
+regains_both {a} {first = first} {second} p q = record {
+  later = q.later ++ p.later;
+  events = q.events ∙ ap (λ it. q.later ++ it) p.events ∙ sym (append_assoc q.later p.later a);
+  within =
+      rw (append_assoc first second (facts_of a))
+        (implies_twice (implies_each implies_itself p.within) q.within);
+  keeps = implies_twice q.keeps p.keeps;
+}

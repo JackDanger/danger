@@ -1,0 +1,116 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Steps over the copies that lowering makes, so that a proof by hand needn't count temporaries.
+mod Copies {𝓁} where
+from Prim.Native.Nat use suc, ℕ
+from RattleAssertions.Assertion {𝓁} use Resources
+from RattleLanguage.Syntax use Operand, Ty, assign, copy, non_null, operand, raw_pointer
+from RattleLanguage.Types use Concrete, Declarations
+from RattleLanguage.Value use Value
+from RattleOwnership.Values use HasType
+from RattleSep.Adequate.Endless {𝓁} use position
+from RattleSep.Statements.Control {𝓁} use
+    Activation, Position, Stack, about, executing, settled, to_go_on, to_run
+from RattleSep.Statements.Steps {𝓁} use After, At, assigning, retyping, typing
+from RattleSep.Statements.Symbolic use Assigned, Outcome, Typed, assignment, local_value, operand_in
+from RattleSpecs.Proofs.SepScript {𝓁} use Hypotheses, Plain, Proof
+from RattleTriples.Memory {𝓁} use Machine
+from RattleTriples.Rule {𝓁} use Logic
+from native.List use drop, get_elem?
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, ◌≡◌
+
+abbrev pub are_unlike_pointers : Option Ty → Option Ty → Bool
+are_unlike_pointers (some raw_pointer) (some non_null) = true
+are_unlike_pointers (some non_null) (some raw_pointer) = true
+are_unlike_pointers _ _ = false
+
+abbrev pub converts_pointer : List Ty → ℕ → Operand → Bool
+converts_pointer types x (copy y) = are_unlike_pointers (get_elem? types x) (get_elem? types y)
+converts_pointer _ _ _ = false
+
+abbrev pub CopyCheck : Type 0
+CopyCheck = Option ((List Concrete × Concrete) × Outcome)
+
+mod _ ⦃R : Resources⦄ ⦃D : Declarations⦄ ⦃M : Machine⦄ ⦃L : Logic⦄ where
+  -- Some copies, as a step that holds if two lists are equal.
+  pub record Copies (X : Activation) (A : Assigned) (position : Position) : Type (𝓁 + 2) where
+    pub after : Assigned × Position
+    pub found : List CopyCheck
+    pub wanted : List CopyCheck
+    pub run : (Γ : Hypotheses)
+        → found ≡ wanted
+        → Proof (executing X) Γ after
+        → Proof (executing X) Γ (A, position)
+
+  abbrev pub no_copies : (X : Activation) (A : Assigned) (position : Position) → Copies X A position
+  no_copies X A position = record {
+    after = (A, position);
+    found = [];
+    wanted = [];
+    run = λ _ _ rest. rest;
+  }
+
+  abbrev pub first_check : List CopyCheck → CopyCheck
+  first_check (it ∷ _) = it
+  first_check [] = none
+
+  abbrev pub one_more_copy :
+      (X : Activation) (A : Assigned) (x : ℕ) (source : Operand) (s : Stack) (a : Typed)
+      → Copies X ((x, a) ∷ A) (settled to_go_on s)
+      → Copies X A (about (to_run (assign x (operand source))) s)
+  one_more_copy X A x source s a more = record {
+    after = more.after;
+    found = assignment X.frame A x (operand source) ∷ more.found;
+    wanted = some (([ a.0 ], a.0), (([ a.0 ], a.0), some a.1)) ∷ more.wanted;
+    run = λ Γ e rest.
+        (assigning {X = X} {Γ = Γ} {A = A} {s = s} {x = x} {r = operand source} {types = [ a.0 ]}
+            {c = a.0} {v = a.1} (ap first_check e)).run
+          (more.run Γ (λ i. drop 1 (e i)) rest);
+  }
+
+  abbrev pub copies_at :
+      (fuel : ℕ) (X : Activation) (A : Assigned) (position : Position) → Copies X A position
+  copies_at (suc fuel) X A (about (to_run (assign x (operand source))) s) =
+      elim (cond (converts_pointer X.frame.locals x source) none (operand_in A source)) [
+        | some a ↦
+            one_more_copy X A x source s a (copies_at fuel X ((x, a) ∷ A) (settled to_go_on s))
+        | none ↦ no_copies X A _
+      ]
+  copies_at _ X A position = no_copies X A position
+
+  -- Runs the copies that come next, if any. It stops at one that converts a pointer. The equation is `refl`.
+  pub past_copies : {X : Activation} {Γ : Hypotheses} {A : Assigned} {position : Position}
+      → (copies_at 16 X A position).found ≡ (copies_at 16 X A position).wanted
+      → Plain
+          (Proof (executing X) Γ (copies_at 16 X A position).after)
+          (Proof (executing X) Γ (A, position))
+  past_copies {X} {Γ} {A} {position} e = record { run = (copies_at 16 X A position).run Γ e }
+
+  -- A copy to the other pointer type, by `as_raw` or `as_non_null`.
+  pub converting :
+      {X : Activation} {Γ : Hypotheses} {A : Assigned} {s : Stack} {x y : ℕ} {c d : Concrete}
+      {v : Value}
+      → local_value A y ≡ some (c, v)
+      → (HasType c v → HasType d v)
+      → ◌≡◌ {A = CopyCheck × Option Typed}
+          (assignment X.frame ((y, (d, v)) ∷ A) x (operand (copy y)),
+            local_value ((x, (d, v)) ∷ (y, (d, v)) ∷ A) y)
+          (some (([ d ], d), (([ d ], d), some v)), some (d, v))
+      → Plain
+          (After X Γ ((y, (c, v)) ∷ (x, (d, v)) ∷ (y, (d, v)) ∷ A) s)
+          (At X Γ A (assign x (operand (copy y))) s)
+  converting {X} {Γ} {A} {s} {x} {y} {c} {d} {v} found convert e = record {
+    run = λ rest. typing y found λ typed.
+        (retyping {X = X} {Γ = Γ} {A = A}
+            {position = about (to_run (assign x (operand (copy y)))) s} y found convert).run
+          ((assigning {X = X} {Γ = Γ} {A = (y, (d, v)) ∷ A} {s = s} {x = x} {r = operand (copy y)}
+              {types = [ d ]} {c = d} {v = v} λ i. (e i).0).run
+            ((retyping {X = X} {Γ = Γ} {A = (x, (d, v)) ∷ (y, (d, v)) ∷ A}
+                {position = settled to_go_on s} {c = d} {d = c} {v = v} y (λ i. (e i).1)
+                λ _. typed).run
+              rest));
+  }

@@ -1,0 +1,398 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the passes that copy a body promise, in terms of the theory's `Copies`.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.mir.specs.Items use function_of
+from Rattle.mir.specs.Meaning use ty_of
+from Rattle.mir.specs.Types.Items.ItemFunction use Function as WrittenFunction
+from Rattle.mir.specs.Types.Rvalues.Rvalue use Rvalue as WrittenRvalue
+from Rattle.mir.types use rvalue-Rvalue as WrittenRvalue-variants, ty-Ty as Written
+from Rattle.mir_optimizer.specs.Numbering use Extends, number_of
+from Rattle.mir_optimizer.specs.Terms use
+    AreLaidOut, Fits, IsInstance, Known, count_of, value_of, with_terms
+from Rattle.mir_optimizer.specs.Traversal.Bodies.Typing use AreTyped, Reading, Typing
+from Rattle.mir_optimizer.specs.Traversal.Scoping use Scoping, scoped_by, up_to
+from Rattle.mir_optimizer.specs.Traversal.Walking use IsLeaf, Maps, Rewriting, Rules, Shows, Worlds
+from Rattle.mir_optimizer.specs.Types.Draft use Draft
+from Rattle.mir_optimizer.specs.Types.Numbering use Numbering
+from Rattle.mir_optimizer.specs.Types.PassesRenameRenaming use Renaming as Renamer
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleDenotation.Coroutine use append
+from RattleDenotation.Program use Program
+from RattleGenerated.Prelude use ⊤
+from RattleLanguage.Options use is_some
+from RattleLanguage.Syntax use
+    Body, Function, FunctionId, FunctionRef, Local, Rvalue, Statement, Ty, VectorOp, return, skip,
+    works_on_lanes, ◌⨾◌
+from RattleLanguage.Types use Concrete, Environment
+from RattleLanguage.Value use Callee
+from RattleMirOptimizer.Copying use
+    Copies, Ends, Guest, Host, Instances, IsPlaced, Returning, Starts, by_exit, host_of,
+    is_pure_intrinsic, local_type, names, never, shifted, to_caller
+from RattleMirOptimizer.Operands use have_layouts
+from RattleMirOptimizer.Renaming use SameOperand, SameType, known_callee, matching
+from native.List use get_elem?, get_elem? as slice_get, length
+from std.Bool use Bool, cond, false, true, ◌&&◌
+from std.List use List, [], map, ◌∷◌
+from std.Logic use ◌⊎◌
+use std.Option as maybe
+from std.Option use Option, some, some as Some
+from std.Path use ◌≡◌
+
+abbrev pub context_in : Host → Context
+context_in host = record { declarations = host.program.declarations; environment = host.terms }
+
+-- These are the host's first locals, and its later ones have layouts.
+pub record HasLocals (host : Host) (types : List Written) : Type 0 where
+  pub each : (x : Local) (ty : Written)
+      → slice_get types x ≡ Some ty
+      → get_elem? host.types x ≡ some (ty_of ty)
+  pub laid : AreLaidOut (context_in host) types → have_layouts (context_in host) host.types ≡ true
+
+-- The host has these terms and locals, and perhaps later ones.
+pub record Holds (host : Host) (table : Known) (types : List Written) : Type 0 where
+  pub terms : Fits (context_in host) table
+  pub locals : HasLocals host types
+
+abbrev pub Grows : (old new : Draft) → (Host → Type 0) → Type 0
+Grows old new P =
+    (host : Host) → Holds host new.terms new.locals → Holds host old.terms old.locals × P host
+
+abbrev pub KeepsHeader : (old new : Draft) → Type 0
+KeepsHeader old new = (new.parameter_count ≡ old.parameter_count) × (new.result ≡ old.result)
+
+-- The host's own body, from when it had these locals.
+abbrev pub itself : Host → (types : List Written) (is_dead : Local → Bool) → Guest
+itself host types is_dead = record {
+  terms = host.terms;
+  types = map ty_of types;
+  local = some;
+  is_dead = is_dead;
+  first = 0;
+  returning = to_caller;
+}
+
+-- The function starts, and its locals are the host's from `first` on.
+pub record IsEntered (host : Host) (f : Function) (arguments : List Concrete) (terms : Environment)
+    (first : Local) : Type 0 where
+  pub starts : Starts host.program.declarations f arguments terms
+  pub is_placed : (how : Returning) → IsPlaced host (shifted f terms first how)
+
+-- Each of these ids is the host's id for that instance.
+abbrev pub AreInstances : Host → List (ℕ × ℕ) → Type 0
+AreInstances host calls =
+    (index : ℕ) (it : ℕ × ℕ)
+    → slice_get calls index ≡ Some it
+    → (callee : Callee) → IsInstance (context_in host) it.1 callee
+    → host.instances it.0 ≡ some callee
+
+pub record IsSpecialized (host : Host) (f : Function) (arguments : List Concrete) (draft : Draft)
+    (copy : Body) : Type 0 where
+  pub terms : Environment
+  pub is_entered : IsEntered host f arguments terms 0
+  pub parameters : draft.parameter_count ≡ length f.parameters
+  pub result : SameType (names host (shifted f terms 0 to_caller)) f.result (ty_of draft.result)
+  pub body : Copies host (shifted f terms 0 to_caller) 0 f.body copy
+  pub laid : have_layouts (context_in host) (ty_of draft.result ∷ host.types) ≡ true
+
+abbrev pub AreDefined : Program → (Offers : FunctionId → WrittenFunction → Type 0) → Type 0
+AreDefined program Offers =
+    (id : FunctionId) (f : WrittenFunction)
+    → Offers id f
+    → program.functions id ≡ some (function_of f)
+
+-- The function is a copy of the draft, whose terms have these values.
+pub record IsFinished (program : Program) (instances : Instances) (values : Environment)
+    (draft : Draft) (body : Body) (f : Function) : Type 0 where
+  pub terms : Environment
+  pub local : Local → maybe.Option Local
+  pub starts : Starts program.declarations f [] terms
+  pub parameters :
+      (length f.parameters ≡ draft.parameter_count)
+      × ((x : Local) → x < draft.parameter_count → local x ≡ some x)
+  pub parts :
+      let host = host_of program instances f terms in
+      let guest : Guest = record {
+        terms = values;
+        types = map ty_of draft.locals;
+        local = local;
+        is_dead = λ _. false;
+        first = 0;
+        returning = to_caller;
+      } in
+      SameType (names host guest) (ty_of draft.result) f.result
+      × IsPlaced host guest
+      × Copies host guest 0 body f.body
+
+-- The rest of this file is for the passes' private functions.
+
+-- These statements are a copy of the start of a body.
+abbrev pub Begins :
+    Host → Guest → (depth : ℕ) (start : (rest : Body) → Body) (written : Body) → Type 0
+Begins host g depth start written =
+    (rest new : Body)
+    → Copies host g depth rest new
+    → Copies host g depth (start rest) (append written new)
+
+abbrev pub KeepsStorage : Host → Guest → Local → Ty → Body → Local × Written → Type 0
+KeepsStorage host g x ty before it =
+    (before ≡ skip) × (g.local x ≡ some it.0) × SameType (names host g) ty (ty_of it.1)
+
+abbrev pub copying : Host → Guest → (Given : Type 0) → Rules
+copying host g Given = record {
+  Leaf = λ depth s written. Given → IsLeaf depth s → Begins host g depth (λ rest. s ⨾ rest) written;
+  Test = SameOperand (names host g);
+  Storage = KeepsStorage host g;
+}
+
+mod _ {State : Type 0} (worlds : Worlds State) (host : worlds.World → Host)
+    (guest : worlds.World → Guest) where
+  abbrev pub maps_by : Maps State
+  maps_by = record {
+    worlds = worlds;
+    matching = λ w. matching (names (host w) (guest w));
+    Locals = λ w x y. (guest w).local x ≡ some y;
+  }
+
+  abbrev pub rewrites_by : (Given : worlds.World → Type 0) → Rewriting State
+  rewrites_by Given = record { worlds = worlds; rules = λ w. copying (host w) (guest w) (Given w) }
+
+-- A function that is being brought into a draft.
+pub record Site : Type 0 where
+  pub host : Host
+  pub f : Function
+  pub environment : List ℕ
+  pub first : Local
+
+abbrev pub guest_at : Site → Returning → Guest
+guest_at site = shifted site.f (map (value_of (context_in site.host)) site.environment) site.first
+
+abbrev pub context_at : Site → Context
+context_at site = with_terms (context_in site.host) site.environment
+
+pub record IsAt (site : Site) (it : Renamer) : Type 0 where
+  pub terms : Fits (context_in site.host) it.terms
+  pub environment : it.environment ≡ site.environment
+  pub first : it.first_local ≡ site.first
+
+abbrev pub sites : Worlds Renamer
+sites = record { World = Site; Fits = IsAt }
+
+-- It is still at the same function.
+abbrev pub StaysPut : (old new : Renamer) → Type 0
+StaysPut old new =
+    (new.first_local ≡ old.first_local)
+    × (new.local_count ≡ old.local_count)
+    × (new.environment ≡ old.environment)
+
+-- The function's locals are the draft's from `first_local` on.
+abbrev pub renaming_scope : Scoping Renamer
+renaming_scope = record {
+  IsSound = λ it. it.first_local + it.local_count < 2 ^ 32;
+  Kept = Local × ℕ;
+  kept = λ it. (it.first_local, it.local_count);
+  given = λ (_, count). up_to count;
+  Suffices = λ count it. it.first_local + it.local_count ≤ count;
+}
+
+-- How many terms the function has.
+abbrev pub own_terms : Renamer → ℕ
+own_terms it = length it.environment
+
+mod _ {State : Type 0} (renaming : State → Renamer) where
+  abbrev pub reads_own : Reading State
+  reads_own count it = own_terms (renaming it) ≤ count
+
+  abbrev pub writes_closed : Typing State
+  writes_closed _ to it = count_of (renaming it).terms ≤ to
+
+abbrev pub AddsTyped : (old new : Renamer) (before after : List Written) → Type 0
+AddsTyped old new before after =
+    AreTyped (count_of old.terms) before → AreTyped (count_of new.terms) after
+
+abbrev pub AreLocals : Site → (first : Local) → List Ty → Type 0
+AreLocals _ _ [] = ⊤
+AreLocals site first (ty ∷ rest) =
+    (concrete (context_at site) ty ≡ local_type (context_in site.host) site.host.types first)
+    × (is_some (type_layout (context_at site) ty) ≡ true)
+    × AreLocals site (first + 1) rest
+
+abbrev pub AddsAt : (old new : Renamer) (before after : List Written) → (Site → Type 0) → Type 0
+AddsAt old new before after P =
+    Shows sites old new λ w. HasLocals w.host after → HasLocals w.host before × P w
+
+abbrev pub Enters :
+    (old new : Renamer) (before after : List Written) → (Host → Environment → Type 0) → Type 0
+Enters old new before after P =
+    (host : Host)
+    → Holds host new.terms after
+    → Holds host old.terms before × P host (map (value_of (context_in host)) new.environment)
+
+abbrev pub Reaches : Host → FunctionRef → Callee → Type 0
+Reaches host name callee =
+    (known_callee (context_in host) name ≡ some callee)
+    ⊎ ((id : FunctionId) × (name ≡ FunctionRef.function id []) × (host.instances id ≡ some callee))
+
+pub record Specialization : Type 0 where
+  pub site : Site
+  pub calls : List (ℕ × ℕ)  -- all the instances that it will call
+
+abbrev pub HasInstances : Specialization → Type 0
+HasInstances it = AreInstances it.site.host it.calls
+
+abbrev pub IsCopiedIn : Specialization → (old new : Body) → Type 0
+IsCopiedIn it old new = HasInstances it → Copies it.site.host (guest_at it.site to_caller) 0 old new
+
+abbrev pub specializing : {State : Type 0} → (State → Renamer × List (ℕ × ℕ)) → Worlds State
+specializing parts = record {
+  World = Specialization;
+  Fits =
+      λ w it. IsAt w.site (parts it).0 × (HasInstances w → AreInstances w.site.host (parts it).1);
+}
+
+abbrev pub Specializes : (old new : Renamer × List (ℕ × ℕ)) → (Specialization → Type 0) → Type 0
+Specializes = Shows (specializing λ (it : Renamer × List (ℕ × ℕ)). it)
+
+pub record Call : Type 0 where
+  pub site : Site
+  pub target : Local
+  pub has_block : Bool
+
+abbrev pub callee_in : Call → Guest
+callee_in it = guest_at it.site (cond it.has_block (by_exit it.target) never)
+
+abbrev pub calls : {State : Type 0} → (State → Renamer × Local × Bool) → Worlds State
+calls parts = record {
+  World = Call;
+  Fits = λ w it.
+      IsAt w.site (parts it).0
+      × ((parts it).1 ≡ w.target)
+      × ((parts it).2 ≡ true → w.has_block ≡ true);
+}
+
+abbrev pub Calls : (old new : Renamer × Local × Bool) → (Call → Type 0) → Type 0
+Calls = Shows (calls λ (it : Renamer × Local × Bool). it)
+
+-- A call also assigns its target.
+abbrev pub calling_scope : Scoping (Renamer × Local)
+calling_scope = record (scoped_by (λ (it : Renamer × Local). it.0) renaming_scope) {
+  Kept = renaming_scope.Kept × Local;
+  kept = λ it. (renaming_scope.kept it.0, it.1);
+  given = λ it. renaming_scope.given it.0;
+  Suffices = λ count it. renaming_scope.Suffices count it.0 × (it.1 < count);
+}
+
+-- The count of the caller's own locals, and all the locals so far.
+abbrev pub inlining_scope : Scoping (ℕ × List Written)
+inlining_scope = record {
+  IsSound = λ _. ⊤;
+  Kept = ℕ;
+  kept = λ it. it.0;
+  given = up_to;
+  Suffices = λ count it. length it.1 ≤ count;
+}
+
+abbrev pub is_return : Statement → Bool
+is_return (return _) = true
+is_return _ = false
+
+abbrev pub inlining :
+    {State Callees : Type 0} (Offers : Callees → FunctionId → WrittenFunction → Type 0)
+    → (State → (Known × List Written) × ℕ × Callees)
+    → Rewriting State
+inlining {Callees} Offers parts =
+    rewrites_by
+      (record {
+        World = Host × List Written × ℕ × Callees;
+        Fits = λ (host, _, own_locals, callees) it.
+            Holds host (parts it).0.0 (parts it).0.1
+            × ((parts it).1 ≡ own_locals)
+            × ((parts it).2 ≡ callees);
+      })
+      (λ (host, _, _, _). host) (λ (host, types, _, _). itself host types λ _. false)
+      λ (host, types, own_locals, callees).
+        (length types ≡ own_locals) × AreDefined host.program (Offers callees)
+
+pub record CopiesCallee (it : Call) (old new : Body) : Type 0 where
+  pub start : Body
+  pub ending : Body
+  pub body : Body
+  pub last : Body
+  pub parts : (old ≡ append start ending) × (new ≡ append body last)
+  pub copies : Copies it.site.host (callee_in it) 0 start body
+  pub ends : Ends (names it.site.host (callee_in it)) it.target ending last
+
+-- The type that must have a layout, or else evaluating this aborts.
+abbrev pub measured_in : WrittenRvalue → Written
+measured_in (WrittenRvalue-variants.Load place) = place.ty
+measured_in (WrittenRvalue-variants.AddressOf place) = place.ty
+measured_in (WrittenRvalue-variants.VariantAt place) = place.ty
+measured_in (WrittenRvalue-variants.SizeOf ty) = ty
+measured_in (WrittenRvalue-variants.AlignOf ty) = ty
+measured_in _ = Written.Unit
+
+abbrev pub may_be_pure : Rvalue → Bool
+may_be_pure (Rvalue.intrinsic name _) = is_pure_intrinsic name
+may_be_pure (Rvalue.function_pointer (FunctionRef.function _ _)) = true
+may_be_pure (Rvalue.function_pointer _) = false
+may_be_pure (Rvalue.size_from _) = false
+may_be_pure (Rvalue.align_from _) = false
+may_be_pure (Rvalue.is_same _ _) = false
+may_be_pure (Rvalue.thread_local_pointer _) = false
+may_be_pure _ = true
+
+abbrev pub may_be_pure_vector : VectorOp → Bool
+may_be_pure_vector (VectorOp.each_lane lane) = works_on_lanes lane && may_be_pure lane
+may_be_pure_vector (VectorOp.masked_store _ _ _) = false
+may_be_pure_vector (VectorOp.scatter _ _ _) = false
+may_be_pure_vector _ = true
+
+pub record Finish : Type 0 where
+  pub draft : Host
+  pub types : List Ty
+  pub terms : Numbering
+  pub locals : Numbering
+  pub kept : ℕ
+
+abbrev pub finished : Finish → Host
+finished it = record it.draft {
+  terms = map (value_of (context_in it.draft)) it.terms.items;
+  types = it.types;
+}
+
+abbrev pub drafted : Finish → Guest
+drafted it = record {
+  terms = it.draft.terms;
+  types = it.draft.types;
+  local = number_of it.locals;
+  is_dead = λ _. false;
+  first = 0;
+  returning = to_caller;
+}
+
+abbrev pub finishes : {State : Type 0} → (State → Known × Numbering × Numbering × ℕ) → Worlds State
+finishes parts = record {
+  World = Finish;
+  Fits = λ w it.
+      Fits (context_in w.draft) (parts it).0
+      × Extends (parts it).1 w.terms
+      × Extends (parts it).2 w.locals
+      × ((parts it).3 ≡ w.kept);
+}
+
+abbrev pub Finishes : (old new : Known × Numbering × Numbering × ℕ) → (Finish → Type 0) → Type 0
+Finishes = Shows (finishes λ (it : Known × Numbering × Numbering × ℕ). it)
+
+abbrev pub IsWrittenAs : Finish → (old new : Written) → Type 0
+IsWrittenAs it old new = SameType (names (finished it) (drafted it)) (ty_of old) (ty_of new)
+
+abbrev pub AreWrittenAs :
+    Finish → (types : List Written) (locals : List Local) (written : List Written) → Type 0
+AreWrittenAs _ _ [] [] = ⊤
+AreWrittenAs it types (x ∷ locals) (new ∷ written) =
+    (old : Written) × (slice_get types x ≡ Some old)
+    × IsWrittenAs it old new
+    × AreWrittenAs it types locals written
+AreWrittenAs _ _ _ _ = ⊥

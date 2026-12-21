@@ -1,0 +1,633 @@
+// Modified by Anthropic, 2026-12-14
+
+//! A queue. A contract sees the list of its elements, from the front.
+
+mod capacity;
+mod drain;
+mod editing;
+mod extending;
+mod iter;
+mod ring;
+mod search;
+
+pub use drain::Drain;
+pub use iter::{IntoIter, Iter, IterMut};
+use capacity::make_room;
+use crate::fmt::{self, Debug, Formatter};
+use crate::slot::Slots;
+use crate::vec::{self, Vec};
+use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
+use core::marker::Model;
+use core::mem;
+use core::ops::{Index, IndexMut};
+use core::slice::check_bound;
+use ring::position;
+
+/// A ring buffer: its elements start at `head`, and wrap around at the end of the slots.
+pub struct VecDeque<T> {
+    slots: Slots<T>,
+    head: usize,
+    len: usize,
+
+    ghost fits: { specs.ring.Fits slots head len },
+    ghost full: { specs.ring.AreFull slots head 0 len },
+}
+
+impl<T> Model for VecDeque<T> {
+    ghost Value = { List T };
+    ghost VecDeque = { λ slots head len. specs.ring.elements slots head len };
+    ghost facts = { λ items. length items < specs.vec.address_space target × specs.vec.All {0} items T-facts };
+}
+
+impl<T> VecDeque<T> {
+    #[inline]
+    pub const fn new() -> VecDeque<T>
+        ensures { result ≡ [] }
+    {
+        VecDeque {
+            slots: Slots::new(),
+            head: 0,
+            len: 0,
+        }
+    }
+
+    pub fn with_capacity(capacity: usize) -> VecDeque<T>
+        ensures { result ≡ [] }
+    {
+        VecDeque {
+            slots: Slots::with_capacity(capacity),
+            head: 0,
+            len: 0,
+        }
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize
+        ensures { result ≡ length self.now }
+    {
+        self.len
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool
+        ensures { result ≡ eqb (length self.now) 0 }
+    {
+        self.len == 0
+    }
+
+    #[inline]
+    pub fn get(&self, index: usize) -> Option<&T>
+        ensures {
+            specs.slice.Gets (index < length self.now) (λ it. specs.slice.HasAt self.now index it.now) result
+        }
+    {
+        if index < self.len {
+            return Some(
+                self.slots
+                    .at(position(self.slots.capacity(), self.head, index)),
+            );
+        }
+        None
+    }
+
+    #[inline]
+    pub fn get_mut(&mut self, index: usize) -> Option<&mut T>
+        ensures {
+            specs.slice.GetsOr (index < length self.old) (specs.slice.LendsAt self index)
+                (specs.slice.IsKept self) result
+        }
+    {
+        if index < self.len() {
+            Some(at_mut(self, index))
+        } else {
+            None
+        }
+    }
+
+    #[inline]
+    pub fn front(&self) -> Option<&T>
+        ensures { specs.slice.Gets (0 < length self.now) (λ it. specs.slice.HasAt self.now 0 it.now) result }
+    {
+        if self.len == 0 {
+            None
+        } else {
+            Some(self.slots.at(self.head))
+        }
+    }
+
+    #[inline]
+    pub fn front_mut(&mut self) -> Option<&mut T>
+        ensures {
+            specs.slice.GetsOr (0 < length self.old) (specs.slice.LendsAt self 0) (specs.slice.IsKept self) result
+        }
+    {
+        self.get_mut(0)
+    }
+
+    #[inline]
+    pub fn back(&self) -> Option<&T>
+        ensures {
+            let len = length self.now in
+            specs.slice.Gets (0 < len) (λ it. specs.slice.HasAt self.now (len - 1) it.now) result
+        }
+    {
+        self.get(self.len.wrapping_sub(1))
+    }
+
+    #[inline]
+    pub fn back_mut(&mut self) -> Option<&mut T>
+        ensures {
+            let len = length self.old in
+            specs.slice.GetsOr (0 < len) (specs.slice.LendsAt self (len - 1)) (specs.slice.IsKept self) result
+        }
+    {
+        let last = self.len.wrapping_sub(1);
+        self.get_mut(last)
+    }
+
+    /// The elements before the end of the buffer, and then those that wrapped around.
+    #[inline]
+    pub fn as_slices(&self) -> (&[T], &[T])
+        ensures { result.0.now ++ result.1.now ≡ self.now }
+    {
+        ring::halves(self.slots.as_slice(), self.head, self.len)
+    }
+
+    #[inline]
+    pub fn as_mut_slices(&mut self) -> (&mut [T], &mut [T])
+        ensures before { result.0.old ++ result.1.old ≡ self.old }
+        ensures after { self.new ≡ result.0.new ++ result.1.new }
+    {
+        ring::halves_mut(self.slots.as_mut_slice(), self.head, self.len)
+    }
+
+    pub fn contains(&self, value: &T) -> bool
+    where
+        T: PartialEq,
+        ensures value { (result ≡ true) ↔ specs.search.HasAny (λ x. T-PartialEq.eq x value.now) self.now }
+    {
+        let (front, back) = self.as_slices();
+        front.contains(value) || back.contains(value)
+    }
+
+    #[inline]
+    pub fn push_front(&mut self, value: T)
+        ensures { self.new ≡ value ∷ self.old }
+    {
+        make_room(&mut self.slots, &mut self.head, self.len, 1);
+        let head = ring::previous(self.slots.capacity(), self.head);
+        self.slots.put(head, value);
+        self.head = head;
+        self.len += 1;
+    }
+
+    #[inline]
+    pub fn push_back(&mut self, value: T)
+        ensures { self.new ≡ self.old ++ [ value ] }
+    {
+        make_room(&mut self.slots, &mut self.head, self.len, 1);
+        let end = position(self.slots.capacity(), self.head, self.len);
+        self.len += 1;
+        self.slots.put(end, value);
+    }
+
+    #[inline]
+    pub fn pop_front(&mut self) -> Option<T>
+        ensures first { result ≡ specs.vec.get_elem? self.old 0 }
+        ensures rest { self.new ≡ drop 1 self.old }
+    {
+        if self.len == 0 {
+            return None;
+        }
+        let first = self.head;
+        self.head = ring::next(self.slots.capacity(), first);
+        self.len -= 1;
+        Some(self.slots.take(first))
+    }
+
+    #[inline]
+    pub fn pop_back(&mut self) -> Option<T>
+        ensures last { result ≡ specs.vec.get_elem? self.old (length self.old - 1) }
+        ensures rest { self.new ≡ take (length self.old - 1) self.old }
+    {
+        if self.len == 0 {
+            return None;
+        }
+        self.len -= 1;
+        let last = position(self.slots.capacity(), self.head, self.len);
+        Some(self.slots.take(last))
+    }
+
+    pub fn pop_front_if<F: FnOnce(&mut T) -> bool + Unconditional + Drop>(
+        &mut self,
+        test: F,
+    ) -> Option<T>
+        ensures empty { length self.old ≡ 0 → (result ≡ None) × (self.new ≡ self.old) }
+        ensures first {
+            (passes : T → Bool) → specs.vec.Tests (F-FnOnce.post test) passes
+            → (first : T) → specs.slice.HasAt self.old 0 first
+            → (result ≡ cond (passes first) (Some first) None)
+              × (self.new ≡ cond (passes first) (drop 1 self.old) self.old)
+        }
+    {
+        if test(self.front_mut()?) {
+            self.pop_front()
+        } else {
+            None
+        }
+    }
+
+    pub fn pop_back_if<F: FnOnce(&mut T) -> bool + Unconditional + Drop>(
+        &mut self,
+        test: F,
+    ) -> Option<T>
+        ensures empty { length self.old ≡ 0 → (result ≡ None) × (self.new ≡ self.old) }
+        ensures last {
+            (passes : T → Bool) → specs.vec.Tests (F-FnOnce.post test) passes
+            → specs.vec.PopsIf passes self.old result self.new
+        }
+    {
+        if test(self.back_mut()?) {
+            self.pop_back()
+        } else {
+            None
+        }
+    }
+
+    /// Drops all but the first `len` elements, from front to back.
+    pub fn truncate(&mut self, len: usize)
+    where
+        T: Drop,
+        ensures { self.new ≡ take len self.old }
+    {
+        if len >= self.len {
+            return;
+        }
+        editing::drop_range(self.slots.as_mut_slice(), self.head, len, self.len);
+        self.len = len;
+    }
+
+    /// Frees its buffer. This needs no `T: Drop`.
+    pub fn destroy_empty(mut self)
+        requires { length self ≡ 0 }
+    {
+        self.take_parts();
+        unsafe { core::mem::forget_linear(self) };
+    }
+
+    /// Its slots, head and length. It is left with none.
+    #[inline]
+    fn take_parts(&mut self) -> (Slots<T>, usize, usize)
+        ensures len { result.2 ≡ length self.old }
+        ensures fits { specs.ring.Fits result.0 result.1 result.2 }
+        ensures full { specs.ring.AreFull result.0 result.1 0 result.2 }
+        ensures same { specs.ring.elements result.0 result.1 result.2 ≡ self.old }
+    {
+        let (head, len) = (self.head, self.len);
+        self.head = 0;
+        self.len = 0;
+        (mem::replace(&mut self.slots, Slots::new()), head, len)
+    }
+}
+
+impl<#[may_dangle] T> VecDeque<T> {
+    pub fn clear(&mut self)
+    where
+        T: Drop,
+        ensures { self.new ≡ [] }
+        ensures drops { specs.vec.All self.old T-Drop.dropped }
+        total_if { specs.vec.All self.old (T-Drop.drop-total_if this-call) }
+        panics_only_if { specs.vec.Any self.old (λ value. T-Drop.drop-allows this-call value panic) }
+        spec defaults {
+            record { ends = λ bounds _ x _. (bounds.0).0 x; panics = λ cause. inl (inl (cause.1, cause.3)) }
+        }
+    {
+        editing::drop_range(self.slots.as_mut_slice(), self.head, 0, self.len);
+        self.head = 0;
+        self.len = 0;
+    }
+}
+
+unsafe impl<#[may_dangle] T: Drop> Drop for VecDeque<T> {
+    ghost dropped = { λ elements. specs.vec.All elements T-Drop.dropped };
+
+    fn drop(&mut self)
+        total_if { specs.vec.All self (T-Drop.drop-total_if this-call) }
+        panics_only_if { specs.vec.Any self (λ value. T-Drop.drop-allows this-call value panic) }
+        spec defaults {
+            record { ends = λ bounds _ x _. (bounds.0).0 x; panics = λ cause. inl (inl (cause.1, cause.3)) }
+        }
+    {
+        self.clear();
+    }
+}
+
+impl<T: Clone> Clone for VecDeque<T> {
+    ghost is_clone = { specs.clone.AreClones T-Clone.is_clone };
+    ghost exact = { specs.clone.if_each T-Clone.is_clone T-Clone.exact };
+
+    fn clone(&self) -> VecDeque<T> {
+        let (front, back) = self.as_slices();
+        let mut elements = Vec::with_capacity(self.len());
+        elements.extend_from_slice(front);
+        elements.extend_from_slice(back);
+        from_vec(elements)
+    }
+}
+
+fn from_vec<T>(elements: Vec<T>) -> VecDeque<T>
+    ensures { result ≡ elements }
+{
+    let len = elements.len();
+    VecDeque {
+        slots: Slots::from_vec(elements),
+        head: 0,
+        len,
+    }
+}
+
+impl<T> FromIterator<T> for VecDeque<T> {
+    ghost start_gives = { λ it. it ≡ Some [] };
+    ghost collect_one_gives = { specs.iter.Pushes };
+
+    #[partial]
+    #[never_panics]
+    fn from_iter<I>(items: I) -> VecDeque<T>
+    where
+        I: IntoIterator<Item = T> + Drop,
+        I::IntoIter: Drop,
+    {
+        let mut collected = Self::new();
+        collected.push_all(items.into_iter());
+        collected
+    }
+
+    fn start_collecting() -> Option<VecDeque<T>> {
+        Some(VecDeque::new())
+    }
+
+    fn collect_one(collected: &mut VecDeque<T>, item: T, more: usize) -> bool {
+        if more != 0 {
+            collected.reserve(more.saturating_add(1));
+        }
+        collected.push_back(item);
+        true
+    }
+}
+
+impl<T: Debug> Debug for VecDeque<T> {
+    #[partial]
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+impl<T> Default for VecDeque<T> {
+    ghost is_default = { λ it. it ≡ [] };
+
+    fn default() -> VecDeque<T> {
+        VecDeque::new()
+    }
+}
+
+impl<'a, T: Copy + 'a> Extend<&'a T> for VecDeque<T> {
+    ghost extend_one_gives = { λ before item after. after ≡ before ++ [ item.now ] };
+
+    #[inline]
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = &'a T> + Drop,
+        I::IntoIter: Drop,
+    {
+        self.push_all(items.into_iter().copied());
+    }
+
+    #[inline]
+    fn extend_one(collection: &mut VecDeque<T>, item: &'a T) {
+        collection.push_back(*item);
+    }
+}
+
+impl<T: Drop> Extend<T> for VecDeque<T> {
+    ghost extend_one_gives = { λ before item after. after ≡ before ++ [ item ] };
+
+    #[inline]
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = T> + Drop,
+        I::IntoIter: Drop,
+    {
+        self.push_all(items.into_iter());
+    }
+
+    #[inline]
+    fn extend_one(collection: &mut VecDeque<T>, item: T) {
+        collection.push_back(item);
+    }
+
+    fn make_room(collection: &mut VecDeque<T>, more: usize) {
+        collection.reserve(more);
+    }
+}
+
+impl<T: Drop, const N: usize> From<[T; N]> for VecDeque<T> {
+    ghost from_gives = { λ array queue. queue ≡ array };
+
+    fn from(elements: [T; N]) -> VecDeque<T> {
+        from_vec(vec::from_array(elements))
+    }
+}
+
+impl<T> From<Vec<T>> for VecDeque<T> {
+    ghost from_gives = { λ elements queue. queue ≡ elements };
+
+    fn from(elements: Vec<T>) -> VecDeque<T> {
+        from_vec(elements)
+    }
+}
+
+impl<T: Drop> From<VecDeque<T>> for Vec<T> {
+    ghost from_gives = { λ queue elements. elements ≡ queue };
+
+    fn from(mut queue: VecDeque<T>) -> Vec<T> {
+        let (mut slots, head, len) = queue.take_parts();
+        ring::to_start(slots.as_mut_slice(), head, len);
+        slots.into_vec(len)
+    }
+}
+
+impl<T> Index<usize> for VecDeque<T> {
+    type Output = T;
+
+    ghost index_gives = { specs.slice.HasAt };
+
+    fn index(&self, index: usize) -> &T
+        total_if { ⊤ }
+        panics_only_if { length self.now ≤ index }
+    {
+        check_bound(index, self.len);
+        self.slots
+            .at(position(self.slots.capacity(), self.head, index))
+    }
+}
+
+impl<T> IndexMut<usize> for VecDeque<T> {
+    ghost index_mut_gives = {
+        λ queue index found last after.
+            specs.slice.HasAt queue index found × (after ≡ specs.slot.set queue index last)
+    };
+
+    fn index_mut(&mut self, index: usize) -> &mut T
+        total_if { ⊤ }
+        panics_only_if { length self.old ≤ index }
+    {
+        check_bound(index, self.len());
+        at_mut(self, index)
+    }
+}
+
+impl<T> IntoIterator for VecDeque<T> {
+    type Item = T;
+    type IntoIter = IntoIter<T>;
+
+    ghost into_iter_gives = { λ it made. (made ≡ it) × length made < 2 ^ 64 };
+
+    fn into_iter(self) -> IntoIter<T> {
+        let _len = self.len();
+        IntoIter::new(self)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a VecDeque<T> {
+    type Item = &'a T;
+    type IntoIter = Iter<'a, T>;
+
+    ghost into_iter_gives = { λ it made. (made ≡ it.now) × length made < 2 ^ 64 };
+
+    fn into_iter(self) -> Iter<'a, T> {
+        self.iter()
+    }
+}
+
+impl<'a, T> IntoIterator for &'a mut VecDeque<T> {
+    type Item = &'a mut T;
+    type IntoIter = IterMut<'a, T>;
+
+    ghost into_iter_gives = { λ it made. specs.iter.LendsAll it made × made.len < 2 ^ 64 };
+
+    fn into_iter(self) -> IterMut<'a, T> {
+        self.iter_mut()
+    }
+}
+
+#[inline]
+fn at_mut<T>(queue: &mut VecDeque<T>, index: usize) -> &mut T
+    requires { index < length queue.old }
+    ensures { specs.slice.LendsAt queue index result }
+{
+    let at = position(queue.slots.capacity(), queue.head, index);
+    queue.slots.at_mut(at)
+}
+
+// ---- A queue compares and hashes as a slice of its elements does
+
+#[inline]
+fn at<T>(queue: &VecDeque<T>, index: usize) -> &T
+    requires { index < length queue.now }
+    ensures { specs.vec.get_elem? queue.now index ≡ Some result.now }
+{
+    queue
+        .slots
+        .at(position(queue.slots.capacity(), queue.head, index))
+}
+
+type Thirds<'a, T> = (&'a [T], &'a [T], &'a [T]);
+
+impl<T> VecDeque<T> {
+    /// Two queues of one length wrap at different places. This cuts both at both.
+    #[inline]
+    pub(crate) fn cut_alike<'a>(&'a self, other: &'a VecDeque<T>) -> (Thirds<'a, T>, Thirds<'a, T>)
+        requires { length self.now ≡ length other.now }
+        ensures ours { result.0.0.now ++ (result.0.1.now ++ result.0.2.now) ≡ self.now }
+        ensures theirs { result.1.0.now ++ (result.1.1.now ++ result.1.2.now) ≡ other.now }
+        ensures alike {
+            (length result.0.0.now ≡ length result.1.0.now) × (length result.0.1.now ≡ length result.1.1.now)
+        }
+    {
+        let ((front, back), (other_front, other_back)) = (self.as_slices(), other.as_slices());
+        if front.len() <= other_front.len() {
+            let (other_front, other_middle) = other_front.split_at(front.len());
+            let (middle, back) = back.split_at(other_middle.len());
+            return (
+                (front, middle, back),
+                (other_front, other_middle, other_back),
+            );
+        }
+        let (front, middle) = front.split_at(other_front.len());
+        let (other_middle, other_back) = other_back.split_at(middle.len());
+        (
+            (front, middle, back),
+            (other_front, other_middle, other_back),
+        )
+    }
+}
+
+impl<T: PartialEq> PartialEq for VecDeque<T> {
+    fn eq(&self, other: &Self) -> bool {
+        if self.len() != other.len() {
+            return false;
+        }
+        let (ours, theirs) = self.cut_alike(other);
+        ours.0 == theirs.0 && ours.1 == theirs.1 && ours.2 == theirs.2
+    }
+}
+
+impl<T: Eq> Eq for VecDeque<T> {}
+
+impl<T: PartialOrd> PartialOrd for VecDeque<T> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        let (ours, theirs) = (self.len(), other.len());
+        let mut index = 0;
+        while index < ours && index < theirs {
+            match T::partial_cmp(at(self, index), at(other, index))? {
+                Ordering::Equal => index += 1,
+                unequal => return Some(unequal),
+            }
+        }
+        Some(ours.cmp(&theirs))
+    }
+}
+
+impl<T: Ord> Ord for VecDeque<T> {
+    fn cmp(&self, other: &Self) -> Ordering {
+        let (ours, theirs) = (self.len(), other.len());
+        let mut index = 0;
+        while index < ours && index < theirs {
+            match T::cmp(at(self, index), at(other, index)) {
+                Ordering::Equal => index += 1,
+                unequal => return unequal,
+            }
+        }
+        ours.cmp(&theirs)
+    }
+}
+
+impl<T: Hash> Hash for VecDeque<T> {
+    ghost hash = { specs.hash.list T-Hash.hash };
+
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        let ours = self.len();
+        ours.hash(state);
+
+        let mut index = 0;
+        while index < ours {
+            T::hash(at(self, index), state);
+            index += 1;
+        }
+    }
+}

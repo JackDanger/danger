@@ -1,0 +1,204 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Mirrors the Lean file of the same name.
+-- Debug traps that follow an instruction.
+use X86.Arith.Scalar.{Cond-holds}
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{
+  debugTrapsInexact, heldStepTraps, kernelBranchStepFree, plainTrapsInexact, systemTrapsInexact,
+  taskEffectsFree, untakenBranchTraps, untakenBranchTrapsIfHeld, xbeginSkipsStep,
+}
+use X86.Config.Quirk.{Quirk}
+use X86.Init.{Bool, eqBits, eqBool, false, true, !◌, if◌then◌else◌, ◌!=◌, ◌&&◌, ◌==◌}
+use X86.Insn.General.Branch
+use X86.Insn.General.StringInstr
+use X86.Insn.System.WaitInstr.{skipsDebug}
+use X86.Sem.Sem.{Sem, anyBool, pure, quirk, regs, shows, showsBare, showsIf, usually, ◌>>=◌}
+use X86.State.Mode.{Regs-inV86Mode, Regs-trapPending}
+use X86.State.Regs.{Regs, eqInterruptShadow}
+use X86.State.Regs.InterruptShadow.{movSs}
+use X86.Syntax.General.{Branch, CacheInstr, FarInstr, Move}
+use X86.Syntax.General.SegmentInstr.{arpl, movToSeg, popSeg}
+use X86.Syntax.Instr.{Instr}
+use X86.Syntax.Instr.Instr.{
+  branch, cache, cet, confidential, far, flag, move, port, privileged, segment, simdCompare,
+  simdFloat, simdMove, state, string, svm, system, tsx, uintr, vmx, wait,
+}
+use X86.Syntax.Operand.{Cond, LoadableSeg}
+use X86.Syntax.Simd.{SimdMove}
+use X86.Syntax.System.{StateInstr, SvmOp, TsxInstr, UintrInstr, WaitInstr}
+use X86.Syntax.System.Privileged.{
+  erets, eretu, ltr, repneWbinvd, sysexit, sysret, tlbsync, wbinvd, wbnoinvd, wrmsr, wrmsrlist,
+  wrmsrns, wrmsrnsImm,
+}
+use X86.Syntax.System.SystemInstr.{ptwrite, urdmsr, uwrmsr}
+
+-- The choice under which a breakpoint on the operands is inexact.
+unfoldable pub Instr-trapChoice : Instr → Choice
+Instr-trapChoice (string s) = if StringInstr.single s then plainTrapsInexact else debugTrapsInexact
+Instr-trapChoice (port _) = debugTrapsInexact
+Instr-trapChoice (cache (CacheInstr.clzero _ _)) = debugTrapsInexact
+Instr-trapChoice (state (StateInstr.fxrstor _ _)) = debugTrapsInexact
+Instr-trapChoice (state (StateInstr.xrstor _ _ _)) = debugTrapsInexact
+Instr-trapChoice (move (Move.enqcmd _ _ _)) = debugTrapsInexact
+Instr-trapChoice (system (urdmsr _ _)) = debugTrapsInexact
+Instr-trapChoice (system (uwrmsr _ _)) = debugTrapsInexact
+Instr-trapChoice (system (ptwrite _ _)) = debugTrapsInexact
+Instr-trapChoice (wait _) = debugTrapsInexact
+Instr-trapChoice (tsx _) = debugTrapsInexact
+Instr-trapChoice (cet _) = debugTrapsInexact
+Instr-trapChoice (uintr _) = debugTrapsInexact
+Instr-trapChoice (vmx _) = debugTrapsInexact
+Instr-trapChoice (svm _) = debugTrapsInexact
+Instr-trapChoice (confidential _) = debugTrapsInexact
+Instr-trapChoice (far FarInstr.into) = plainTrapsInexact
+Instr-trapChoice (far (FarInstr.bound _ _ _)) = plainTrapsInexact
+Instr-trapChoice (segment (arpl _ _)) = plainTrapsInexact
+Instr-trapChoice (far _) = systemTrapsInexact
+Instr-trapChoice (flag _) = systemTrapsInexact
+Instr-trapChoice (segment _) = systemTrapsInexact
+Instr-trapChoice (cache _) = systemTrapsInexact
+Instr-trapChoice (system _) = systemTrapsInexact
+Instr-trapChoice (privileged _) = systemTrapsInexact
+Instr-trapChoice _ = plainTrapsInexact
+
+-- The kinds of instruction that stepping tells apart.
+pub data ControlKind : Type 0 where
+  near : (i : Branch) → ControlKind
+  -- Far JMP, CALL or RET, IRET, ERETS or ERETU.
+  farTransfer : ControlKind
+  -- INT n, INT3 or INTO.
+  int : ControlKind
+  -- SYSCALL or SYSRET.
+  syscall : ControlKind
+  -- SYSENTER or SYSEXIT.
+  sysenter : ControlKind
+  -- It is itself a debug exception, so no held trap follows it.
+  int1 : ControlKind
+  uiret : ControlKind
+  xbegin : ControlKind
+  mwait : ControlKind
+  -- It may stop to let an interrupt in.
+  interruptible : ControlKind
+  -- It may run again before it is done.
+  retried : ControlKind
+  cfcmov : (cond : Cond) → ControlKind
+  plain : ControlKind
+
+unfoldable pub Instr-control : Instr → ControlKind
+Instr-control (branch i) = near i
+Instr-control (far (FarInstr.jmpFar _ _)) = farTransfer
+Instr-control (far (FarInstr.callFar _ _)) = farTransfer
+Instr-control (far (FarInstr.retFar _ _)) = farTransfer
+Instr-control (far (FarInstr.iret _)) = farTransfer
+Instr-control (privileged erets) = farTransfer
+Instr-control (privileged eretu) = farTransfer
+Instr-control (far (FarInstr.int _)) = int
+Instr-control (far FarInstr.int3) = int
+Instr-control (far FarInstr.into) = int
+Instr-control (far FarInstr.syscall) = syscall
+Instr-control (privileged (sysret _)) = syscall
+Instr-control (far FarInstr.sysenter) = sysenter
+Instr-control (privileged (sysexit _)) = sysenter
+Instr-control (far FarInstr.int1) = int1
+Instr-control (uintr UintrInstr.uiret) = uiret
+Instr-control (tsx (TsxInstr.xbegin _)) = xbegin
+Instr-control (wait WaitInstr.mwait) = mwait
+Instr-control (wait WaitInstr.mwaitx) = mwait
+Instr-control (segment (movToSeg LoadableSeg.ss _)) = interruptible
+Instr-control (segment (popSeg _ LoadableSeg.ss)) = interruptible
+Instr-control (privileged wbinvd) = interruptible
+Instr-control (privileged wbnoinvd) = interruptible
+Instr-control (privileged repneWbinvd) = interruptible
+Instr-control (privileged tlbsync) = retried
+Instr-control (simdFloat _) = retried
+Instr-control (simdCompare _) = retried
+Instr-control (simdMove (SimdMove.vmaskmovStore _ _ _ _ _)) = retried
+Instr-control (move (Move.cfcmovcc cond _ _)) = cfcmov cond
+Instr-control _ = plain
+
+-- Apart from LTR and VMLOAD, only a task switch changes TR.
+unfoldable pub Instr-switchedTask : (start now : Regs) → Instr → Bool
+Instr-switchedTask start now (privileged (ltr _)) = false
+Instr-switchedTask start now (svm (SvmOp.vmload _)) = false
+Instr-switchedTask start now _ = now.tr.selector.index != start.tr.selector.index
+
+-- Whether a trap follows an instruction that starts or ends with TF set: usually if it starts
+-- so. A second load of SS, or a cache flush, that stops to let an interrupt in may or may not trap.
+-- One that runs again traps once it is done. SDM 3B 20.3.1.4, APM 2 13.1.4, APX 4.2.8.
+unfoldable pub Instr-singleStepTrap : (start : Regs) (i : Instr) → Sem Bool
+Instr-singleStepTrap start i = do
+  let before = start.systemFlags.tf
+  let after = (← regs).systemFlags.tf
+  let restarts = (← regs).rip == start.rip
+  let postponed = before && ! after && start.interruptShadow == movSs && ! start.cr4.fred
+  if Instr-switchedTask start (← regs) i
+      then do
+        if (← quirk Quirk.taskSwitchEndsStep) && start.interruptShadow != movSs
+            then pure false
+            else showsBare taskEffectsFree
+      else elim (Instr-control i) [
+        | int ↦ if postponed then shows heldStepTraps else pure after
+        | syscall ↦ if postponed then shows heldStepTraps else pure after
+        | sysenter ↦ pure after
+        | int1 ↦ pure after
+        | interruptible ↦ if before && restarts then anyBool else pure before
+        | retried ↦ pure (before && ! restarts)
+        | xbegin ↦ do
+          pure (before && ! (← showsIf xbeginSkipsStep (start.interruptShadow != movSs)))
+        | mwait ↦ do pure (before && ! (← skipsDebug))
+        | cfcmov cond ↦ if before && ! Cond-holds start.flags cond then anyBool else pure before
+        | near _ ↦ pure before
+        | farTransfer ↦ pure before
+        | uiret ↦ pure before
+        | plain ↦ pure before
+      ]
+
+-- The same when only branches are stepped. System calls and their returns usually count and INT
+-- does not, but may if it switches tasks or CR4.VME may redirect it. Entries under FRED never do.
+-- SDM 3A 8.3.3, 3B 20.4.3, APM 2 13.1.6.
+unfoldable pub Instr-branchStepTrap : (start : Regs) (i : Instr) → Sem Bool
+Instr-branchStepTrap start i =
+    let fred = start.cr4.fred && start.efer.lma in
+    elim (Instr-control i) [
+      | near f ↦ do
+        let d = if Regs-trapPending start then untakenBranchTrapsIfHeld else untakenBranchTraps
+        if (← Branch.taken f) then pure true else showsIf d (Branch.conditional f)
+      | farTransfer ↦ Instr-singleStepTrap start i
+      | int1 ↦ Instr-singleStepTrap start i
+      | int ↦ do
+        if Instr-switchedTask start (← regs) i then showsBare taskEffectsFree
+            else if Regs-inV86Mode start && start.cr4.vme then anyBool
+            else showsIf kernelBranchStepFree (! fred)
+      | syscall ↦
+          if fred
+          then pure false
+          else do usually kernelBranchStepFree (← Instr-singleStepTrap start i)
+      | sysenter ↦
+          if fred
+          then pure false
+          else do usually kernelBranchStepFree (← Instr-singleStepTrap start i)
+      | uiret ↦ anyBool
+      | xbegin ↦ anyBool
+      | mwait ↦ pure false
+      | interruptible ↦ pure false
+      | retried ↦ pure false
+      | cfcmov _ ↦ pure false
+      | plain ↦ pure false
+    ]
+
+unfoldable pub Instr-writesMsr : Instr → Bool
+Instr-writesMsr (privileged wrmsr) = true
+Instr-writesMsr (privileged wrmsrns) = true
+Instr-writesMsr (privileged wrmsrlist) = true
+Instr-writesMsr (privileged (wrmsrnsImm _ _)) = true
+Instr-writesMsr _ = false
+
+-- With TF set, an MSR write that flips DEBUGCTL.BTF may trap or not.
+unfoldable pub Instr-stepTrap : (start : Regs) (i : Instr) → Sem Bool
+Instr-stepTrap start i = do
+  now ← regs
+  if ! start.systemFlags.tf && ! now.systemFlags.tf then pure false
+      else if Instr-writesMsr i && now.debug.debugCtl.btf != start.debug.debugCtl.btf then anyBool
+      else if start.debug.debugCtl.btf then Instr-branchStepTrap start i
+      else Instr-singleStepTrap start i

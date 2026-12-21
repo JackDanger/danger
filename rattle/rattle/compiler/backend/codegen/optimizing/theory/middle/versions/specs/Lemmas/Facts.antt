@@ -1,0 +1,464 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Which facts hold after a line.
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use factor, width
+from Rattle.machine.types use Scale, Width
+from Rattle.mid.specs.Meaning use
+    Effect, Regs, address, assign, base_of, effect, havoc, index_of, nothing, operand, set, to,
+    write
+from Rattle.mid.types use Addr, Index, Inst, Operand, Reg-Type as Reg
+from Rattle.simplify_theory.specs.Blocks use mem_after, regs_after
+from Rattle.simplify_theory.specs.Lemmas.Uses use
+    All-map, Same, changed, effect_writes, same_address, same_test
+from Rattle.simplify_theory.specs.Uses use All, OfReg, base, index, of_addr, of_test, output
+from Rattle.versions_theory.specs.Versioned use
+    Fact, Holds, Known, Knows, above, ahead, apart, exactly, flip, held, most, reach, read,
+    readable, room, same, tested
+from Rattle.walk_theory.specs.Lemmas.Bytes use Stored, load_of, loaded_bytes
+from Rattle.walk_theory.specs.Lemmas.Memory use
+    Copied-effect, Wrote-at, load-Stored, load-effect, load_past, stored_effect
+from Rattle.wide_run.specs.Run use Mem, load
+from RattleLanguage.Options use ◌>>=◌
+from RattleLemmas.Memory use update
+from RattleLemmas.Proofs.Memory use update_other, update_same
+from RattleLemmas.Proofs.Tests use Passes-ltb, lt_of_Passes-ltb, true_of_Passes
+from RattleLemmas.Widths use bytes, of_ℤ, w64
+from RattleLemmas.Words use truncate
+from native.Bool use ltb
+from native.Decide use dec_lt
+from std.Bool use Bool, false, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- where K is known and the line goes through, the fact holds after it
+abbrev pub Follows : Known → Inst → Fact → Type 0
+Follows K i x =
+    (area : ℕ) (ρ : Regs) (m : Mem) (e : Effect) (z : ℕ)
+    → Knows K area ρ m
+    → effect area ρ m i ≡ some e
+    → Holds area (regs_after ρ z e) (mem_after m e) x
+
+abbrev pub After : Known → Inst → Known → Type 0
+After K i K' = (k : ℕ) (x : Fact) → K' k ≡ some x → Follows K i x
+
+-- each fact of K' is one of K
+abbrev pub Covers : Known → Known → Type 0
+Covers K K' = (k : ℕ) (x : Fact) → K' k ≡ some x → K k ≡ some x
+
+abbrev pub reads : Fact → List Operand
+reads (readable w a) = of_addr a []
+reads (held w a h) = of_addr a [ Operand.Reg h ]
+reads (apart a len c span) = of_addr a (of_addr c [])
+reads (same r h) = [ Operand.Reg r, Operand.Reg h ]
+reads (tested t o) = of_test t []
+reads (most r top) = [ Operand.Reg r ]
+reads (room r b each extra top) = [ Operand.Reg r, Operand.Reg b ]
+reads (flip d r s) = [ Operand.Reg d, Operand.Reg r ]
+reads (above d r) = [ Operand.Reg d, Operand.Reg r ]
+reads (exactly r n) = [ Operand.Reg r ]
+reads (ahead d r s c) = [ Operand.Reg d, Operand.Reg r ]
+
+-- the fact does not read the register
+abbrev pub Spares : ℕ → Fact → Type 0
+Spares d x = All (OfReg λ r. ¬ (r ≡ d)) (reads x)
+
+-- ---- loads
+pub read-parts : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (a : Addr) (v : ℕ)
+    → read area ρ m w a ≡ some v
+    → (address area ρ a + bytes (width w) < 2 ^ 64)
+      × (load m (bytes (width w)) (address area ρ a) ≡ some v)
+read-parts area ρ m w a v p = by (ltb (address area ρ a + bytes (width w)) (2 ^ 64)) refl
+  where
+    by : (t : Bool)
+        → ltb (address area ρ a + bytes (width w)) (2 ^ 64) ≡ t
+        → (address area ρ a + bytes (width w) < 2 ^ 64)
+          × (load m (bytes (width w)) (address area ρ a) ≡ some v)
+    by true e = (lt_of_Passes-ltb _ _ (rw e tt), rw e at p)
+    by false e = absurd (none-ne-some v (rw e at p))
+
+read-of : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (a : Addr) (v : ℕ)
+    → address area ρ a + bytes (width w) < 2 ^ 64
+    → load m (bytes (width w)) (address area ρ a) ≡ some v
+    → read area ρ m w a ≡ some v
+read-of area ρ m w a v fits p = rw (true_of_Passes _ (Passes-ltb _ _ fits)) p
+
+pub read-effect : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (d : Reg) (a : Addr) (v : ℕ)
+    → read area ρ m w a ≡ some v
+    → effect area ρ m (Inst.Load w d a) ≡ some (set d.id v)
+read-effect area ρ m w d a v p =
+    let (fits, gives) = read-parts area ρ m w a v p in load-effect area ρ m w d a v fits gives
+
+-- ---- registers
+Holds-same : (area : ℕ) (ρ ρ' : Regs) (m : Mem) (x : Fact)
+    → All (Same area ρ' ρ) (reads x)
+    → Holds area ρ m x
+    → Holds area ρ' m x
+Holds-same area ρ ρ' m (readable w a) h p = rw (same_address area ρ' ρ a h.0 h.1.0) p
+Holds-same area ρ ρ' m (held w a r) h p =
+    let kept : ρ' r.id ≡ ρ r.id = h.1.1.0 in rw (same_address area ρ' ρ a h.0 h.1.0, kept) p
+Holds-same area ρ ρ' m (apart a len c span) h p =
+    rw (same_address area ρ' ρ a h.0 h.1.0, same_address area ρ' ρ c h.1.1.0 h.1.1.1.0) p
+Holds-same area ρ ρ' m (same r s) h p = h.0 ∙ p ∙ sym h.1.0
+Holds-same area ρ ρ' m (tested t o) h p = same_test area ρ' ρ t h.0 h.1.0 ∙ p
+Holds-same area ρ ρ' m (most r top) h p = let a : ρ' r.id ≡ ρ r.id = h.0 in rw a p
+Holds-same area ρ ρ' m (room r b each extra top) h p =
+    let a : ρ' r.id ≡ ρ r.id = h.0 in let c : ρ' b.id ≡ ρ b.id = h.1.0 in rw (a, c) p
+Holds-same area ρ ρ' m (flip d r s) h p =
+    let a : ρ' d.id ≡ ρ d.id = h.0 in let c : ρ' r.id ≡ ρ r.id = h.1.0 in rw (a, c) p
+Holds-same area ρ ρ' m (above d r) h p =
+    let a : ρ' d.id ≡ ρ d.id = h.0 in let c : ρ' r.id ≡ ρ r.id = h.1.0 in rw (a, c) p
+Holds-same area ρ ρ' m (exactly r n) h p = h.0 ∙ p
+Holds-same area ρ ρ' m (ahead d r s n) h p =
+    let a : ρ' d.id ≡ ρ d.id = h.0 in let c : ρ' r.id ≡ ρ r.id = h.1.0 in rw (a, c) p
+
+pub Holds-update : (area : ℕ) (ρ : Regs) (m : Mem) (x : Fact) (d v : ℕ)
+    → Spares d x
+    → Holds area ρ m x
+    → Holds area (update ρ d v) m x
+Holds-update area ρ m x d v free = Holds-same area ρ (update ρ d v) m x (
+    All-map (OfReg λ q. ¬ (q ≡ d)) (Same area (update ρ d v) ρ) (reads x)
+      (elim [ Operand.Reg q ↦ λ n. update_other ρ d v q.id n | Operand.Imm k ↦ λ t. refl ]) free)
+
+pub Follows-sets : (K : Known) (k : ℕ) (x : Fact) (i : Inst) (d : ℕ)
+    → K k ≡ some x
+    → output i ≡ some d
+    → Spares d x
+    → Follows K i x
+Follows-sets K k x i d at out free area ρ m e z knows p = by e (effect_writes area ρ m i e p ∙ out)
+  where
+    by : (y : Effect) → changed y ≡ some d → Holds area (regs_after ρ z y) (mem_after m y) x
+    by nothing c = absurd (none-ne-some d c)
+    by (set r v) c = rw (some-injective r d c) (Holds-update area ρ m x d v free (knows.0 k x at))
+    by (havoc r) c = rw (some-injective r d c) (Holds-update area ρ m x d _ free (knows.0 k x at))
+    by (write m') c = absurd (none-ne-some d c)
+
+pub Follows-Nop : (K : Known) (k : ℕ) (x : Fact) → K k ≡ some x → Follows K Inst.Nop x
+unfolding effect
+Follows-Nop K k x at area ρ m e z knows p = rw (← some-injective nothing e p) (knows.0 k x at)
+
+-- a load sets its register to what it reads
+pub loaded : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (d : Reg) (a : Addr) (e : Effect)
+    → effect area ρ m (Inst.Load w d a) ≡ some e
+    → (v : ℕ) × (e ≡ set d.id v) × (read area ρ m w a ≡ some v)
+unfolding effect
+loaded area ρ m w d a e p = fits (ltb (address area ρ a + bytes (width w)) (2 ^ 64)) refl
+  where
+    gives : (o : Option ℕ)
+        → read area ρ m w a ≡ o
+        → (o >>= to area ρ d) ≡ some e
+        → (v : ℕ) × (e ≡ set d.id v) × (read area ρ m w a ≡ some v)
+    gives none q s = absurd (none-ne-some e s)
+    gives (some v) q s = (v, sym (some-injective _ e s), q)
+
+    fits : (t : Bool)
+        → ltb (address area ρ a + bytes (width w)) (2 ^ 64) ≡ t
+        → (v : ℕ) × (e ≡ set d.id v) × (read area ρ m w a ≡ some v)
+    fits true is = gives (load m (bytes (width w)) (address area ρ a)) (rw is refl) (rw is at p)
+    fits false is = absurd (none-ne-some e (rw is at p))
+
+pub Follows-load : (K : Known) (w : Width) (d : Reg) (a : Addr)
+    → Spares d.id (readable w a)
+    → Follows K (Inst.Load w d a) (readable w a)
+Follows-load K w d a free area ρ m e z knows p =
+    let (v, is, gives) = loaded area ρ m w d a e p in
+    rw is (Holds-update area ρ m (readable w a) d.id v free (v, gives))
+
+-- a register that takes the word holds it
+pub Holds-taken : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (a : Addr) (d : Reg) (v : ℕ)
+    → Spares d.id (readable w a)
+    → read area ρ m w a ≡ some v
+    → Holds area (update ρ d.id v) m (held w a d)
+Holds-taken area ρ m w a d v free gives =
+    let kept : address area (update ρ d.id v) a ≡ address area ρ a =
+      same_address area (update ρ d.id v) ρ a (one (base a.base) free.0)
+        (one (index a.index) free.1.0) in
+    rw (update_same ρ d.id v, kept) gives
+  where
+    one : (o : Operand) → OfReg (λ r. ¬ (r ≡ d.id)) o → Same area (update ρ d.id v) ρ o
+    one (Operand.Reg q) n = update_other ρ d.id v q.id n
+    one (Operand.Imm k) n = refl
+
+pub Follows-load_held : (K : Known) (w : Width) (d : Reg) (a : Addr)
+    → Spares d.id (readable w a)
+    → Follows K (Inst.Load w d a) (held w a d)
+Follows-load_held K w d a free area ρ m e z knows p =
+    let (v, is, gives) = loaded area ρ m w d a e p in
+    rw is (Holds-taken area ρ m w a d v free gives)
+
+-- ---- memory
+-- the line writes len bytes at the address, and nothing else
+abbrev pub Writes : Inst → Addr → ℕ → Type 0
+Writes i a len =
+    (area : ℕ) (ρ : Regs) (m : Mem) (e : Effect)
+    → effect area ρ m i ≡ some e
+    → (m' : Mem) × (v : ℕ) × (e ≡ write m') × Stored m len (address area ρ a) v m'
+
+is_write : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (a : Addr) (v : Operand) (e : Effect)
+    → effect area ρ m (Inst.Store w a v) ≡ some e
+    → e ≡ write (mem_after m e)
+is_write area ρ m w a v e p = let c = stored_effect area ρ m w a v e p in rw c.is refl
+
+pub Writes-Store :
+    (w : Width) (a : Addr) (v : Operand) → Writes (Inst.Store w a v) a (bytes (width w))
+Writes-Store w a v area ρ m e p =
+    let is = is_write area ρ m w a v e p in
+    (mem_after m e, operand ρ v, is, (Wrote-at area ρ m (mem_after m e) w a v (p ∙ ap some is)).1)
+
+pub Writes-Copy : (d a : Addr) (n : ℕ) (o : Bool) → Writes (Inst.Copy d a n o) d n
+Writes-Copy d a n o area ρ m e p =
+    let c = Copied-effect area ρ m d a n o e p in (c.after, c.word, c.is, c.made)
+
+-- what a store leaves at its own address
+pub stored_read : (area : ℕ) (ρ : Regs) (m : Mem) (w : Width) (a : Addr) (v : Operand) (e : Effect)
+    → effect area ρ m (Inst.Store w a v) ≡ some e
+    → (e ≡ write (mem_after m e))
+      × (read area ρ (mem_after m e) w a ≡ some (truncate (width w) (operand ρ v)))
+stored_read area ρ m w a v e p =
+    let is = is_write area ρ m w a v e p in
+    let (fits, made) = Wrote-at area ρ m (mem_after m e) w a v (p ∙ ap some is) in
+    (is, read-of area ρ _ w a _ fits (load-Stored m (mem_after m e) w _ (operand ρ v) made))
+
+pub Follows-store :
+    (K : Known) (w : Width) (a : Addr) (v : Operand) → Follows K (Inst.Store w a v) (readable w a)
+Follows-store K w a v area ρ m e z knows p =
+    let (is, gives) = stored_read area ρ m w a v e p in
+    subst (λ (y : Effect). Holds area (regs_after ρ z y) (mem_after m e) (readable w a)) (sym is)
+      (_, gives)
+
+-- a fact that says nothing of what memory holds
+abbrev pub Outlasts : Fact → Type 0
+Outlasts (readable w a) = Unit {0}
+Outlasts (held w a h) = ⊥
+Outlasts (apart a len c span) = Unit {0}
+Outlasts (same r h) = Unit {0}
+Outlasts (tested t o) = Unit {0}
+Outlasts (most r top) = Unit {0}
+Outlasts (room r b each extra top) = Unit {0}
+Outlasts (flip d r s) = Unit {0}
+Outlasts (above d r) = Unit {0}
+Outlasts (exactly r n) = Unit {0}
+Outlasts (ahead d r s c) = Unit {0}
+
+outlasts : (area : ℕ) (ρ : Regs) (m m' : Mem) (len a v : ℕ) (x : Fact)
+    → Outlasts x
+    → Stored m len a v m'
+    → Holds area ρ m x
+    → Holds area ρ m' x
+outlasts area ρ m m' len b v (readable w a) o made (u, p) =
+    let (fits, gives) = read-parts area ρ m w a u p in
+    let may = (loaded_bytes m _ _ u gives).0 in
+    (_, read-of area ρ m' w a _ fits (load_of m' _ _ (rw made.made may)))
+outlasts area ρ m m' len b v (held w a h) o made p = absurd o
+outlasts area ρ m m' len b v (apart a n c span) o made p = p
+outlasts area ρ m m' len b v (same r h) o made p = p
+outlasts area ρ m m' len b v (tested t y) o made p = p
+outlasts area ρ m m' len b v (most r top) o made p = p
+outlasts area ρ m m' len b v (room r c each extra top) o made p = p
+outlasts area ρ m m' len b v (flip d r s) o made p = p
+outlasts area ρ m m' len b v (above d r) o made p = p
+outlasts area ρ m m' len b v (exactly r n) o made p = p
+outlasts area ρ m m' len b v (ahead d r s c) o made p = p
+
+pub Follows-write : (K : Known) (k : ℕ) (x : Fact) (i : Inst) (a : Addr) (len : ℕ)
+    → K k ≡ some x
+    → Writes i a len
+    → Outlasts x
+    → Follows K i x
+Follows-write K k x i a len at writes o area ρ m e z knows p =
+    let (m', v, is, made) = writes area ρ m e p in
+    rw is (outlasts area ρ m m' len _ v x o made (knows.0 k x at))
+
+-- ---- calls
+-- a fact that says nothing of memory
+abbrev pub OfRegisters : Fact → Type 0
+OfRegisters (readable w a) = ⊥
+OfRegisters (held w a h) = ⊥
+OfRegisters (apart a len c span) = Unit {0}
+OfRegisters (same r h) = Unit {0}
+OfRegisters (tested t o) = Unit {0}
+OfRegisters (most r top) = Unit {0}
+OfRegisters (room r b each extra top) = Unit {0}
+OfRegisters (flip d r s) = Unit {0}
+OfRegisters (above d r) = Unit {0}
+OfRegisters (exactly r n) = Unit {0}
+OfRegisters (ahead d r s c) = Unit {0}
+
+abbrev pub Survives : List ℕ → Fact → Type 0
+Survives results x = OfRegisters x × All (λ d. Spares d x) results
+
+-- each fact of K' is one of K that a call with these results leaves alone
+abbrev pub Called : Known → List ℕ → Known → Type 0
+Called K results K' = (k : ℕ) (x : Fact) → K' k ≡ some x → (K k ≡ some x) × Survives results x
+
+anywhere : (area : ℕ) (ρ : Regs) (m m' : Mem) (x : Fact)
+    → OfRegisters x
+    → Holds area ρ m x
+    → Holds area ρ m' x
+anywhere area ρ m m' (readable w a) never p = absurd never
+anywhere area ρ m m' (held w a h) never p = absurd never
+anywhere area ρ m m' (apart a len c span) _ p = p
+anywhere area ρ m m' (same r h) _ p = p
+anywhere area ρ m m' (tested t o) _ p = p
+anywhere area ρ m m' (most r top) _ p = p
+anywhere area ρ m m' (room r b each extra top) _ p = p
+anywhere area ρ m m' (flip d r s) _ p = p
+anywhere area ρ m m' (above d r) _ p = p
+anywhere area ρ m m' (exactly r n) _ p = p
+anywhere area ρ m m' (ahead d r s c) _ p = p
+
+assigned : (area : ℕ) (ρ : Regs) (m : Mem) (x : Fact) (rs ws : List ℕ)
+    → All (λ d. Spares d x) rs
+    → Holds area ρ m x
+    → Holds area (assign ρ rs ws) m x
+assigned area ρ m x [] ws free p = p
+assigned area ρ m x (r ∷ rs) [] free p =
+    assigned area (update ρ r 0) m x rs [] free.1 (Holds-update area ρ m x r 0 free.0 p)
+assigned area ρ m x (r ∷ rs) (w ∷ ws) free p =
+    assigned area (update ρ r w) m x rs ws free.1 (Holds-update area ρ m x r w free.0 p)
+
+pub Holds-called : (area : ℕ) (ρ : Regs) (m m' : Mem) (x : Fact) (rs ws : List ℕ)
+    → Survives rs x
+    → Holds area ρ m x
+    → Holds area (assign ρ rs ws) m' x
+Holds-called area ρ m m' x rs ws left p =
+    anywhere area _ m m' x left.0 (assigned area ρ m x rs ws left.1 p)
+
+-- where K is known, len bytes at b miss the word at a
+abbrev pub Misses : Known → Addr → ℕ → Width → Addr → Type 0
+Misses K b len w a =
+    (area : ℕ) (ρ : Regs) (m : Mem)
+    → Knows K area ρ m
+    → (address area ρ a + bytes (width w) ≤ address area ρ b)
+      ⊎ (address area ρ b + len ≤ address area ρ a)
+
+pub Follows-held :
+    (K : Known) (k : ℕ) (w : Width) (a : Addr) (h : Reg) (i : Inst) (b : Addr) (len : ℕ)
+    → K k ≡ some (held w a h)
+    → Writes i b len
+    → Misses K b len w a
+    → Follows K i (held w a h)
+Follows-held K k w a h i b len at writes misses area ρ m e z knows p =
+    let (m', v, is, made) = writes area ρ m e p in
+    let (fits, gives) = read-parts area ρ m w a _ (knows.0 k _ at) in
+    rw is (
+      read-of area ρ m' w a _ fits
+        (load_past m m' len _ v _ _ _ made (misses area ρ m knows) gives))
+
+-- ---- addresses
+pub address_short : (area : ℕ) (ρ : Regs) (a : Addr) → address area ρ a < 2 ^ 64
+unfolding address
+address_short area ρ a = omega
+
+-- n bytes at u, among len bytes at x, and k bytes at z, among span bytes at y
+outside : (x y u z len span n k on off : ℕ)
+    → 0 < n
+    → x < 2 ^ 64
+    → y < 2 ^ 64
+    → span + (len - 1) ≤ reach x len y
+    → u ≡ (x + on) % 2 ^ 64
+    → on + n ≤ len
+    → z ≡ (y + off) % 2 ^ 64
+    → off + k ≤ span
+    → (z + k ≤ u) ⊎ (u + n ≤ z)
+outside x y u z len span n k on off any short low far at within is inside =
+    elim (dec_lt u (z + k)) [
+      | yes near ↦ elim (dec_lt z (u + n)) [ yes over ↦ absurd omega | no past ↦ inr omega ]
+      | no over ↦ inl omega
+    ]
+
+-- two addresses that differ by a number
+shifted : (area : ℕ) (ρ : Regs) (a c : Addr) (off : ℕ)
+    → a.base ≡ c.base
+    → a.index ≡ c.index
+    → of_ℤ w64 c.disp < 2 ^ 64
+    → off ≡ (of_ℤ w64 a.disp + 2 ^ 64 - of_ℤ w64 c.disp) % 2 ^ 64
+    → address area ρ a ≡ (address area ρ c + off) % 2 ^ 64
+unfolding address
+shifted area ρ a c off bases indexes short is =
+    let s = base_of area ρ c.base + index_of area ρ c.index in
+    let x = of_ℤ w64 a.disp in let y = of_ℤ w64 c.disp in rw (bases, indexes) omega
+
+-- a lies off bytes past c
+abbrev pub Past : Addr → Addr → ℕ → Type 0
+Past a c off =
+    (a.base ≡ c.base)
+    × (a.index ≡ c.index)
+    × (of_ℤ w64 c.disp < 2 ^ 64)
+    × (off ≡ (of_ℤ w64 a.disp + 2 ^ 64 - of_ℤ w64 c.disp) % 2 ^ 64)
+
+-- the write and the word lie among bytes that a test showed to be apart
+pub Misses-tested : (K : Known) (k : ℕ) (x c b a : Addr) (len span n on off : ℕ) (w : Width)
+    → K k ≡ some (apart x len c span)
+    → 0 < n
+    → Past b x on
+    → on + n ≤ len
+    → Past a c off
+    → off + bytes (width w) ≤ span
+    → Misses K b n w a
+Misses-tested K k x c b a len span n on off w at any p within q inside area ρ m knows =
+    outside _ _ _ _ len span n _ on off any (address_short area ρ x) (address_short area ρ c)
+      (knows.0 k _ at) (shifted area ρ b x on p.0 p.1 p.2 p.3) within
+      (shifted area ρ a c off q.0 q.1 q.2 q.3) inside
+
+-- the n bytes at b are among the len bytes at x, since the index of b is small
+abbrev pub Spread : Known → Addr → ℕ → Addr → ℕ → Type 0
+Spread K b n x len =
+    (r : Reg) × (k : Scale) × (top : ℕ) × (on : ℕ) × (b.index ≡ Index.Scaled r k)
+    × ((area : ℕ) (ρ : Regs) (m : Mem) → Knows K area ρ m → ρ r.id % 2 ^ 64 ≤ top)
+    × Past (record { base = b.base; index = Index.None; disp = b.disp }) x on
+    × (on + (top * factor k + n) ≤ len)
+
+scaled_on : (k : Scale) (s i x y on top : ℕ)
+    → y < 2 ^ 64
+    → on ≡ (x + 2 ^ 64 - y) % 2 ^ 64
+    → i % 2 ^ 64 ≤ top
+    → ((s + i * factor k + x) % 2 ^ 64
+        ≡ ((s + 0 + y) % 2 ^ 64 + (on + i % 2 ^ 64 * factor k)) % 2 ^ 64)
+      × (i % 2 ^ 64 * factor k ≤ top * factor k)
+scaled_on Scale.X1 s i x y on top short is under = (omega, omega)
+scaled_on Scale.X2 s i x y on top short is under = (omega, omega)
+scaled_on Scale.X4 s i x y on top short is under = (omega, omega)
+scaled_on Scale.X8 s i x y on top short is under = (omega, omega)
+
+pub Misses-spread : (K : Known) (k : ℕ) (x c b a : Addr) (len span n off : ℕ) (w : Width)
+    → K k ≡ some (apart x len c span)
+    → 0 < n
+    → Spread K b n x len
+    → Past a c off
+    → off + bytes (width w) ≤ span
+    → Misses K b n w a
+unfolding address
+Misses-spread K k x c b a len span n off w at any (r, by, top, on, is, under, p, within) q inside
+      area ρ m knows =
+    let (place, small) =
+      scaled_on by (base_of area ρ x.base) (ρ r.id) (of_ℤ w64 b.disp) (of_ℤ w64 x.disp) on top p.2
+        p.3 (under area ρ m knows) in
+    let past = on + ρ r.id % 2 ^ 64 * factor by in
+    let here : address area ρ b ≡ (address area ρ x + past) % 2 ^ 64 = rw (is, p.0, ← p.1) place in
+    outside _ _ _ _ len span n _ past off any (address_short area ρ x) (address_short area ρ c)
+      (knows.0 k _ at) here omega (shifted area ρ a c off q.0 q.1 q.2 q.3) inside
+
+near_reach : (x y off len far : ℕ)
+    → y < 2 ^ 64
+    → x ≡ (y + off) % 2 ^ 64
+    → far ≡ (off + (len - 1)) % 2 ^ 64
+    → reach x len y ≡ far
+near_reach x y off len far low is e = omega
+
+-- or the two addresses differ by a number
+pub Misses-near : (K : Known) (b a : Addr) (len off far : ℕ) (w : Width)
+    → 0 < len
+    → Past b a off
+    → far ≡ (off + (len - 1)) % 2 ^ 64
+    → bytes (width w) + (len - 1) ≤ far
+    → Misses K b len w a
+Misses-near K b a len off far w any p e wide area ρ m knows =
+    let low = address_short area ρ a in
+    let short = address_short area ρ b in
+    let told = near_reach _ _ off len far low (shifted area ρ b a off p.0 p.1 p.2 p.3) e in
+    outside _ _ _ _ len (bytes (width w)) len _ 0 0 any short low (rw told wide) omega omega omega
+      omega

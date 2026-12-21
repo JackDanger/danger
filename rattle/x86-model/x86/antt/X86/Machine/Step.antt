@@ -1,0 +1,333 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Every step the machine can take. A processor starts an instruction, answers its requests one at a
+-- time, and installs the new registers. Where an answer comes from outside, the processor's rule
+-- allows any value and names it in its event; the step happens only if memory or the platform
+-- serves that event. Processors, memory and devices interleave arbitrarily. Paging reads the saved
+-- registers, so a change to its controls counts once it is saved. The memory system `M` is a
+-- parameter, which `machine` sets to `x86Memory`.
+use X86.Base.Address.{Bytes, Loc, Loc-Value, Loc-change, Loc-place, PAddr}
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Lts.{Lts}
+use X86.Base.Table
+use X86.Config.Choice.{Choice}
+use X86.Config.Choice.Choice.{invlpgbSplits, loadPassesWalk, staleCode, startupLost}
+use X86.Config.Config
+use X86.Config.Config.{Config, CpuModel}
+use X86.Config.Profile
+use X86.Config.Profile.{Policy-admits, Profile}
+use X86.Init.{
+  Bool, Fin, List, Nat, Option, eqFin, false, mulNat, none, some, true, !◌, if◌then◌else◌, ◌&&◌,
+  ◌++◌, ◌∷◌, ◌≡◌, ◌≤◌,
+}
+use X86.Machine.Accept.{Accept, Accepted}
+use X86.Machine.ApicRules.{Apic-receive}
+use X86.Machine.Label.{Label}
+use X86.Machine.Machine.{Machine, X86Machine}
+use X86.Machine.Memory.{
+  Agent, DeviceAccess, DeviceAccess-event, Fence, MemEvent, MemorySystem, RmwKind, StoreKind,
+  x86Memory,
+}
+use X86.Machine.Mmu
+use X86.Machine.Mmu.{Mmu}
+use X86.Machine.Platform
+use X86.Machine.Platform.{PendingShootdown, Platform}
+use X86.Machine.Processor
+use X86.Machine.Processor.{
+  EntryPoint, Isa, Processor, ProcessorEvent, ProcessorEvent-access, ProcessorEvent-isLocal,
+  ProcessorEvent-isWalkUpdate, ProcessorEvent-ofTranslation, Req-lookup, Status-accepts,
+  Status-asking, Status-stop?,
+}
+use X86.Machine.Processor.Status.{ready, running, stopped}
+use X86.Machine.Prog.{Exit, Prog, Stop}
+use X86.Machine.Prog.Prog.{ask, exit, ret}
+use X86.Machine.ReadAhead
+use X86.Machine.ReadAhead.{ReadAhead}
+use X86.Machine.Request.{PlatformReq, PlatformReq-Ans, Port, Port-Value, Req, Req-Ans, VirtReq}
+use X86.Machine.Shootdown.{
+  Machine-ShootdownOrdered, Machine-ShootdownPrefetch, Machine-shootdown, Machine-splitShootdown,
+  Processor-bystander, Processor-skippedUnder,
+}
+use X86.Machine.Timers.{Machine-timerStep}
+use X86.State.Apic.{Apic, ApicMessage, ApicSignal, TimerKind}
+use X86.State.Interrupt.{Exception}
+use X86.State.Mode.{Regs-paging}
+use X86.State.Regs.{Regs}
+use X86.State.Translation.{Access, AccessKind, Lookup, TlbFlush, TlbOp, Translation}
+use X86.State.Virt
+use X86.Std.Option
+
+-- ## How each request is answered
+
+module _ (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) where
+  -- Processor `c` answers a request, with the event it shows and its state after.
+  pub data Processor-Answer (c : Processor)
+      : (q : Req) → Req-Ans q → ProcessorEvent → Processor → Type 0 where
+    any : {bound v : Nat} (within : v ≤ bound)
+        → Processor-Answer c (Req.any bound) v ProcessorEvent.tau c
+    choice : {d : Choice} {b : Bool} (ok : Policy-admits (p d) b ≡ true)
+        → Processor-Answer c (Req.choice d) b ProcessorEvent.tau c
+    translate :
+        {la : Bits 64} {acc : Access} {e : Option MemEvent} {a : Translation} {m : Mmu}
+        (answer : Mmu.Translate p cpu isRam (Regs-paging c.regs) c.mmu (Lookup.linear la acc) e a m)
+        → Processor-Answer c
+            (Req.translate la acc)
+            a
+            (ProcessorEvent-ofTranslation e)
+            (record c { mmu = m })
+    translatePhysical :
+        {x : PAddr} {kind : AccessKind} {e : Option MemEvent} {a : Translation} {m : Mmu}
+        (answer : Mmu.Translate p cpu isRam
+          (Regs-paging c.regs)
+          c.mmu
+          (Lookup.physical x kind)
+          e a m)
+        → Processor-Answer c
+            (Req.translatePhysical x kind)
+            a
+            (ProcessorEvent-ofTranslation e)
+            (record c { mmu = m })
+    fetch : {loc : Loc} {b : Option (List Byte)}
+        → Processor-Answer c (Req.fetch loc) b (ProcessorEvent.memory (MemEvent.fetch loc b)) c
+    load : {loc : Loc} {v : Loc-Value loc}
+        → Processor-Answer c
+            (Req.load loc)
+            v
+            (ProcessorEvent.memory (MemEvent.load (Loc-place loc v)))
+            c
+    store : {kind : StoreKind} {bytes : Bytes}
+        → Processor-Answer c
+            (Req.store kind bytes)
+            tt
+            (ProcessorEvent.memory (MemEvent.store kind bytes))
+            c
+    rmw : {who : RmwKind} {loc : Loc} {f : Loc-Value loc → Loc-Value loc} {old : Loc-Value loc}
+        → Processor-Answer c
+            (Req.rmw who loc f)
+            old
+            (ProcessorEvent.memory (MemEvent.rmw who (Loc-change loc old (f old))))
+            c
+    fence : {f : Fence}
+        → Processor-Answer c (Req.fence f) tt (ProcessorEvent.memory (MemEvent.fence f)) c
+    persist : {f : Regs → Regs}
+        → Processor-Answer c (Req.persist f) tt ProcessorEvent.tau (record c { regs = f c.regs })
+    changeTlb : {v : TlbOp}
+        → Processor-Answer c (Req.changeTlb v) tt ProcessorEvent.tau (Processor.changeTlb c v)
+    readApic : Processor-Answer c Req.readApic c.apic ProcessorEvent.tau c
+    writeApic : {f : Apic → Apic}
+        → Processor-Answer c (Req.writeApic f) tt ProcessorEvent.tau (record c { apic = f c.apic })
+    platform : {q : PlatformReq} {a : PlatformReq-Ans q}
+        → Processor-Answer c (Req.platform q) a (ProcessorEvent.platform q a) c
+    virt : {q : VirtReq}
+        → Processor-Answer c (Req.virt q) (Processor.answerVirt c isRam q) ProcessorEvent.tau c
+
+-- ## Steps of one processor
+
+module _ (isa : Isa) (p : Profile) (cpu : CpuModel) (isRam : PAddr → Bool) where
+  pub data Processor-Step (c : Processor) : ProcessorEvent → Processor → Type 0 where
+    -- ## Executing
+    -- Begin the next instruction.
+    start : (ready : c.status ≡ ready)
+        → Processor-Step c ProcessorEvent.tau (Processor.enter c isa cpu EntryPoint.instruction)
+    -- Answer the request it waits for.
+    answer :
+        {entry : EntryPoint} {q : Req} {k : Req-Ans q → Prog Regs} {a : Req-Ans q}
+        {e : ProcessorEvent} {c' : Processor} (asking : c.status ≡ running entry (ask q k))
+        (answer : Processor-Answer p cpu isRam c q a e c')
+        → Processor-Step c e (record c' {
+          status = running entry (k a);
+          readAhead =
+              Option.bind c.readAhead
+                λ x. ReadAhead.after x (Regs-paging c.regs) (ProcessorEvent-isWalkUpdate e) q;
+        })
+    -- Answer the request with bytes that were read ahead.
+    answerEarly :
+        {entry : EntryPoint} {q : Req} {k : Req-Ans q → Prog Regs} {a : Req-Ans q} {e : MemEvent}
+        {x : ReadAhead} (asking : c.status ≡ running entry (ask q k)) (held : c.readAhead ≡ some x)
+        (answer : ReadAhead.answer x q ≡ some (a, e))
+        → Processor-Step c
+            (ProcessorEvent.early e)
+            (record c { status = running entry (k a); readAhead = some (ReadAhead.pop x) })
+    -- Finish, and save the new registers.
+    commit : {entry : EntryPoint} {r : Regs} (finished : c.status ≡ running entry (ret r))
+        → Processor-Step c (ProcessorEvent.commit entry r) (record c { regs = r; status = ready })
+    -- Finish by halting, shutting down, or waiting for an event or a startup signal.
+    stop :
+        {entry : EntryPoint} {s : Stop} (stopping : c.status ≡ running entry (exit (Exit.stop s)))
+        → Processor-Step c (ProcessorEvent.commit entry c.regs) (record c { status = stopped s })
+    -- Go on from the saved registers.
+    resume : {entry : EntryPoint} (resuming : c.status ≡ running entry (exit Exit.resume))
+        → Processor-Step c
+            (ProcessorEvent.commit entry c.regs)
+            (record c { status = ready; readAhead = none })
+    -- A wait may end at any time.
+    wake : {masked : Bool} (waiting : c.status ≡ stopped (Stop.waiting masked))
+        → Processor-Step c ProcessorEvent.tau (record c { status = ready })
+    -- ## Exceptions and interrupts
+    -- Give up the computation and begin to deliver its exception.
+    raise :
+        {entry : EntryPoint} {e : Exception}
+        (raised : c.status ≡ running entry (exit (Exit.raise e)))
+        → Processor-Step c
+            (ProcessorEvent.raise e)
+            (Processor.enter (record c { readAhead = none }) isa cpu (EntryPoint.exception e))
+    -- Between computations, accept an interrupt, INIT or a startup signal.
+    interrupt :
+        {e : Accepted} {a : Apic} (admitted : Status-accepts c.status e ≡ true)
+        (accepted : Accept p c.regs c.apic e a)
+        → Processor-Step c (ProcessorEvent.interrupt e) (
+            Processor.enter
+              (record c { apic = a; readAhead = none })
+              isa cpu
+              (EntryPoint.accepted e (Status-stop? c.status)))
+    -- A message reaches the interrupt controller.
+    receive : {m : ApicSignal}
+        → Processor-Step c (ProcessorEvent.receive m) (record c { apic = Apic-receive c.apic m })
+    -- A startup signal is lost while INIT is pending, but not in a VMX guest, since one that waits
+    -- for the signal blocks INIT. SDM 3C 28.2.
+    lose :
+        {page : Bits 8} (allowed : Profile.allows p startupLost ≡ true)
+        (early : (c.apic.initPending && ! Virt.inVmxGuest c.regs.virt) ≡ true)
+        → Processor-Step c (ProcessorEvent.receive (ApicSignal.sipi page)) c
+    -- ## Speculation
+    -- Read or mark a page-table entry unasked.
+    walk : {e : MemEvent} {m : Mmu} (fill : Mmu.Fill p cpu (Regs-paging c.regs) c.mmu e m)
+        → Processor-Step c (ProcessorEvent.speculative e) (record c { mmu = m })
+    -- Mark a page dirty for a write that still waits for its translation. Early reads survive a
+    -- mark in the second table of a guest.
+    setDirty :
+        {entry : EntryPoint} {q : Req} {k : Req-Ans q → Prog Regs} {x : Lookup} {e : MemEvent}
+        {nested : Bool} {m : Mmu} (asking : c.status ≡ running entry (ask q k))
+        (marked : Mmu.SetDirty p cpu (Regs-paging c.regs) c.mmu x nested e m)
+        (lookup : Req-lookup q ≡ some x)
+        → Processor-Step c
+            (ProcessorEvent.speculative e)
+            (record c { mmu = m; readAhead = if nested then c.readAhead else none })
+    -- Read ahead while a translation is awaited.
+    readAhead :
+        {entry : EntryPoint} {la : Bits 64} {acc : Access} {k : Translation → Prog Regs}
+        {e : MemEvent} {m : Mmu} {x : ReadAhead} (allowed : Profile.allows p loadPassesWalk ≡ true)
+        (asking : c.status ≡ running entry (ask (Req.translate la acc) k))
+        (step : ReadAhead.Step p cpu isRam (Regs-paging c.regs) la acc c.mmu c.readAhead e m x)
+        → Processor-Step c (ProcessorEvent.speculative e) (record c { mmu = m; readAhead = some x })
+    -- Forget a cached translation.
+    evict : {m : Mmu} (evicted : Mmu.Evict c.mmu m)
+        → Processor-Step c ProcessorEvent.evict (record c { mmu = m })
+    -- Copy a byte of code before it is needed.
+    prefetch :
+        {a : PAddr} (allowed : Profile.allows p staleCode ≡ true)
+        (code : Mmu.mayHoldCode p isRam (Regs-paging c.regs) c.mmu a ≡ true)
+        → Processor-Step c (ProcessorEvent.speculative (MemEvent.prefetch a)) c
+    -- Touch a control structure of a virtual machine.
+    lease : {e : MemEvent} {c' : Processor} (used : Processor.useLease c e ≡ some c')
+        → Processor-Step c (ProcessorEvent.speculative e) c'
+
+-- ## How the rest of the machine serves a processor's event
+
+module _ {n : Nat} (cfg : Config n) (s : Platform n) where
+  pub data Platform-Serve (i : Fin n)
+      : (q : PlatformReq) → PlatformReq-Ans q → Platform n → Type 0 where
+    invlpgb :
+        {f : TlbFlush} → Platform-Serve i (PlatformReq.invlpgb f) tt (Platform.startShootdown s i f)
+    tlbsync : Platform-Serve i PlatformReq.tlbsync (Platform.shootdownPending s i) s
+    readMsr : {index : Bits 32}
+        → Platform-Serve i (PlatformReq.readMsr index) (Platform.getMsr cfg s i index) s
+    writeMsr : {index : Bits 32} {v : Bits 64}
+        → Platform-Serve i (PlatformReq.writeMsr index v) tt (Platform.setMsr cfg s i index v)
+    ipi : {m : ApicMessage}
+        → Platform-Serve i (PlatformReq.ipi m) tt (Platform.post s (Platform.targets cfg m))
+    eoi : {vector : Bits 8} → Platform-Serve i (PlatformReq.eoi vector) tt s
+    portIn : {port : Port} {v : Port-Value port} → Platform-Serve i (PlatformReq.portIn port) v s
+    portOut :
+        {port : Port} {v : Port-Value port} → Platform-Serve i (PlatformReq.portOut port v) tt s
+    random : {v : Option (Bits 64)} → Platform-Serve i PlatformReq.random v s
+    clock : Platform-Serve i PlatformReq.clock (Table.get s.time i) s
+
+module _ {n : Nat} {Mem : Type 0} (cfg : Config n) (M : MemorySystem (Fin n) Mem) where
+  -- What an event of processor `i` does outside it.
+  pub data Machine-Serve (s : Machine n Mem) (i : Fin n)
+      : ProcessorEvent → Machine n Mem → Type 0 where
+    alone : {e : ProcessorEvent} (isLocal : ProcessorEvent-isLocal e ≡ true) → Machine-Serve s i e s
+    memory :
+        {e : ProcessorEvent} {x : MemEvent} {m : Mem} (access : ProcessorEvent-access e ≡ some x)
+        (served : M s.mem (Agent.processor i, some x) m)
+        → Machine-Serve s i e (record s { mem = m })
+    platform :
+        {q : PlatformReq} {a : PlatformReq-Ans q} {t : Platform n}
+        (served : Platform-Serve cfg s.platform i q a t)
+        → Machine-Serve s i (ProcessorEvent.platform q a) (record s { platform = t })
+    receive :
+        (before after : List (Fin n × ApicSignal)) {m : ApicSignal}
+        (sent : s.platform.inFlight ≡ before ++ (i, m) ∷ after)
+        (inTurn : Platform.mayArrive cfg before i m ≡ true)
+        → Machine-Serve s i
+            (ProcessorEvent.receive m)
+            (record s { platform.inFlight = before ++ after })
+
+-- ## Steps of the machine
+
+module _ {n : Nat} {Mem : Type 0} (isa : Isa) (cfg : Config n) (M : MemorySystem (Fin n) Mem) where
+  pub data Machine-Step (s : Machine n Mem) : Label n → Machine n Mem → Type 0 where
+    -- A processor steps, and its event is served.
+    processor :
+        {i : Fin n} {e : ProcessorEvent} {c : Processor} {t : Machine n Mem}
+        (step : Processor-Step isa cfg.profile
+          (cfg.cpu i)
+          (Config.isRam cfg)
+          (Table.get s.processors i)
+          e c)
+        (served : Machine-Serve cfg M s i e t)
+        → Machine-Step s
+            (Label.processor i e)
+            (record t { processors = Table.set s.processors i c })
+    -- Memory steps by itself.
+    memory : {a : Agent (Fin n)} {m : Mem} (step : M s.mem (a, none) m)
+        → Machine-Step s (Label.memory a) (record s { mem = m })
+    -- A device reads or writes memory.
+    device :
+        {d : Nat} {e : DeviceAccess} {m : Mem}
+        (served : M s.mem (Agent.device d, some (DeviceAccess-event e)) m)
+        → Machine-Step s (Label.device d e) (record s { mem = m })
+    -- A device sends an interrupt.
+    deviceInterrupt : {m : ApicMessage}
+        → Machine-Step s
+            (Label.deviceInterrupt m)
+            (record s { platform = Platform.post s.platform (Platform.targets cfg m) })
+    -- Time passes for one processor.
+    tick : {i : Fin n}
+        → Machine-Step s (Label.tick i) (record s { platform = Platform.tick s.platform i })
+    -- A timer of processor `i` counts down or fires.
+    timer : {i : Fin n} {which : TimerKind}
+        → Machine-Step s (Label.timer i which) (Machine-timerStep s i which)
+    -- A processor carries out a broadcast invalidation, while no request is open.
+    shootdown :
+        (before after : List (PendingShootdown n)) {x : PendingShootdown n} {m : Mem}
+        (sent : s.platform.shootdowns ≡ before ++ x ∷ after)
+        (between : Status-asking (Table.get s.processors x.target).status ≡ false)
+        (issuer : Machine-ShootdownOrdered cfg M s x x.issuer)
+        (target : Machine-ShootdownOrdered cfg M s x x.target)
+        (code : Machine-ShootdownPrefetch cfg M s.mem x.target m)
+        → Machine-Step s
+            (Label.shootdown x)
+            (Machine-shootdown (record s { mem = m }) x (before ++ after))
+    -- A processor that the shootdown does not concern goes on undisturbed.
+    skipShootdown :
+        (before after : List (PendingShootdown n)) {x : PendingShootdown n}
+        (sent : s.platform.shootdowns ≡ before ++ x ∷ after)
+        (allowed : Profile.allows cfg.profile
+            (Processor-skippedUnder (Table.get s.processors x.target) x.request)
+          ≡ true)
+        (bystander : Processor-bystander (Table.get s.processors x.target) x ≡ true)
+        (issuer : Machine-ShootdownOrdered cfg M s x x.issuer)
+        → Machine-Step s (Label.shootdown x) (record s { platform.shootdowns = before ++ after })
+    -- The translations expire first, and the rest follows in a second step.
+    splitShootdown :
+        (before after : List (PendingShootdown n)) {x : PendingShootdown n}
+        (sent : s.platform.shootdowns ≡ before ++ x ∷ after)
+        (allowed : Profile.allows cfg.profile invlpgbSplits ≡ true) (first : x.expired ≡ false)
+        (issuer : Machine-ShootdownOrdered cfg M s x x.issuer)
+        → Machine-Step s (Label.shootdown x) (Machine-splitShootdown s x (before ++ after))
+
+-- The machine for an instruction set.
+abbrev pub machine : {n : Nat} (isa : Isa) (cfg : Config n) → Lts (Label n) (X86Machine n)
+machine isa cfg = Machine-Step isa cfg (x86Memory cfg.profile)

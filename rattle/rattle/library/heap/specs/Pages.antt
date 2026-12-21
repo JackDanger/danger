@@ -1,0 +1,217 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What a page owns, and the words that threads share.
+from Prim.Native.Nat use suc, ℕ, ◌+◌, ◌-◌, ◌≤◌
+from Rattle.core.specs.Unsafe.Zeroed use zeros_at
+from Rattle.heap.specs.Basics use
+    below, each, has_flag, has_pointer, has_size, if_null, room_for, share, unused_bytes, word_lent
+from Rattle.heap.specs.Layout use
+    IsPage, IsSegment, Page, Segment, block_at, block_offset, field, inside, page_end, page_field,
+    page_header, page_model, page_start, room_in, segment_field, segment_model
+from Rattle.heap.specs.Log use logged
+from Rattle.heap.specs.Queue use unlinked
+from Rattle.heap.specs.Sizes use Holds, bin_size
+from RattleAssertions.Shares use whole
+from RattleLanguage.Types use Declarations
+from RattleLanguage.Value use Pointer
+from RattleOwnership.Formula use Formula, fdead, feither, ffractured, flender, ftrue, fvariable, ◌⋆◌
+from RattleOwnership.Formula.Binders use fgiven, fsome
+from RattleOwnership.Model use Model, nil, number_of, pair
+from RattleOwnership.References use scalar_model
+from RattleOwnership.Values use bool_type, raw_pointer_type, usize_type
+from RattleOwnership.Word use Cargo, fword_for
+from native.Bool use eqb
+from native.List use length
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], ◌∷◌
+from std.Path use ◌≡◌
+
+pub from Rattle.heap.specs.Blocks use
+    Guest, Lease, MaybeGuest, delayed_block, delayed_top, free_list, freed_block, life_share,
+    may_free, maybe_pass, page_share, pass, permit, reserved, segment_share, whole_block
+pub from Rattle.heap.specs.Remote use Mode, counting, frees, host, mode_model, thread_free, visited
+
+-- What a heap's log has.
+pub data Logged : Type 0 where
+  mapped : Segment → Logged
+  housed : Page → Logged
+
+abbrev pub logged_model : Logged → Model
+logged_model (mapped s) = pair nil (segment_model s)
+logged_model (housed P) = page_model P
+
+pub data Status : Type 0 where
+  unused : Status
+  -- A heap has it.
+  queued : Status
+  -- It has live blocks, and no heap.
+  parked : Status
+
+mod _ ⦃D : Declarations⦄ where
+  -- ---- Owners. A heap that reads its own id finds the segment or the page in its log.
+
+  abbrev pub in_log {𝓁} : Logged → (id : ℕ) → Formula {𝓁}
+  in_log x id = cond (eqb id 0) ftrue (logged id (logged_model x))
+
+  abbrev pub may_own {𝓁} : Segment → (id : ℕ) → Formula {𝓁}
+  may_own s = in_log (mapped s)
+
+  abbrev pub may_have {𝓁} : Page → (id : ℕ) → Formula {𝓁}
+  may_have P = in_log (housed P)
+
+  abbrev pub owner {𝓁} : Logged → Cargo {𝓁}
+  owner x = record { passed = λ _. ftrue; kept = λ v. in_log x (number_of (scalar_model v)) }
+
+  abbrev pub shared_top {𝓁} : Page → Formula {𝓁}
+  shared_top P = fword_for [ P.life ] usize_type (field P 8) (frees P)
+
+  -- Only one loan can own the field, so only one living page is named at an address.
+  abbrev pub name_of {𝓁} : Page → Formula {𝓁}
+  name_of P = room_for bool_type (field P 18) ⋆ feither ftrue (fvariable 0 whole (page_model P))
+
+  abbrev pub named {𝓁} : Page → Formula {𝓁}
+  named P = ffractured [ P.life ] λ _. name_of P
+
+  -- This can be copied.
+  unfoldable pub words {𝓁} : Page → Formula {𝓁}
+  words P =
+      fword_for [ P.life ] usize_type (field P 7) (owner (housed P)) ⋆ shared_top P ⋆ named P
+
+  abbrev pub ended {𝓁} : Page → Formula {𝓁}
+  ended P = fdead [ P.life ]
+
+  -- What only the end of its life needs, and a note that steers where it goes then.
+  unfoldable pub living {𝓁} : Page → Formula {𝓁}
+  living P =
+      fsome Bool (has_flag (field P 16))
+      ⋆ word_lent P.life usize_type (field P 7) (owner (housed P))
+      ⋆ word_lent P.life usize_type (field P 8) (frees P)
+      ⋆ flender 0 [ P.life ] (name_of P)
+
+  -- ---- The owner's part of a page
+
+  pub record Lists : Type 0 where
+    pub capacity : ℕ
+    pub free : Pointer
+    pub free_blocks : List ℕ
+    pub local_free : Pointer
+    pub local_blocks : List ℕ
+    pub is_new : Bool
+
+  abbrev pub Counts : Page → (used : ℕ) → Lists → Type 0
+  Counts P used l =
+      IsPage P
+      × (used + length l.free_blocks + length l.local_blocks ≡ l.capacity)
+      × block_offset P l.capacity ≤ page_end P.segment P.index
+
+  unfoldable pub lists {𝓁} : Page → (used : ℕ) → Formula {𝓁}
+  lists P used = fsome ((l : Lists) × Counts P used l) λ z.
+      let l = z.0 in
+      has_pointer whole (field P 1) l.free
+      ⋆ free_list P l.free_blocks l.free
+      ⋆ has_pointer whole (field P 3) l.local_free
+      ⋆ free_list P l.local_blocks l.local_free
+      ⋆ has_size whole (field P 4) l.capacity
+      ⋆ has_size (share 1) (field P 11) (reserved P)
+      ⋆ has_flag (field P 15) l.is_new
+      ⋆ unused_bytes l.is_new (block_at P l.capacity)
+          (page_end P.segment P.index - block_offset P l.capacity)
+      ⋆ page_share P l.capacity
+
+  abbrev pub blocks {𝓁} : Page → (used : ℕ) → Formula {𝓁}
+  blocks P used = has_size whole (field P 2) used ⋆ lists P used
+
+  abbrev pub some_blocks {𝓁} : Page → Formula {𝓁}
+  some_blocks P = fsome ℕ (blocks P)
+
+  abbrev pub open_in {𝓁} : Page → Mode → Formula {𝓁}
+  open_in P mode =
+      has_flag (field P 13) false
+      ⋆ host P mode
+      ⋆ room_for raw_pointer_type (field P 5)
+      ⋆ room_for raw_pointer_type (field P 6)
+
+  abbrev pub not_full {𝓁} : Page → Formula {𝓁}
+  not_full P = open_in P (counting 0)
+
+  abbrev pub full_for {𝓁} : Page → Guest → Formula {𝓁}
+  full_for P g = has_flag (field P 13) true ⋆ host P (visited g)
+
+  abbrev pub in_bin {𝓁} : Page → ℕ → Formula {𝓁}
+  in_bin P bin = fgiven (Holds bin P.block_size × (P.bin ≡ bin))
+      (has_size (share 1) (field P 12) bin ⋆ living P)
+
+  abbrev pub may_be_full {𝓁} : Page → Guest → Bool → Formula {𝓁}
+  may_be_full P g is_full = cond is_full (full_for P g) (not_full P ⋆ pass g)
+
+  abbrev pub page_in {𝓁} : Page → (bin : ℕ) → Formula {𝓁}
+  page_in P bin = in_bin P bin ⋆ not_full P ⋆ some_blocks P
+
+  abbrev pub empty_page {𝓁} : Page → (bin : ℕ) → Formula {𝓁}
+  empty_page P bin = in_bin P bin ⋆ not_full P ⋆ blocks P 0
+
+  -- Its word counts the blocks that are out.
+  abbrev pub left_page {𝓁} : Page → (bin : ℕ) → Formula {𝓁}
+  left_page P bin = in_bin P bin ⋆ fsome ℕ λ used. open_in P (counting used) ⋆ blocks P used
+
+  -- A page with no blocks. This owns every field but its link, `in_use`, `is_held` and `back`.
+  unfoldable pub blank {𝓁} : Segment → ℕ → Formula {𝓁}
+  blank s j =
+      each [ 1, 3, 5, 6 ] (λ k. room_for raw_pointer_type (page_field s j k))
+      ⋆ each [ 2, 4, 7, 8, 10, 11, 12 ] (λ k. room_for usize_type (page_field s j k))
+      ⋆ each [ 13, 16, 18 ] (λ k. room_for bool_type (page_field s j k))
+      ⋆ (fsome Bool λ is_new.
+          has_flag (page_field s j 15) is_new
+          ⋆ unused_bytes is_new (inside s (page_start s j)) (room_in s j))
+      ⋆ has_pointer whole (page_field s j 9) (inside s (page_start s j))
+      ⋆ segment_share s (suc j)
+
+  abbrev pub IsAt : Page → Segment → ℕ → Type 0
+  IsAt P s j = (P.segment ≡ s) × (P.index ≡ j)
+
+  abbrev pub started {𝓁} : Segment → (j bin : ℕ) → Formula {𝓁}
+  started s j bin =
+      fsome ((P : Page) × IsAt P s j × (P.block_size ≡ bin_size bin))
+        λ z. words z.0 ⋆ page_in z.0 bin
+
+  abbrev pub popped {𝓁} : Page → (used : ℕ) → Pointer → Formula {𝓁}
+  popped P used p =
+      if_null p (blocks P used)
+        (blocks P (used + 1) ⋆ fsome ((i : ℕ) × (p ≡ block_at P i)) λ z. whole_block P z.0)
+
+  abbrev pub cut {𝓁} : Page → (used : ℕ) → Pointer → Formula {𝓁}
+  cut P used p =
+      if_null p (blocks P used) (
+        blocks P (used + 1)
+        ⋆ fsome ((i : ℕ) × (p ≡ block_at P i)) λ z. permit P z.0 ⋆ zeros_at p P.block_size)
+
+  -- ---- What a segment's holder has of a page
+
+  abbrev pub held {𝓁} : Segment → ℕ → Status → Formula {𝓁}
+  held s j unused = unlinked (page_header s j) ⋆ blank s j
+  held s j queued = ftrue
+  held s j parked =
+      unlinked (page_header s j)
+      ⋆ fsome ((P : Page) × IsAt P s j) λ z. words z.0 ⋆ left_page z.0 z.0.bin
+
+  abbrev pub handed {𝓁} : Segment → (j word : ℕ) → Formula {𝓁}
+  handed s j n = cond (eqb n 1) (held s j parked) (cond (eqb n 2) (held s j unused) ftrue)
+
+  abbrev pub back {𝓁} : Segment → ℕ → Cargo {𝓁}
+  back s j = record { passed = λ v. handed s j (number_of (scalar_model v)); kept = λ _. ftrue }
+
+  abbrev pub shared_back {𝓁} : Segment → ℕ → Formula {𝓁}
+  shared_back s j = fword_for [ s.atom ] usize_type (page_field s j 19) (back s j)
+
+  abbrev pub lent_back {𝓁} : Segment → ℕ → Formula {𝓁}
+  lent_back s j = word_lent s.atom usize_type (page_field s j 19) (back s j)
+
+  -- These can be copied.
+  unfoldable pub backs {𝓁} : Segment → Formula {𝓁}
+  backs s = fgiven (IsSegment s) (
+      fword_for [ s.atom ] usize_type (segment_field s 7) (owner (mapped s))
+      ⋆ below s.page_count (shared_back s))
+
+  abbrev pub known {𝓁} : Page → Formula {𝓁}
+  known P = backs P.segment ⋆ words P

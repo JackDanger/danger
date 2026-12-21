@@ -1,0 +1,599 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! The bodies that a coroutine becomes, as in `Coroutines.antt`.
+
+ghost { use Rattle.body.specs.Coroutines as plan };
+ghost { from Rattle.body.specs.Lowering use ◌≔◌ };
+ghost { use Rattle.body.specs.Meaning as body };
+ghost { from Rattle.body.specs.Ranges use HasVariable, NoteIn };
+ghost { from Rattle.body.specs.Syntax use finds };
+ghost { from Rattle.lower.specs.Internal.Causes use LacksIn };
+ghost {
+  from Rattle.lower.specs.Internal.Emitting use Emits, Gives, IsNested, Keeps, Stays, Writes
+};
+ghost {
+  from Rattle.lower.specs.Internal.Framing use
+    AreDeclared, HaveLocals, IsAwaited, Resumes, UsesFrame, cancel_body, frame_place,
+    lives_in_frame, planned, poll_body, save_all, slots_of
+};
+ghost {
+  from Rattle.lower.specs.Internal.Ready use
+    EndsInside, HasLocal, HasSlotIn, IsReady, IsStarted, MayKeep, WillBeReady, body_in
+};
+ghost {
+  from Rattle.lower.specs.Internal.Scene use Fits, Scene, lang as lang_in, number, tables, typed
+};
+ghost { from Rattle.lower.specs.Internal.Suspending use CanAwait };
+ghost { from Rattle.mir.specs.Bodies use body_of };
+ghost { from Rattle.mir.specs.Meaning use operand_of, ty_of };
+ghost { from Rattle.types.types use lang-LangItem as LangItem };
+ghost { from RattleLanguage.Options use bind };
+ghost { use RattleLanguage.Syntax as Mir };
+ghost { from RattleLemmas.Options use IsSome };
+ghost { from RattleLemmas.Quantifiers use All };
+ghost { from RattleLemmas.Results use IfErr, OnOk };
+ghost { from RattleLemmas.Tests use IsTrue };
+ghost { from native.List use get_or };
+ghost { from std.List use map };
+ghost { from std.Option use some };
+
+use super::places::behind;
+use super::{Emitter, NOTHING, Temporaries, U32, calls, flags, local_type};
+use crate::Error;
+use crate::checked::{after, append, before, plus, to_u32};
+use body::{Await, Body, Coroutine, Home, Note, Ranged, Slots, Variable};
+use mir::{ArmBuf, BodyBuf, Entry, List, Local, Operand, Projection, Rvalue, Statement};
+use types::LangItem;
+
+const FRAME: Local = 0;
+
+const CONTEXT: Local = 1;
+
+pub(crate) const STATE: [Projection; 1] = [Projection::Field(0, 0)];
+
+const FALSE: Operand = Operand::Constant(mir::Ty::Bool, 0);
+
+// The methods of `Future`.
+const POLL: u32 = 0;
+
+const FINISH: u32 = 1;
+
+// The variants of `Poll`.
+const PENDING: u32 = 0;
+
+const READY: u32 = 1;
+
+#[derive(Drop)]
+pub(super) struct Frame<'f> {
+    coroutine: &'f Coroutine,
+    /// What follows the state, flags included. The shared fields come after these.
+    fields: Vec<Variable>,
+    slots: Slots,
+}
+
+/// How `poll` starts. `state` is [`STATE`].
+pub(crate) fn resuming<'t>(
+    function: Ranged<'_>,
+    coroutine: &Coroutine,
+    frame: mir::Ty,
+    first_variable: Local,
+    state: &'t [Projection],
+) -> Entry<'t>
+    requires same { function.function.now ≡ coroutine.now.function }
+    ensures { Resumes coroutine.now frame first_variable state.now result }
+{
+    let tag = Temporaries::new(function, first_variable).tag;
+    Entry::Resume(behind(FRAME, frame, state), tag, finished_state(coroutine))
+}
+
+fn finished_state(coroutine: &Coroutine) -> u32
+    ensures { result ≡ length coroutine.now.awaits + 1 }
+{
+    to_u32(coroutine.awaits().len() + 1)
+}
+
+/// Gives what each field after the state holds.
+pub(crate) fn use_frame<'f>(
+    emitter: &mut Emitter<'_, 'f, '_>,
+    coroutine: &'f Coroutine,
+) -> Vec<mir::Ty>
+    requires ready { WillBeReady emitter.old coroutine.now }
+    ensures ready { IsReady emitter.new × IsSome emitter.new.frame }
+    ensures function { body_in emitter.new ≡ body_in emitter.old }
+    ensures count { (body_in emitter.old).parameter_count ≤ length result }
+    ensures uses { UsesFrame emitter.old emitter.new coroutine.now result }
+    ensures items { emitter.new.items.now ≡ emitter.old.items.now }
+    ensures local_items { emitter.new.local_items.all.now ≡ emitter.old.local_items.all.now }
+{
+    let mut all = coroutine.fields().to_vec();
+    for slot in coroutine.shared() {
+        append(&mut all, &slot.1);
+    }
+    let mut fields = coroutine.fields().to_vec();
+    append(&mut fields, &flags::flags_of(emitter, &all));
+
+    let mut types = Vec::new();
+    for &field in &fields {
+        types.push(if is_in_frame(emitter, field) {
+            emitter.erasure.ty(emitter.function.declaration(field).ty)
+        } else {
+            local_type(emitter.function, emitter.erasure, field)
+        });
+    }
+    for slot in coroutine.shared() {
+        types.push(emitter.erasure.ty(slot.0));
+    }
+
+    let slots = Slots::new(&fields, coroutine.shared());
+    emitter.frame = Some(Frame {
+        coroutine,
+        fields,
+        slots,
+    });
+    types
+}
+
+/// Its locals are the parameters and the frame.
+pub(crate) fn create_body(emitter: &Emitter<'_, '_, '_>, field_types: &[mir::Ty]) -> BodyBuf
+    requires ready { IsReady emitter.now }
+    requires framed { IsSome emitter.now.frame }
+    requires count { (body_in emitter.now).parameter_count ≤ length field_types.now }
+    ensures {
+        (s : Scene) (generics : Mir.Generics)
+        → Fits s emitter.now
+        → (plan.create
+            (lang_in s)
+            (planned s emitter.now)
+            generics
+            (map ty_of field_types.now)).body
+          ≡ body_of result
+    }
+{
+    let count = emitter.function.parameter_count();
+    let mut fields = vec![Operand::Constant(U32, 0)];
+    for &parameter in parameters(emitter) {
+        fields.push(Operand::Copy(parameter.index()));
+    }
+    for &ty in after(field_types, count as usize) {
+        fields.push(Operand::Constant(ty, 0));
+    }
+
+    let mut body = BodyBuf::new();
+    body.push(&Statement::Assign(
+        count,
+        Rvalue::Construct(frame_type(emitter), 0, List::new(&fields)),
+    ));
+    body.push(&Statement::Return(Operand::Copy(count)));
+    body
+}
+
+pub(crate) fn poll_body(emitter: &mut Emitter<'_, '_, '_>) -> Result<BodyBuf, Error>
+    requires ready { IsReady emitter.old }
+    requires framed { IsSome emitter.old.frame }
+    ensures keeps { OnOk result (Stays emitter.old emitter.new) }
+    ensures gives {
+        Gives emitter.old emitter.new result (λ s. poll_body s (planned s emitter.old))
+    }
+{
+    let outer = emitter.open();
+    emitter.work.out.push(&Statement::Label(0));
+    restore(emitter, parameters(emitter));
+    emitter.body(emitter.function.body())?;
+    Ok(emitter.close(outer))
+}
+
+pub(crate) fn drop_body(emitter: &mut Emitter<'_, '_, '_>) -> Result<BodyBuf, Error>
+    requires ready { IsReady emitter.old }
+    requires framed { IsSome emitter.old.frame }
+    ensures keeps { OnOk result (Stays emitter.old emitter.new) }
+    ensures gives {
+        Gives emitter.old emitter.new result
+          (λ s. bind (plan.drop (lang_in s) (planned s emitter.old)) λ it. some it.body)
+    }
+{
+    let (function, coroutine) = (emitter.function, frame(emitter).coroutine);
+    let mut arms = ArmBuf::new();
+    let unstarted = cancel(emitter, parameters(emitter), function.on_cancel())?;
+    emitter.add_arm(&mut arms, &[0], unstarted);
+    for &(it, on_cancel) in coroutine.awaits() {
+        let waiting = cancel(emitter, function.variables(it.kept), on_cancel)?;
+        emitter.add_arm(&mut arms, &[it.state as u64], waiting);
+    }
+
+    let mut if_finished = BodyBuf::new();
+    if_finished.push(&Statement::Return(NOTHING));
+
+    let outer = emitter.open();
+    emitter.set(
+        emitter.temporaries.tag,
+        Rvalue::Load(behind(FRAME, frame_type(emitter), &STATE)),
+    );
+    emitter.push_switch(emitter.temporaries.tag, &mut arms, if_finished);
+    Ok(emitter.close(outer))
+}
+
+pub(super) fn suspend(emitter: &mut Emitter<'_, '_, '_>, it: Await) -> Result<(), Error>
+    requires ready { IsReady emitter.old }
+    requires awaits { CanAwait emitter.old it }
+    ensures keeps { OnOk result (Keeps emitter.old emitter.new) }
+    ensures emits {
+        IsAwaited emitter.old it
+        → Emits emitter.old emitter.new result (λ s.
+          s.convention.on_await it.destination.field-0 it.future.field-0 it.polled.field-0
+            (number s it.witness)
+            it.state
+            (body.variables_of (number s) (tables s) it.kept))
+    }
+    ensures cause { IfErr result (LacksIn emitter.old LangItem.Future) }
+{
+    let function = emitter.function;
+    let kept = function.variables(it.kept);
+    resume_at(emitter, it.state, kept);
+
+    let (polled, future) = (emitter.local(it.polled), emitter.local(it.future));
+    let future_trait = emitter.cx().lang(LangItem::Future)?;
+    let poll = calls::method(emitter, it.witness, future_trait, POLL);
+    calls::call_with(
+        emitter,
+        polled,
+        poll,
+        &[Operand::Copy(future), Operand::Copy(CONTEXT)],
+    );
+    emitter.set(
+        emitter.temporaries.tag,
+        Rvalue::VariantOf(Operand::Copy(polled)),
+    );
+
+    let if_pending = suspend_at(emitter, it.state, kept);
+    let mut arms = ArmBuf::new();
+    emitter.add_arm(&mut arms, &[PENDING as u64], if_pending);
+    emitter.push_switch(emitter.temporaries.tag, &mut arms, BodyBuf::new());
+
+    emitter.set(
+        emitter.local(it.destination),
+        Rvalue::Extract(Operand::Copy(polled), READY, 0),
+    );
+    let finish = calls::method(emitter, it.witness, future_trait, FINISH);
+    calls::call_with(
+        emitter,
+        emitter.temporaries.unit,
+        finish,
+        &[Operand::Copy(future)],
+    );
+    Ok(())
+}
+
+/// The branch that only a resume enters.
+fn resume_at(emitter: &mut Emitter<'_, '_, '_>, state: u32, kept: &[Variable])
+    requires ready { IsReady emitter.old }
+    requires framed { IsSome emitter.old.frame }
+    requires kept { All (MayKeep emitter.old) kept.now }
+    ensures keeps { Keeps emitter.old emitter.new }
+    ensures writes {
+        AreDeclared emitter.old kept.now
+        → Writes emitter.old emitter.new
+            (λ s. plan.if_resumed (lang_in s) (planned s emitter.old) state (body.numbers kept.now))
+    }
+{
+    let outer = emitter.open();
+    emitter.work.out.push(&Statement::Label(state));
+    restore(emitter, kept);
+    let mut inside = emitter.close(outer);
+    emitter
+        .work
+        .out
+        .push_cond(FALSE, &mut inside, &mut BodyBuf::new());
+    emitter.work.spare.push(inside);
+}
+
+fn suspend_at(emitter: &mut Emitter<'_, '_, '_>, state: u32, kept: &[Variable]) -> BodyBuf
+    requires ready { IsReady emitter.old }
+    requires framed { IsSome emitter.old.frame }
+    requires kept { All (MayKeep emitter.old) kept.now }
+    ensures stays { Stays emitter.old emitter.new }
+    ensures gives {
+        AreDeclared emitter.old kept.now
+        → (s : Scene) → Fits s emitter.old
+        → let c = planned s emitter.old in
+          plan.if_pending (lang_in s) c state (save_all s c (body.numbers kept.now))
+          ≡ some (body_of result)
+    }
+{
+    let outer = emitter.open();
+    save(emitter, kept);
+    set_state(emitter, state);
+    return_poll(emitter, PENDING, &[]);
+    emitter.close(outer)
+}
+
+pub(super) fn finish_with(emitter: &mut Emitter<'_, '_, '_>, value: Operand)
+    requires ready { IsReady emitter.old }
+    ensures {
+        Writes emitter.old emitter.new (λ s. some (s.convention.on_return (operand_of value)))
+    }
+{
+    if emitter.frame.is_some() {
+        set_state(emitter, finished_state(frame(emitter).coroutine));
+        return_poll(emitter, READY, &[value]);
+    } else {
+        emitter.work.out.push(&Statement::Return(value));
+    }
+}
+
+pub(super) fn point_into_frame(emitter: &mut Emitter<'_, '_, '_>, to: Local, variable: Variable)
+    requires ready { IsReady emitter.old }
+    requires slot { HasSlotIn emitter.old variable.field-0 }
+    ensures {
+        Writes emitter.old emitter.new
+          (λ s. bind (s.convention.frame_field variable.field-0) λ slot. some (to ≔ Mir.address_of slot))
+    }
+{
+    let field = [field_for(emitter, variable)];
+    emitter.set(
+        to,
+        Rvalue::AddressOf(behind(FRAME, frame_type(emitter), &field)),
+    );
+}
+
+#[inline(always)]
+pub(super) fn note(emitter: &mut Emitter<'_, '_, '_>, it: Note)
+    requires ready { IsReady emitter.old }
+    requires in_range { NoteIn (body_in emitter.old) it }
+    ensures {
+        Writes emitter.old emitter.new
+          (λ s. s.convention.on_note (body.note_of (number s) (tables s) it))
+    }
+{
+    let Note::Find(variable) = it else {
+        return;
+    };
+    find(emitter, variable);
+}
+
+fn find(emitter: &mut Emitter<'_, '_, '_>, variable: Variable)
+    requires ready { IsReady emitter.old }
+    requires has { HasVariable (body_in emitter.old) variable }
+    ensures { Writes emitter.old emitter.new (λ s. s.convention.on_note (finds variable.field-0)) }
+{
+    let Home::InFrame = emitter.function.declaration(variable).home else {
+        return;
+    };
+    point_into_frame(emitter, emitter.local(variable), variable);
+}
+
+fn cancel(
+    emitter: &mut Emitter<'_, '_, '_>,
+    kept: &[Variable],
+    on_cancel: Body,
+) -> Result<BodyBuf, Error>
+    requires ready { IsReady emitter.old }
+    requires framed { IsSome emitter.old.frame }
+    requires kept { All (MayKeep emitter.old) kept.now }
+    requires inside { EndsInside emitter.old on_cancel }
+    ensures keeps { OnOk result (Stays emitter.old emitter.new) }
+    ensures gives {
+        IsSome emitter.old.frame
+        → AreDeclared emitter.old kept.now
+        → ((s : Scene) → Fits s emitter.old → IsNested emitter.old on_cancel)
+        → Gives emitter.old emitter.new result (λ s.
+          cancel_body s
+            (planned s emitter.old)
+            (body.numbers kept.now)
+            (body.body_at (number s) (tables s) on_cancel.field-0))
+    }
+{
+    let outer = emitter.open();
+    restore(emitter, kept);
+    emitter.body(on_cancel)?;
+    emitter.work.out.push(&Statement::Return(NOTHING));
+    Ok(emitter.close(outer))
+}
+
+fn save(emitter: &mut Emitter<'_, '_, '_>, kept: &[Variable])
+    requires ready { IsReady emitter.old }
+    requires framed { IsSome emitter.old.frame }
+    requires kept { All (MayKeep emitter.old) kept.now }
+    ensures keeps { Keeps emitter.old emitter.new }
+    ensures writes {
+        IsSome emitter.old.frame
+        → AreDeclared emitter.old kept.now
+        → Writes emitter.old emitter.new
+            (λ s. save_all s (planned s emitter.old) (body.numbers kept.now))
+    }
+{
+    let cursor = emitter.temporaries.cursor;
+    for &variable in &with_flags(emitter, kept) {
+        if !is_in_frame(emitter, variable) {
+            point_into_frame(emitter, cursor, variable);
+            let (local, ty) = (
+                emitter.local(variable),
+                local_type(emitter.function, emitter.erasure, variable),
+            );
+            emitter.work.out.push(&Statement::Store(behind(cursor, ty, &[]), Operand::Copy(local)));
+        }
+    }
+}
+
+fn restore(emitter: &mut Emitter<'_, '_, '_>, kept: &[Variable])
+    requires ready { IsReady emitter.old }
+    requires framed { IsSome emitter.old.frame }
+    requires kept { All (MayKeep emitter.old) kept.now }
+    ensures keeps { Keeps emitter.old emitter.new }
+    ensures writes {
+        IsSome emitter.old.frame
+        → AreDeclared emitter.old kept.now
+        → Writes emitter.old emitter.new
+            (λ s. plan.restore_all (lang_in s) (planned s emitter.old) (body.numbers kept.now))
+    }
+{
+    let cursor = emitter.temporaries.cursor;
+    for &variable in &with_flags(emitter, kept) {
+        let (local, ty) = (
+            emitter.local(variable),
+            local_type(emitter.function, emitter.erasure, variable),
+        );
+        if is_in_frame(emitter, variable) {
+            point_into_frame(emitter, local, variable);
+        } else {
+            point_into_frame(emitter, cursor, variable);
+            emitter.set(local, Rvalue::Load(behind(cursor, ty, &[])));
+        }
+    }
+}
+
+/// The result's local follows the scratch ones.
+fn return_poll(emitter: &mut Emitter<'_, '_, '_>, variant: u32, fields: &[Operand])
+    requires ready { IsReady emitter.old }
+    requires framed { IsSome emitter.old.frame }
+    ensures {
+        Writes emitter.old emitter.new (λ s. some (
+          plan.return_poll (lang_in s) (planned s emitter.old) variant (map operand_of fields.now)))
+    }
+{
+    let (result, ty) = (
+        plus(emitter.temporaries.other_element, 1),
+        emitter.erasure.ty(frame(emitter).coroutine.poll()),
+    );
+    emitter.set(result, Rvalue::Construct(ty, variant, List::new(fields)));
+    emitter
+        .work
+        .out
+        .push(&Statement::Return(Operand::Copy(result)));
+}
+
+fn set_state(emitter: &mut Emitter<'_, '_, '_>, state: u32)
+    requires ready { IsReady emitter.old }
+    requires framed { IsSome emitter.old.frame }
+    ensures writes {
+        Writes emitter.old emitter.new
+          (λ s. some (plan.set_state (lang_in s) (planned s emitter.old) state))
+    }
+    ensures has_frame { IsSome emitter.old.frame }
+{
+    let ty = frame_type(emitter);
+    emitter.work.out.push(&Statement::Store(
+        behind(FRAME, ty, &STATE),
+        Operand::Constant(U32, state as u64),
+    ));
+}
+
+fn frame<'s, 'f>(emitter: &'s Emitter<'_, 'f, '_>) -> &'s Frame<'f>
+    requires { IsSome emitter.now.frame }
+    ensures { emitter.now.frame ≡ Some result.now }
+{
+    emitter.frame.as_ref().unwrap()
+}
+
+fn frame_type(emitter: &Emitter<'_, '_, '_>) -> mir::Ty
+    requires ready { IsReady emitter.now }
+    requires framed { IsSome emitter.now.frame }
+    ensures has_frame { IsSome emitter.now.frame }
+    ensures erased {
+        (s : Scene)
+        → Fits s emitter.now
+        → let c = planned s emitter.now in ty_of result ≡ plan.mir_ty (lang_in s) c c.frame
+    }
+{
+    emitter.erasure.ty(frame(emitter).coroutine.frame())
+}
+
+fn parameters<'f>(emitter: &Emitter<'_, 'f, '_>) -> &'f [Variable]
+    requires ready { IsReady emitter.now }
+    requires framed { IsSome emitter.now.frame }
+    ensures kept { All (MayKeep emitter.now) result.now }
+    ensures has_frame { IsSome emitter.now.frame }
+    ensures declared { AreDeclared emitter.now result.now }
+    ensures planned {
+        (s : Scene)
+        → Fits s emitter.now
+        → body.numbers result.now ≡ plan.parameters (lang_in s) (planned s emitter.now)
+    }
+{
+    let coroutine = frame(emitter).coroutine;
+    before(
+        coroutine.fields(),
+        emitter.function.parameter_count() as usize,
+    )
+}
+
+fn is_in_frame(emitter: &Emitter<'_, '_, '_>, variable: Variable) -> bool
+    ensures declared { IsTrue result → HasVariable (body_in emitter.now) variable }
+    ensures value {
+        (s : Scene) → Fits s emitter.now → result ≡ lives_in_frame (typed s) variable.field-0
+    }
+{
+    variable.index() < emitter.function.variable_count()
+        && emitter.function.declaration(variable).home == Home::InFrame
+}
+
+fn field_for(emitter: &Emitter<'_, '_, '_>, variable: Variable) -> Projection
+    requires ready { IsReady emitter.now }
+    requires slot { HasSlotIn emitter.now variable.field-0 }
+    ensures {
+        (s : Scene)
+        → Fits s emitter.now
+        → let c = planned s emitter.now in
+          plan.field_for (lang_in s) c variable.field-0 ≡ some (frame_place s c [ result ])
+    }
+{
+    let (frame, count) = (frame(emitter), emitter.function.parameter_count());
+    let slot = frame.slots.of(variable).unwrap();
+    let field = to_u32(field_of(frame, count, slot)) as usize;
+    Projection::Field(0, to_u32(field + 1))
+}
+
+fn field_of(frame: &Frame<'_>, parameter_count: u32, slot: usize) -> usize
+    ensures { result ≡ plan.field_of parameter_count (slots_of frame.now) slot }
+{
+    let first = first_in(frame, slot, parameter_count);
+    if first < parameter_count {
+        return first as usize;
+    }
+    slot
+}
+
+fn first_in(frame: &Frame<'_>, slot: usize, if_empty: u32) -> u32
+    ensures { result ≡ get_or (get_or (slots_of frame.now) slot []) 0 if_empty }
+{
+    if slot < frame.fields.len() {
+        return frame.fields[slot].index();
+    }
+    let (shared, index) = (frame.coroutine.shared(), slot - frame.fields.len());
+    if index < shared.len() {
+        return first_or(&shared[index].1, if_empty);
+    }
+    if_empty
+}
+
+fn first_or(variables: &[Variable], if_empty: u32) -> u32
+    ensures { result ≡ get_or (body.numbers variables.now) 0 if_empty }
+{
+    if 0 < variables.len() {
+        return variables[0].index();
+    }
+    if_empty
+}
+
+fn with_flags(emitter: &Emitter<'_, '_, '_>, variables: &[Variable]) -> Vec<Variable>
+    requires started { IsStarted emitter.now }
+    requires kept { All (MayKeep emitter.now) variables.now }
+    ensures slots {
+        All (λ it. HasLocal (body_in emitter.now) it × HasSlotIn emitter.now it.field-0) result
+    }
+    ensures planned {
+        (s : Scene)
+        → Fits s emitter.now
+        → body.numbers result
+          ≡ plan.with_flags (lang_in s) (planned s emitter.now) (body.numbers variables.now)
+    }
+    ensures have_locals {
+        AreDeclared emitter.now variables.now
+        → (s : Scene) → Fits s emitter.now
+        → HaveLocals s result
+    }
+{
+    let mut all = variables.to_vec();
+    append(&mut all, &flags::flags_of(emitter, variables));
+    all
+}

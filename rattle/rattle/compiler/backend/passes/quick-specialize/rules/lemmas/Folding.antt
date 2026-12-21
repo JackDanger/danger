@@ -1,0 +1,374 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What the builder computes in place of an instruction.
+
+pub mod Words
+pub mod Integers
+from Prim.Native.Nat use ℕ, ◌<◌, ◌^◌
+from RattleDenotation.Context use Context, concrete, gives, has_type, type_layout, usize_value
+from RattleDenotation.Expressions use Locals, evaluate, read, read_as, scalar_value
+from RattleIntegers.Integer use pos, ℤ, ◌*ℤ◌, ◌+ℤ◌
+from RattleIntegers.Proofs.Integer use eq_of_parts, integers
+from RattleLanguage.Bytes use Bytes
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Layout.Scalars use Layout
+from RattleLanguage.Operators use binary_value, exact
+from RattleLanguage.Options use bind, only_if
+from RattleLanguage.Proofs.EveryLayout use of_every_layout
+from RattleLanguage.Proofs.Options use bind_found, only_if_found
+from RattleLanguage.Proofs.Value use eq_of_eqb_IntTy, from_bits-to_bits, to_bits-lt
+from RattleLanguage.Syntax use
+    IntTy, Local, Operand, Rvalue, TermIndex, Ty, add, addr, address_of, align_of, binary,
+    const_value, construct, copy, deref, extract, further, generic, int, intrinsic, mul, size_of,
+    strict, u32, u8, usize, variant_of, with_addr
+from RattleLanguage.Types use Concrete, Declarations, a_const, lookup, scalar
+from RattleLanguage.Value use
+    Value, Values, aggregate, eqb_IntTy, fits, from_values, int, to_bits, unit
+from RattleMirOptimizer.Proofs.Locals.Numbers use
+    address_result, and_true, counted, gives_injective, int_constant, int_of_type, is_of, number_in,
+    tag_constant, word_constant, word_of
+from RattleMirOptimizer.Proofs.Locals.Partial use AtMost
+from RattleMirOptimizer.Proofs.Locals.Simplify use
+    built_of_gives, byte_size, from_values-to_values, traverse_finds
+from RattleMirOptimizer.Proofs.Locals.Simulation use Gives, GivesAtMost, Reads
+from RattleMirOptimizer.Proofs.Promote.Fields use some_found
+from RattleMirOptimizer.Proofs.Renaming use or_overflow, with_two
+from RattleMirOptimizer.Propagate use FoldsTo, HasSize
+from native.Bool use eqb-eq-true_iff
+from native.List use get_elem?
+from std.Bool use Bool, cond, false, false≢true, true, ◌&&◌
+from std.List use List, [], ◌∷◌
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+-- ## From the instruction that isn't written to the old expression
+
+pub gives_what_is_folded : {new old : Context} {l m : Locals} {e e' : Rvalue} {found : Option Value}
+    → AtMost (evaluate old m e') (evaluate new l e)
+    → GivesAtMost new l e found
+    → GivesAtMost old m e' found
+gives_what_is_folded first folds = record {
+  keeps = λ action found. folds.keeps action (first.keeps action found);
+}
+
+pub folded_is_given : {context : Context} {e : Rvalue} {a : Operand} (locals : Locals)
+    → FoldsTo context e a
+    → GivesAtMost context locals e (read context locals a)
+folded_is_given locals folds = record { keeps = folds.always locals }
+
+-- A constant may have another type's name.
+pub constant_alike : (new old : Context) (s t : Ty) (bits : ℕ)
+    → concrete new s ≡ concrete old t
+    → new.declarations ≡ old.declarations
+    → scalar_value new s bits ≡ scalar_value old t bits
+constant_alike _ _ _ _ bits same_type same_program =
+    λ i. scalar_value (with_two (same_program i) (same_type i) none) (generic 0) bits
+
+pub unit_of_type : (context : Context) (ty : Ty) (value : Value)
+    → concrete context ty ≡ some (scalar Ty.unit)
+    → has_type context value ty ≡ true
+    → value ≡ unit
+unit_of_type context _ value is_unit typed =
+    by_cases value (sym (ap (is_of context.declarations value) is_unit) ∙ typed)
+  where
+    by_cases :
+        (it : Value) → is_of context.declarations it (some (scalar Ty.unit)) ≡ true → it ≡ unit
+    by_cases unit _ = refl
+    by_cases _ never = absurd (false≢true never)
+
+given : {context : Context} {locals : Locals} {e : Rvalue} {found : Option Value}
+    → evaluate context locals e ≡ bind found gives
+    → GivesAtMost context locals e found
+given same = record { keeps = λ _ found. sym same ∙ found }
+
+-- ## Looking into a value
+
+mod _ (context : Context) (locals : Locals) (a : Operand) where
+  pub field_is_known : (ty : Concrete) (variant index : ℕ) (values : Values)
+      → Reads context locals a (aggregate ty variant values)
+      → GivesAtMost context locals (extract a variant index) (get_elem? (from_values values) index)
+  field_is_known _ variant _ _ reads =
+      given (rw (reads.is_read, (eqb-eq-true_iff variant variant).1 refl))
+
+  pub variant_is_known : (ty : Concrete) (variant : ℕ) (values : Values)
+      → Reads context locals a (aggregate ty variant values)
+      → variant < 2 ^ 32
+      → GivesAtMost context locals (variant_of a) (scalar_value context (int u32) variant)
+  variant_is_known _ variant _ reads is_small =
+      given (rw (reads.is_read, tag_constant context variant is_small))
+
+  -- For an arm of a switch on it.
+  pub variant_is_read : (tag : Value)
+      → Gives context locals (variant_of a) tag
+      → (ty : Concrete) × (variant : ℕ) × (values : Values) × Reads context locals a
+          (aggregate ty variant values)
+        × (Value.int u32 (pos variant) ≡ tag)
+  variant_is_read tag it =
+      let (whole, reads, is_tag) = bind_found (read context locals a) _ it.is_given in
+      by_cases whole reads is_tag
+    where
+      by_cases : (whole : Value)
+          → read context locals a ≡ some whole
+          → evaluate context (λ _. some whole) (variant_of (copy 0)) ≡ gives tag
+          → (ty : Concrete) × (variant : ℕ) × (values : Values) × Reads context locals a
+              (aggregate ty variant values)
+            × (Value.int u32 (pos variant) ≡ tag)
+      by_cases (aggregate ty variant values) reads same =
+          (ty, variant, values, record { is_read = reads }, gives_injective _ tag same)
+      by_cases _ _ never = absurd (none-ne-some _ never)
+
+  mod _ (ty : Ty) (variant : ℕ) (fields : List Operand) (value : Value)
+      (built : Gives context locals (construct ty variant fields) value)
+      (reads : Reads context locals a value) where
+    pub field_is_built : (index : ℕ) (b : Operand)
+        → get_elem? fields index ≡ some b
+        → GivesAtMost context locals (extract a variant index) (read context locals b)
+    field_is_built index b found =
+        let (own, values, _, has_values, same) =
+          built_of_gives context locals ty variant fields value built in
+        let (field, is_read, is_field) =
+          traverse_finds (read context locals) fields values index b has_values found in
+        subst (GivesAtMost context locals (extract a variant index))
+          (ap (λ it. get_elem? it index) (from_values-to_values values) ∙ is_field ∙ sym is_read)
+          (field_is_known own variant index _
+            (record { is_read = reads.is_read ∙ ap some (sym same) }))
+
+    pub variant_is_built :
+        variant < 2 ^ 32
+        → GivesAtMost context locals (variant_of a) (scalar_value context (int u32) variant)
+    variant_is_built =
+        let (own, _, _, _, same) = built_of_gives context locals ty variant fields value built in
+        variant_is_known own variant _ (record { is_read = reads.is_read ∙ ap some (sym same) })
+
+-- ## Sizes, alignments and const arguments
+
+record TakesFitting (layout : Layout) : Type 0 where
+  each : (ty : IntTy) (n : ℤ) (bytes : Bytes)
+      → layout.encode 0 (int ty n) ≡ some bytes
+      → fits ty n ≡ true
+
+takes_fitting : (declarations : Declarations) (ty : Concrete) (layout : Layout)
+    → layout_of declarations ty ≡ some layout
+    → TakesFitting layout
+takes_fitting declarations = of_every_layout declarations TakesFitting (record {
+  of_scalar = elim [
+    | Ty.int own ↦ record {
+      each = λ ty n _ found.
+          let (same, is_small) =
+            and_true _ _ (only_if_found (eqb_IntTy ty own && fits own n) _ found).0 in
+          ap (λ it. fits it n) (eq_of_eqb_IntTy ty own same) ∙ is_small;
+    }
+    | Ty.unit ↦ record { each = λ _ _ bytes never. absurd (none-ne-some bytes never) }
+    | Ty.bool ↦ record { each = λ _ _ bytes never. absurd (none-ne-some bytes never) }
+    | Ty.float _ ↦ record { each = λ _ _ bytes never. absurd (none-ne-some bytes never) }
+    | Ty.maybe_nan _ ↦ record { each = λ _ _ bytes never. absurd (none-ne-some bytes never) }
+    | Ty.raw_pointer ↦ record { each = λ _ _ bytes never. absurd (none-ne-some bytes never) }
+    | Ty.non_null ↦ record { each = λ _ _ bytes never. absurd (none-ne-some bytes never) }
+    | _ ↦ tt
+  ];
+  of_maybe_uninit = λ _ _ _. record { each = λ _ _ bytes never. absurd (none-ne-some bytes never) };
+  of_shape = λ _ _ _ _ _ _. record { each = λ _ _ bytes never. absurd (none-ne-some bytes never) };
+  of_restricted = λ _ _ _ plain _ _ it. record {
+    each = λ ty n _ found.
+        let (bytes, encodes, _) = bind_found (plain.encode 0 (int ty n)) _ found in
+        it.each ty n bytes encodes;
+  };
+  with_niche = λ _ _ it. record { each = it.each };
+})
+
+pub typed_integer_fits : (context : Context) (ty : Ty) (own : IntTy) (n : ℤ)
+    → has_type context (int own n) ty ≡ true
+    → fits own n ≡ true
+typed_integer_fits context ty own n typed =
+    let (bytes, found) =
+      some_found (bind (type_layout context ty) λ layout. layout.encode 0 (int own n)) typed in
+    let (layout, has_layout, encodes) = bind_found (type_layout context ty) _ found in
+    let (type, _, laid) =
+      bind_found (concrete context ty) (layout_of context.declarations) has_layout in
+    (takes_fitting context.declarations type layout laid).each own n bytes encodes
+
+mod _ (context : Context) where
+  -- The old side's local takes the number, so it is a word.
+  pub word_is_constant : (ty : Ty) (n : ℕ)
+      → has_type context (usize_value context n) ty ≡ true
+      → scalar_value context usize n ≡ some (usize_value context n)
+  word_is_constant ty n typed =
+      let word = word_of context in
+      let is_small = typed_integer_fits context ty word (pos n) typed in
+      let bits = to_bits word (pos n) in
+      let is_read : scalar_value context usize bits ≡ some (usize_value context n) =
+        int_constant context usize word refl bits (to_bits-lt word (pos n))
+        ∙ ap (λ it. some (Value.int word it)) (from_bits-to_bits word (pos n) is_small) in
+      let same : pos n ≡ pos bits = word_constant context (λ _. none) bits (pos n) is_read in
+      ap (λ it. scalar_value context usize (RattleIntegers.Integer.magnitude it)) same ∙ is_read
+
+  mod _ (locals : Locals) where
+    pub argument_is_measured : (index : TermIndex) (n : ℕ)
+        → lookup context.environment index ≡ some (a_const n)
+        → Gives context locals (const_value index) (usize_value context n)
+    argument_is_measured _ _ found = record { is_given = rw found }
+
+    pub type_is_measured : (ty : Ty) (layout : Layout)
+        → type_layout context ty ≡ some layout
+        → Gives context locals (size_of ty) (usize_value context layout.size)
+          × Gives context locals (align_of ty) (usize_value context layout.align)
+    type_is_measured ty _ found =
+        let (_, is_type, laid) =
+          bind_found (concrete context ty) (layout_of context.declarations) found in
+        (record { is_given = rw (is_type, laid) }, record { is_given = rw (is_type, laid) })
+
+    -- The two sizes that `further` multiplies by.
+    pub size_is_given : (ty : Ty) (value : Value)
+        → Gives context locals (size_of ty) value
+        → (size : ℕ) × HasSize context ty size × (usize_value context size ≡ value)
+    size_is_given ty value it =
+        let (own, is_type, measured) = bind_found (concrete context ty) _ it.is_given in
+        by_layout own is_type _ refl measured
+      where
+        by_layout : (own : Concrete)
+            → concrete context ty ≡ some own
+            → (found : Option Layout) → layout_of context.declarations own ≡ found
+            → or_overflow found (λ layout. gives (usize_value context layout.size)) ≡ gives value
+            → (size : ℕ) × HasSize context ty size × (usize_value context size ≡ value)
+        by_layout _ is_type (some layout) laid same = (layout.size,
+            record { layout = layout; of_type = rw is_type laid; of_layout = refl },
+            gives_injective _ value same)
+        by_layout _ _ none _ never = absurd (cc only never)
+
+    pub size_is_constant : (size : ℕ) (value : Value)
+        → scalar_value context usize size ≡ some value
+        → usize_value context size ≡ value
+    size_is_constant size value found =
+        let (made, _, checked) =
+          bind_found _ (λ it. only_if (has_type context it usize) it) found in
+        let (typed, same) = only_if_found (has_type context made usize) made checked in
+        let (n, is_n, _) = int_of_type context usize (word_of context) refl made typed in
+        let is_value : Value.int (word_of context) n ≡ value = sym is_n ∙ same in
+        ap (Value.int (word_of context))
+          (sym (word_constant context locals size n (found ∙ ap some (sym is_value))))
+        ∙ is_value
+
+-- ## An address further on
+
+before_integer : (left : Value) (ty : IntTy) (n : ℤ) (result : Value)
+    → binary_value (mul strict) left (int ty n) ≡ some result
+    → (m : ℤ) × (left ≡ int ty m) × (Value.int ty (m *ℤ n) ≡ result)
+before_integer (int own m) ty n result found = by_test _ refl found
+  where
+    by_test : (test : Bool)
+        → eqb_IntTy own ty ≡ test
+        → cond test (exact own (m *ℤ n)) none ≡ some result
+        → (it : ℤ) × (Value.int own m ≡ int ty it) × (Value.int ty (it *ℤ n) ≡ result)
+    by_test true same h =
+        let is = eq_of_eqb_IntTy own ty same in
+        (m, ap (λ it. Value.int it m) is,
+          ap (λ it. Value.int it (m *ℤ n)) (sym is) ∙ (only_if_found (fits own (m *ℤ n)) _ h).1)
+    by_test false _ never = absurd (none-ne-some result never)
+before_integer _ _ _ result never = absurd (none-ne-some result never)
+
+after_integer : (ty : IntTy) (m : ℤ) (right result : Value)
+    → binary_value (add strict) (int ty m) right ≡ some result
+    → (n : ℤ) × (right ≡ int ty n) × (fits ty (m +ℤ n) ≡ true) × (Value.int ty (m +ℤ n) ≡ result)
+after_integer ty m (int own n) result found = by_test _ refl found
+  where
+    by_test : (test : Bool)
+        → eqb_IntTy ty own ≡ test
+        → cond test (exact ty (m +ℤ n)) none ≡ some result
+        → (it : ℤ) × (Value.int own n ≡ int ty it)
+          × (fits ty (m +ℤ it) ≡ true)
+          × (Value.int ty (m +ℤ it) ≡ result)
+    by_test true same h =
+        let (is_small, is_result) = only_if_found (fits ty (m +ℤ n)) _ h in
+        (n, ap (λ it. Value.int it n) (sym (eq_of_eqb_IntTy ty own same)), is_small, is_result)
+    by_test false _ never = absurd (none-ne-some result never)
+after_integer _ _ _ result never = absurd (none-ne-some result never)
+
+mod _ (context : Context) (locals : Locals) where
+  operands_of : (is_sum : Bool) (ty : Ty) (a b : Operand) (result : Value)
+      → Gives context locals (binary (cond is_sum (add strict) (mul strict)) ty a b) result
+      → (left : Value) × (right : Value) × (read context locals a ≡ some left)
+        × (read context locals b ≡ some right)
+        × (binary_value (cond is_sum (add strict) (mul strict)) left right ≡ some result)
+  operands_of is_sum ty a b result it =
+      let operator = cond is_sum (add strict) (mul strict) in
+      let (left, has_left, more) = bind_found (read_as context locals ty a) _ it.is_given in
+      let (right, has_right, computes) = bind_found (read context locals b) _ more in
+      let (own, has_own, checked) = bind_found (read context locals a) _ has_left in
+      let (made, has_made, is_given) = bind_found (binary_value operator left right) _ computes in
+      (left, right, has_own ∙ ap some (only_if_found (has_type context own ty) own checked).1,
+        has_right, has_made ∙ ap some (gives_injective made result (plainly is_sum made is_given)))
+    where
+      plainly : (which : Bool) (made : Value)
+          → RattleDenotation.Expressions.gives_in
+              (RattleLanguage.Operators.binary_mode (cond which (add strict) (mul strict)))
+              made
+            ≡ gives result
+          → gives made ≡ gives result
+      plainly true _ h = h
+      plainly false _ h = h
+
+  -- The operand holds `count` times the type's size.
+  pub record IsScaled (bytes count : Operand) (ty : Ty) : Type 0 where
+    pub size : ℕ
+    pub sized : HasSize context ty size
+    pub scales : (total : ℤ)
+        → read context locals bytes ≡ some (int (word_of context) total)
+        → (n : ℤ) × Reads context locals count (int (word_of context) n) × (n *ℤ pos size ≡ total)
+
+  pub bytes_are_scaled : (bytes : Operand) → IsScaled bytes bytes (int u8)
+  bytes_are_scaled _ = record {
+    size = 1;
+    sized = byte_size context;
+    scales =
+        λ total reads. (total, record { is_read = reads }, eq_of_parts _ total (omega integers));
+  }
+
+  pub product_is_scaled : (bytes count factor : Operand) (own ty : Ty) (size : ℕ) (product : Value)
+      → HasSize context ty size
+      → Reads context locals factor (usize_value context size)
+      → Gives context locals (binary (mul strict) own count factor) product
+      → Reads context locals bytes product
+      → IsScaled bytes count ty
+  product_is_scaled _ count factor own _ size product sized has_size multiplies reads = record {
+    size = size;
+    sized = sized;
+    scales = λ _ is_total.
+        let (left, right, has_left, has_right, computes) =
+          operands_of false own count factor product multiplies in
+        let is_size = some-injective right _ (sym has_right ∙ has_size.is_read) in
+        let (n, is_n, is_product) =
+          before_integer left (word_of context) (pos size) product
+            (ap (binary_value (mul strict) left) (sym is_size) ∙ computes) in
+        (n, record { is_read = has_left ∙ ap some is_n },
+          ap number_in (ap some is_product ∙ sym reads.is_read ∙ is_total));
+  }
+
+  -- `with_addr(pointer, addr(pointer) + count * size)` is the address of a place further on.
+  pub address_is_further :
+      (pointer start bytes count : Operand) (sum : Local) (own ty : Ty) (address total : Value)
+      → Gives context locals (intrinsic addr [ pointer ]) address
+      → Reads context locals start address
+      → IsScaled bytes count ty
+      → Gives context locals (binary (add strict) own start bytes) total
+      → locals sum ≡ some total
+      → evaluate context locals (intrinsic with_addr [ pointer, copy sum ])
+        ≡ evaluate context locals (address_of (further (deref pointer ty) count))
+  address_is_further pointer start bytes count sum own ty address total addresses reads scaled adds
+        is_total =
+      let word = word_of context in
+      let (p, has_p, is_address) =
+        address_result context locals (read context locals pointer) (some []) address
+          addresses.is_given in
+      let (left, right, has_left, has_right, computes) =
+        operands_of true own start bytes total adds in
+      let is_left : usize_value context p.address ≡ left =
+        is_address ∙ some-injective address left (sym reads.is_read ∙ has_left) in
+      let (offset, is_right, is_small, is_sum) =
+        after_integer word (pos p.address) right total
+          (ap (λ it. binary_value (add strict) it right) is_left ∙ computes) in
+      let (n, has_n, is_offset) = scaled.scales offset (has_right ∙ ap some is_right) in
+      let same = ap (λ it. pos p.address +ℤ it) is_offset in
+      counted context locals pointer count sum ty scaled.size p n (record { is_read = has_p }) has_n
+        scaled.sized (is_total ∙ ap some (sym (ap (Value.int word) same ∙ is_sum)))
+        (ap (fits word) same ∙ is_small)

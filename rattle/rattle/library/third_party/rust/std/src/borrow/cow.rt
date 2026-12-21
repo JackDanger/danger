@@ -1,0 +1,456 @@
+// Modified by Anthropic, 2026-12-14
+
+//! A value that is borrowed until it has to change.
+
+use core::cmp::Ordering;
+use core::hash::{Hash, Hasher};
+use core::ops::{Add, AddAssign, Deref, DerefSlice, DerefStr};
+use core::option::ToTarget;
+use crate::borrow::IntoOwned;
+use crate::boxed::{BoxSlice, BoxStr};
+use crate::fmt::{self, Debug, Display, Formatter};
+use crate::string::String;
+use crate::vec::Vec;
+
+/// This lets a reference decide its owner. It has no associated type, so a `Cow` holds no witness.
+pub trait OwnedAs<O> {}
+
+impl<R: IntoOwned<Owned = O>, O> OwnedAs<O> for R {}
+
+/// Its parameters are the reference and the owner, since the text or the slice itself isn't a type.
+///
+/// A bound of `IntoOwned` would make a type that holds it invariant in the reference's lifetime.
+#[derive(Clone, Drop)]
+#[str_form(CowStr)]
+#[slice_form(CowSlice)]
+#[sized_form(CowSized)]
+pub enum Cow<R: OwnedAs<O>, O> {
+    Borrowed(R),
+    Owned(O),
+}
+
+pub type CowSized<'a, T> = Cow<&'a T, T>;
+
+pub type CowStr<'a> = Cow<&'a str, String>;
+
+pub type CowSlice<'a, T> = Cow<&'a [T], Vec<T>>;
+
+impl<R: IntoOwned<Owned = O>, O> Cow<R, O> {
+    pub fn into_owned(self) -> O
+        ensures { specs.IsOwnerOf R-IntoOwned.into_owned_gives self result }
+    {
+        match self {
+            Cow::Borrowed(reference) => reference.into_owned(),
+            Cow::Owned(owned) => owned,
+        }
+    }
+
+    pub fn to_mut(&mut self) -> &mut O
+    where
+        O: Drop,
+        ensures before { specs.IsOwnerOf R-IntoOwned.into_owned_gives self.old result.old }
+        ensures after { self.new ≡ specs.owned result.new }
+    {
+        if let Cow::Borrowed(reference) = *self {
+            *self = Cow::Owned(reference.into_owned());
+        }
+        match self {
+            Cow::Owned(owned) => owned,
+            Cow::Borrowed(_) => abort(),
+        }
+    }
+}
+
+impl<R: IntoOwned<Owned = O>, O: Default> Default for Cow<R, O> {
+    ghost is_default = { specs.IsOwned O-Default.is_default };
+
+    fn default() -> Self {
+        Cow::Owned(O::default())
+    }
+}
+
+impl<R: IntoOwned<Owned = O> + Debug, O: Debug> Debug for Cow<R, O> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Cow::Borrowed(reference) => R::fmt(reference, f),
+            Cow::Owned(owned) => O::fmt(owned, f),
+        }
+    }
+}
+
+impl<R: IntoOwned<Owned = O> + Display, O: Display> Display for Cow<R, O> {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        match self {
+            Cow::Borrowed(reference) => R::fmt(reference, f),
+            Cow::Owned(owned) => O::fmt(owned, f),
+        }
+    }
+}
+
+// ---- A plain reference
+
+impl<T: Clone> AsRef<T> for Cow<&T, T> {
+    fn as_ref(&self) -> &T {
+        &**self
+    }
+}
+
+impl<T: Clone> Deref for Cow<&T, T> {
+    type Target = T;
+
+    ghost deref_gives = { λ it target. target ≡ specs.contents it };
+
+    fn deref(&self) -> &T {
+        match self {
+            Cow::Borrowed(reference) => *reference,
+            Cow::Owned(value) => value,
+        }
+    }
+}
+
+core::lang::rust::loose_like!([+ Clone] Cow<&T, T>, |it| &**it);
+
+// ---- Text
+
+impl CowStr<'_> {
+    pub fn as_ref(&self) -> &str
+        ensures { result.now ≡ specs.contents self.now }
+    {
+        match self {
+            Cow::Borrowed(text) => *text,
+            Cow::Owned(text) => text.as_str(),
+        }
+    }
+}
+
+impl AsStr for CowStr<'_> {
+    ghost as_ref_gives = { λ it text. text ≡ specs.contents it };
+
+    #[inline]
+    fn as_ref(&self) -> &str {
+        self.as_ref()
+    }
+}
+
+impl DerefStr for CowStr<'_> {
+    ghost has_text = { λ it text. text ≡ specs.contents it };
+
+    #[inline]
+    fn deref(&self) -> &str {
+        self.as_ref()
+    }
+}
+
+impl<'a, 'b: 'a> ToTarget for &'a CowStr<'b> {
+    type Target = &'a str;
+
+    ghost to_target_gives = { λ it target. target.now ≡ specs.contents it.now };
+
+    fn to_target(it: &'a CowStr<'b>) -> &'a str {
+        it.as_ref()
+    }
+}
+
+impl<'a> From<&'a str> for CowStr<'a> {
+    ghost from_gives = { λ text cow. specs.contents cow ≡ text.now };
+
+    #[inline]
+    fn from(text: &'a str) -> Self {
+        Cow::Borrowed(text)
+    }
+}
+
+impl<'a> From<&'a String> for CowStr<'a> {
+    ghost from_gives = { λ text cow. specs.contents cow ≡ text.now };
+
+    #[inline]
+    fn from(text: &'a String) -> Self {
+        Cow::Borrowed(text.as_str())
+    }
+}
+
+impl From<String> for CowStr<'_> {
+    ghost from_gives = { λ text cow. specs.contents cow ≡ text };
+
+    #[inline]
+    fn from(text: String) -> Self {
+        Cow::Owned(text)
+    }
+}
+
+impl<'a> From<CowStr<'a>> for String {
+    ghost from_gives = { λ cow text. text ≡ specs.contents cow };
+
+    #[inline]
+    fn from(text: CowStr<'a>) -> String {
+        text.into_owned()
+    }
+}
+
+impl<'a> From<CowStr<'a>> for BoxStr {
+    ghost from_gives = { λ cow text. text ≡ specs.contents cow };
+
+    #[inline]
+    fn from(text: CowStr<'a>) -> BoxStr {
+        text.into_owned().into_boxed_str()
+    }
+}
+
+impl PartialEq for CowStr<'_> {
+    ghost eq = { λ x y. specs.cmp.text_eq (specs.contents x) (specs.contents y) };
+
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+
+impl Eq for CowStr<'_> {}
+
+impl PartialOrd for CowStr<'_> {
+    ghost partial_cmp = { λ x y. Some (specs.cmp.text_cmp (specs.contents x) (specs.contents y)) };
+
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.as_ref().partial_cmp(&other.as_ref())
+    }
+}
+
+impl Ord for CowStr<'_> {
+    ghost cmp = { λ x y. specs.cmp.text_cmp (specs.contents x) (specs.contents y) };
+
+    #[inline]
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_ref().cmp(other.as_ref())
+    }
+}
+
+impl Hash for CowStr<'_> {
+    ghost hash = { λ x. specs.hash.text (specs.contents x) };
+
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_ref().hash(state);
+    }
+}
+
+impl<'a> Add<&'a str> for CowStr<'a> {
+    type Output = Self;
+
+    ghost gives = { λ start text result. specs.contents result ≡ specs.contents start ++ text.now };
+
+    #[inline]
+    #[partial]
+    #[never_panics]
+    fn add(mut self, text: &'a str) -> Self {
+        self += text;
+        self
+    }
+}
+
+impl<'a> AddAssign<&'a str> for CowStr<'a> {
+    ghost gives = { λ start text after. specs.contents after ≡ specs.contents start ++ text.now };
+
+    #[partial]
+    #[never_panics]
+    fn add_assign(&mut self, text: &'a str) {
+        if self.is_empty() {
+            *self = Cow::Borrowed(text);
+        } else if !text.is_empty() {
+            self.to_mut().push_str(text);
+        }
+    }
+}
+
+impl<'a> Extend<CowStr<'a>> for String {
+    ghost extend_one_gives = { λ before item after. after ≡ before ++ specs.contents item };
+
+    #[partial]
+    #[never_panics]
+    fn extend<I>(&mut self, items: I)
+    where
+        I: IntoIterator<Item = CowStr<'a>> + Drop,
+        I::IntoIter: Drop,
+    {
+        for item in items {
+            self.push_str(item.as_ref());
+        }
+    }
+
+    #[inline]
+    fn extend_one(collection: &mut String, item: CowStr<'a>) {
+        collection.push_str(item.as_ref());
+    }
+}
+
+impl<'a> FromIterator<CowStr<'a>> for String {
+    ghost start_gives = { λ it. it ≡ Some [] };
+    ghost collect_one_gives = { λ before item. specs.str.Appends before (specs.contents item) };
+
+    #[partial]
+    #[never_panics]
+    fn from_iter<I>(items: I) -> String
+    where
+        I: IntoIterator<Item = CowStr<'a>> + Drop,
+        I::IntoIter: Drop,
+    {
+        let mut collected = String::new();
+        collected.extend(items);
+        collected
+    }
+
+    #[inline]
+    fn start_collecting() -> Option<String> {
+        Some(String::new())
+    }
+
+    #[inline]
+    fn collect_one(collected: &mut String, item: CowStr<'a>, _more: usize) -> bool {
+        collected.push_str(item.as_ref());
+        true
+    }
+}
+
+macro_rules! collected_from {
+    ($($Item:ty),*) => {$(
+        impl<'a> FromIterator<$Item> for CowStr<'_> {
+            #[partial]
+            fn from_iter<I>(items: I) -> Self
+            where
+                I: IntoIterator<Item = $Item> + Drop,
+                I::IntoIter: Drop,
+            {
+                CowStr::from(String::from_iter(items))
+            }
+        }
+    )*};
+}
+
+collected_from!(char, &'a str, String);
+
+// ---- Slices
+
+impl<T: Clone> CowSlice<'_, T> {
+    pub fn as_ref(&self) -> &[T]
+        ensures { result.now ≡ specs.contents self.now }
+    {
+        match self {
+            Cow::Borrowed(elements) => *elements,
+            Cow::Owned(elements) => elements.as_slice(),
+        }
+    }
+}
+
+impl<T: Clone> AsSlice<T> for CowSlice<'_, T> {
+    ghost as_ref_gives = { λ it items. items ≡ specs.contents it };
+
+    fn as_ref(&self) -> &[T] {
+        self.as_ref()
+    }
+}
+
+impl<T: Clone> DerefSlice for CowSlice<'_, T> {
+    type Elem = T;
+
+    ghost has_elements = { λ it elements. elements ≡ specs.contents it };
+
+    fn deref(&self) -> &[T] {
+        self.as_ref()
+    }
+}
+
+impl<'a, T: Clone> From<&'a [T]> for CowSlice<'a, T> {
+    ghost from_gives = { λ elements cow. specs.contents cow ≡ elements.now };
+
+    fn from(elements: &'a [T]) -> Self {
+        Cow::Borrowed(elements)
+    }
+}
+
+impl<'a, T: Clone> From<&'a Vec<T>> for CowSlice<'a, T> {
+    ghost from_gives = { λ elements cow. specs.contents cow ≡ elements.now };
+
+    fn from(elements: &'a Vec<T>) -> Self {
+        Cow::Borrowed(elements.as_slice())
+    }
+}
+
+impl<T: Clone> From<Vec<T>> for CowSlice<'_, T> {
+    ghost from_gives = { λ elements cow. specs.contents cow ≡ elements };
+
+    fn from(elements: Vec<T>) -> Self {
+        Cow::Owned(elements)
+    }
+}
+
+impl<'a, T: Clone, const N: usize> From<&'a [T; N]> for CowSlice<'a, T> {
+    ghost from_gives = { λ array cow. specs.contents cow ≡ array.now };
+
+    fn from(array: &'a [T; N]) -> Self {
+        Cow::Borrowed(array.as_slice())
+    }
+}
+
+impl<T: Clone> FromIterator<T> for CowSlice<'_, T> {
+    #[partial]
+    fn from_iter<I>(items: I) -> Self
+    where
+        I: IntoIterator<Item = T> + Drop,
+        I::IntoIter: Drop,
+    {
+        Cow::Owned(Vec::from_iter(items))
+    }
+}
+
+impl<'a, T: Clone> From<CowSlice<'a, T>> for BoxSlice<T> {
+    fn from(elements: CowSlice<'a, T>) -> BoxSlice<T> {
+        elements.into_owned().into_boxed_slice()
+    }
+}
+
+impl<'a, T: Clone> From<CowSlice<'a, T>> for Vec<T> {
+    ghost from_gives = {
+        λ cow elements. specs.clone.or_itself (specs.clone.AreClones T-Clone.is_clone) (specs.contents cow) elements
+    };
+
+    fn from(elements: CowSlice<'a, T>) -> Vec<T> {
+        elements.into_owned()
+    }
+}
+
+impl<T: Clone + PartialEq> PartialEq for CowSlice<'_, T> {
+    ghost eq = { λ x y. specs.cmp.list_eq T-PartialEq.eq (specs.contents x) (specs.contents y) };
+
+    fn eq(&self, other: &Self) -> bool {
+        self.as_ref() == other.as_ref()
+    }
+}
+
+impl<T: Clone + Eq> Eq for CowSlice<'_, T> {}
+
+impl<T: Clone + PartialOrd> PartialOrd for CowSlice<'_, T> {
+    ghost partial_cmp = {
+        λ x y. specs.cmp.list_partial_cmp T-PartialOrd.partial_cmp (specs.contents x) (specs.contents y)
+    };
+
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        self.as_ref().partial_cmp(&other.as_ref())
+    }
+}
+
+impl<T: Clone + Ord> Ord for CowSlice<'_, T> {
+    ghost cmp = { λ x y. specs.cmp.list_cmp T-Ord.cmp (specs.contents x) (specs.contents y) };
+
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.as_ref().cmp(&other.as_ref())
+    }
+}
+
+impl<T: Clone + Hash> Hash for CowSlice<'_, T> {
+    ghost hash = { λ x. specs.hash.slice T-Hash.is_byte T-Hash.hash (specs.contents x) };
+
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.as_ref().hash(state);
+    }
+}
+
+core::lang::rust::loose_like!([+ Clone] CowSlice<'_, T>, |it| &it.as_ref());

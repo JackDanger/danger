@@ -1,0 +1,192 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- What is true of a part stays true while the plan grows around it.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from RattleDenotation.Context use Context, concrete, type_layout
+from RattleLanguage.Layout use layout_of
+from RattleLanguage.Options use bind, is_some
+from RattleLanguage.Syntax use Local, Ty, TypeDefinition
+from RattleLanguage.Types use Concrete
+from RattleMirOptimizer.Promote.Parts use field_type, field_types
+from RattleMirOptimizer.Proofs.Promote.Fields use field_facts
+from RattlePlans.Code use CanStart
+from RattlePlans.Plan use
+    Covers, Extends, FieldIsRight, Head, IsArray, IsDefinedAs, IsEnum, IsFresh, NeedsBytes, PartId,
+    PartIsRight, Plan, Refines, RootIsRight, VariantIsRight, fresh_field, fresh_root
+from RattlePlans.Proofs.Trees use as_defined
+from native.List use get_elem?-eq-get_or, get_or, length
+from std.Bool use false≢true, true
+from std.List use []
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, sym, ◌∙◌, ◌≡◌
+
+record SameHead (old new : Plan) (id : PartId) : Type 0 where
+  type : new.type id ≡ old.type id
+  cover : new.cover id ≡ old.cover id
+  has_variants : new.has_variants id ≡ old.has_variants id
+  is_array : new.is_array id ≡ old.is_array id
+  is_blank : new.is_blank id ≡ old.is_blank id
+  parent : new.parent id ≡ old.parent id
+  variant : new.variant id ≡ old.variant id
+  index : new.index id ≡ old.index id
+  stays : new.stays id ≡ old.stays id
+
+same_head : (old new : Plan) → Extends old new → (id : PartId) → id < old.size → SameHead old new id
+same_head _ _ extends id exists =
+    let same = extends.1 id exists in
+    record {
+      type = ap (λ (it : Head). it.type) same;
+      cover = ap (λ (it : Head). it.cover) same;
+      has_variants = ap (λ (it : Head). it.has_variants) same;
+      is_array = ap (λ (it : Head). it.is_array) same;
+      is_blank = ap (λ (it : Head). it.is_blank) same;
+      parent = ap (λ (it : Head). it.parent) same;
+      variant = ap (λ (it : Head). it.variant) same;
+      index = ap (λ (it : Head). it.index) same;
+      stays = ap (λ (it : Head). it.stays) same;
+    }
+
+pub extends_then : (a b c : Plan) → Extends a b → Extends b c → Extends a c
+extends_then _ _ _ first second = (omega only (first.0, second.0),
+    λ id exists. second.1 id (omega only (exists, first.0)) ∙ first.1 id exists)
+
+pub refines_then :
+    {a b c : Plan} {first : PartId} → Refines a b first → Refines b c first → Refines a c first
+refines_then {a} {b} {c} earlier later = record {
+  locals = later.locals ∙ earlier.locals;
+  roots = λ pointer id found. earlier.roots pointer id (later.roots pointer id found);
+  parts = extends_then a b c earlier.parts later.parts;
+  variants = λ id before exists.
+      later.variants id before (omega only (exists, earlier.parts.0))
+      ∙ earlier.variants id before exists;
+}
+
+pub was_fresh : {old new : Plan} {first id : PartId}
+    → Refines old new first
+    → IsFresh new id
+    → id ≤ first
+    → id < old.size
+    → IsFresh old id
+was_fresh {old} {new} refines (fresh_root id top found) _ exists =
+    let same = same_head old new refines.parts id exists in
+    fresh_root id (omega only (top, same.parent))
+      (refines.roots (old.index id) id (ap new.root (sym same.index) ∙ found))
+was_fresh {old} {new} {first} refines (fresh_field id less one above) before exists =
+    let same = same_head old new refines.parts id exists in
+    let early : new.parent id < first = omega only (less, before) in
+    let there : new.parent id < old.size = omega only (less, exists) in
+    fresh_field id (omega only (less, same.parent))
+      (ap old.variants (sym same.parent) ∙ sym (refines.variants _ early there) ∙ one)
+      (subst (IsFresh old) same.parent (was_fresh refines above (omega only early) there))
+
+pub can_still_start : {old new : Plan} {first : PartId} (context : Context) (id : PartId)
+    → Refines old new first
+    → id < first
+    → id < old.size
+    → CanStart old context id
+    → CanStart new context id
+can_still_start {old} {new} context id refines before exists starts = λ whole fresh filled moves.
+    let same = same_head old new refines.parts id exists in
+    subst (NeedsBytes context) (sym same.type) (
+      starts (sym (refines.variants id before exists) ∙ whole)
+        (was_fresh refines fresh (omega only before) exists) (sym same.is_blank ∙ filled)
+        (sym same.stays ∙ moves))
+
+pub root_stays : (old new : Plan) (pointer : Local)
+    → Extends old new
+    → ((id : PartId) → new.root pointer ≡ some id → old.root pointer ≡ some id)
+    → RootIsRight old pointer
+    → RootIsRight new pointer
+root_stays old new _ extends was right = λ id found.
+    let (exists, parent, index) = right id (was id found) in
+    let same = same_head old new extends id exists in
+    (omega only (exists, extends.0), same.parent ∙ parent, same.index ∙ index)
+
+mod _ (old new : Plan) (extends : Extends old new) (context : Context) (id : PartId)
+    (exists : id < old.size) where
+  pub field_stays : (variant index : ℕ)
+      → new.first_field id variant ≡ old.first_field id variant
+      → FieldIsRight old context id variant index
+      → FieldIsRight new context id variant index
+  field_stays variant index first (later, inside, parent, its_variant, its_index, typed) =
+      let own = same_head old new extends (old.first_field id variant + index) inside in
+      let outer = same_head old new extends id exists in
+      rw first (later, omega only (inside, extends.0), own.parent ∙ parent,
+        own.variant ∙ its_variant, own.index ∙ its_index,
+        λ whole inner is found.
+          ap (concrete context) own.type
+          ∙ typed whole inner (ap (concrete context) (sym outer.type) ∙ is) found)
+
+  pub variant_stays : (variant : ℕ)
+      → new.first_field id variant ≡ old.first_field id variant
+      → new.fields id variant ≡ old.fields id variant
+      → VariantIsRight old context id variant
+      → VariantIsRight new context id variant
+  variant_stays variant first count (definition, is_defined, counted, each) = (definition,
+      subst (λ ty. IsDefinedAs context ty definition)
+        (sym (same_head old new extends id exists).type) is_defined,
+      count ∙ counted,
+      λ index few. field_stays variant index first (each index (omega only (few, count))))
+
+  abbrev pub IsSplitAlike : Type 0
+  IsSplitAlike =
+      (new.variants id ≡ old.variants id)
+      × ((variant : ℕ)
+          → variant < old.variants id
+          → (new.first_field id variant ≡ old.first_field id variant)
+            × (new.fields id variant ≡ old.fields id variant))
+
+  pub part_stays : IsSplitAlike → PartIsRight old context id → PartIsRight new context id
+  part_stays (count, alike) (laid, split, tagged, covered, listed) =
+      let same = same_head old new extends id exists in
+      let as_enum = subst (IsEnum context) (sym same.type) in
+      (ap (λ ty. is_some (type_layout context ty)) same.type ∙ laid,
+        λ some_variants.
+          let it = split (omega only (some_variants, count)) in
+          record {
+            definition = it.definition;
+            is_defined =
+                subst (λ ty. IsDefinedAs context ty it.definition) (sym same.type) it.is_defined;
+            is_plain = it.is_plain;
+            count = count ∙ it.count;
+            has_tag = λ several. as_enum (it.has_tag (omega only (several, count)));
+            each = λ variant few.
+                let small : variant < old.variants id = omega only (few, count) in
+                variant_stays variant (alike variant small).0 (alike variant small).1
+                  (it.each variant small);
+          },
+        λ flagged. as_enum (tagged (sym same.has_variants ∙ flagged)),
+        λ ty found. subst (Covers context ty) (sym same.type) (covered ty (sym same.cover ∙ found)),
+        λ flagged.
+          subst (λ ty. (count : ℕ) × IsArray context ty count) (sym same.type)
+            (listed (sym same.is_array ∙ flagged)))
+
+-- A field of a type that has a layout has one too.
+pub field_is_laid :
+    (context : Context) (ty field : Ty) (definition : TypeDefinition) (variant index : ℕ)
+    → is_some (type_layout context ty) ≡ true
+    → IsDefinedAs context ty definition
+    → index < length (get_or definition.variants variant [])
+    → ((whole inner : Concrete)
+        → concrete context ty ≡ some whole
+        → field_type context.declarations whole variant index ≡ some inner
+        → concrete context field ≡ some inner)
+    → is_some (type_layout context field) ≡ true
+field_is_laid context ty field definition variant index laid is_defined few typed =
+    go (concrete context ty) refl laid
+  where
+    go : (found : Option Concrete)
+        → concrete context ty ≡ found
+        → is_some (bind found (layout_of context.declarations)) ≡ true
+        → is_some (type_layout context field) ≡ true
+    go none _ wrong = absurd (false≢true wrong)
+    go (some whole) is own =
+        let (_, counts, _, named) =
+          as_defined context ty whole definition is_defined is ?field_keeps_layouts own in
+        let types = field_types context.declarations whole variant in
+        let has = get_elem?-eq-get_or types whole (omega only (few, counts variant)) in
+        ap (λ it. is_some (bind it (layout_of context.declarations))) (typed whole _ is has)
+        ∙ (field_facts context.declarations named variant index _ has).0

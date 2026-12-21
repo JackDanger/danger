@@ -1,0 +1,272 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A home keeps its value while memory only grows and its registers and bytes stay.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌<◌, ◌≤◌
+from Rattle.mid.specs.Meaning use Regs
+from Rattle.o3_interface.specs.Lowered use MirState
+use Rattle.o3_rules.specs.Lemmas.Reading.Following as Reading
+from Rattle.o3_tracking.specs.Activation use Describes, Public, Stands, setting
+from Rattle.o3_tracking.specs.Homes use
+    AreClean, Home, IsAtHome, IsHome, IsInMemory, IsSpelled, Piece, address_of, at_register, idle,
+    in_area, in_buffer, in_pieces, in_result, is_for_open, is_overlaid, is_seen, is_shared,
+    lent_from, nowhere, piece_byte, pointed, read_from, seen, seen_at, shared, spot_of, uses
+from Rattle.o3_tracking.specs.Known use
+    IsClear, IsPlaced, IsUnshared, LeavesResult, Run, base, covers, is_home_of, is_read_at,
+    is_spot_of, size_of, this
+from Rattle.wide_run.specs.Run use Bytes
+from Rattle.x64_refinement.specs.Convention use padded
+from RattleFunction.Operations use MayFollow
+from RattleFunction.Processor use Encoding
+from RattleFunction.Proofs.Blocks use any_found, by_test
+from RattleFunction.Proofs.Frame use Grows, stays_public
+use RattleLanguage.Bytes as Mir
+from RattleLanguage.Bytes use in_range, range
+from RattleLanguage.Value use Byte, Pointer, Provenance, byte, no_provenance, to_block, uninit
+from RattleTables.Proofs.Growing use still_describes
+from RattleTables.View use Extends
+from native.Bool use eqb
+from std.Bool use Bool, false, false≢true, true
+from std.List use List, [], ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some, some-injective
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- Mid's state means the same once memory has only grown.
+pub still_stands : (it : Run) (now later : MirState)
+    → Grows (setting it.call) now.memory later.memory
+    → Extends now.tables.view later.tables.view
+    → (b : Byte) (n : ℕ) → Stands (this it) now b n
+    → Stands (this it) later b n
+still_stands _ _ _ _ _ uninit _ _ = tt
+still_stands it now later grows tables (byte _ provenance) _ (same, is_public) =
+    (same, public provenance is_public)
+  where
+    public : (own : Provenance) → Public (this it) now own → Public (this it) later own
+    public no_provenance _ = tt
+    public (to_block id) old = stays_public (Describes (this it) now) grows (to_block id) old
+    public other old =
+        still_describes tables it.call.scene.host.linking.executable
+          it.call.scene.host.linking.IsConstant other old
+
+pub still_at_home :
+    (it : Run) (now later : MirState) (regs : Regs) (bytes : Bytes) (home : Home) (size : ℕ)
+    (image : Mir.Bytes)
+    → Grows (setting it.call) now.memory later.memory
+    → Extends now.tables.view later.tables.view
+    → IsAtHome (Stands (this it) now) (base it) it.pin regs bytes home size image
+    → IsAtHome (Stands (this it) later) (base it) it.pin regs bytes home size image
+still_at_home it now later regs bytes home size image grows tables = by_home home
+  where
+    stands : (b : Byte) (n : ℕ) → Stands (this it) now b n → Stands (this it) later b n
+    stands = still_stands it now later grows tables
+
+    spelled : (b : Byte) (found : Option ℕ)
+        → IsSpelled (Stands (this it) now) b found
+        → IsSpelled (Stands (this it) later) b found
+    spelled b (some n) old = stands b n old
+    spelled _ none old = old
+
+    by_home : (own : Home)
+        → IsAtHome (Stands (this it) now) (base it) it.pin regs bytes own size image
+        → IsAtHome (Stands (this it) later) (base it) it.pin regs bytes own size image
+    by_home (in_pieces _) (clean, each) = (clean, λ i inside. spelled _ _ (each i inside))
+    by_home (in_area _) each = λ i inside. stands _ _ (each i inside)
+    by_home (at_register _ _) each = λ i inside. stands _ _ (each i inside)
+    by_home (in_buffer _) each = λ i inside. stands _ _ (each i inside)
+    by_home (in_result _) each = λ i inside. stands _ _ (each i inside)
+    by_home (seen _) each = λ i inside. stands _ _ (each i inside)
+    by_home _ _ = tt
+
+pub still_visible : (it : Run) (now later : MirState) (pointer : Pointer)
+    → Grows (setting it.call) now.memory later.memory
+    → MayFollow (setting it.call) now.memory pointer
+    → MayFollow (setting it.call) later.memory pointer
+still_visible it _ _ pointer = Reading.still_visible (this it) pointer
+
+same_pieces : (pieces : List Piece) (regs new : Regs)
+    → ((register : ℕ) → uses (in_pieces pieces) register ≡ true → new register ≡ regs register)
+    → (AreClean pieces regs → AreClean pieces new)
+      × ((i : ℕ) → piece_byte pieces new i ≡ piece_byte pieces regs i)
+same_pieces [] _ _ _ = (λ _. tt, λ _. refl)
+same_pieces (first ∷ rest) regs new same =
+    let own = same first.register (grind_qf only) in
+    let others = same_pieces rest regs new λ register used. same register (grind_qf only used) in
+    (λ (small, clean). (rw own small, others.0 clean), λ i. rw (own, others.1 i))
+
+pub same_at_home :
+    (Encodes : Encoding) (area : ℕ) (pin : ℕ → ℕ) (regs new_regs : Regs) (bytes new : Bytes)
+    (home : Home) (size : ℕ) (image : Mir.Bytes)
+    → ((register : ℕ) → uses home register ≡ true → new_regs register ≡ regs register)
+    → ((address : ℕ)
+        → covers (read_from area pin home) size address ≡ true
+        → new address ≡ bytes address)
+    → IsAtHome Encodes area pin regs bytes home size image
+    → IsAtHome Encodes area pin new_regs new home size image
+same_at_home _ _ _ regs new_regs _ _ (in_pieces pieces) _ _ same _ (clean, each) =
+    let kept = same_pieces pieces regs new_regs same in
+    (kept.0 clean, λ i inside. rw (kept.1 i) (each i inside))
+same_at_home _ area _ _ _ _ _ (in_area offset) _ _ _ same each =
+    λ i inside. rw (same (area + offset + i) (grind_qf only inside)) (each i inside)
+same_at_home _ _ pin _ _ _ _ (at_register register offset) _ _ _ same each =
+    λ i inside. rw (same (pin register + offset + i) (grind_qf only inside)) (each i inside)
+same_at_home _ _ _ _ _ _ _ (in_buffer address) _ _ _ same each =
+    λ i inside. rw (same (address + i) (grind_qf only inside)) (each i inside)
+same_at_home _ _ _ _ _ _ _ (in_result address) _ _ _ same each =
+    λ i inside. rw (same (address + i) (grind_qf only inside)) (each i inside)
+same_at_home _ _ _ _ _ _ _ (seen address) _ _ _ same each =
+    λ i inside. rw (same (address + i) (grind_qf only inside)) (each i inside)
+same_at_home _ _ _ _ _ _ _ _ _ _ _ _ _ = tt
+
+pub pinned_is_unused : (is_pinned : ℕ → Bool) (home : Home)
+    → IsHome is_pinned home
+    → (register : ℕ) → is_pinned register ≡ true
+    → uses home register ≡ false
+pinned_is_unused is_pinned (in_pieces pieces) (_, each) register pinned =
+    by_test (uses (in_pieces pieces) register)
+      (λ used.
+        let (index, piece, found, same) =
+          any_found (λ (own : Piece). eqb own.register register) pieces used in
+        let equal : piece.register ≡ register = grind_qf only same in
+        absurd (false≢true (sym (each index piece found).1 ∙ ap is_pinned equal ∙ pinned)))
+      λ unused. unused
+pinned_is_unused _ (pointed own _) is_free register pinned = grind_qf only (is_free, pinned)
+pinned_is_unused _ _ _ _ _ = refl
+
+pub in_padding : (start : Option ℕ) (size address : ℕ)
+    → covers start size address ≡ true
+    → covers start (padded size) address ≡ true
+in_padding (some _) _ _ inside = grind_qf only inside
+in_padding none _ _ never = never
+
+pub in_range_of : (start size address : ℕ)
+    → start ≤ address
+    → address < start + size
+    → in_range (range start size) address ≡ true
+in_range_of _ _ _ low high = grind_qf only (low, high)
+
+-- ## Spots
+
+mod _ (area : ℕ) (pin : ℕ → ℕ) where
+  pub read_in : (home : Home) (size address : ℕ)
+      → covers (read_from area pin home) size address ≡ true
+      → (covers (address_of area pin home) size address ≡ true)
+        ⊎ (covers (seen_at home) size address ≡ true)
+  read_in (seen _) _ _ inside = inr inside
+  read_in _ _ _ inside = inl inside
+
+  pub lent_in : (home : Home) (first : ℕ)
+      → lent_from area pin home ≡ some first
+      → (address_of area pin home ≡ some first)
+        ⊎ ((spot_of home ≡ some first) × (is_shared home ≡ true))
+  lent_in (shared _) _ found = inr (found, refl)
+  lent_in _ _ found = inl found
+
+  pub lends_home : (home : Home) (first : ℕ)
+      → address_of area pin home ≡ some first
+      → lent_from area pin home ≡ some first
+  lends_home (shared _) _ never = absurd (cc only never)
+  lends_home _ _ found = found
+
+-- A byte that the code reads of a local is in its home or its spot.
+pub home_or_spot : (it : Run) (local address : ℕ)
+    → covers (read_from (base it) it.pin (it.plan.home local)) (size_of it local) address ≡ true
+    → (is_home_of it local address ≡ true) ⊎ (is_read_at it local address ≡ true)
+home_or_spot it local address inside =
+    elim (read_in (base it) it.pin (it.plan.home local) _ address inside) [
+      | inl is_home ↦
+          inl (in_padding (address_of (base it) it.pin (it.plan.home local)) _ address is_home)
+      | inr is_read ↦ inr is_read
+    ]
+
+pub read_in_spot : (it : Run) (local address : ℕ)
+    → is_read_at it local address ≡ true
+    → is_spot_of it local address ≡ true
+read_in_spot it local address = by_home (it.plan.home local)
+  where
+    by_home : (home : Home)
+        → covers (seen_at home) (size_of it local) address ≡ true
+        → covers (spot_of home) (padded (size_of it local)) address ≡ true
+    by_home (seen start) inside = in_padding (some start) _ address inside
+    by_home _ never = absurd (false≢true never)
+
+pub read_is_seen : (it : Run) (local address : ℕ)
+    → is_read_at it local address ≡ true
+    → is_seen (it.plan.home local) ≡ true
+read_is_seen it local address = by_home (it.plan.home local)
+  where
+    by_home : (home : Home)
+        → covers (seen_at home) (size_of it local) address ≡ true
+        → is_seen home ≡ true
+    by_home (seen _) _ = refl
+    by_home _ never = absurd (false≢true never)
+
+pub home_is_no_spot : (it : Run) (local first address : ℕ)
+    → address_of (base it) it.pin (it.plan.home local) ≡ some first
+    → ¬ (is_spot_of it local address ≡ true)
+home_is_no_spot it local first address = by_home (it.plan.home local)
+  where
+    by_home : (home : Home)
+        → address_of (base it) it.pin home ≡ some first
+        → ¬ (covers (spot_of home) (padded (size_of it local)) address ≡ true)
+    by_home (shared _) never _ = cc only never
+    by_home (seen _) never _ = cc only never
+    by_home (idle _) never _ = cc only never
+    by_home _ _ never = false≢true never
+
+-- ## Calls that share no memory
+
+no_spot : (home : Home) → is_overlaid home ≡ false → spot_of home ≡ none
+no_spot (shared _) never = absurd (cc only never)
+no_spot (seen _) never = absurd (cc only never)
+no_spot (idle _) never = absurd (cc only never)
+no_spot _ _ = refl
+
+mod _ (it : Run) (unshared : IsUnshared it) where
+  pub has_no_spot : (local : ℕ) → spot_of (it.plan.home local) ≡ none
+  has_no_spot local = no_spot _ (unshared local)
+
+  pub is_no_spot : (local address : ℕ) → ¬ (is_spot_of it local address ≡ true)
+  is_no_spot local _ is_spot = false≢true (rw (has_no_spot local) at is_spot)
+
+  pub is_not_in_result : (local start : ℕ) → ¬ (it.plan.home local ≡ in_result start)
+  is_not_in_result local _ is_it = false≢true (sym (rw is_it at (unshared local)))
+
+  pub lent_from_home : (local start : ℕ)
+      → lent_from (base it) it.pin (it.plan.home local) ≡ some start
+      → address_of (base it) it.pin (it.plan.home local) ≡ some start
+  lent_from_home local start found =
+      elim (lent_in (base it) it.pin (it.plan.home local) start found) [
+        | inl is_home ↦ is_home
+        | inr (is_spot, _) ↦ absurd (cc only (is_spot, has_no_spot local))
+      ]
+
+  pub all_are_clear : (target : ℕ) → IsClear it target
+  all_are_clear _ local address is_read _ =
+      is_no_spot local address (read_in_spot it local address is_read)
+
+  pub leaves_result : IsPlaced it → LeavesResult it
+  leaves_result _ local address (inr is_spot) _ = is_no_spot local address is_spot
+  leaves_result placed local address (inl is_home) is_result =
+      elim (placed.homes_are_ours local address is_home) [
+        | inl ours ↦ ours.2 is_result
+        | inr (start, is_it) ↦ is_not_in_result local start is_it
+      ]
+
+pub in_memory_at :
+    (Stands : Encoding) (area : ℕ) (pin : ℕ → ℕ) (regs : Regs) (bytes : Bytes) (home : Home)
+    (start size : ℕ) (image : Mir.Bytes)
+    → is_for_open home ≡ false
+    → read_from area pin home ≡ some start
+    → IsAtHome Stands area pin regs bytes home size image
+    → IsInMemory Stands area pin regs bytes start size image
+in_memory_at _ _ _ _ _ (in_pieces _) _ _ _ _ never _ = absurd (cc only never)
+in_memory_at _ _ _ _ _ nowhere _ _ _ _ never _ = absurd (cc only never)
+in_memory_at _ _ _ _ _ (in_area _) start _ _ _ found each = rw (← some-injective _ start found) each
+in_memory_at _ _ _ _ _ (at_register _ _) start _ _ _ found each =
+    rw (← some-injective _ start found) each
+in_memory_at _ _ _ _ _ (in_result _) start _ _ _ found each =
+    rw (← some-injective _ start found) each
+in_memory_at _ _ _ _ _ (seen _) start _ _ _ found each = rw (← some-injective _ start found) each
+in_memory_at _ _ _ _ _ _ _ _ _ never _ _ = absurd (cc only never)

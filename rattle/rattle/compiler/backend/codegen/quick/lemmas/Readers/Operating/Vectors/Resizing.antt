@@ -1,0 +1,349 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What unpacking and packing leave in each lane.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.flat.specs.Internal.Operating.Casts use narrowed, upper
+from Rattle.flat.specs.Internal.Operating.Long use long, on, spread
+from Rattle.flat.specs.Internal.Operating.Sums use IsNarrow
+from Rattle.flat.specs.Lemmas.Readers.Operating.Vectors.Lanes use both, long-lt, picks, spreads
+from Rattle.flat_ir.specs.Operators use lane_of
+from Rattle.lanes_theory.specs.Lane use Doubles, lane
+from Rattle.lanes_theory.specs.Lemmas.Each use get-map
+from Rattle.lanes_theory.specs.Lemmas.Words use bits_inside, lane-joined, lane-lt, lane_field
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.o3_lanes.specs.Lemmas.Numbers use lane-each, lanes_at, length-lanes
+from Rattle.x64.specs.Packed use lane_val
+from Rattle.x64.types use vector-LaneOp as LaneOp
+from Rattle.x64_theory.specs.Lemmas.Packed use
+    magnitude_law, packusdw_law, packuswb_law, unpack_high_law, unpack_low_law
+from Rattle.x64_theory.specs.Lemmas.Shuffles use broadcast_law
+from RattleLemmas.Lanes use
+    interleave, interleave_low, join_lanes, lanes, ones_if, saturate_unsigned
+from RattleLemmas.Proofs.Numbers use mod-two-pow-add
+from RattleLemmas.Widths use bits, bytes, w16, w32, w64, w8
+from RattleLemmas.Words use sign_bit, truncate
+from RattleLists.Cases use by_test
+from X86.Syntax.Operand use Length
+from native.Bits use bit_and-two-pow-sub-one
+from native.Bool use ltb
+from native.List use get_or, get_or-append, get_or-append_right, length, length-append
+from native.Nat use div-div-eq-div-mul, mod-eq_of_lt, mul_comm, pow-add
+from std.Bool use Bool, cond, false, true
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl, inr
+from std.Path use ap, refl, sym, ◌∙◌, ◌≡◌
+
+-- ## Lanes of a number
+
+further : (n k b : ℕ) → n / 2 ^ k / 2 ^ b ≡ n / 2 ^ (k + b)
+further n k b = div-div-eq-div-mul n (2 ^ k) (2 ^ b) ∙ ap (λ by. n / by) (sym (pow-add 2 k b))
+
+doubling : (w u : Width)
+    → Doubles w u
+    → (bits (width u) ≡ bits (width w) + bits (width w))
+      × ((i : ℕ) → 2 * i * bits (width w) ≡ i * bits (width u))
+      × ((i : ℕ) → (2 * i + 1) * bits (width w) ≡ i * bits (width u) + bits (width w))
+doubling _ _ Doubles.bytes_halves = (refl, λ _. omega only, λ _. omega only)
+doubling _ _ Doubles.halves_quarters = (refl, λ _. omega only, λ _. omega only)
+doubling _ _ Doubles.quarters_word = (refl, λ _. omega only, λ _. omega only)
+
+wide_lane : (w u : Width)
+    → Doubles w u
+    → (n i : ℕ) → lane u n i ≡ lane w n (2 * i) + 2 ^ bits (width w) * lane w n (2 * i + 1)
+wide_lane w u doubles n i =
+    let (whole, even, odd) = doubling w u doubles in
+    let b = bits (width w) in
+    let k = i * (b + b) in
+    rw (lane_field u n i, lane_field w n (2 * i), lane_field w n (2 * i + 1), even i, odd i, whole)
+      (mod-two-pow-add (n / 2 ^ k) b b
+        ∙ rw (further n k b, mul_comm (n / 2 ^ (k + b) % 2 ^ b) (2 ^ b)) (omega only))
+
+places : (w : Width) (i : ℕ)
+    → (i < 16 / bytes (width w) → i * bits (width w) + bits (width w) ≤ 128)
+      × ((8 / bytes (width w) + i) * bits (width w) ≡ 64 + i * bits (width w))
+places Width.W8 _ = (λ inside. omega only inside, omega only)
+places Width.W16 _ = (λ inside. omega only inside, omega only)
+places Width.W32 _ = (λ inside. omega only inside, omega only)
+places Width.W64 _ = (λ inside. omega only inside, omega only)
+
+interleaved : (xs ys : List ℕ) (i : ℕ)
+    → i < length xs × i < length ys
+    → (get_or (interleave xs ys) (2 * i) 0 ≡ get_or xs i 0)
+      × (get_or (interleave xs ys) (2 * i + 1) 0 ≡ get_or ys i 0)
+interleaved [] _ _ (never, _) = absurd (omega only never)
+interleaved (_ ∷ _) [] _ (_, never) = absurd (omega only never)
+interleaved (_ ∷ _) (_ ∷ _) zero _ = (refl, refl)
+interleaved (_ ∷ xs) (_ ∷ ys) (suc i) inside =
+    let (even, odd) : (2 * suc i ≡ suc (suc (2 * i))) × (2 * suc i + 1 ≡ suc (suc (2 * i + 1))) =
+      omega only in
+    rw (odd, even) (interleaved xs ys i (omega only inside))
+
+mod _ (w : Width) where
+  uncut : (n i : ℕ) → truncate (width w) (lane w n i) ≡ lane w n i
+  uncut n i = mod-eq_of_lt (lane-lt w n i)
+
+  of_long : (n i : ℕ) → i < 16 / bytes (width w) → lane w (long n) i ≡ lane w n i
+  of_long n i inside =
+      rw (lane_field w (long n) i, lane_field w n i)
+        (bits_inside n 128 (i * bits (width w)) (bits (width w)) ((places w i).0 inside))
+
+  of_upper : (n i : ℕ) → lane w (n / 2 ^ 64) i ≡ lane w n (8 / bytes (width w) + i)
+  of_upper n i = rw (lane_field w (n / 2 ^ 64) i, lane_field w n (8 / bytes (width w) + i),
+      (places w i).1, further n 64 (i * bits (width w)))
+
+  mod _ (x y i : ℕ) (inside : i < 8 / bytes (width w)) where
+    within : (2 * i < 16 / bytes (width w)) × (2 * i + 1 < 16 / bytes (width w))
+    within = by_width w inside
+      where
+        by_width : (v : Width)
+            → i < 8 / bytes (width v)
+            → (2 * i < 16 / bytes (width v)) × (2 * i + 1 < 16 / bytes (width v))
+        by_width Width.W8 short = omega only short
+        by_width Width.W16 short = omega only short
+        by_width Width.W32 short = omega only short
+        by_width Width.W64 short = omega only short
+
+    abbrev pub Pairs : (n first second : ℕ) → Type 0
+    Pairs n first second =
+        (lane w (long n) (2 * i) ≡ first) × (lane w (long n) (2 * i + 1) ≡ second)
+
+    in_pairs : Pairs (interleave_low 16 (width w) x y) (lane w x i) (lane w y i)
+    in_pairs =
+        let (even, odd) =
+          interleaved (lanes 8 (width w) x) (lanes 8 (width w) y) i
+            (rw (length-lanes 8 w x) inside, rw (length-lanes 8 w y) inside) in
+        (of_long _ _ within.0
+            ∙ lane-joined w _ (2 * i)
+            ∙ ap (truncate (width w)) (even ∙ lanes_at 8 w x i inside)
+            ∙ uncut x i,
+          of_long _ _ within.1
+            ∙ lane-joined w _ (2 * i + 1)
+            ∙ ap (truncate (width w)) (odd ∙ lanes_at 8 w y i inside)
+            ∙ uncut y i)
+
+  mod _ (x y i : ℕ) (inside : i < 8 / bytes (width w)) where
+    pub low_pairs :
+        Pairs x y i inside (lane_val LaneOp.UnpackLow (width w) x y) (lane w x i) (lane w y i)
+    low_pairs = rw (unpack_low_law w x y) (in_pairs x y i inside)
+
+    pub high_pairs :
+        Pairs x y i inside
+          (lane_val LaneOp.UnpackHigh (width w) x y)
+          (lane w x (8 / bytes (width w) + i))
+          (lane w y (8 / bytes (width w) + i))
+    high_pairs =
+        rw (unpack_high_law w x y, ← of_upper x i, ← of_upper y i)
+          (in_pairs (x / 2 ^ 64) (y / 2 ^ 64) i inside)
+
+-- ## To twice the width
+
+abbrev pub above : (size : ℕ) (is_signed : Bool) (n : ℕ) → ℕ
+above size is_signed n =
+    cond is_signed (ones_if (width (lane_of size)) (sign_bit (width (lane_of size)) n)) 0
+
+has_above : (size : ℕ)
+    → IsNarrow size
+    → (is_signed : Bool) (x i : ℕ) → i < 16 / size
+    → lane (lane_of size) (upper is_signed size x) i
+      ≡ above size is_signed (lane (lane_of size) x i)
+unfolding lanes join_lanes
+has_above size narrow true x i inside = picks size (grind_qf only narrow) i inside x
+has_above size narrow false _ i inside =
+    let alike : spread 8 0 ≡ spread size 0 = elim narrow [
+      | inl one ↦ rw (one, broadcast_law Length.v128 w64 0, broadcast_law Length.v128 w8 0)
+      | inr (inl two) ↦ rw (two, broadcast_law Length.v128 w64 0, broadcast_law Length.v128 w16 0)
+      | inr (inr four) ↦ rw (four, broadcast_law Length.v128 w64 0, broadcast_law Length.v128 w32 0)
+    ] in
+    rw alike (spreads size (grind_qf only narrow) i inside 0 (grind_qf only narrow))
+
+abbrev Unpacks : (size : ℕ) → Type 0
+Unpacks size =
+    (x y i : ℕ)
+    → i < 8 / size
+    → let at = lane (lane_of size) in
+      let wide = lane (lane_of (2 * size)) in
+      (wide (on 18 size x y) i ≡ at x i + 256 ^ size * at y i)
+      × (wide (on 19 size x y) i ≡ at x (8 / size + i) + 256 ^ size * at y (8 / size + i))
+
+unpacks_as : (w u : Width)
+    → Doubles w u
+    → (x y i : ℕ) → i < 8 / bytes (width w)
+    → let later = 8 / bytes (width w) + i in
+      (lane u (long (lane_val LaneOp.UnpackLow (width w) x y)) i
+        ≡ lane w x i + 2 ^ bits (width w) * lane w y i)
+      × (lane u (long (lane_val LaneOp.UnpackHigh (width w) x y)) i
+          ≡ lane w x later + 2 ^ bits (width w) * lane w y later)
+unpacks_as w u doubles x y i inside =
+    let low = low_pairs w x y i inside in
+    let high = high_pairs w x y i inside in
+    (wide_lane w u doubles _ i ∙ rw (low.0, low.1), wide_lane w u doubles _ i ∙ rw (high.0, high.1))
+
+unpacks : (size : ℕ) → IsNarrow size → Unpacks size
+unpacks _ (inl one) = rw one (unpacks_as Width.W8 Width.W16 Doubles.bytes_halves)
+unpacks _ (inr (inl two)) = rw two (unpacks_as Width.W16 Width.W32 Doubles.halves_quarters)
+unpacks _ (inr (inr four)) = rw four (unpacks_as Width.W32 Width.W64 Doubles.quarters_word)
+
+mod _ (size : ℕ) (narrow : IsNarrow size) (is_signed : Bool) (x i : ℕ) (inside : i < 8 / size) where
+  abbrev Extends : (code from : ℕ) → Type 0
+  Extends code from =
+      let own = lane (lane_of size) x (from + i) in
+      lane (lane_of (2 * size)) (on code size x (upper is_signed size x)) i
+      ≡ own + 256 ^ size * above size is_signed own
+
+  pub extends_low : Extends 18 0
+  extends_low =
+      let same : 0 + i ≡ i = omega only in
+      rw (same, ← has_above size narrow is_signed x i (grind_qf only (narrow, inside)))
+        (unpacks size narrow x _ i inside).0
+
+  pub extends_high : Extends 19 (8 / size)
+  extends_high =
+      rw (← has_above size narrow is_signed x (8 / size + i) (grind_qf only (narrow, inside)))
+        (unpacks size narrow x _ i inside).1
+
+-- ## To half the width
+
+mod _ (w u : Width) (f : ℕ → ℕ) (x y i : ℕ) where
+  abbrev count : ℕ
+  count = 16 / bytes (width u)
+
+  packed :
+      i < 16 / bytes (width w) × i < count + count
+      → lane w
+          (long (join_lanes (width w) (map f (lanes 16 (width u) x ++ lanes 16 (width u) y))))
+          i
+        ≡ truncate (width w) (f (cond (ltb i count) (lane u x i) (lane u y (i - count))))
+  packed (inside, listed) =
+      let xs = lanes 16 (width u) x in
+      let ys = lanes 16 (width u) y in
+      of_long w _ i inside
+      ∙ lane-joined w _ i
+      ∙ ap (truncate (width w)) (
+          get-map f (xs ++ ys) i
+            (rw (length-append xs ys, length-lanes 16 u x, length-lanes 16 u y) listed)
+          ∙ ap f (
+              by_test (ltb i count)
+                (λ early.
+                  let short : i < count = grind_qf only early in
+                  rw early (
+                    get_or-append xs ys 0 i (rw (length-lanes 16 u x) short)
+                    ∙ lanes_at 16 u x i short))
+                λ late.
+                  let past : count ≤ i = grind_qf only late in
+                  rw late (
+                    get_or-append_right xs ys 0 i (rw (length-lanes 16 u x) past)
+                    ∙ rw (length-lanes 16 u x)
+                        (lanes_at 16 u y (i - count) (omega only (listed, past))))))
+
+are_masks :
+    (spread 8 0x00FF_00FF_00FF_00FF ≡ spread 2 0xFF)
+    × (spread 8 0x0000_FFFF_0000_FFFF ≡ spread 4 0xFFFF)
+unfolding lanes join_lanes
+are_masks =
+    (rw (broadcast_law Length.v128 w64 0x00FF_00FF_00FF_00FF, broadcast_law Length.v128 w16 0xFF),
+      rw
+        (broadcast_law Length.v128 w64 0x0000_FFFF_0000_FFFF, broadcast_law Length.v128 w32 0xFFFF))
+
+low_byte : (x i : ℕ)
+    → x < 2 ^ 128
+    → i < 16 / 2
+    → lane Width.W16 (on 13 2 x (spread 8 0x00FF_00FF_00FF_00FF)) i ≡ lane Width.W16 x i % 256
+low_byte x i is_long inside =
+    rw (are_masks.0, both 2 refl i inside x _ is_long (long-lt _),
+        spreads 2 refl i inside 0xFF omega)
+      (omega only (bit_and-two-pow-sub-one 8 (lane Width.W16 x i)))
+
+low_pair : (x i : ℕ)
+    → x < 2 ^ 128
+    → i < 16 / 4
+    → lane Width.W32 (on 13 4 x (spread 8 0x0000_FFFF_0000_FFFF)) i ≡ lane Width.W32 x i % 2 ^ 16
+low_pair x i is_long inside =
+    rw (are_masks.1, both 4 refl i inside x _ is_long (long-lt _),
+        spreads 4 refl i inside 0xFFFF omega)
+      (omega only (bit_and-two-pow-sub-one 16 (lane Width.W32 x i)))
+
+low_half : (x i : ℕ) → lane Width.W32 x (2 * i) ≡ lane Width.W64 x i % 2 ^ 32
+low_half x i =
+    omega only
+      (wide_lane Width.W32 Width.W64 Doubles.quarters_word x i, lane-lt Width.W32 x (2 * i))
+
+pub narrows : (size : ℕ)
+    → IsNarrow size
+    → (x y i : ℕ) → x < 2 ^ 128 × y < 2 ^ 128
+    → i < 16 / size
+    → let wide = lane (lane_of (2 * size)) in
+      lane (lane_of size) (narrowed size x y) i
+      ≡ cond (ltb i (8 / size)) (wide x i) (wide y (i - 8 / size)) % 256 ^ size
+narrows _ (inl one) x y i small inside =
+    rw one
+      let within : i < 16 = rw one at inside in
+        rw (packuswb_law _ _) (
+          packed Width.W8 Width.W16 (saturate_unsigned w8) _ _ i (within, within)
+          ∙ by_test (ltb i 8)
+              (λ early. rw (early, low_byte x i small.0 (grind_qf only early)) (grind_qf only))
+              λ late. rw (late, low_byte y (i - 8) small.1 (omega only within)) (grind_qf only))
+narrows _ (inr (inl two)) x y i small inside =
+    rw two
+      let within : i < 8 = rw two at inside in
+        rw (packusdw_law _ _) (
+          packed Width.W16 Width.W32 (saturate_unsigned w16) _ _ i (within, within)
+          ∙ by_test (ltb i 4)
+              (λ early. rw (early, low_pair x i small.0 (grind_qf only early)) (grind_qf only))
+              λ late. rw (late, low_pair y (i - 4) small.1 (omega only within)) (grind_qf only))
+narrows _ (inr (inr four)) x y i _ inside = rw four (by_lane i (rw four at inside))
+  where
+    by_lane : (index : ℕ)
+        → index < 4
+        → lane Width.W32 (narrowed 4 x y) index
+          ≡ cond (ltb index 2) (lane Width.W64 x index) (lane Width.W64 y (index - 2)) % 2 ^ 32
+    by_lane index within =
+        let early = on 18 4 x y in
+        let late = on 19 4 x y in
+        let first = low_pairs Width.W32 early late 0 omega in
+        let second = low_pairs Width.W32 early late 1 omega in
+        let low = low_pairs Width.W32 x y 0 omega in
+        let high = high_pairs Width.W32 x y 0 omega in
+        by_test (ltb index 1)
+          (λ is.
+            let same : index ≡ 0 = grind_qf only is in rw same (first.0 ∙ low.0 ∙ low_half x 0))
+          λ past_one.
+            by_test (ltb index 2)
+              (λ is.
+                let same : index ≡ 1 = grind_qf only (is, past_one) in
+                rw same (first.1 ∙ high.0 ∙ low_half x 1))
+              λ past_two.
+                by_test (ltb index 3)
+                  (λ is.
+                    let same : index ≡ 2 = grind_qf only (is, past_two) in
+                    rw same (second.0 ∙ low.1 ∙ low_half y 0))
+                  λ past_three.
+                    let same : index ≡ 3 = grind_qf only (within, past_three) in
+                    rw same (second.1 ∙ high.1 ∙ low_half y 1)
+
+-- ## Magnitudes
+
+pub takes_magnitude : (size : ℕ)
+    → IsNarrow size
+    → (x i : ℕ) → i < 16 / size
+    → let w = width (lane_of size) in
+      let own = lane (lane_of size) x i in
+      lane (lane_of size) (on 20 size x x) i
+      ≡ cond (sign_bit w own) (256 ^ size - own) own % 256 ^ size
+takes_magnitude _ (inl one) x i inside =
+    rw one
+      let within = rw one at inside in
+        of_long Width.W8 _ i within
+        ∙ rw (magnitude_law Width.W8 x x) (lane-each 16 Width.W8 _ x i within)
+takes_magnitude _ (inr (inl two)) x i inside =
+    rw two
+      let within = rw two at inside in
+        of_long Width.W16 _ i within
+        ∙ rw (magnitude_law Width.W16 x x) (lane-each 16 Width.W16 _ x i within)
+takes_magnitude _ (inr (inr four)) x i inside =
+    rw four
+      let within = rw four at inside in
+        of_long Width.W32 _ i within
+        ∙ rw (magnitude_law Width.W32 x x) (lane-each 16 Width.W32 _ x i within)

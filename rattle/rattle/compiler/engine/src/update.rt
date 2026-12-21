@@ -1,0 +1,150 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Finds what would bring one slot up to date. It only reads the store, so any number of attempts
+//! can run at once.
+
+ghost { from Rattle.engine.specs.Inputs use AreInputs };
+ghost { from Rattle.engine.specs.Internal.Invariant use IsComputed, IsGreen };
+ghost { from Rattle.engine.specs.Internal.Provided use MayHold };
+ghost { from Rattle.engine.specs.Internal.Store use HasAllReads, HasSlot, IsStale, build_of };
+ghost { from Rattle.engine.specs.Internal.Update use FindsInputs, IsJustified };
+ghost { from Rattle.engine.specs.Panics use MayPanic };
+ghost { from Rattle.engine.types use update-Color as Color };
+
+use crate::boxed::Boxed;
+use crate::entries::Entries;
+use crate::key::{QueryKey, SlotId};
+use crate::memo::{Origin, ReadLog};
+use crate::queries::Queries;
+use crate::reader::Reader;
+use crate::rules::Rules;
+use crate::store::Store;
+
+#[derive(Drop)]
+pub(crate) enum Outcome<K, V> {
+    /// The query didn't need to run.
+    Reuse,
+
+    /// The query ran, and its old value is as good as the new one.
+    Unchanged { log: ReadLog },
+
+    /// The query ran, and has a new value.
+    Changed { value: Boxed<V>, log: ReadLog },
+
+    /// `key` has to be built first. The query will also want the keys in `later`.
+    Blocked { key: K, later: Vec<K> },
+}
+
+/// What became of an old memo's reads.
+#[derive(Clone, Copy)]
+pub(crate) enum Color {
+    /// None has changed.
+    Green,
+
+    /// The query has to run, usually because one has changed.
+    Red,
+
+    /// It depends on this slot, which isn't up to date.
+    Unknown(SlotId),
+}
+
+#[partial]
+pub(crate) fn attempt<R: Queries<Q>, Q: Send + Sync>(
+    queries: &Q,
+    store: &Store<R>,
+    slot: SlotId,
+) -> Outcome<R::Key, R::Value>
+    requires used { AreInputs (build_of store.now).inputs (R-Queries.uses queries.now) }
+    requires stale { IsStale store.now slot }
+    ensures justified { IsJustified R-Rules.computes store.now slot result }
+    ensures finds { FindsInputs R-Rules.presumes R-Rules.names store.now (slot, result) }
+    panics_only_if {
+        MayPanic R-Queries.run-allows R-Rules.is_unchanged-allows R-Value-Drop.drop-allows
+          R-Key-Drop.drop-allows
+    }
+{
+    let entries = store.entries();
+    match check_reads(entries, slot) {
+        Color::Green => Outcome::Reuse,
+        Color::Unknown(read) => Outcome::Blocked {
+            key: entries.key(read),
+            later: Vec::new(),
+        },
+        Color::Red => {
+            let mut reader = Reader::<R>::new(store);
+            match R::run(queries, entries.key(slot), &mut reader) {
+                Ok(value) => compare::<R>(entries, slot, value, reader.into_log()),
+                Err(pending) => Outcome::Blocked {
+                    key: pending.into_key(),
+                    later: reader.into_wanted(),
+                },
+            }
+        }
+    }
+}
+
+/// Whether `attempt` would run the slot's query.
+pub(crate) fn is_red<R: Rules>(store: &Store<R>, slot: SlotId) -> bool
+    requires { HasSlot store.now slot }
+{
+    matches!(check_reads(store.entries(), slot), Color::Red)
+}
+
+fn compare<R: Rules>(
+    store: &Entries<R::Key, R::Value>,
+    slot: SlotId,
+    value: R::Value,
+    log: ReadLog,
+) -> Outcome<R::Key, R::Value>
+    requires computed { IsComputed R-Rules.computes store.now slot value log }
+    requires named { MayHold R-Rules.names store.now slot value }
+    ensures justified { IsJustified R-Rules.computes store.now slot result }
+    ensures finds { FindsInputs R-Rules.presumes R-Rules.names store.now (slot, result) }
+    panics_only_if { ((call : _) × (key : _) × (old : _) × (new : _) × R-Rules.is_unchanged-allows call key old new panic) ⊎ ((call : _) × (it : _) × R-Value-Drop.drop-allows call it panic) }
+{
+    let key = store.key(slot);
+    if let Some(old) = store.memo(slot)
+        && R::is_unchanged(key, old.value.contents(), &value)
+    {
+        return Outcome::Unchanged { log };
+    }
+    Outcome::Changed {
+        value: Boxed::new(value),
+        log,
+    }
+}
+
+/// Goes through the reads in order, since after one changes the query may not want the rest.
+fn check_reads<K: QueryKey, V: Drop>(store: &Entries<K, V>, slot: SlotId) -> Color
+    requires reads { HasAllReads store.now }
+    requires exists { HasSlot store.now slot }
+    ensures green { result ≡ Color.Green → IsGreen store.now slot }
+    ensures unknown { (read : ℕ) → result ≡ Color.Unknown read → IsStale store.now read }
+    panics_only_if { ⊥ }
+{
+    let Some(memo) = store.memo(slot) else {
+        return Color::Red;
+    };
+    let Origin::Query { verified_at, log } = &memo.origin else {
+        return Color::Red;
+    };
+    let Some(reads) = log.slots() else {
+        return Color::Red;
+    };
+
+    for &read in reads {
+        let Some(current) = store.current(read) else {
+            // A query that prefetches will stop at this read too, but ask for the rest with it.
+            return if log.prefetched() {
+                Color::Red
+            } else {
+                Color::Unknown(read)
+            };
+        };
+        if current.changed_at > *verified_at {
+            return Color::Red;
+        }
+    }
+    Color::Green
+}

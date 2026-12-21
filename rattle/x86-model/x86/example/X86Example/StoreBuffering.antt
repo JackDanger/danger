@@ -1,0 +1,207 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Each of two processors stores to one address and loads from the other. Both may load 0.
+use X86.Base.Bits
+use X86.Base.Bits.{Bits, Byte}
+use X86.Base.Size.{Size16To32}
+use X86.Base.Table
+use X86.Chip.Standing.{Vendor-profile}
+use X86.Config.Config.{Config, CpuModel, Vendor-signature}
+use X86.Config.Config.Vendor.{intel}
+use X86.Config.Vmx.{VmxSupport-absent}
+use X86.Exec.Run.{Interp-run, Interp-scheduleBy, Schedule}
+use X86.Init.{
+  Fin, List, Nat, [], addNat, divNat, eqNat, false, mulNat, none, refl, subNat, true, if◌then◌else◌,
+  ◌#◌, ◌*◌, ◌+◌, ◌-◌, ◌/◌, ◌==◌, ◌^◌, ◌∷◌, ◌≡◌,
+}
+use X86.Isa.{x86Isa}
+use X86.Machine.Machine.{X86Machine}
+use X86.Machine.Memory
+use X86.Machine.Mmu
+use X86.Machine.Outcome.{Lts-EndsIn, Machine-outcome, Outcome}
+use X86.Machine.Outcome.Outcome.{halted}
+use X86.Machine.Processor.{Status}
+use X86.Model.{x86}
+use X86.Proofs.Interp.{Interp-run_endsIn}
+use X86.State.Apic
+use X86.State.Cet
+use X86.State.Control.{
+  Cr0-ofBits, Cr3-ofBits, Cr4-ofBits, Efer-known, Flags-ofBits, SystemFlags-ofBits,
+}
+use X86.State.Debug
+use X86.State.Fred
+use X86.State.Mxcsr
+use X86.State.Regs.{HiddenRegs-initial, Regs, eqGpr}
+use X86.State.Regs.Gpr.{rax, rbx, rcx}
+use X86.State.Segment
+use X86.State.Segment.{Selector-null, Selector-ofBits, Star-ofBits, SystemSegment-empty, ring0}
+use X86.State.Tiles
+use X86.State.Uintr
+use X86.State.Virt
+use X86.State.X87
+use X86.Std.List
+
+-- An Intel processor with no optional feature. It is too small to be `Config.Valid`.
+processor : Fin 2 → CpuModel
+processor i = record {
+  vendor = intel;
+  cpuid = λ leaf _.
+      if leaf == 0
+      then record { eax = 1 # 32; ebx = Vendor-signature intel; ecx = 0 # 32; edx = 0 # 32 }
+      else if leaf == 1
+      then record { eax = 0 # 32; ebx = (i.val * 2 ^ 24) # 32; ecx = 0 # 32; edx = 0 # 32 }
+      else record { eax = 0 # 32; ebx = 0 # 32; ecx = 0 # 32; edx = 0 # 32 };
+  result = λ _ w _. 0 # w;
+  lacksMsr = λ _. false;
+  features = λ _. false;
+  vmx = VmxSupport-absent;
+}
+
+config : Config 2
+config = record {
+  cpu = processor;
+  topology = record { core = λ i. i.val; socket = λ _. 0 };
+  msrScope = λ _. none;
+  ramPage = λ p. p == 0;
+  profile = Vendor-profile intel;
+}
+
+-- `mov byte [ebx], 1; mov al, [ecx]; hlt`
+code : List Byte
+code = [ 0xC6 # 8, 0x03 # 8, 1 # 8, 0x8A # 8, 0x01 # 8, 0xF4 # 8 ]
+
+-- The address to which processor `i` stores.
+abbrev address : Nat → Bits 64
+address i = (0x100 + 0x100 * i) # 64
+
+-- Ring 0 in 32-bit protected mode, without paging.
+registers : Fin 2 → Regs
+registers i =
+    let d = Segment.flatData (Selector-ofBits (0x10 # 16)) ring0 in
+    record {
+      user = record {
+        gpr =
+            Table.set (Table.set (Table.const (0 # 64)) rbx (address i.val)) rcx
+              (address (1 - i.val));
+        vec = Table.const (0 # 512);
+        mask = Table.const (0 # 64);
+        rip = 0 # 64;
+        flags = Flags-ofBits (0 # 64);
+        systemFlags = SystemFlags-ofBits (0 # 64);
+        mxcsr = Mxcsr.initial;
+        pkru = 0 # 32;
+        ssp = 0 # 64;
+        x87 = X87.initial;
+        tiles = Tiles.initial;
+        cs = Segment.flatCode32 (Selector-ofBits (8 # 16)) ring0;
+        ss = d;
+        ds = d;
+        es = d;
+        fs = d;
+        gs = d;
+      };
+      system = record {
+        ldtr = SystemSegment-empty (Selector-null ring0);
+        tr = record {
+          toSystemSegment = record {
+            selector = Selector-null ring0;
+            table = record { base = 0 # 64; limit = 0xFFFF # 32 };
+            accessRights = 0x8B # 16;
+          };
+          size = Size16To32.b32;
+        };
+        gdtr = record { base = 0 # 64; limit = 0 # 16 };
+        idtr = record { base = 0 # 64; limit = 0 # 16 };
+        cpl = ring0;
+        cr0 = Cr0-ofBits (0x11 # 64);
+        cr2 = 0 # 64;
+        cr3 = Cr3-ofBits (0 # 64);
+        cr4 = Cr4-ofBits (0 # 64);
+        cr8 = 0 # 4;
+        xcr0 = record {
+          x87 = true;
+          sse = false;
+          avx = false;
+          bndregs = false;
+          bndcsr = false;
+          opmask = false;
+          zmmHi256 = false;
+          hi16Zmm = false;
+          pkru = false;
+          tilecfg = false;
+          tiledata = false;
+          apx = false;
+        };
+        efer = Efer-known (0 # 64);
+        debug = Debug.initial;
+        xss = 0 # 64;
+        xfd = 0 # 64;
+        xfdErr = 0 # 64;
+        pkrs = 0 # 32;
+        uintr = Uintr.initial;
+        pasid = 0 # 64;
+        userMsrCtl = 0 # 64;
+        star = Star-ofBits (0 # 64);
+        lstar = 0 # 64;
+        cstar = 0 # 64;
+        fmask = 0 # 64;
+        kernelGsBase = 0 # 64;
+        sysenter = record { cs = Selector-null ring0; rsp = 0 # 64; rip = 0 # 64; spare = 0 # 16 };
+        tscAux = 0 # 32;
+        tscAdjust = 0 # 64;
+        cet = Cet.initial;
+        fred = Fred.initial;
+        virt = Virt.initial;
+        pat = 0x0007040600070406 # 64;
+      };
+      hidden = HiddenRegs-initial;
+    }
+
+start : X86Machine 2
+start = record {
+  processors = Table.ofFn λ i. record {
+    mmu = Mmu.empty;
+    regs = registers i;
+    status = Status.ready;
+    apic = Apic.idle;
+    readAhead = none;
+  };
+  mem = Memory.initial (Table.ofFn λ a. List.getD code a (0 # 8));
+  platform = record {
+    msr = Table.const (Table.const (0 # 64));
+    time = Table.const 0;
+    inFlight = [];
+    shootdowns = [];
+  };
+}
+
+-- The processors swap every `turn` steps.
+abbrev schedule : Nat → Schedule 2
+schedule turn =
+    Interp-scheduleBy config
+      λ step. record { processor = step / turn; background = none; value = 0 }
+
+abbrev loaded : X86Machine 2 → List Nat
+loaded s =
+    List.map (λ i. Bits.toNat (Table.get (Table.get s.processors i).regs.gpr rax)) (List.finRange 2)
+
+-- The outcome and the two values loaded.
+result : Nat → Outcome × List Nat
+result turn =
+    let final = Interp-run x86Isa config (schedule turn) 0 1000 start in
+    (Machine-outcome final, loaded final)
+
+inOrder : result 100 ≡ (halted, [ 0, 1 ])
+unfolding result start registers code config processor X86.Proofs.Unfold.all
+inOrder = refl
+
+swapping : result 1 ≡ (halted, [ 0, 0 ])
+unfolding result start registers code config processor X86.Proofs.Unfold.all
+swapping = refl
+
+-- The `swapping` run is a run of the machine.
+bothZero : (t : X86Machine 2) × Lts-EndsIn (x86 config) start t halted × (loaded t ≡ [ 0, 0 ])
+unfolding result
+bothZero = (Interp-run x86Isa config (schedule 1) 0 1000 start,
+    ((Interp-run_endsIn x86Isa config (schedule 1) 0 1000 start).0, λ i. (swapping i).0),
+    λ i. (swapping i).1)

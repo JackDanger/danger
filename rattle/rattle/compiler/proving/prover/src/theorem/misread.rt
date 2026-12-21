@@ -1,0 +1,255 @@
+// Copyright 2026 Anthropic PBC
+// SPDX-License-Identifier: Apache-2.0
+
+//! What a reader would take for something else in an axiom's clauses, which no body tests.
+
+use base::Name;
+use descriptions::type_after;
+use std::collections::BTreeSet;
+use types::{Head, HeadRef, ItemKind, Items, LangItem, TypeRef};
+
+const SEPARATORS: &str = " \t\r\n()[]{}⦃⦄,;|";
+
+/// This checks only the text, comments included.
+#[never_panics]
+pub(super) fn misreading(clauses: &[String], parameters: &[Name], items: &Items) -> Option<String> {
+    let constants = constant_names(items);
+    for text in clauses {
+        for pattern in &patterns_in(text) {
+            for word in pattern.split(|it: char| SEPARATORS.contains(it)) {
+                if constants.contains(word) {
+                    return Some(format!(
+                        "`{word}` in its contract isn't the constant of that name"
+                    ));
+                }
+            }
+        }
+        for word in text.split(|it: char| SEPARATORS.contains(it)) {
+            if let Some(problem) = problem_with(word, parameters) {
+                return Some(format!("`{word}` in its contract {problem}"));
+            }
+        }
+    }
+    None
+}
+
+#[never_panics]
+fn problem_with(word: &str, parameters: &[Name]) -> Option<&'static str> {
+    let first = word.split_once('.').map_or(word, |(it, _)| it);
+    let is_free = first != "_" && !parameters.iter().any(|it| it.as_str() == first);
+
+    if word.chars().any(|it| it == '«' || is_unseen(it)) {
+        Some("has an escaped name, or a character that doesn't show")
+    } else if is_free && imitates_a_parameter(first, parameters) {
+        Some("only looks like a parameter's name, or the result's")
+    } else if mixes_alphabets(word) {
+        Some("mixes alphabets")
+    } else {
+        None
+    }
+}
+
+/// What stands before each `↦`, from the last `|` or the bracket that it is in.
+#[never_panics]
+fn patterns_in(text: &str) -> Vec<String> {
+    // A comment could hide where one starts.
+    if text.contains('↦') && (text.contains("--") || text.contains("{-")) {
+        return vec![String::from(text)];
+    }
+
+    let (mut patterns, mut around, mut since) = (Vec::new(), Vec::new(), String::new());
+    for character in text.chars() {
+        match character {
+            '(' | '[' | '{' => around.push(std::mem::take(&mut since)),
+            ')' | ']' | '}' => {
+                let outer = around.pop().unwrap_or(String::new());
+                since = format!("{outer} {since} ");
+            }
+            '|' => since.clear(),
+            '↦' => patterns.push(std::mem::take(&mut since)),
+            _ => since.push(character),
+        }
+    }
+    patterns
+}
+
+/// Every crate's count, since a `use` may bring any.
+#[never_panics]
+fn constant_names(items: &Items) -> BTreeSet<&str> {
+    let mut names = BTreeSet::new();
+    for item in items.all() {
+        if let ItemKind::Const(_) | ItemKind::Static(_) | ItemKind::ThreadLocal(_) = item.kind() {
+            names.insert(bare(item.name()));
+        }
+    }
+    names
+}
+
+#[never_panics]
+fn imitates_a_parameter(word: &str, parameters: &[Name]) -> bool {
+    word != "result"
+        && (looks_like(word, "result") || parameters.iter().any(|it| looks_like(word, it.as_str())))
+}
+
+/// As `types` with a Cyrillic `у` does.
+#[never_panics]
+fn mixes_alphabets(word: &str) -> bool {
+    word.chars().any(passes_for_a_letter) && word.chars().any(|it| it.is_ascii_alphabetic())
+}
+
+/// But for outer underscores, and for letters of other alphabets.
+#[never_panics]
+fn looks_like(word: &str, name: &str) -> bool {
+    let (word, name) = (word.trim_matches('_'), bare(name).trim_matches('_'));
+    !name.is_empty()
+        && word.chars().count() == name.chars().count()
+        && word
+            .chars()
+            .zip(name.chars())
+            .all(|(this, that)| this == that || passes_for_a_letter(this))
+}
+
+/// Not a symbol like `ℕ`, nor a letter that looks like none of ASCII's.
+#[never_panics]
+fn passes_for_a_letter(character: char) -> bool {
+    !character.is_ascii()
+        && character.is_alphabetic()
+        && !matches!(character, '\u{2100}'..='\u{214f}')
+        && !"ΓΔΠΣΦΨΩβδεζθλμξπσφψ𝓁".contains(character)
+}
+
+#[never_panics]
+fn bare(name: &str) -> &str {
+    name.strip_prefix("r#").unwrap_or(name)
+}
+
+/// A soft hyphen, combining marks, and those that only join, direct or select.
+#[never_panics]
+fn is_unseen(character: char) -> bool {
+    matches!(
+        character,
+        '\u{ad}'
+            | '\u{300}'..='\u{36f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{202a}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+    )
+}
+
+/// A pattern or an equation that compares less than it seems to. `values` has the result and the parameters.
+#[never_panics]
+pub(super) fn empty_comparison(clause: &str, values: &[(&str, TypeRef<'_>)]) -> Option<String> {
+    let text = without_comments(clause);
+    for pattern in &patterns_in(&text) {
+        for word in pattern.split(|it: char| SEPARATORS.contains(it)) {
+            if word != "_" && values.iter().any(|it| bare(it.0) == word) {
+                return Some(
+                    format!("`{word}` in a pattern of its contract matches any value, so give it another name"),
+                );
+            }
+        }
+    }
+
+    // `(x.now).count` is one path.
+    let joined = text.replace(").", ".");
+    for side in joined.split(|it: char| matches!(it, '≡' | '≢')).skip(1) {
+        if let Some(path) = side
+            .split(|it: char| SEPARATORS.contains(it))
+            .find(|it| !it.is_empty() && *it != "Some")
+            && let Some((ty, entered)) = type_of(path, values)
+            && holds_a_cell(ty, &entered)
+        {
+            return Some(format!(
+                "its contract compares `{path}`, but a clause sees nothing inside a cell or an atomic, so compare only the other fields"
+            ));
+        }
+    }
+    None
+}
+
+#[never_panics]
+fn without_comments(text: &str) -> String {
+    let mut code = String::new();
+    for piece in text.split("{-") {
+        let outside = piece.split_once("-}").map_or(piece, |(_, it)| it);
+        for line in outside.lines() {
+            code.push_str(line.split_once("--").map_or(line, |(it, _)| it));
+            code.push('\n');
+        }
+    }
+    code
+}
+
+/// That of a path like `x.now.count`, or of as much of it as the declared types show. It comes with the structs
+/// that the path entered, whose arguments its type parameters stand for.
+#[never_panics]
+fn type_of<'a>(
+    path: &str,
+    values: &[(&str, TypeRef<'a>)],
+) -> Option<(TypeRef<'a>, Vec<TypeRef<'a>>)> {
+    let (first, steps) = path.split_once('.').unwrap_or((path, ""));
+    let (mut ty, mut entered) = (values.iter().find(|it| bare(it.0) == first)?.1, Vec::new());
+    for step in steps.split('.') {
+        let is_reference = matches!(ty.head(), Head::Reference(_));
+        let Some(inner) = type_after(ty, if is_reference { "now" } else { step }) else {
+            break;
+        };
+        if let Head::Named(_) = ty.head() {
+            entered.push(ty);
+        }
+        ty = inner;
+        while let Some(argument) = argument_for(ty, &entered) {
+            entered.pop();
+            ty = argument;
+        }
+    }
+    Some((ty, entered))
+}
+
+#[never_panics]
+fn argument_for<'a>(ty: TypeRef<'a>, entered: &[TypeRef<'a>]) -> Option<TypeRef<'a>> {
+    let Head::Parameter(index) = ty.head() else {
+        return None;
+    };
+    entered.last()?.children().nth(index as usize)
+}
+
+/// Only core's cells and atomics can be in an axiom's header.
+#[never_panics]
+fn holds_a_cell<'a>(whole: TypeRef<'a>, entered: &[TypeRef<'a>]) -> bool {
+    // A type's depth is how many of the entered structs it is inside.
+    let (mut pending, mut seen) = (vec![(whole, entered.len())], BTreeSet::new());
+    while let Some((ty, depth)) = pending.pop() {
+        if let Some(around) = entered.get(..depth)
+            && let Some(argument) = argument_for(ty, around)
+        {
+            pending.push((argument, depth.saturating_sub(1)));
+        }
+        match ty.head_ref() {
+            HeadRef::Plain(Head::Pointer { .. }) => continue,
+            HeadRef::Named(data)
+                if let Some(LangItem::NonNull | LangItem::PhantomData) = data.item().lang() =>
+                continue,
+            HeadRef::Named(data) if seen.insert(data.id()) => {
+                let path = data.item().path().as_str();
+                if path.starts_with("core::cell::") || path.starts_with("core::sync::") {
+                    return true;
+                }
+
+                // Depth 0 skips the fields' type parameters, since the arguments are searched below.
+                for (_, fields) in data.variants() {
+                    for field in fields {
+                        pending.push((field, 0));
+                    }
+                }
+            }
+            _ => {}
+        }
+        for child in ty.children() {
+            pending.push((child, depth));
+        }
+    }
+    false
+}

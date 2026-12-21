@@ -1,0 +1,119 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- Shifts, single bits, counts, BMI1 and BMI2: the value each gives and the flags it leaves.
+from Prim.Native.Nat use min, suc, zero, ℕ, ◌%◌, ◌-◌
+from Rattle.x64.specs.Flags use Flags, blank, by_result, forget, known, undefined, word
+from Rattle.x64.specs.Instr use shift_op
+use Rattle.x64.specs.Syntax as X
+from Rattle.x64.types use BitOp, BitsOp, ShiftOp, ThreeOp
+from RattleLanguage.Options use only_if
+from RattleLemmas.Tests use differ
+from RattleLemmas.Widths use Width, bits
+from X86.Arith.Scalar use
+    BlsOp-apply, BlsOp-carry, BtOp-apply, Half-zeros, ShiftOp-apply, resultFlags
+from X86.Base.Bits use Bits, bit, msb, ofNat, onePositions, pdep, pext, toNat
+from X86.State.Control use Flag
+from X86.Std.BitVec use ~~~◌, ◌&&&◌, ◌>>>◌
+from X86.Std.List use length
+from X86.Syntax.Operand use Half
+from native.Bool use eqb, ltb
+from std.Bool use Bool, false
+from std.List use [], ◌∷◌
+from std.Option use Option, some
+
+-- ---- shifts and rotates, by a count that is already masked
+
+-- A rotate by the width or more has no bytes; it is taken to change nothing.
+abbrev pub capped : ShiftOp → Width → ℕ → ℕ
+capped ShiftOp.Rol w c = min c (bits w)
+capped _ w c = c
+
+unfoldable pub shift_val : ShiftOp → Width → ℕ → ℕ → ℕ
+shift_val op w a c = toNat (ShiftOp-apply (word w a) (capped op w c) (shift_op op))
+
+unfoldable pub rorx_val : Width → ℕ → ℕ → ℕ
+rorx_val w a c = toNat (ShiftOp-apply (word w a) c X.ShiftOp.ror)
+
+-- CF after a shift of a to x by c
+unfoldable pub moved_out : {n : ℕ} → ShiftOp → Bits n → Bits n → ℕ → Option Bool
+moved_out ShiftOp.Rol a x c = some (bit x 0)
+moved_out {n} ShiftOp.Shl a x c = only_if (ltb c n) (bit a (n - c))
+moved_out {n} ShiftOp.Shr a x c = only_if (ltb c n) (bit a (c - 1))
+moved_out {n} ShiftOp.Sar a x c = some (bit a (min (c - 1) (n - 1)))
+
+abbrev pub rotated : Flags → Option Bool → Option Bool → Flags
+rotated f c o = record f { cf = c; of = o }
+
+-- a rotate keeps PF, ZF and SF
+abbrev pub after_shift : {n : ℕ} → ShiftOp → Bits n → Flags → Flags
+after_shift ShiftOp.Rol x f = f
+after_shift _ x f = known (resultFlags x blank)
+
+abbrev pub shifted : {n : ℕ} → ShiftOp → Bits n → ℕ → Flags → Flags
+shifted op a c f =
+    let x = ShiftOp-apply a c (shift_op op) in
+    rotated (after_shift op x f) (moved_out op a x c) (only_if (eqb c 1) (differ (msb a) (msb x)))
+
+unfoldable pub shift_flags : ShiftOp → Width → ℕ → ℕ → Flags → Flags
+shift_flags op w a zero f = f
+shift_flags op w a (suc k) f = shifted op (word w a) (suc k) f
+
+-- ---- one bit, at a place k below the width
+
+unfoldable pub bit_val : BitOp → Width → ℕ → ℕ → ℕ
+bit_val BitOp.Test w a k = toNat (word w a)
+bit_val BitOp.Set w a k = toNat (BtOp-apply (word w a) k X.BtOp.bts)
+bit_val BitOp.Flip w a k = toNat (BtOp-apply (word w a) k X.BtOp.btc)
+
+abbrev pub bit_flags : Width → ℕ → ℕ → Flags
+bit_flags w a k = record undefined { cf = some (bit (word w a) k) }
+
+-- ---- counts, the lowest set bit, and fields
+
+unfoldable pub bits_word : {n : ℕ} → BitsOp → Bits n → Bits n
+bits_word {n} BitsOp.Popcnt x = ofNat n (length (onePositions x))
+bits_word {n} BitsOp.Lzcnt x = ofNat n (Half-zeros x Half.high)
+bits_word {n} BitsOp.Tzcnt x = ofNat n (Half-zeros x Half.low)
+bits_word BitsOp.Blsi x = BlsOp-apply x X.BlsOp.blsi
+bits_word BitsOp.Blsr x = BlsOp-apply x X.BlsOp.blsr
+
+unfoldable pub bits_val : BitsOp → Width → ℕ → ℕ
+unfolding bits_word
+bits_val op w a = toNat (bits_word op (word w a))
+
+abbrev pub no_parity : {n : ℕ} → Bits n → Bool → Flags
+no_parity x c = forget [ Flag.pf ] (by_result x (some c) (some false))
+
+abbrev pub counted : {n : ℕ} → Bits n → Half → Flags
+counted x from = record undefined {
+  cf = some (eqb (toNat x) 0);
+  zf = some (eqb (Half-zeros x from) 0);
+}
+
+abbrev pub lowest : {n : ℕ} → Bits n → X.BlsOp → Flags
+lowest x op = no_parity (BlsOp-apply x op) (BlsOp-carry x op)
+
+unfoldable pub bits_flags : BitsOp → Width → ℕ → Flags
+bits_flags BitsOp.Popcnt w a = record (known blank) { zf = some (eqb (toNat (word w a)) 0) }
+bits_flags BitsOp.Lzcnt w a = counted (word w a) Half.high
+bits_flags BitsOp.Tzcnt w a = counted (word w a) Half.low
+bits_flags BitsOp.Blsi w a = lowest (word w a) X.BlsOp.blsi
+bits_flags BitsOp.Blsr w a = lowest (word w a) X.BlsOp.blsr
+
+-- x is r/m, and y the register that VEX names
+unfoldable pub three_word : {n : ℕ} → ThreeOp → Bits n → Bits n → Bits n
+three_word ThreeOp.Andn x y = ~~~ y &&& x
+three_word ThreeOp.Pdep x y = pdep y x
+three_word ThreeOp.Pext x y = pext y x
+three_word {n} ThreeOp.Shlx x y = ShiftOp-apply x (toNat y % n) X.ShiftOp.shl
+three_word {n} ThreeOp.Shrx x y = ShiftOp-apply x (toNat y % n) X.ShiftOp.shr
+three_word {n} ThreeOp.Sarx x y = ShiftOp-apply x (toNat y % n) X.ShiftOp.sar
+
+unfoldable pub three_val : ThreeOp → Width → ℕ → ℕ → ℕ
+unfolding three_word
+three_val op w a b = toNat (three_word op (word w a) (word w b))
+
+unfoldable pub three_flags : ThreeOp → Width → ℕ → ℕ → Flags → Flags
+three_flags ThreeOp.Andn w a b f = no_parity (three_word ThreeOp.Andn (word w a) (word w b)) false
+three_flags _ w a b f = f

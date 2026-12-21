@@ -1,0 +1,731 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What happens after a statement, and the invariant of the simulation.
+--
+-- The invariant can't mention `Reaches`, whose goal mentions the invariant. So it describes the rest
+-- of the function by the code that surrounds a statement.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌-◌, ◌<◌, ◌≤◌
+from Rattle.assembler.specs.Assembler use Binds, Label, Placement, RefersToLabel, label_address
+from Rattle.assembler.specs.Follows use Shows
+from Rattle.assembler.specs.Lemmas.Running use
+    Goal, forget_step, label_is_low, run_jump, same_address, state_of, take_step, the_processor
+from Rattle.assembler.specs.Loaded use Linked
+from Rattle.assembler.specs.Machine use Core, set_register
+from Rattle.x64_refinement.specs.Convention use padded
+from Rattle.x64_refinement.specs.Instructions use Jump, Rsp
+from Rattle.x64_refinement.specs.Internal.Call use Leave
+from Rattle.x64_refinement.specs.Internal.Frame use
+    ShapeId, deeper, fixed_repr, home, local_repr, type_repr
+from Rattle.x64_refinement.specs.Internal.Intrinsic use TakeAnswer
+from Rattle.x64_refinement.specs.Internal.Nesting use ExitCode, ExitTarget, Nesting, RestoreRsp
+from Rattle.x64_refinement.specs.Internal.Statement use BodyCode, StatementCode
+from Rattle.x64_refinement.specs.Internal.Statement.Placed use CopyTo, GoesBehind, temporary
+from Rattle.x64_refinement.specs.Internal.Uses use body_uses
+from Rattle.x64_refinement.specs.Internal.Witness use Detour, Detours, LeaveScope
+from Rattle.x64_refinement.specs.Lemmas.Activation use
+    Activation, At, EndsOwnCall, Heap, Shared, along, at_address, frame_base, go_jump, passed,
+    runner_of, stack_limit, the_context, unless_fault, world_at
+from Rattle.x64_refinement.specs.Lemmas.Calls.Results use AfterCall
+from Rattle.x64_refinement.specs.Lemmas.Changes use AreNamed, IsInside
+from Rattle.x64_refinement.specs.Lemmas.Control.Exits use CanExit, Exits, run_restore
+from Rattle.x64_refinement.specs.Lemmas.Control.Inner use local_count
+from Rattle.x64_refinement.specs.Lemmas.Control.Scopes use rescoped
+from Rattle.x64_refinement.specs.Lemmas.Control.Stages use
+    Base, Stage, at_stage, base_of, restaged, stage_of
+from Rattle.x64_refinement.specs.Lemmas.Control.Storage use aiming, at_root, run_free
+from Rattle.x64_refinement.specs.Lemmas.Control.WithStorage use Inside, inner_frames, inner_scope
+from Rattle.x64_refinement.specs.Lemmas.Control.Witness use OpenedAt, run_leave_scope
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.Assignment use assigning
+from Rattle.x64_refinement.specs.Lemmas.Intrinsics.FetchLoop use IsAtHead, MayGoRound
+from Rattle.x64_refinement.specs.Lemmas.Invariant use
+    IsFrame, IsScope, Ready, Scope, kept, result_local
+from Rattle.x64_refinement.specs.Lemmas.Prologue.Return use IsToReturn, still_to_return
+from RattleDenotation.Context use has_type
+from RattleDenotation.Denotation use
+    Flow, after_block, after_iteration, after_scope, and_then, exiting, normally, only_first,
+    or_fault, reserving, returned_value, returning, run_action, run_body, run_statement
+use RattleDenotation.Expressions
+from RattleDenotation.Expressions use Locals, end_storage
+from RattleDenotation.Operations use Call, Op, end_of_scope, for_tables, on_memory, reserve
+from RattleDenotation.Tables use late_method
+from RattleFunction.Frames use Frame, storage_frame
+from RattleFunction.Function use BothMoved, CallsThen
+from RattleFunction.Proofs.Frame use Slots, with_slot_elsewhere
+from RattleFunction.Simulation use State, arrives
+from RattleInstances.Thread use chooses, reserves
+from RattleLanguage.MemoryOp use free_stack
+from RattleLanguage.Options use is_some
+from RattleLanguage.Proofs.Options use bind_found
+use RattleLanguage.Syntax as Mir
+from RattleLanguage.Syntax use Body, Local, Operand, Statement, Ty, local_types, ◌⨾◌
+from RattleLanguage.Value use BlockId, Value, ptr, unit
+from RattleMachine.Thread use Computation
+from RattleMemory.Memory use Block, pointer_into
+from RattleTrees.Node use Node, choose, fin, ◌⊕◌
+from RattleTrees.Proofs.Tree use again, bind_assoc, node-bind, pure-bind, step-bind
+from RattleTrees.Tree use Tree, node, pure, ◌>>=◌
+from native.List use get_elem?
+from std.Bool use false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, subst, subst⁻¹, sym, ◌∙◌, ◌≡◌
+
+mod _ (at : Placement) (this : Activation at.image) where
+  abbrev pub body_tree : Body → Locals → Tree (Op ⊕ Call) Flow
+  body_tree = run_body (the_context this) (local_types this.plan.f)
+
+  abbrev pub statement_tree : Statement → Locals → Tree (Op ⊕ Call) Flow
+  statement_tree = run_statement (the_context this) (local_types this.plan.f)
+
+  abbrev pub reserved_tree : Statement → Locals → Tree (Op ⊕ Call) Flow
+  reserved_tree statement locals =
+      reserving (is_some (late_method statement)) for_tables (statement_tree statement locals)
+
+  abbrev pub turn_of : Body → Locals → Tree (Op ⊕ Call) (Locals ⊎ Flow)
+  turn_of body locals = body_tree body locals >>= λ flow. pure (after_iteration flow)
+
+  -- Where in its function a statement runs.
+  pub record Position : Type 0 where
+    pub scope : Scope this
+    pub frames : List Frame
+    pub exits : Exits
+
+  abbrev pub with_exit : Label → Position → Position
+  with_exit label here = record here { exits = (label, here.scope.bottom) ∷ here.exits }
+
+  abbrev pub in_storage :
+      (here : Position) (ty : Ty) (saved : Option ℕ) → Inside here.scope ty saved → Position
+  in_storage here _ _ it = record here {
+    scope = inner_scope it;
+    frames = inner_frames it here.frames;
+  }
+
+  -- Code that was written for this nesting, and needs these names, can run here.
+  -- Around a call whose result the next statement returns.
+  abbrev pub for_result : Local → Position → Position
+  for_result local here = record {
+    scope = record here.scope { outcome = some local };
+    frames = here.frames;
+    exits = [];
+  }
+
+  pub record Fits (here : Position) (nesting : Nesting) (names : List Statement) : Type 0 where
+    pub has_depth : here.scope.depth ≡ nesting.depth
+    pub can_exit : CanExit here.scope nesting.targets nesting.allocations here.exits
+    pub is_running : IsInside this here.frames
+    pub are_named : AreNamed this names
+    pub keeps_spares : this.lends ≡ false
+    pub has_outcome : here.scope.outcome ≡ result_local this.plan
+
+  -- The code is about to return a value. It may be in a scope that MIR has left.
+  pub record Returns (blocks : Slots) (value : Value) (shared : Shared) (pc : ℕ) (s : Core)
+      : Type 0 where
+    pub stage : Stage (base_of this)
+    pub scope : Scope (restaged this stage)
+    pub source : Option Operand
+    pub locals : Locals
+    pub end : ℕ
+    pub rsp : ℕ
+    pub has_blocks : scope.blocks ≡ blocks
+    pub same_typing :
+        has_type (the_context (restaged this stage)) value stage.plan.f.result
+        ≡ has_type (the_context this) value this.plan.f.result
+    pub code : IsToReturn at (restaged this stage) locals value shared pc end s source
+    pub ready : Ready scope rsp locals shared (kept s)
+
+  -- Where the code is when MIR leaves a statement. It has still to jump, or to return.
+  abbrev pub Leaves : Position → (to : ℕ) → Flow → Shared → (pc : ℕ) → Core → Type 0
+  Leaves here to (normally locals) shared pc s =
+      (to ≡ pc) × Ready here.scope here.scope.bottom locals shared (kept s)
+  Leaves here _ (exiting count locals) shared pc s =
+      (label : Label) × (end : ℕ) × (get_elem? here.exits count ≡ some (label, s.register Rsp))
+      × RefersToLabel Jump label at pc end
+      × Ready here.scope here.scope.bottom locals shared
+          (record (kept s) { rsp = here.scope.bottom })
+  Leaves here _ (returning value) shared pc s = Returns here.scope.blocks value shared pc s
+
+  abbrev pub Continues :
+      Goal (runner_of this.host) → Position → (to : ℕ) (rest : Flow → Computation) → Type 0
+  Continues goal here to rest =
+      (flow : Flow) (h : Heap) (pc : ℕ) (s : Core)
+      → Leaves here to flow h.shared pc s
+      → At (aiming this goal here.frames) (rest flow) h pc s
+
+  abbrev pub GoesTo : (from to : ℕ) → Type 0
+  GoesTo from to =
+      (to ≡ from)
+      ⊎ ((label : Label) × (end : ℕ) × (to ≡ label_address at label)
+          × RefersToLabel Jump label at from end)
+
+abbrev pub exits_to : (rsp : ℕ) → List ExitTarget → Exits
+exits_to rsp = map λ (target : ExitTarget). (target.label, rsp)
+
+abbrev pub in_scope :
+    (at : Placement) (this : Activation at.image) (here : Position at this)
+    {stage : Stage (base_of this)}
+    → OpenedAt here.scope stage
+    → List ExitTarget
+    → (size : ℕ) → Position at (restaged this stage)
+in_scope _ _ here it targets size = record {
+  scope = it.inner;
+  frames = storage_frame size 0 ∷ here.frames;
+  exits = exits_to it.inner.bottom targets;
+}
+
+abbrev pub scope_ending :
+    {linked : Linked} → Activation linked → (rest : Flow → Computation) → Flow → Computation
+scope_ending this rest flow =
+    reserving true end_of_scope (pure (after_scope (local_count this) flow)) >>= rest
+
+mod _ (at : Placement) (base : Base at.image) where
+  pub data ContinuationIn
+      : (stage : Stage base)
+        → Position at (at_stage base stage)
+        → (to : ℕ) (rest : Flow → Computation) → Type 0 where
+    function_ends : {stage : Stage base} (scope : Scope (at_stage base stage)) (to : ℕ)
+        → ((id : BlockId) → scope.blocks id ≡ none)
+        → ContinuationIn stage
+            (record { scope = scope; frames = base.start.frames; exits = [] })
+            to
+            λ flow.
+              or_fault (returned_value (the_context (at_stage base stage)) stage.plan.f.result flow)
+    body_follows :
+        {stage : Stage base} (here : Position at (at_stage base stage)) (nesting : Nesting)
+        (body : Body) (from to : ℕ) (rest : Flow → Computation)
+        → BodyCode stage.plan nesting body at from to
+        → Fits at (at_stage base stage) here nesting (body_uses body)
+        → ContinuationIn stage here to rest
+        → ContinuationIn stage here from
+            λ flow. and_then (body_tree at (at_stage base stage) body) flow >>= rest
+    return_follows :
+        {stage : Stage base} (here : Position at (at_stage base stage)) (local : Local)
+        (last : Body) (from end to : ℕ) (rest : Flow → Computation)
+        → Leave at from end
+        → ContinuationIn stage here to rest
+        → ContinuationIn stage (for_result at (at_stage base stage) local here) from λ flow.
+          and_then (body_tree at (at_stage base stage) (Mir.return (Mir.copy local) ⨾ last)) flow
+          >>= rest
+    goes_on :
+        {stage : Stage base} (here : Position at (at_stage base stage)) (from to : ℕ)
+        (rest : Flow → Computation)
+        → GoesTo at (at_stage base stage) from to
+        → ContinuationIn stage here to rest
+        → ContinuationIn stage here from rest
+    block_ends :
+        {stage : Stage base} (here : Position at (at_stage base stage)) (label : Label)
+        (from to : ℕ) (rest : Flow → Computation)
+        → Binds label at from to
+        → ContinuationIn stage here to rest
+        → ContinuationIn stage
+            (with_exit at (at_stage base stage) label here)
+            from
+            λ flow. pure (after_block flow) >>= rest
+    turn_ends :
+        {stage : Stage base} (here : Position at (at_stage base stage)) (nesting : Nesting)
+        (body : Body) (from to : ℕ) (rest : Flow → Computation)
+        (code : StatementCode stage.plan nesting (Mir.loop body) at from to)
+        → Fits at (at_stage base stage) here nesting (body_uses body)
+        → ContinuationIn stage here to rest
+        → ContinuationIn stage
+            (with_exit at (at_stage base stage) code.label here)
+            code.code.rest.middle
+            λ flow. again (turn_of at (at_stage base stage) body) (after_iteration flow) >>= rest
+    storage_ends :
+        {stage : Stage base} (here : Position at (at_stage base stage)) (ty : Ty) (saved : Option ℕ)
+        (it : Inside here.scope ty saved) (from to : ℕ) (rest : Flow → Computation)
+        → RestoreRsp saved at from to
+        → ContinuationIn stage here to rest
+        → ContinuationIn stage (in_storage at (at_stage base stage) here ty saved it) from λ flow.
+          (run_action (
+              end_storage
+                (the_context (at_stage base stage))
+                ty
+                (ptr (pointer_into it.id it.address)))
+            >>= λ _. pure flow)
+          >>= rest
+    scope_ends :
+        {stage : Stage base} (here : Position at (at_stage base stage)) (nesting : Nesting)
+        (inside : Stage base) (it : OpenedAt here.scope inside) (targets : List ExitTarget)
+        (size first last from to : ℕ) (rest : Flow → Computation)
+        → Detours nesting 0 targets at first last
+        → LeaveScope nesting.depth at from to
+        → Fits at (at_stage base stage) here nesting []
+        → ContinuationIn stage here to rest
+        → ContinuationIn inside
+            (in_scope at (at_stage base stage) here it targets size)
+            from
+            (scope_ending (at_stage base stage) rest)
+
+  pub data InvariantOf : State (the_processor (runner_of base.host)) → Type 0 where
+    at_loop :
+        {stage : Stage base} (here : Position at (at_stage base stage)) (nesting : Nesting)
+        (body : Body) (from to : ℕ) (rest : Flow → Computation)
+        → StatementCode stage.plan nesting (Mir.loop body) at from to
+        → Fits at (at_stage base stage) here nesting (body_uses body)
+        → ContinuationIn stage here to rest
+        → (locals : Locals) (h : Heap) (s : Core) (registers : base.host.chip.Registers)
+          (steps instructions : ℕ)
+        → Shows base.host.chip registers from s
+        → Ready here.scope here.scope.bottom locals h.shared (kept s)
+        → InvariantOf (
+            state_of
+              (world_at
+                (at_stage base stage)
+                here.frames
+                (statement_tree at (at_stage base stage) (Mir.loop body) locals >>= rest)
+                h)
+              registers s.bytes steps instructions)
+    at_retry :
+        {stage : Stage base} (here : Position at (at_stage base stage)) (target : Local)
+        (middle to : ℕ) (rest : Flow → Computation)
+        → TakeAnswer stage.plan (local_repr stage.plan target) target at middle to
+        → ContinuationIn stage here to rest
+        → (locals : Locals) (tree : Computation) (h : Heap) (pc : ℕ) (s : Core)
+          (registers : base.host.chip.Registers) (steps instructions : ℕ)
+        → Shows base.host.chip registers pc s
+        → IsAtHead at here.scope locals middle
+            (assigning (at_stage base stage) locals target rest)
+            tree h.shared pc s
+        → InvariantOf (
+            state_of
+              (world_at (at_stage base stage) here.frames tree h)
+              registers s.bytes steps instructions)
+    after_a_call :
+        {stage : Stage base} (here : Position at (at_stage base stage)) (to : ℕ)
+        (rest : Flow → Computation) (now : State (the_processor (runner_of base.host)))
+        → ContinuationIn stage here to rest
+        → AfterCall at here.scope none here.frames to rest now
+        → InvariantOf now
+    after_a_call_aside :
+        {stage : Stage base} (here : Position at (at_stage base stage)) (local pointer : Local)
+        (ty : Ty) (size : ℕ) (shape : ShapeId) (last : Body) (from to : ℕ)
+        (rest : Flow → Computation) (now : State (the_processor (runner_of base.host)))
+        → GoesBehind stage.plan here.scope.depth local pointer ty (Mir.copy local)
+          × (type_repr stage.plan local ≡ fixed_repr size shape)
+          × (16 < size)
+          × (deeper here.scope.depth (padded size) 8 ≤ stage.plan.greatest_depth)
+          × (here.scope.outcome ≡ result_local stage.plan)
+        → CopyTo (home stage.plan pointer) size (temporary here.scope.depth size) at from to
+        → ContinuationIn stage here to
+            (λ flow. and_then (body_tree at (at_stage base stage) last) flow >>= rest)
+        → AfterCall at here.scope
+            (some
+              (local, frame_base (at_stage base stage) - deeper here.scope.depth (padded size) 8))
+            here.frames from
+            (λ flow.
+              and_then
+                (body_tree at
+                  (at_stage base stage)
+                  (Mir.store (Mir.deref (Mir.copy pointer) ty) (Mir.copy local) ⨾ last))
+                flow
+              >>= rest)
+            now
+        → InvariantOf now
+
+  -- What `Simulation` asks for, from a state where the invariant holds.
+  abbrev pub goal_in : State (the_processor (runner_of base.host)) → Goal (runner_of base.host)
+  goal_in origin =
+      let processor = the_processor (runner_of base.host) in
+      record {
+        Holds = λ next.
+            EndsOwnCall base.host base.site base.start next
+            ⊎ (BothMoved processor base.host.setting origin next
+                × (InvariantOf next ⊎ CallsThen processor base.host.setting InvariantOf next));
+        steps = origin.steps;
+        instructions = origin.instructions;
+      }
+
+mod _ (at : Placement) (this : Activation at.image) where
+  abbrev pub Continuation : Position at this → (to : ℕ) (rest : Flow → Computation) → Type 0
+  Continuation = ContinuationIn at (base_of this) (stage_of this)
+
+  abbrev pub Invariant : State (the_processor (runner_of this.host)) → Type 0
+  Invariant = InvariantOf at (base_of this)
+
+  abbrev pub goal_from : State (the_processor (runner_of this.host)) → Goal (runner_of this.host)
+  goal_from = goal_in at (base_of this)
+
+detour_at :
+    (at : Placement) (nesting : Nesting) (rsp : ℕ) (targets : List ExitTarget)
+    (first count from to : ℕ) (label : Label) (word : ℕ)
+    → Detours nesting first targets at from to
+    → get_elem? (exits_to rsp targets) count ≡ some (label, word)
+    → (whole : ℕ) × (start : ℕ) × (end : ℕ) × (whole ≡ first + count)
+      × Detour nesting whole label at start end
+detour_at _ _ _ [] _ _ _ _ _ _ _ found = absurd (cc only found)
+detour_at at nesting _ (target ∷ _) first zero _ to label _ code found = (first, code.code.middle,
+    to, omega only,
+    subst (λ it. Detour nesting first it at code.code.middle to) {x = target.label} (cc only found)
+      code.code.rest)
+detour_at at nesting rsp (_ ∷ others) first (suc count) from _ label word code found =
+    let (whole, start, end, is_whole, it) =
+      detour_at at nesting rsp others (suc first) count from _ label word code.code.first found in
+    (whole, start, end, omega only is_whole, it)
+
+mod _ (at : Placement) (this : Activation at.image)
+    (origin : State (the_processor (runner_of this.host))) (here : Position at this) (to : ℕ)
+    (rest : Flow → Computation)
+    (continues : Continues at this (goal_from at this origin) here to rest) where
+  pub leave : (flow : Flow) (h : Heap) (pc : ℕ) (s : Core)
+      → Leaves at this here to flow h.shared pc s
+      → At (aiming this (goal_from at this origin) here.frames) (pure flow >>= rest) h pc s
+  leave flow h pc s leaves = along (pure-bind flow rest) (continues flow h pc s leaves)
+
+  pub continues_at : (from : ℕ)
+      → GoesTo at this from to
+      → Continues at this (goal_from at this origin) here from rest
+  continues_at from goes (normally locals) h pc s (is_end, ready) = at_address is_end (elim goes [
+    | inl same ↦ continues (normally locals) h from s (same, ready)
+    | inr (label, _, is_label, jumps) ↦
+        go_jump label jumps (continues (normally locals) h _ s (is_label, ready))
+  ])
+  continues_at _ _ flow h pc s leaves = continues flow h pc s leaves
+
+  pub continues_to_return : (local : Local) (last : Body) (from end : ℕ)
+      → Leave at from end
+      → Continues at this
+          (goal_from at this origin)
+          (for_result at this local here)
+          from
+          λ flow. and_then (body_tree at this (Mir.return (Mir.copy local) ⨾ last)) flow >>= rest
+  continues_to_return local last _ end code (normally locals) h pc s (is_end, ready) =
+      along (bind_assoc _ _ rest) (
+        unless_fault _ λ flow gives.
+          let (value, is_set, is_flow) = bind_found (locals local) _ gives in
+          let same : flow ≡ returning value = cc only is_flow in
+          rw same (
+            leave (returning value) h pc s (record {
+              stage = stage_of this;
+              scope = (for_result at this local here).scope;
+              source = none;
+              locals = locals;
+              end = end;
+              rsp = here.scope.bottom;
+              has_blocks = refl;
+              same_typing = refl;
+              code = ((ready.frame.is_scope.has_outcome local refl).2.is_by_address,
+                  (ready.frame.has_values local value is_set).is_out refl, rw (← is_end) code);
+              ready = ready;
+            })))
+  continues_to_return _ _ _ _ _ (exiting _ _) _ _ _ (_, _, never, _, _) = absurd (cc only never)
+  continues_to_return _ _ _ _ _ (returning value) h pc s leaves =
+      leave (returning value) h pc s leaves
+
+  pub continues_before : (from : ℕ) (second : Locals → Tree (Op ⊕ Call) Flow)
+      → ((locals : Locals) (h : Heap) (s : Core)
+          → Ready here.scope here.scope.bottom locals h.shared (kept s)
+          → At
+              (aiming this (goal_from at this origin) here.frames)
+              (second locals >>= rest)
+              h from s)
+      → Continues at this (goal_from at this origin) here from λ flow. and_then second flow >>= rest
+  continues_before _ _ runs (normally locals) h _ s (is_end, ready) =
+      at_address is_end (runs locals h s ready)
+  continues_before _ _ _ flow h pc s leaves = leave flow h pc s leaves
+
+  -- An `exit` to the innermost label has set `rsp` back to this scope's bottom.
+  has_arrived : (label : Label) (locals : Locals) (shared : Shared) (pc : ℕ) (s : Core)
+      → Leaves at this (with_exit at this label here) to (exiting 0 locals) shared pc s
+      → (end : ℕ) × RefersToLabel Jump label at pc end
+        × Ready here.scope here.scope.bottom locals shared (kept s)
+  has_arrived label _ _ pc s (own, end, is_exit, jumps, it) =
+      let same : own ≡ label = cc only is_exit in
+      (end, subst (λ it. RefersToLabel Jump it at pc end) same jumps,
+        record {
+          frame = it.frame;
+          has_rsp = (cc only is_exit, it.has_rsp.1, it.has_rsp.2);
+          has_rbp = it.has_rbp;
+          keeps_others = it.keeps_others;
+        })
+
+  pub continues_in_block : (label : Label) (from : ℕ)
+      → Binds label at from to
+      → Continues at this
+          (goal_from at this origin)
+          (with_exit at this label here)
+          from
+          λ flow. pure (after_block flow) >>= rest
+  continues_in_block _ _ binds (normally locals) h pc s (is_end, ready) =
+      leave (normally locals) h pc s (binds.0 ∙ is_end, ready)
+  continues_in_block label _ binds (exiting zero locals) h pc s leaves =
+      let (_, jumps, ready) = has_arrived label locals h.shared pc s leaves in
+      go_jump label jumps (leave (normally locals) h _ s (binds.0 ∙ sym binds.1, ready))
+  continues_in_block _ _ _ (exiting (suc count) locals) h pc s leaves =
+      leave (exiting count locals) h pc s leaves
+  continues_in_block _ _ _ (returning value) h pc s leaves = leave (returning value) h pc s leaves
+
+  mod _ (nesting : Nesting) (body : Body) (from : ℕ)
+      (code : StatementCode this.plan nesting (Mir.loop body) at from to)
+      (fits : Fits at this here nesting (body_uses body))
+      (after : Continuation at this here to rest) where
+    -- MIR takes its silent step, and the code jumps back.
+    goes_round : (locals : Locals) (h : Heap) (pc end : ℕ) (s : Core)
+        → RefersToLabel Jump code.label at pc end
+        → Ready here.scope here.scope.bottom locals h.shared (kept s)
+        → At
+            (aiming this (goal_from at this origin) here.frames)
+            (again (turn_of at this body) (inl locals) >>= rest)
+            h pc s
+    goes_round locals h pc end s jumps it =
+        let tree = statement_tree at this (Mir.loop body) locals >>= rest in
+        along (step-bind _ rest) (
+          at_root (choose (fin 0) λ _. tree) (
+            take_step _ (chooses (fin 0) (λ _. tree) this.site.callers (0, omega only)) (
+              run_jump jumps (label_is_low at code.label) (
+                same_address (sym code.code.first.1) (record {
+                  reaches = λ registers steps instructions shows counts. arrives (
+                      inr (counts,
+                        inl (
+                          at_loop here nesting body from to rest code fits after locals (passed h) s
+                            registers steps instructions shows it)));
+                })))))
+
+    pub continues_in_loop :
+        Continues at this
+          (goal_from at this origin)
+          (with_exit at this code.label here)
+          code.code.rest.middle
+          λ flow. again (turn_of at this body) (after_iteration flow) >>= rest
+    continues_in_loop (normally locals) h _ s (is_end, ready) =
+        at_address is_end (goes_round locals h _ _ s code.code.rest.rest ready)
+    continues_in_loop (exiting zero locals) h pc s leaves =
+        let (end, jumps, ready) = has_arrived code.label locals h.shared pc s leaves in
+        goes_round locals h pc end s jumps ready
+    continues_in_loop (exiting (suc count) locals) h pc s leaves =
+        leave (exiting count locals) h pc s leaves
+    continues_in_loop (returning value) h pc s leaves = leave (returning value) h pc s leaves
+
+  mod _ (ty : Ty) (saved : Option ℕ) (it : Inside here.scope ty saved) where
+    abbrev pub ending : Flow → Computation
+    ending flow =
+        (run_action (end_storage (the_context this) ty (ptr (pointer_into it.id it.address)))
+          >>= λ _. pure flow)
+        >>= rest
+
+    ending_frees : (flow : Flow)
+        → ending flow
+          ≡ node (
+              Node.op
+                (inl (on_memory (free_stack (pointer_into it.id it.address) it.layout.size)))
+                λ _. pure unit >>= λ (_ : Value). pure flow >>= rest)
+    ending_frees flow =
+        bind_assoc _ _ rest ∙ rw it.has_layout (node-bind _ λ (_ : Value). pure flow >>= rest)
+
+    -- `rsp` has been set back already, or will be.
+    frees : (flow : Flow) (locals : Locals) (h : Heap) (pc old word rsp : ℕ) (s : Core)
+        → (stack_limit this ≤ rsp) × (rsp ≤ here.scope.bottom)
+        → Ready (inner_scope it) old locals h.shared (record (kept s) { rsp = word })
+        → ((shared : Shared)
+            → Ready here.scope rsp locals shared (record (kept s) { rsp = rsp })
+            → Leaves at this here to flow shared pc s)
+        → At
+            (aiming this (goal_from at this origin) (inner_frames it here.frames))
+            (ending flow)
+            h pc s
+    frees flow locals h pc _ _ _ s has_rsp inside leaves =
+        let next : Value → Computation = λ _. pure flow >>= rest in
+        along (ending_frees flow) (
+          run_free (goal_from at this origin) here.frames {h = h} {s = s} it.base it.depth it.bottom
+            it.address it.layout.size it.layout.align it.id _ it.is_scope it.is_new inside.frame
+            λ after freed _. along (pure-bind unit next) (
+              leave flow after pc s (
+                leaves after.shared (record {
+                  frame = it.forget locals after.shared s.bytes freed;
+                  has_rsp = (refl, has_rsp.0, has_rsp.1);
+                  has_rbp = inside.has_rbp;
+                  keeps_others = inside.keeps_others;
+                }))))
+
+    pub continues_in_storage : (from : ℕ)
+        → RestoreRsp saved at from to
+        → Continues at this
+            (goal_from at this origin)
+            (in_storage at this here ty saved it)
+            from ending
+    continues_in_storage _ code (normally locals) h _ s (is_end, inside) = at_address is_end (
+        run_restore at to inside saved here.scope.bottom code it.restores (
+          frees (normally locals) locals h to _ (s.register Rsp) here.scope.bottom
+            (set_register Rsp here.scope.bottom s) (omega only (inside.has_rsp, it.is_lower)) inside
+            λ _ outside. (refl, outside)))
+    continues_in_storage _ _ (exiting count locals) h pc s (label, end, is_exit, jumps, inside) =
+        frees (exiting count locals) locals h pc _ _ here.scope.bottom s
+          (omega only (inside.has_rsp, it.is_lower)) inside
+          λ _ outside. (label, end, is_exit, jumps, outside)
+    continues_in_storage _ _ (returning value) h pc s leaves =
+        let own = leaves.scope in
+        let own_activation = restaged this leaves.stage in
+        let frame = leaves.ready.frame in
+        let with_blocks = λ (blocks : Slots). rescoped own own.depth own.bottom blocks own.pinned in
+        let was_there : (id : BlockId) (part : Block)
+            → it.base.blocks id ≡ some part
+            → own.blocks id ≡ some part =
+          λ id part found.
+            ap (λ (blocks : Slots). blocks id) leaves.has_blocks
+            ∙ with_slot_elsewhere it.base.blocks it.id _ id
+                (λ same. cc only (found, it.is_new, ap it.base.blocks same))
+            ∙ found in
+        let is_scope : IsScope (with_blocks it.base.blocks) = record {
+          has_depth = frame.is_scope.has_depth;
+          has_bottom = frame.is_scope.has_bottom;
+          has_blocks = λ id part found. frame.is_scope.has_blocks id part (was_there id part found);
+          has_pinned = λ a n is_pinned.
+              let (is_taken, is_apart) = frame.is_scope.has_pinned a n is_pinned in
+              (is_taken, λ id part found. is_apart id part (was_there id part found));
+          has_outcome = frame.is_scope.has_outcome;
+          spares_buffers = λ a among.
+              let is_vacant = frame.is_scope.spares_buffers a among in
+              record {
+                no_pin = is_vacant.no_pin;
+                no_block = λ id part found. is_vacant.no_block id part (was_there id part found);
+              };
+        } in
+        let next : Value → Computation = λ _. pure (returning value) >>= rest in
+        along (ending_frees (returning value)) (record {
+          from =
+              (run_free {this = own_activation} (goal_from at this origin) here.frames {h = h}
+                {pc = pc} {s = s} (with_blocks it.base.blocks) own.depth own.bottom it.address
+                it.layout.size it.layout.align it.id (λ _. pure unit >>= next) is_scope it.is_new
+                (subst (λ blocks. IsFrame (with_blocks blocks) leaves.locals h.shared s.bytes)
+                  leaves.has_blocks frame)
+                λ after freed advances. along (pure-bind unit next) (record {
+                  from =
+                      (leave (returning value) after pc s (record {
+                        stage = leaves.stage;
+                        scope = with_blocks it.base.blocks;
+                        source = leaves.source;
+                        locals = leaves.locals;
+                        end = leaves.end;
+                        rsp = leaves.rsp;
+                        has_blocks = it.same_blocks;
+                        same_typing = leaves.same_typing;
+                        code =
+                            still_to_return at own_activation leaves.locals value pc leaves.end s
+                              leaves.source advances leaves.code;
+                        ready = record {
+                          frame = freed;
+                          has_rsp = leaves.ready.has_rsp;
+                          has_rbp = leaves.ready.has_rbp;
+                          keeps_others = leaves.ready.keeps_others;
+                        };
+                      })).from;
+                })).from;
+        })
+
+  pub runs_exit :
+      {names : List Statement} (nesting : Nesting) (count from end : ℕ) (locals : Locals) (h : Heap)
+      (s : Core)
+      → ExitCode nesting count at from end
+      → Fits at this here nesting names
+      → Ready here.scope here.scope.bottom locals h.shared (kept s)
+      → At
+          (aiming this (goal_from at this origin) here.frames)
+          (pure (exiting count locals) >>= rest)
+          h from s
+  runs_exit nesting count _ end locals h s (target, is_target, code) fits ready =
+      let (rsp, is_exit, _, restores) = fits.can_exit.each count target is_target in
+      run_restore at _ ready (get_elem? nesting.allocations target.allocations) rsp code.first
+        restores
+        (leave (exiting count locals) h code.middle (set_register Rsp rsp s) (target.label, end,
+          is_exit, code.rest,
+          record {
+            frame = ready.frame;
+            has_rsp = (refl, ready.has_rsp.1, ready.has_rsp.2);
+            has_rbp = ready.has_rbp;
+            keeps_others = ready.keeps_others;
+          }))
+
+  mod _ (nesting : Nesting) (inside : Stage (base_of this)) (it : OpenedAt here.scope inside)
+      (targets : List ExitTarget) (size : ℕ) (fits : Fits at this here nesting []) where
+    closes : (flow : Flow) (locals : Locals) (h : Heap) (from end word : ℕ) (s : Core)
+        → LeaveScope nesting.depth at from end
+        → Ready it.inner it.inner.bottom locals h.shared (record (kept s) { rsp = word })
+        → ((t : Core)
+            → Ready here.scope here.scope.bottom
+                (only_first (local_count this) locals)
+                h.shared
+                (kept t)
+            → At
+                (aiming this (goal_from at this origin) here.frames)
+                (pure (after_scope (local_count this) flow) >>= rest)
+                (passed h)
+                end t)
+        → At
+            (aiming
+              (restaged this inside)
+              (goal_from at this origin)
+              (storage_frame size 0 ∷ here.frames))
+            (scope_ending this rest flow)
+            h from s
+    closes flow locals h from end word s code ready outside =
+        let tree = pure (after_scope (local_count this) flow) >>= rest in
+        along (node-bind _ rest) (
+          at_root (Node.op (inl (reserve end_of_scope)) λ _. tree) (
+            take_step _ (reserves end_of_scope (λ _. tree) this.site.callers) (
+              forget_step
+                (run_leave_scope at {aim = aiming this (goal_from at this origin) here.frames}
+                  {tree = tree} {h = passed h} end s it {word = word}
+                  (subst⁻¹ (λ depth. LeaveScope depth at from end) fits.has_depth code) ready
+                  outside).from)))
+
+    pub continues_in_scope : (first last from : ℕ)
+        → Detours nesting 0 targets at first last
+        → LeaveScope nesting.depth at from to
+        → Continues at
+            (restaged this inside)
+            (goal_from at this origin)
+            (in_scope at this here it targets size)
+            from
+            (scope_ending this rest)
+    continues_in_scope _ _ from _ code (normally locals) h _ s (is_end, ready) = at_address is_end (
+        closes (normally locals) locals h from to (s.register Rsp) s code ready λ t outside.
+          leave (normally (only_first (local_count this) locals)) (passed h) to t (refl, outside))
+    continues_in_scope first last _ detours _ (exiting count locals) h _ s
+          (label, _, is_exit, jumps, ready) =
+        let (whole, _, end, is_whole, code) =
+          detour_at at nesting _ targets 0 count first last label _ detours is_exit in
+        go_jump label jumps (
+          at_address (code.first.0 ∙ sym code.first.1) (
+            closes (exiting count locals) locals h _ _ _ s code.rest.first ready λ t.
+              runs_exit nesting count _ end _ (passed h) t
+                (subst (λ n. ExitCode nesting n at code.rest.middle end) {x = whole}
+                  (omega only is_whole) code.rest.rest)
+                fits))
+    continues_in_scope _ _ _ _ _ (returning value) h pc s leaves =
+        let tree = pure (returning value) >>= rest in
+        along (node-bind _ rest) (
+          at_root (Node.op (inl (reserve end_of_scope)) λ _. tree) (
+            take_step _ (reserves end_of_scope (λ _. tree) this.site.callers) (
+              forget_step
+                (leave (returning value) (passed h) pc s (record {
+                  stage = leaves.stage;
+                  scope = leaves.scope;
+                  source = leaves.source;
+                  locals = leaves.locals;
+                  end = leaves.end;
+                  rsp = leaves.rsp;
+                  has_blocks = leaves.has_blocks ∙ it.same_blocks;
+                  same_typing = leaves.same_typing ∙ it.same_typing value;
+                  code = leaves.code;
+                  ready = leaves.ready;
+                })).from)))
+
+pub may_retry :
+    (at : Placement) (this : Activation at.image)
+    (origin : State (the_processor (runner_of this.host))) (here : Position at this) (to : ℕ)
+    (rest : Flow → Computation)
+    → Continuation at this here to rest
+    → (target : Local) (locals : Locals) (middle : ℕ)
+    → TakeAnswer this.plan (local_repr this.plan target) target at middle to
+    → MayGoRound at here.scope locals middle
+        (assigning this locals target rest)
+        (aiming this (goal_from at this origin) here.frames)
+may_retry at this _ here to rest after target locals middle code tree h pc s head = record {
+  reaches = λ registers steps instructions shows counts. arrives (
+      inr (counts,
+        inl (
+          at_retry here target middle to rest code after locals tree h pc s registers steps
+            instructions shows head)));
+}

@@ -1,0 +1,343 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- What each rule for a line's value makes of the numbers that its operands name.
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌*◌, ◌+◌, ◌/◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.machine.specs.Sizes use width
+from Rattle.machine.types use Width
+from Rattle.wide_run.specs.Run use Mem as Memory
+from Rattle.x64.specs.Bitwise use shift_val
+from Rattle.x64.specs.Packed use lane_val, packed_val, whole_val
+from Rattle.x64.types use
+    Op-Type as Op, ShiftOp, Xm, vector-LaneOp as LaneOp, vector-PackedOp as PackedOp,
+    vector-Whole as Whole
+from Rattle.x64_double_theory.specs.Lemmas.Numbers use Env, NameIs, Valid, ValueIs
+from Rattle.x64_double_theory.specs.Lemmas.Numbers.Growing use
+    Grew, extends-none, extends-then, gets-holds, name-grows, value-grows
+from Rattle.x64_double_theory.specs.Table use
+    Makes, Pure, Shuffles, Table, Widens, Zips, is_pack, zero as nought
+from Rattle.x64_halves.types use Name, Value
+from Rattle.x64_support.specs.Lemmas.Alone use ignores
+from Rattle.x64_theory.specs.Lemmas.Packed use
+    cvtdq2pd_law, cvtps2pd_law, extend_law, packssdw_law, packsswb_law, packusdw_law, packuswb_law,
+    unpack_high_law, unpack_low_law, xor_law
+from Rattle.x64_theory.specs.Lemmas.Shuffles use shuffled
+from RattleIeee.Float use binary64
+from RattleLemmas.Floats use convert, from_int
+from RattleLemmas.Lanes use
+    Halves, high_word, interleave, interleave_low, join_lanes, lanes, low_word, map_lanes, pack
+from RattleLemmas.Proofs.Lanes.Halves use Halves-interleave_low-w64, Halves-pack, lanes-low_word
+from RattleLemmas.Widths use Width as W, bits, w16, w32, w64, w8
+from RattleLemmas.Words use sign_extend, truncate, twice
+from native.Bits use bit_xor_self, two-pow-pos
+from native.List use get_or
+from native.Nat use add-mul-div_left, div-eq_of_lt, mod-eq_of_lt, zero-add
+from std.Bool use true, true≢false
+from std.List use List, [], map, ◌∷◌
+from std.Path use ap, ap₂, refl, subst, sym, ◌∙◌, ◌≡◌
+
+width_word : (w : Width) → bits (width w) ≤ 64
+width_word Width.W8 = omega
+width_word Width.W16 = omega
+width_word Width.W32 = omega
+width_word Width.W64 = omega
+
+mod _ (g : ℕ → ℕ) (m : Memory) where
+  pub zips-holds : {t t' : Table} {w : Width} {a b : Name} {v : Value} (E : Env) (x y : ℕ)
+      → Zips t w a b v t'
+      → Valid E t g m
+      → x < 2 ^ 64
+      → y < 2 ^ 64
+      → NameIs E a x
+      → NameIs E b y
+      → Grew E t' g m v (interleave_low 16 (width w) x y)
+  zips-holds {t} {w} {a} {b} E x y (Zips.words e) h fx fy px py =
+      subst
+        (λ (u : Width).
+          Grew E t g m (record { low = a; high = b }) (interleave_low 16 (width u) x y))
+        (sym e)
+        (record {
+          env = E;
+          valid = h;
+          extends = extends-none E;
+          named =
+              let z = Halves-interleave_low-w64 x y in
+              let l : low_word (interleave_low 16 w64 x y) ≡ x = z.low ∙ omega in
+              let r : high_word (interleave_low 16 w64 x y) ≡ y = z.high ∙ omega in
+              (subst (NameIs E a) (sym l) px, subst (NameIs E b) (sym r) py);
+        })
+  zips-holds {w} E x y (Zips.lanes k) h fx fy px py =
+      gets-holds E g m _ k h
+        (record { x = x; y = y; x-fits = fx; y-fits = fy; x-is = px; y-is = py; equal = refl })
+
+low_same : (w : Width) (x y : ℕ)
+    → lane_val LaneOp.UnpackLow (width w) x y
+      ≡ interleave_low 16 (width w) (low_word x) (low_word y)
+low_same w x y =
+    unpack_low_law w x y
+    ∙ ap₂ (λ (p q : List ℕ). join_lanes (width w) (interleave p q))
+        (sym (lanes-low_word (width w) x (width_word w)))
+        (sym (lanes-low_word (width w) y (width_word w)))
+
+high_same : (w : Width) (x y : ℕ)
+    → lane_val LaneOp.UnpackHigh (width w) x y
+      ≡ interleave_low 16 (width w) (high_word x) (high_word y)
+high_same w x y =
+    unpack_high_law w x y
+    ∙ ap₂ (λ (p q : List ℕ). join_lanes (width w) (interleave p q))
+        (sym (lanes-low_word (width w) (x / 2 ^ 64) (width_word w)))
+        (sym (lanes-low_word (width w) (y / 2 ^ 64) (width_word w)))
+
+narrow-words : (w : W) (f : ℕ → ℕ) (x y : ℕ)
+    → bits w ≤ 32
+    → Halves (pack 16 w f x y) (low_word (pack 16 w f x 0)) (low_word (pack 16 w f y 0))
+narrow-words w f x y h =
+    let a = Halves-pack w f x y h in
+    let b = Halves-pack w f x 0 h in
+    let c = Halves-pack w f y 0 h in record { low = a.low ∙ sym b.low; high = a.high ∙ sym c.low }
+
+pack-words : (op : PackedOp) (x y : ℕ)
+    → is_pack op ≡ true
+    → Halves (packed_val op x y) (low_word (packed_val op x 0)) (low_word (packed_val op y 0))
+pack-words PackedOp.Packsswb x y e =
+    rw (packsswb_law x y, packsswb_law x 0, packsswb_law y 0) (narrow-words w8 _ x y omega)
+pack-words PackedOp.Packssdw x y e =
+    rw (packssdw_law x y, packssdw_law x 0, packssdw_law y 0) (narrow-words w16 _ x y omega)
+pack-words PackedOp.Packuswb x y e =
+    rw (packuswb_law x y, packuswb_law x 0, packuswb_law y 0) (narrow-words w8 _ x y omega)
+pack-words PackedOp.Packusdw x y e =
+    rw (packusdw_law x y, packusdw_law x 0, packusdw_law y 0) (narrow-words w16 _ x y omega)
+pack-words _ x y e = absurd (true≢false (sym e))
+
+-- what makes 128 bits of 64 reads the low word of its second operand
+widens-word : (by : Whole) (x y : ℕ) → Widens by → whole_val by x y ≡ whole_val by 0 (low_word y)
+widens-word _ x y (Widens.lanes w) =
+    extend_law w x y
+    ∙ ap
+        (λ (l : List ℕ).
+          join_lanes (twice (width w)) (map (sign_extend (width w) (twice (width w))) l))
+        (sym (lanes-low_word (width w) y (width_word w)))
+    ∙ sym (extend_law w 0 (low_word y))
+widens-word _ x y Widens.singles =
+    cvtps2pd_law x y
+    ∙ ap (λ (l : List ℕ). join_lanes w64 (map (convert binary64) l))
+        (sym (lanes-low_word w32 y omega))
+    ∙ sym (cvtps2pd_law 0 (low_word y))
+widens-word _ x y Widens.ints =
+    cvtdq2pd_law x y
+    ∙ ap (λ (l : List ℕ). join_lanes w64 (map (from_int binary64 w32) l))
+        (sym (lanes-low_word w32 y omega))
+    ∙ sym (cvtdq2pd_law 0 (low_word y))
+
+mod _ (g : ℕ → ℕ) (m : Memory) where
+  pub makes-holds : {t t' : Table} {by : Whole} {a b v : Value} (E : Env) (x y : ℕ)
+      → Makes t by a b v t'
+      → Valid E t g m
+      → x < 2 ^ 128
+      → y < 2 ^ 128
+      → ValueIs E a x
+      → ValueIs E b y
+      → Grew E t' g m v (whole_val by x y)
+  makes-holds {t' = t'} {v = v} E x y (Makes.low_words w z) h fx fy px py =
+      subst (λ (n : ℕ). Grew E t' g m v n) (sym (low_same w x y))
+        (zips-holds g m E (low_word x) (low_word y) z h omega omega px.0 py.0)
+  makes-holds {t' = t'} {v = v} E x y (Makes.high_words w z) h fx fy px py =
+      subst (λ (n : ℕ). Grew E t' g m v n) (sym (high_same w x y))
+        (zips-holds g m E (high_word x) (high_word y) z h omega omega px.1 py.1)
+  makes-holds {a = a} {b = b} E x y (Makes.packed {u = u} {v = v} op e gu gv) h fx fy px py =
+      let n₁ = low_word (packed_val op x 0) in
+      let n₂ = low_word (packed_val op y 0) in
+      let G₁ = gets-holds E g m n₁ gu h (record { x = x; fits = fx; is = px; equal = refl }) in
+      let G₂ =
+        gets-holds G₁.env g m n₂ gv G₁.valid (record {
+          x = y;
+          fits = fy;
+          is = value-grows E G₁.env G₁.extends b y py;
+          equal = refl;
+        }) in
+      let w = pack-words op x y e in
+      let l : low_word n₁ ≡ low_word (packed_val op x y) = omega w.low in
+      let r : low_word n₂ ≡ high_word (packed_val op x y) = omega w.high in
+      record {
+        env = G₂.env;
+        valid = G₂.valid;
+        extends = extends-then E G₁.env G₂.env G₁.extends G₂.extends;
+        named =
+            (subst (NameIs G₂.env u.low) l (name-grows G₁.env G₂.env G₂.extends u.low _ G₁.named.0),
+              subst (NameIs G₂.env v.low) r G₂.named.0);
+      }
+  makes-holds {t' = t'} {by = by} {v = v} E x y (Makes.extended b k) h fx fy px py =
+      subst (λ (n : ℕ). Grew E t' g m v n) (sym (widens-word by x y b))
+        (gets-holds E g m _ k h (record { x = low_word y; fits = omega; is = py.0; equal = refl }))
+  makes-holds {t' = t'} {v = v} E x y (Makes.alone by e k) h fx fy px py =
+      subst (λ (n : ℕ). Grew E t' g m v n) (sym (ignores by e x y y))
+        (makes-holds E y y k h fy fy py py)
+  makes-holds E x y (Makes.other by k) h fx fy px py =
+      gets-holds E g m _ k h
+        (record { x = x; y = y; x-fits = fx; y-fits = fy; x-is = px; y-is = py; equal = refl })
+
+abbrev noughts : List ℕ
+noughts = [ 0, 0, 0, 0 ]
+
+get-nought : (k : ℕ) → get_or noughts k 0 ≡ 0
+get-nought zero = refl
+get-nought (suc zero) = refl
+get-nought (suc (suc zero)) = refl
+get-nought (suc (suc (suc zero))) = refl
+get-nought (suc (suc (suc (suc k)))) = refl
+
+shuffled-nought : (c : ℕ) → shuffled 16 c w32 0 ≡ 0
+unfolding lanes join_lanes
+shuffled-nought c = rw (get-nought (c % 4), get-nought (c / 4 % 4), get-nought (c / 4 / 4 % 4),
+    get-nought (c / 4 / 4 / 4 % 4))
+
+xor-none : (x : ℕ) → x < 2 ^ 128 → packed_val PackedOp.Xorps x x ≡ 0
+xor-none x h = xor_law x x h h ∙ bit_xor_self x
+
+pub none_of : (x : ℕ) → x < 2 ^ 128 → low_word x ≡ 0 → high_word x ≡ 0 → x ≡ 0
+none_of x f a b = omega
+
+pub zero_words : (E : Env) → ValueIs E nought 0
+zero_words E = (refl, refl)
+
+twice-high : (w : ℕ) → w < 2 ^ 64 → (w + 2 ^ 64 * w) / 2 ^ 64 % 2 ^ 64 ≡ w
+twice-high w h =
+    let e : (w + 2 ^ 64 * w) / 2 ^ 64 ≡ w =
+      add-mul-div_left w w (two-pow-pos 64) ∙ ap (λ (n : ℕ). n + w) (div-eq_of_lt h) ∙ zero-add w in
+    rw e (mod-eq_of_lt h)
+
+low_twice : (x : ℕ) → Halves (shuffled 16 68 w32 x) (low_word x) (low_word x)
+unfolding lanes join_lanes
+low_twice x =
+    let a : truncate w32 (x % 4294967296) ≡ x % 4294967296 = omega in
+    let b : truncate w32 (x / 4294967296 % 4294967296) ≡ x / 4294967296 % 4294967296 = omega in
+    let p = x % 4294967296 in
+    let q = x / 4294967296 % 4294967296 in
+    let word : ℕ = p + 4294967296 * q in
+    let is : word ≡ low_word x = omega in
+    let whole : truncate w32 (x % 4294967296)
+          + 4294967296
+            * (truncate w32 (x / 4294967296 % 4294967296)
+                + 4294967296
+                  * (truncate w32 (x % 4294967296)
+                      + 4294967296 * (truncate w32 (x / 4294967296 % 4294967296) + 0)))
+        ≡ word + 2 ^ 64 * word =
+      omega (a, b) in
+    let small : word < 2 ^ 64 = omega in
+    record { low = rw whole (omega (is, small)); high = rw whole (twice-high word small ∙ is) }
+
+high_twice : (x : ℕ) → Halves (shuffled 16 238 w32 x) (high_word x) (high_word x)
+unfolding lanes join_lanes
+high_twice x =
+    let y = x / 4294967296 / 4294967296 in
+    let a : truncate w32 (y % 4294967296) ≡ y % 4294967296 = omega in
+    let b : truncate w32 (y / 4294967296 % 4294967296) ≡ y / 4294967296 % 4294967296 = omega in
+    let p = y % 4294967296 in
+    let q = y / 4294967296 % 4294967296 in
+    let word : ℕ = p + 4294967296 * q in
+    let is : word ≡ high_word x = omega in
+    let whole : truncate w32 (y % 4294967296)
+          + 4294967296
+            * (truncate w32 (y / 4294967296 % 4294967296)
+                + 4294967296
+                  * (truncate w32 (y % 4294967296)
+                      + 4294967296 * (truncate w32 (y / 4294967296 % 4294967296) + 0)))
+        ≡ word + 2 ^ 64 * word =
+      omega (a, b) in
+    let small : word < 2 ^ 64 = omega in
+    record { low = rw whole (omega (is, small)); high = rw whole (twice-high word small ∙ is) }
+
+mod _ (g : ℕ → ℕ) (m : Memory) where
+  pub shuffles-holds : {t t' : Table} {c : ℕ} {a v : Value} (E : Env) (x : ℕ)
+      → Shuffles t c a v t'
+      → Valid E t g m
+      → x < 2 ^ 128
+      → ValueIs E a x
+      → Grew E t' g m v (shuffled 16 c w32 x)
+  shuffles-holds {c = c} E x (Shuffles.of_zero s) h fx px =
+      let is = subst (λ (a : Value). ValueIs E a x) s.0 px in
+      let none : x ≡ 0 = none_of x fx is.0 is.1 in
+      record {
+        env = E;
+        valid = h;
+        extends = extends-none E;
+        named = rw (none, shuffled-nought c) (zero_words E);
+      }
+  shuffles-holds {t = t} {a = a} E x (Shuffles.low_twice e) h fx px =
+      let w = low_twice x in
+      subst (λ (c : ℕ). Grew E t g m (record { low = a.low; high = a.low }) (shuffled 16 c w32 x))
+        (sym e)
+        (record {
+          env = E;
+          valid = h;
+          extends = extends-none E;
+          named =
+              (subst (NameIs E a.low) (sym w.low) px.0, subst (NameIs E a.low) (sym w.high) px.0);
+        })
+  shuffles-holds {t = t} {a = a} E x (Shuffles.high_twice e) h fx px =
+      let w = high_twice x in
+      subst (λ (c : ℕ). Grew E t g m (record { low = a.high; high = a.high }) (shuffled 16 c w32 x))
+        (sym e)
+        (record {
+          env = E;
+          valid = h;
+          extends = extends-none E;
+          named =
+              (subst (NameIs E a.high) (sym w.low) px.1, subst (NameIs E a.high) (sym w.high) px.1);
+        })
+  shuffles-holds {c = c} E x (Shuffles.rows k) h fx px =
+      gets-holds E g m _ k h (record { x = x; fits = fx; is = px; equal = refl })
+
+  pub vector-holds : {t t' : Table} {by : Whole} {a b v : Value} {d p q : _} (E : Env) (x y : ℕ)
+      → Pure t (Op.Vector by d p (Xm.Xmm q)) a b v t'
+      → Valid E t g m
+      → x < 2 ^ 128
+      → y < 2 ^ 128
+      → ValueIs E a x
+      → ValueIs E b y
+      → (p ≡ q → x ≡ y)
+      → Grew E t' g m v (whole_val by x y)
+  vector-holds E x y (Pure.cleared d p) h fx fy px py same = record {
+    env = E;
+    valid = h;
+    extends = extends-none E;
+    named = rw (← (same refl), xor-none x fx) (zero_words E);
+  }
+  vector-holds E x y (Pure.whole by d p q k) h fx fy px py same =
+      makes-holds g m E x y k h fx fy px py
+  vector-holds E x y Pure.lost h fx fy px py same = record {
+    env = E;
+    valid = h;
+    extends = extends-none E;
+    named = (tt, tt);
+  }
+
+  pub shift-holds :
+      {t t' : Table} {op : ShiftOp} {w : Width} {c : ℕ} {a b v : Value} {d p : _} (E : Env) (x : ℕ)
+      → Pure t (Op.ShiftLanes op w d p c) a b v t'
+      → Valid E t g m
+      → x < 2 ^ 128
+      → ValueIs E a x
+      → Grew E t' g m v (map_lanes 16 (width w) (λ n. shift_val op (width w) n c) x)
+  shift-holds {w = w} E x (Pure.shifted op _ d p c k) h fx px =
+      gets-holds E g m _ k h (record { x = x; fits = fx; is = px; equal = refl })
+  shift-holds E x Pure.lost h fx px = record {
+    env = E;
+    valid = h;
+    extends = extends-none E;
+    named = (tt, tt);
+  }
+
+  pub shuffle-holds : {t t' : Table} {c : ℕ} {a b v : Value} {d p : _} (E : Env) (x : ℕ)
+      → Pure t (Op.Pshufd d p c) a b v t'
+      → Valid E t g m
+      → x < 2 ^ 128
+      → ValueIs E a x
+      → Grew E t' g m v (shuffled 16 c w32 x)
+  shuffle-holds E x (Pure.shuffled d p c k) h fx px = shuffles-holds E x k h fx px
+  shuffle-holds E x Pure.lost h fx px = record {
+    env = E;
+    valid = h;
+    extends = extends-none E;
+    named = (tt, tt);
+  }

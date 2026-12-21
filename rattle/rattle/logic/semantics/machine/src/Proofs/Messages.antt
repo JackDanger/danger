@@ -1,0 +1,441 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+-- Modified by Jack Danger for Danger, 2026
+
+-- Every message was made by an earlier access. So on a fair run, for any `count`, it can't be that
+-- writes among the first `count` accesses are passed over forever.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌%◌, ◌<◌, ◌≤◌
+from Prim.Native.String use String
+from RattleDenotation.Operations use
+    AtomicOp, Invocation, Request, advise_file, atomic, await_reply, find_thread_local, map_file,
+    on_world,
+    plain, remap_pages, wait
+from RattleDenotation.Platform use Buffer, SystemCall
+from RattleDenotation.Program use Program
+from RattleLanguage.Bytes use Bytes, from_list, overwrite, range, read_number
+from RattleLanguage.Layout.Scalars use is_byte
+from RattleLanguage.MemoryOp use MemoryOp, load, map_pages, store, unmap_pages
+from RattleLanguage.Options use all, is_some
+from RattleLanguage.Proofs.Options use All
+from RattleLanguage.Syntax use acquire_release, seq_cst
+from RattleLanguage.Target use Target, signed_word
+from RattleLanguage.Value use Pointer, Value, byte, fits, no_provenance
+from RattleMachine.Fairness use IsFair, MayHang, Run, access_count, missed_writes
+from RattleMachine.History use
+    Access, History, Location, Message, View, insert_message, join, learn, message_at_age,
+    messages_at, record_access, sees_conflicts
+from RattleMachine.Machine use
+    Starts, State, Step, calls_platform, exhausts, halted, halts, misuses_platform, performs,
+    running, schedules, start, stopped, violates
+from RattleMachine.Statics use initial_memory
+from RattleMachine.Thread use at_node
+from RattleMachine.World use
+    RequestChoice, World, access_at, is_file_advice, before_seq_cst, fill_buffers, latest_writes, may_write,
+    needs_a_number, perform, perform_atomic, perform_plain, plain_access, reads, send_buffers,
+    skips_nothing_fenced, start_call, written
+from RattleMemory.Memory use MemoryChoice, ThreadId, access, is_pages, load_bytes, perform_memory, store_bytes
+from RattleMemory.Proofs.Memory use IfDone
+from RattleMemory.Result use Result, assume, assumed, done, require, required, undefined, ◌>>=◌
+from RattleMemory.ThreadLocals use own_copy
+from RattleTrees.Node use op
+from native.Bool use eqb, leb, ltb
+from native.List use drop, get_elem?, get_or, length, set, take
+from std.Bool use Bool, cond, false, not, true, ◌&&◌, ◌||◌
+from std.List use List, [], map, ◌++◌, ◌∷◌
+from std.Logic use inl
+from std.Option use Option, none, none-ne-some, some, some-injective
+from std.Path use refl, subst, ◌≡◌
+
+abbrev Below : ℕ → List Message → Type 0
+Below count = All λ (write : Message). write.access < count
+
+weaken : (m n : ℕ) (list : List Message) → m ≤ n → Below m list → Below n list
+weaken _ _ [] _ _ = tt
+weaken m n (_ ∷ rest) more below = (omega only (more, below.0), weaken m n rest more below.1)
+
+taken : (count n : ℕ) (list : List Message) → Below count list → Below count (take n list)
+taken _ zero _ _ = tt
+taken _ (suc _) [] _ = tt
+taken count (suc n) (_ ∷ rest) below = (below.0, taken count n rest below.1)
+
+inserted : (count n : ℕ) (new : Message) (list : List Message)
+    → new.access < count
+    → Below count list
+    → Below count (take n list ++ new ∷ drop n list)
+inserted _ zero _ _ fresh below = (fresh, below)
+inserted _ (suc _) _ [] fresh _ = (fresh, tt)
+inserted count (suc n) new (_ ∷ rest) fresh below =
+    (below.0, inserted count n new rest fresh below.1)
+
+either : (count : ℕ) (b : Bool) (first second : List Message)
+    → Below count first
+    → Below count second
+    → Below count (cond b first second)
+either _ true _ _ below _ = below
+either _ false _ _ _ below = below
+
+abbrev Made : History → Type 0
+Made history = (location : Location) → Below (length history.accesses) (history.messages location)
+
+-- As a record, so that the result can be inferred.
+record Gives {A : Type 0} (result : Result A) (P : A → Type 0) : Type 0 where
+  holds : IfDone result P
+
+gives : {A : Type 0} {P : A → Type 0} {a : A} → P a → Gives (done a) P
+gives it = record { holds = it }
+
+after : {A B : Type 0} {P : A → Type 0} {Q : B → Type 0} (first : Result A) (next : A → Result B)
+    → Gives first P
+    → ((a : A) → P a → Gives (next a) Q)
+    → Gives (first >>= next) Q
+after (done a) _ it rest = rest a it.holds
+after _ _ _ _ = record { holds = tt }
+
+skipping : {A B : Type 0} {Q : B → Type 0} (first : Result A) (next : A → Result B)
+    → ((a : A) → Gives (next a) Q)
+    → Gives (first >>= next) Q
+skipping (done a) _ rest = rest a
+skipping _ _ _ = record { holds = tt }
+
+by_option : {A Goal : Type 0} (found : Option A)
+    → (found ≡ none → Goal)
+    → ((a : A) → found ≡ some a → Goal)
+    → Goal
+by_option none missing _ = missing refl
+by_option (some a) _ present = present a refl
+
+abbrev Grown : (before after : History) → Type 0
+Grown before after = Made after × (length before.accesses < length after.accesses)
+
+recording : (me : ThreadId) (new : Access) (history : History)
+    → Made history
+    → Gives (record_access me new history) (Grown history)
+recording me new history made =
+    let count = length (history.accesses ++ [ new ]) in
+    let more : length history.accesses < count =
+      omega only (native.List.length-append history.accesses [ new ]) in
+    skipping (require (sees_conflicts (history.views me) new 0 history.accesses)) _ λ _.
+      gives
+        (λ location.
+            either count _ [] (history.messages location) tt
+              (weaken _ count (history.messages location) (omega only more) (made location)),
+          more)
+
+still_made :
+    (before : History) {result : Result History} → Gives result (Grown before) → Gives result Made
+still_made _ {result = done _} it = gives it.holds.0
+still_made _ _ = record { holds = tt }
+
+after_learning : (me : ThreadId) (new : Access) (b : Bool) (view : View) (history : History)
+    → Made history
+    → Gives (record_access me new (cond b (learn me view history) history)) (Grown history)
+after_learning me new true view history made = recording me new (learn me view history) made
+after_learning me new false _ history made = recording me new history made
+
+inserting : (count age : ℕ) (new : Message) (list : List Message)
+    → new.access < count
+    → Below count list
+    → Gives (insert_message new age list) (Below count)
+inserting _ zero _ _ fresh below = gives (fresh, below)
+inserting count (suc n) new list fresh below = skipping (assumed (get_elem? list n)) _ λ following.
+    skipping (assume (not following.is_update)) _
+      λ _. gives (inserted count (suc n) new list fresh below)
+
+with_first :
+    (count : ℕ) (location : Location) (current : Bytes) (history : History) (list : List Message)
+    → 0 < count
+    → Below count list
+    → Below count (messages_at location current (record history { messages = λ _. list }))
+with_first _ _ _ _ [] some_access _ = (some_access, tt)
+with_first _ _ _ _ (_ ∷ _) _ below = below
+
+abbrev StillMade : {A : Type 0} → A × World → Type 0
+StillMade result = Made result.1.history
+
+mod _ (target : Target) (me : ThreadId) where
+  plain_keeps : (o : MemoryOp) (choice : MemoryChoice o) (world : World)
+      → Made world.history
+      → Gives (perform_plain target me o choice world) StillMade
+  plain_keeps o choice world made =
+      skipping (perform_memory target o choice world.memory) _
+        λ result. after _ _ (logs (plain_access o result.0)) λ _ still. gives still
+    where
+      logs : (found : Option Access)
+          → Gives
+              (elim found as (λ _. Result History) [
+                | some new ↦ record_access me new world.history
+                | none ↦ done world.history
+              ])
+              Made
+      logs (some new) = still_made world.history (recording me new world.history made)
+      logs none = gives made
+
+  atomic_keeps : (o : AtomicOp) (pointer : Pointer) (size age : ℕ) (world : World)
+      → Made world.history
+      → Gives (perform_atomic target me o pointer size age world) StillMade
+  atomic_keeps o pointer size age world made =
+      skipping (load_bytes world.memory pointer size size) _ λ current.
+        skipping (required (access_at pointer size false true)) _ λ as_read.
+          skipping
+            (message_at_age (world.history.views me) age
+              (messages_at as_read.location current world.history))
+            _
+            λ found.
+              skipping
+                (require (
+                  not (needs_a_number o)
+                  || is_some (read_number target.endianness size found.bytes)))
+                _
+                λ _.
+                  skipping
+                    (cond (may_write o) (store_bytes world.memory pointer size size current)
+                      (done world.memory))
+                    _
+                    λ _.
+                      by_option (written target.endianness o size found.bytes)
+                        (λ only_reads. rw only_reads (
+                          after _ _
+                            (after_learning me as_read (reads o) found.view world.history made)
+                            λ _ grown. gives grown.0))
+                        λ bytes writes. rw writes (
+                          skipping
+                            (insert_message found age
+                              (messages_at as_read.location current world.history))
+                            _
+                            λ _.
+                              after _ _
+                                (after_learning me (record as_read { writes = true }) (reads o)
+                                  found.view world.history made)
+                                λ history grown.
+                                  let count = length history.accesses in
+                                  let old = world.history.messages as_read.location in
+                                  let below =
+                                    with_first count as_read.location current world.history old
+                                      (omega only grown.1)
+                                      (weaken _ count old (omega only grown.1)
+                                        (made as_read.location)) in
+                                  after _ _
+                                    (inserting count age _
+                                      (messages_at as_read.location current world.history) grown.1
+                                      below)
+                                    λ list still.
+                                      skipping
+                                        (store_bytes world.memory pointer size size
+                                          (cond (eqb age 0) bytes current))
+                                        _
+                                        λ _. gives λ location.
+                                          either count _ list (history.messages location) still
+                                            (grown.0 location))
+
+  sending_keeps : (junk : ℕ → ℕ) (buffers : List Buffer) (world : World)
+      → Made world.history
+      → Gives (send_buffers target me junk buffers world) StillMade
+  sending_keeps _ [] _ made = gives made
+  sending_keeps junk (buffer ∷ rest) world made =
+      after _ _ (plain_keeps (load buffer.start buffer.size 1) tt world made)
+        λ loaded still. after _ _ (sending_keeps junk rest loaded.1 still) λ _ kept. gives kept
+
+  filling_keeps : (buffers : List Buffer) (received : List (List ℕ)) (world : World)
+      → Made world.history
+      → Gives (fill_buffers target me buffers received world) λ it. Made it.history
+  filling_keeps [] received _ made = skipping (assume (eqb (length received) 0)) _ λ _. gives made
+  filling_keeps (buffer ∷ rest) received world made =
+      let new = map (λ n. byte n no_provenance) (get_or received 0 []) in
+      skipping (assume (leb (length new) buffer.size && all is_byte new)) _ λ _.
+        skipping (load_bytes world.memory buffer.start buffer.size 1) _ λ old.
+          after _ _
+            (plain_keeps
+              (store buffer.start buffer.size 1
+                (overwrite (range 0 (length new)) (from_list new) old))
+              tt world made)
+            λ stored still. filling_keeps rest (drop 1 received) stored.1 still
+
+  request_keeps : (request : Request) (choice : RequestChoice request) (world : World)
+      → Made world.history
+      → Gives (perform target me request choice world) StillMade
+  request_keeps (plain o) choice world made = plain_keeps o choice world made
+  request_keeps (atomic acquire_release o pointer size) age world made =
+      after _ _ (atomic_keeps o pointer size age world made) λ _ still. gives still
+  request_keeps (atomic seq_cst o pointer size) age world made =
+      skipping (assume (skips_nothing_fenced world pointer size age)) _ λ _.
+        after _ _ (atomic_keeps o pointer size age (before_seq_cst target me o world) made)
+          λ _ still. gives still
+  request_keeps (remap_pages _ _ _) none _ made = gives made
+  request_keeps (remap_pages pointer size new_size) (some address) world made =
+      skipping (access world.memory pointer size) _ λ found.
+        skipping (require found.1.writable) _ λ _.
+          after _ _ (plain_keeps (load pointer size 1) tt world made) λ loaded once.
+            after _ _ (plain_keeps (unmap_pages pointer size) tt loaded.1 once) λ freed twice.
+              after _ _ (plain_keeps (map_pages new_size) (some address) freed.1 twice)
+                λ mapped thrice.
+                  skipping (assumed mapped.0) _ λ moved.
+                    after _ _ (plain_keeps (store moved new_size 1 loaded.0) tt mapped.1 thrice)
+                      λ _ still. gives still
+  request_keeps (map_file _ _ _) none _ made = gives made
+  request_keeps (advise_file pointer size advice) _ world made =
+      skipping (access world.memory pointer size) _ λ found.
+        skipping
+          (require (
+            is_file_advice advice
+            && not found.1.writable
+            && is_pages found.1.kind
+            && eqb (pointer.address % target.page_size) 0))
+          _
+          λ _. gives made
+  request_keeps (map_file _ offset size) (some (address, contents)) world made =
+      let bytes = map (λ n. byte n no_provenance) contents in
+      skipping
+        (assume (
+          ltb 0 size
+          && eqb (offset % target.page_size) 0
+          && eqb (length bytes) size
+          && all is_byte bytes))
+        _
+        λ _.
+          after _ _ (plain_keeps (map_pages size) (some address) world made) λ mapped once.
+            skipping (assumed mapped.0) _ λ pointer.
+              after _ _ (plain_keeps (store pointer size 1 (from_list bytes)) tt mapped.1 once)
+                λ _ still. gives still
+  request_keeps (find_thread_local id size align) address world made =
+      skipping (own_copy target me id size align address world.memory) _ λ _. gives made
+  request_keeps (wait pointer _ _) age world made =
+      skipping (assume (skips_nothing_fenced world pointer 4 age)) _ λ _.
+        skipping (load_bytes world.memory pointer 4 4) _ λ current.
+          skipping (required (access_at pointer 4 false true)) _ λ new.
+            skipping
+              (message_at_age (join (world.history.views me) (world.history.woken pointer.address))
+                age (messages_at new.location current world.history))
+              _
+              λ found.
+                skipping (required (read_number target.endianness 4 found.bytes)) _
+                  λ _. after _ _ (recording me new world.history made) λ _ grown. gives grown.0
+  request_keeps (await_reply it) (received, result) world made =
+      after _ _ (filling_keeps it.filled received world made) λ _ kept.
+        skipping
+          (assume (
+            fits (signed_word target) result
+            && it.row.allows world.trace
+                (record { request = it.request; received = received; result = result })))
+          _ λ _. gives kept
+  request_keeps _ _ _ made = gives made
+
+  call_keeps :
+      (found : Option SystemCall) (name : String) (operands : List Value) (junk : ℕ → ℕ)
+      (world : World)
+      → Made world.history
+      → Gives (start_call target me found name operands junk world) StillMade
+  call_keeps found _ operands junk world made = skipping (required found) _ λ row.
+      let first = row.header operands in
+      after _ _ (plain_keeps (load first.start first.size 1) tt world made) λ header held.
+        let list = row.list header.0 operands in
+        after _ _ (plain_keeps (load list.start list.size 1) tt header.1 held) λ loaded kept.
+          skipping (required (row.footprint header.0 loaded.0 operands)) _ λ footprint.
+            after _ _ (sending_keeps junk footprint.sent loaded.1 kept)
+              λ sent still. skipping (require (row.accepts sent.0)) _ λ _. gives still
+
+abbrev AllMade : State → Type 0
+AllMade (running _ world) = Made world.history
+AllMade (halted _ _) = Unit
+
+when_done : {A : Type 0} {P : A → Type 0} {result : Result A} {a : A}
+    → Gives result P
+    → result ≡ done a
+    → P a
+when_done {P} it is_done = subst (λ r. IfDone r P) is_done it.holds
+
+latest_below : (world : World) (pointer : Pointer) (size age : ℕ)
+    → Made world.history
+    → Below (length world.history.accesses) (latest_writes world pointer size age)
+latest_below world pointer size age made =
+    by_option (access_at pointer size false true) (λ missing. rw missing tt)
+      λ it found. rw found (taken _ age (world.history.messages it.location) (made it.location))
+
+mod _ (program : Program) where
+  step_keeps : {before after : State} → Step program before after → AllMade before → AllMade after
+  step_keeps (schedules _ world me _ _ _ (performs request _ _ choice _ _ is_done)) made =
+      when_done (request_keeps program.declarations.target me request choice world made) is_done
+  step_keeps
+        (schedules threads world me _ _ _
+          (calls_platform name operands next callers junk it later is_done))
+        made =
+      elim it.row.exits
+        as (λ stops. AllMade (
+          cond stops (halted stopped later.trace) (
+            running (set threads me (at_node (op (inl (on_world (await_reply it))) next) callers))
+              later))) [
+                | true ↦ tt
+                | false ↦
+                    when_done
+                      (call_keeps program.declarations.target me (program.system_calls name) name
+                        operands junk world made)
+                      is_done
+              ]
+  step_keeps (schedules _ _ _ _ _ _ (halts _ _ _)) _ = tt
+  step_keeps (schedules _ _ _ _ _ _ (violates _ _ _ _ _)) _ = tt
+  step_keeps (schedules _ _ _ _ _ _ (misuses_platform _ _ _ _ _ _)) _ = tt
+  step_keeps (schedules _ _ _ _ _ _ (exhausts _ _)) _ = tt
+  step_keeps _ made = made
+
+  missed_below : {before after : State} (step : Step program before after)
+      → AllMade before
+      → Below (access_count before) (missed_writes step)
+  missed_below (schedules _ world _ _ _ _ (performs (atomic _ _ pointer size) _ _ age _ _ _)) made =
+      latest_below world pointer size age made
+  missed_below (schedules _ world _ _ _ _ (performs (wait pointer _ _) _ _ age _ _ _)) made =
+      latest_below world pointer 4 age made
+  missed_below _ _ = tt
+
+start_made : (main : Invocation) (memory : Result RattleMemory.Memory.Memory) (state : State)
+    → start main memory ≡ some state
+    → AllMade state
+start_made _ (done _) state starts = subst AllMade (some-injective _ state starts) λ _. tt
+start_made _ undefined state starts = subst AllMade (some-injective _ state starts) tt
+start_made _ _ state never = absurd (none-ne-some state never)
+
+abbrev pub NoneBelow : ℕ → List Message → Type 0
+NoneBelow count writes = all (λ (write : Message). leb count write.access) writes ≡ true
+
+none_below_less : (m n : ℕ) (list : List Message) → m ≤ n → NoneBelow n list → NoneBelow m list
+none_below_less _ _ [] _ _ = refl
+none_below_less m n (_ ∷ rest) less fresh =
+    grind_qf only (less, fresh, none_below_less m n rest less)
+
+none_at_all : (n count : ℕ) (list : List Message)
+    → count ≤ n
+    → Below count list
+    → NoneBelow n list
+    → NoneBelow (suc n) list
+none_at_all _ _ [] _ _ _ = refl
+none_at_all _ _ (_ ∷ _) less below fresh = grind_qf only (less, below.0, fresh)
+
+mod _ (program : Program) (main : Invocation) (may_hang : MayHang) (run : Run program)
+    (starts : Starts program main (run.state 0)) (fair : IsFair may_hang run) where
+  always_made : (time : ℕ) → AllMade (run.state time)
+  always_made zero = start_made main (initial_memory program starts.0) (run.state 0) starts.1
+  always_made (suc time) = step_keeps program (run.step time) (always_made time)
+
+  pub writes_settle : (count : ℕ)
+      → ¬ (
+          ¬ (
+            (settled : ℕ) × ((time : ℕ)
+              → settled ≤ time
+              → NoneBelow count (missed_writes (run.step time)))))
+  writes_settle zero never =
+      let (settled, fresh) = fair.to_writes 0 in
+      never (settled,
+        λ time late.
+          none_below_less 0 (access_count (run.state 0)) (missed_writes (run.step time)) omega
+            (fresh time late))
+  writes_settle (suc n) never =
+      let not_reached : (now : ℕ) → ¬ (suc n ≤ access_count (run.state now)) = λ now reached.
+        let (settled, fresh) = fair.to_writes now in
+        never (settled,
+          λ time late.
+            none_below_less (suc n) (access_count (run.state now)) (missed_writes (run.step time))
+              reached (fresh time late)) in
+      writes_settle n λ (settled, fresh). never (settled,
+        λ time late.
+          none_at_all n (access_count (run.state time)) (missed_writes (run.step time))
+            (omega only (not_reached time))
+            (missed_below program (run.step time) (always_made time)) (fresh time late))

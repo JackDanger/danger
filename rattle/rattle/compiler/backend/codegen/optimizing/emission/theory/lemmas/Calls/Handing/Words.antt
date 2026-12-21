@@ -1,0 +1,135 @@
+-- Copyright 2026 Anthropic PBC
+-- SPDX-License-Identifier: Apache-2.0
+
+-- A call's words, before the jump and after it.
+
+from Prim.Native.Nat use ℕ, ◌%◌, ◌*◌, ◌+◌, ◌-◌, ◌<◌, ◌^◌, ◌≤◌
+from Rattle.assembler.specs.Machine use register_number
+from Rattle.o3_bytes.specs.Behaves use arrived
+from Rattle.o3_emission.specs.Lemmas.Saved use map_each, same_on
+from Rattle.o3_emission.specs.Rewritten use where_of
+from Rattle.o3_interface.specs.Names use Place, in_register, in_xmm, is_register, on_stack, word_for
+from Rattle.wide_run.specs.Places use Where, gpr, stack, vec
+from Rattle.wide_run.specs.Processor use word_at
+from Rattle.x64.specs.Abi use callee_saved
+from Rattle.x64.specs.Places use rax
+from Rattle.x64.specs.State use Core, rsp
+from Rattle.x64_layout_theory.specs.Laid use Each, InRegister, Spares
+from Rattle.x64_refinement.specs.Instructions use Register
+from RattleLemmas.Memory use load_bytes, store_bytes, update
+from RattleLemmas.Processor use IsWellFormed, set_gpr
+from RattleLemmas.Proofs.Memory use
+    load_bytes-store_bytes_apart, store_bytes-lt, update-lt, update_other, update_same
+from native.Decide use ℕ_discrete
+from std.Bool use Bool, false, true
+from std.List use List, [], map, ◌∷◌
+from std.Logic use inr
+from std.Option use some
+from std.Path use refl, sym, ◌∙◌, ◌≡◌
+
+-- The word at a place, before the return address is pushed.
+abbrev pub sent : Core → Where → ℕ
+sent core (gpr number) = core.gpr number
+sent core (vec number) = core.vec number % 2 ^ 64
+sent core (stack index) = load_bytes core.mem 8 (core.gpr rsp + 8 * index)
+
+sent_past_write : (core : Core) (number word : ℕ) (place : Where)
+    → ¬ (number ≡ rsp)
+    → Spares number place
+    → sent (set_gpr core number word) place ≡ sent core place
+sent_past_write core number word (gpr other) _ spared =
+    update_other core.gpr number word other spared
+sent_past_write _ _ _ (vec _) _ _ = refl
+sent_past_write core number word (stack index) not_rsp _ =
+    rw (update_other core.gpr number word rsp λ same. not_rsp (sym same)) refl
+
+-- ## Before the jump
+
+-- Only scratch registers have changed since `start`, and the words are in these places.
+pub record IsHanded (start : Core) (places : List Where) (words : List ℕ) (core : Core)
+    : Type 0 where
+  pub fits : IsWellFormed core
+  pub has_rsp : core.gpr rsp ≡ start.gpr rsp
+  pub saved : map core.gpr callee_saved ≡ map start.gpr callee_saved
+  pub has_bytes : core.mem ≡ start.mem
+  pub has_words : map (sent core) places ≡ words
+
+mod _ {start core : Core} {words : List ℕ} where
+  pub spares_rax : {places : List Where} (word : ℕ)
+      → word < 2 ^ 64
+      → Each (Spares rax) places
+      → IsHanded start places words core
+      → IsHanded start places words (set_gpr core rax word)
+  spares_rax {places} word small spared handed =
+      let others = update_other core.gpr rax word in
+      record {
+        fits = (update-lt core.gpr rax word _ handed.fits.0 small, handed.fits.1, handed.fits.2);
+        has_rsp = others rsp omega ∙ handed.has_rsp;
+        saved = same_on rax _ _ callee_saved others refl ∙ handed.saved;
+        has_bytes = handed.has_bytes;
+        has_words =
+            map_each (Spares rax) _ _ places
+              (λ place. sent_past_write core rax word place λ same. omega) spared
+            ∙ handed.has_words;
+      }
+
+  pub arrives_handed : {places : List Where} (by_stub : Bool) (target : ℕ)
+      → target < 2 ^ 64
+      → Each (Spares rax) places
+      → IsHanded start places words core
+      → IsHanded start places words (arrived by_stub target core)
+  arrives_handed true target small spared handed = spares_rax target small spared handed
+  arrives_handed false _ _ _ handed = handed
+
+pub has_word_for : (core : Core) (r : Register) (places : List Place) (word : ℕ)
+    → word_for r places (map (sent core) (map where_of places)) ≡ some word
+    → core.gpr (register_number r) ≡ word
+has_word_for _ _ [] _ never = cc
+has_word_for core r (in_register other ∷ rest) word found =
+    elim (ℕ_discrete (register_number r) (register_number other)) [
+      | yes same ↦
+          let is_it : is_register r (in_register other) ≡ true = grind_qf only same in
+          let here = rw is_it at found in cc
+      | no differs ↦
+          let is_not : is_register r (in_register other) ≡ false = grind_qf only differs in
+          has_word_for core r rest word (rw is_not at found)
+    ]
+has_word_for core r (in_xmm _ ∷ rest) word found = has_word_for core r rest word found
+has_word_for core r (on_stack _ ∷ rest) word found = has_word_for core r rest word found
+
+-- ## After the jump
+
+abbrev pub pushed : (back : ℕ) → Core → Core
+pushed back core = record core {
+  gpr = update core.gpr rsp (core.gpr rsp - 8);
+  mem = store_bytes core.mem 8 (core.gpr rsp - 8) back;
+}
+
+pub pushed_rsp : (back : ℕ) (core : Core) → (pushed back core).gpr rsp ≡ core.gpr rsp - 8
+pushed_rsp _ core = update_same core.gpr rsp _
+
+pub pushed_fits : (back : ℕ) (core : Core) → IsWellFormed core → IsWellFormed (pushed back core)
+pushed_fits back core fits = (update-lt core.gpr rsp _ _ fits.0 (omega (fits.0 rsp)), fits.1,
+    store_bytes-lt core.mem 8 _ back fits.2)
+
+pub pushed_saved :
+    (back : ℕ) (core : Core) → map (pushed back core).gpr callee_saved ≡ map core.gpr callee_saved
+pushed_saved back core =
+    same_on rsp _ _ callee_saved (update_other core.gpr rsp (core.gpr rsp - 8)) refl
+
+pub pushed_word : (back : ℕ) (core : Core)
+    → 8 ≤ core.gpr rsp
+    → (place : Where) → Spares rsp place
+    → word_at (pushed back core) place ≡ sent core place
+pushed_word _ core _ (gpr number) other = update_other core.gpr rsp _ number other
+pushed_word _ _ _ (vec _) _ = refl
+pushed_word back core deep (stack index) _ =
+    let above : (pushed back core).gpr rsp + 8 + 8 * index ≡ core.gpr rsp + 8 * index =
+      omega (pushed_rsp back core) in
+    rw above (load_bytes-store_bytes_apart core.mem 8 _ back 8 _ (inr omega))
+
+pub word_in_register :
+    (core : Core) (place : Where) → InRegister place → word_at core place ≡ sent core place
+word_in_register _ (gpr _) _ = refl
+word_in_register _ (vec _) _ = refl
+word_in_register _ (stack _) never = absurd never
