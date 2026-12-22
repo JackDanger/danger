@@ -95,11 +95,21 @@ where
         let chunk_size = frontier.len().div_ceil(workers);
         frontier = std::thread::scope(|scope| {
             let tasks: Vec<_> = frontier.chunks(chunk_size).map(|chunk| scope.spawn(|| expand(chunk))).collect();
-            let mut next = Vec::new();
+            let mut result = Ok(Vec::new());
             for task in tasks {
-                next.extend(task.join().unwrap()?);
+                // The worker with the last slot may have a counterexample
+                // even if a sibling has already reported a cutoff.
+                match task.join().unwrap() {
+                    Err(error @ SearchError::Violation(_)) => return Err(error),
+                    Err(limit) => result = Err(limit),
+                    Ok(states) => {
+                        if let Ok(next) = &mut result {
+                            next.extend(states);
+                        }
+                    }
+                }
             }
-            Ok(next)
+            result
         })?;
     }
     Ok(visited.into_inner().unwrap().len())
@@ -229,6 +239,13 @@ mod tests {
                 assert_eq!(checked.load(Ordering::Relaxed), limit);
             }
         }
+    }
+
+    #[test]
+    fn a_concurrent_cutoff_preserves_a_known_counterexample() {
+        // Exactly one of the two workers admits its failing successor.
+        let result = parallel_bfs(0, 2, 4, |&n| if n == 0 { vec![1, 2] } else { vec![n + 2] }, |&n| n < 3);
+        assert!(matches!(result, Err(SearchError::Violation(3 | 4))));
     }
 
     #[test]

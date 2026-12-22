@@ -54,8 +54,7 @@ where
     let mut queue = VecDeque::from([init]);
 
     while let Some(state) = queue.pop_front() {
-        let msgs: Vec<(usize, M)> = state.in_flight.iter().cloned().collect();
-        for item in &msgs {
+        for item in &state.in_flight {
             let (to, msg) = item;
             // Deliver normally (and optionally keep a duplicate in flight).
             for keep_dup in [false, true] {

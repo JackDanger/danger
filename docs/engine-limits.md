@@ -29,6 +29,8 @@ whereas `A → B → C` stops at two states. Invariant checks run once per
 distinct state. Refinement checks every concrete edge, including `B → A`
 when `A` is already known. The parallel search locks the visited set across
 the limit check and insertion, then checks the invariant outside the lock.
+If one worker finds a counterexample while another reaches the limit, the
+search returns the counterexample.
 
 ## Evidence
 
