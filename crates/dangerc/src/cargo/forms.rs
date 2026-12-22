@@ -59,6 +59,7 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: &str) -> Result<String, String>
     scan_nonnull_dyn_wrappers(&tokens, 0, tokens.len(), &mut edits);
     scan_borrow_queries(&tokens, 0, tokens.len(), &mut edits);
     scan_ellipsis_ranges(&tokens, &mut edits);
+    scan_nonnull_slice_new_unchecked(&tokens, &mut edits);
     if edits.is_empty() {
         return Ok(text.to_string());
     }
@@ -75,6 +76,39 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: &str) -> Result<String, String>
     }
     out.push_str(&text[cursor..]);
     Ok(out)
+}
+
+/// Rewrite `NonNull::new_unchecked(core::ptr::slice_from_raw_parts_mut(...))`
+/// to `core::ptr::NonNullSlice::new_unchecked(...)` because Rattle represents
+/// `NonNull<[T]>` as `NonNullSlice<T>`.
+fn scan_nonnull_slice_new_unchecked(tokens: &Tokens, edits: &mut Vec<(usize, usize, String)>) {
+    let mut i = 0;
+    while i + 5 < tokens.len() {
+        if tokens.is_ident(i, "NonNull")
+            && tokens.is_punct(i + 1, b':')
+            && tokens.is_punct(i + 2, b':')
+            && tokens.is_ident(i + 3, "new_unchecked")
+            && tokens.kind(i + 4) == Some(Kind::Open(b'('))
+        {
+            let inner = i + 5;
+            let close = tokens.partner[i + 4];
+            let slice_call = tokens.text[tokens.list[inner].start..tokens.list[close].start].trim_start();
+            if slice_call.starts_with("core::ptr::slice_from_raw_parts_mut")
+                || slice_call.starts_with("std::ptr::slice_from_raw_parts_mut")
+                || slice_call.starts_with("ptr::slice_from_raw_parts_mut")
+                || slice_call.starts_with("slice_from_raw_parts_mut")
+            {
+                edits.push((
+                    tokens.list[i].start,
+                    tokens.list[i].end,
+                    "core::ptr::NonNullSlice".to_string(),
+                ));
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
 }
 
 /// Normalize Rust 2015 inclusive range pattern syntax (`1...2`, `'a'...'z'`)
