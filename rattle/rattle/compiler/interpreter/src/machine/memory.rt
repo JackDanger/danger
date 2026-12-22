@@ -202,7 +202,11 @@ impl Block {
 /// removed or written, so that a copy costs a pointer for each part.
 #[derive(Clone, Drop)]
 pub(crate) struct Blocks {
-    parts: Vec<Arc<HashMap<BlockId, Arc<Block>>>>,
+    // Part zero contains only declared read-only statics. The initial
+    // allocation prefix is dense. Each snapshot shares this routing
+    // table and independently copies a part on its first mutation.
+    read_only: Arc<Vec<bool>>,
+    parts: Vec<Arc<Part>>,
     count: usize,
 }
 
@@ -215,14 +219,39 @@ const MAPPING_TOP: u64 = 0x7000_0000_0000;
 impl Blocks {
     fn new() -> Self {
         let mut parts = Vec::new();
-        for _ in 0..PARTS {
+        for _ in 0..=PARTS {
             parts.push(Arc::new(HashMap::new()));
         }
-        Blocks { parts, count: 0 }
+        Blocks { read_only: Arc::new(Vec::new()), parts, count: 0 }
     }
 
-    fn part_of(id: BlockId) -> usize {
-        id as usize % PARTS
+    fn part_of(&self, id: BlockId) -> usize {
+        if self.read_only.get(id as usize).copied().unwrap_or(false) {
+            0
+        } else {
+            1 + id as usize % PARTS
+        }
+    }
+
+    /// Called while initializing the program, before threads start.
+    /// Move only declared statics, never a sparse lazy ID or a block
+    /// with a lifetime chosen by the schedule. Exposing an address
+    /// still copies the shared part, invalidating its cached key.
+    fn make_read_only(&mut self, id: BlockId) {
+        if let Some(mut block) = self.remove(&id) {
+            Arc::make_mut(&mut block).is_writable = false;
+            if id < FIRST_STATIC && block.kind == BlockKind::Static {
+                let flags = Arc::make_mut(&mut self.read_only);
+                let index = id as usize;
+                if flags.len() <= index {
+                    flags.resize(index + 1, false);
+                }
+                if let Some(flag) = flags.get_mut(index) {
+                    *flag = true;
+                }
+            }
+            self.insert(id, block);
+        }
     }
 
     /// Adds the blocks and chunks of bytes not yet in `blocks` and `chunks`, by allocation, and
@@ -247,11 +276,12 @@ impl Blocks {
     }
 
     pub(crate) fn get(&self, id: &BlockId) -> Option<&Arc<Block>> {
-        self.parts.get(Self::part_of(*id))?.get(id)
+        self.parts.get(self.part_of(*id))?.get(id)
     }
 
     pub(crate) fn get_mut(&mut self, id: &BlockId) -> Option<&mut Arc<Block>> {
-        let part = self.parts.get_mut(Self::part_of(*id))?;
+        let index = self.part_of(*id);
+        let part = self.parts.get_mut(index)?;
         if !part.contains_key(id) {
             return None;
         }
@@ -259,7 +289,8 @@ impl Blocks {
     }
 
     pub(crate) fn insert(&mut self, id: BlockId, block: Arc<Block>) {
-        if let Some(part) = self.parts.get_mut(Self::part_of(id)) {
+        let index = self.part_of(id);
+        if let Some(part) = self.parts.get_mut(index) {
             if Arc::make_mut(part).insert(id, block).is_none() {
                 self.count = self.count.saturating_add(1);
             }
@@ -267,7 +298,8 @@ impl Blocks {
     }
 
     pub(crate) fn remove(&mut self, id: &BlockId) -> Option<Arc<Block>> {
-        let part = self.parts.get_mut(Self::part_of(*id))?;
+        let index = self.part_of(*id);
+        let part = self.parts.get_mut(index)?;
         if !part.contains_key(id) {
             return None;
         }
@@ -282,8 +314,12 @@ impl Blocks {
         self.count
     }
 
+    pub(crate) fn read_only(&self) -> &Arc<Part> {
+        self.parts.first().unwrap()
+    }
+
     pub(crate) fn parts(&self) -> &[Arc<Part>] {
-        &self.parts
+        self.parts.get(1..).unwrap_or(&[])
     }
 }
 
@@ -701,15 +737,13 @@ impl Memory {
     }
 
     pub(crate) fn make_read_only(&mut self, id: BlockId) {
-        if let Some(block) = self.blocks.get_mut(&id) {
-            Arc::make_mut(block).is_writable = false;
-        }
+        self.blocks.make_read_only(id);
     }
 
     pub(crate) fn expose(&mut self, pointer: Pointer) {
         if let Ok(id) = pointer.block()
+            && self.blocks.get(&id).is_some_and(|block| !block.is_exposed)
             && let Some(block) = self.blocks.get_mut(&id)
-            && !block.is_exposed
         {
             Arc::make_mut(block).is_exposed = true;
         }
