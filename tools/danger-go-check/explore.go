@@ -312,6 +312,7 @@ func ensureChan(s *execState, name string) *chanState {
 
 type explorer struct {
 	prog      *ProgramModel
+	visited   map[string]struct{}
 	lockGraph map[string]map[string]Loc // lockA -> lockB -> acquisition Loc
 }
 
@@ -380,7 +381,7 @@ func exploreEntry(prog *ProgramModel, entry string, maxStates int) EntryReport {
 	}
 
 	nodes := []bfsNode{{state: initState, parentIdx: -1}}
-	visited := map[string]struct{}{initState.canonicalKey(): {}}
+	ex.visited = map[string]struct{}{initState.canonicalKey(): {}}
 	var lockInvFinding *Finding
 
 	for curIdx := 0; curIdx < len(nodes); curIdx++ {
@@ -518,14 +519,17 @@ func exploreEntry(prog *ProgramModel, entry string, maxStates int) EntryReport {
 		}
 
 		for _, tr := range transitions {
-			key := tr.next.canonicalKey()
-			if _, seen := visited[key]; seen {
+			key := tr.key
+			if key == "" {
+				key = tr.next.canonicalKey()
+			}
+			if _, seen := ex.visited[key]; seen {
 				continue
 			}
 			if len(nodes) >= maxStates {
 				return incomplete(len(nodes))
 			}
-			visited[key] = struct{}{}
+			ex.visited[key] = struct{}{}
 			nodes = append(nodes, bfsNode{
 				state:     tr.next,
 				parentIdx: curIdx,
@@ -625,6 +629,7 @@ func (ex *explorer) checkConcurrentRace(s *execState, entry string, nodes []bfsN
 type transition struct {
 	next *execState
 	step TraceStep
+	key  string // already computed when testing a local step for a cycle
 }
 
 func (ex *explorer) recordLockOrder(held []string, acquired string, loc Loc) (Loc, bool) {
@@ -669,10 +674,9 @@ func (ex *explorer) stepAll(cur *execState, entry string, nodes []bfsNode, curId
 	var out []transition
 	var lockWarn *Finding
 
-	// Optimization: if a goroutine is executing a purely thread-local step
-	// (OpEvalAssign, OpBranch, OpJump, OpNop, OpMakeChan), we can run a single
-	// deterministic goroutine's local step first (partial-order reduction!) without
-	// missing ANY interleavings of shared state, channels, mutexes, or atomics!
+	// Only take a local step alone if it discovers a new state. Otherwise
+	// a loop could keep another goroutine from ever being scheduled. Each
+	// reduced edge increases the discovery index, so no cycle is all reduced.
 	for gi, g := range cur.Goroutines {
 		if g.Done {
 			continue
@@ -683,11 +687,18 @@ func (ex *explorer) stepAll(cur *execState, entry string, nodes []bfsNode, curId
 			if finding != nil {
 				return nil, finding, lockWarn
 			}
-			return []transition{{next: ns, step: step}}, nil, lockWarn
+			tr := transition{next: ns, step: step}
+			if len(out) == 0 {
+				tr.key = ns.canonicalKey()
+				if _, seen := ex.visited[tr.key]; !seen {
+					return []transition{tr}, nil, lockWarn
+				}
+			}
+			out = append(out, tr)
 		}
 	}
 
-	// Otherwise every active goroutine is at a visible concurrency operation (or Return/Assert/Panic).
+	// Include every enabled visible operation alongside any local steps.
 	for gi, g := range cur.Goroutines {
 		if g.Done {
 			continue

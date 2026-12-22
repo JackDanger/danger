@@ -102,3 +102,27 @@ func TestTraceAfterReleasingExpandedStates(t *testing.T) {
 		}
 	}
 }
+
+func TestLocalCycleCannotHideOtherGoroutines(t *testing.T) {
+	for _, worker := range []string{`panic("visible")`, `x := 1; _ = x; panic("after locals")`} {
+		src := "package main\nfunc main() {\n go func() { " + worker + " }()\n for {}\n}"
+		r := checkJSON(t, src, "--max-states=10")
+		if r.Outcome != "fail" || r.Verdict == nil || *r.Verdict != "panic" {
+			t.Fatalf("worker %s hidden by local loop: %+v", worker, r)
+		}
+	}
+}
+
+func TestLocalCycleStillCountsOnlyNewStates(t *testing.T) {
+	const src = "package main\nfunc main() { go func() {}(); for {} }"
+	// The initial state, then the looping parent with the worker runnable
+	// and with the worker done. Neither loop back consumes a slot.
+	r := checkJSON(t, src, "--max-states=2")
+	if r.Outcome != "incomplete" || r.States != 2 {
+		t.Fatalf("a runnable worker needs a third state: %+v", r)
+	}
+	r = checkJSON(t, src, "--max-states=3")
+	if r.Outcome != "pass" || r.States != 3 {
+		t.Fatalf("cycle should close at capacity: %+v", r)
+	}
+}
