@@ -445,6 +445,80 @@ fn cfg_of(graph: &Graph, output: Option<&scripts::Output>, id: &str, release: bo
 }
 
 /// Every `.rs` file of a prepared crate that may be one of its modules.
+/// Reorder `files` so submodules follow the `mod name;` declaration order from `root`, matching
+/// `rustc`'s macro-expansion order (required by stateful proc macros such as `enum_dispatch`).
+fn order_by_mod_decls(root: &Path, files: &mut Vec<PathBuf>) {
+    use std::collections::HashSet;
+    let available: HashSet<PathBuf> = files.iter().cloned().collect();
+    let mut visited: HashSet<PathBuf> = HashSet::new();
+    let mut ordered: Vec<PathBuf> = Vec::with_capacity(files.len());
+    fn visit(
+        file: &Path,
+        available: &HashSet<PathBuf>,
+        visited: &mut HashSet<PathBuf>,
+        ordered: &mut Vec<PathBuf>,
+    ) {
+        if !visited.insert(file.to_path_buf()) {
+            return;
+        }
+        if available.contains(file) {
+            ordered.push(file.to_path_buf());
+        }
+        let Ok(text) = std::fs::read_to_string(file) else {
+            return;
+        };
+        let Ok(tokens) = tokens::Tokens::lex(&text) else {
+            return;
+        };
+        let Some(parent) = file.parent() else {
+            return;
+        };
+        let stem = file.file_stem().and_then(|s| s.to_str()).unwrap_or("");
+        let is_root_or_mod = matches!(stem, "lib" | "main" | "mod");
+        let child_dir = if is_root_or_mod {
+            parent.to_path_buf()
+        } else {
+            parent.join(stem)
+        };
+        let mut i = 0;
+        while i < tokens.len() {
+            if tokens.is_ident(i, "macro_rules") && tokens.is_punct(i + 1, b'!') {
+                let mut at = i + 2;
+                if tokens.kind(at) == Some(tokens::Kind::Ident) {
+                    at += 1;
+                }
+                if matches!(tokens.kind(at), Some(tokens::Kind::Open(_))) {
+                    i = tokens.partner[at] + 1;
+                    continue;
+                }
+            }
+            if tokens.is_ident(i, "mod")
+                && tokens.kind(i + 1) == Some(tokens::Kind::Ident)
+                && tokens.is_punct(i + 2, b';')
+            {
+                let name = tokens.spelling(i + 1);
+                let direct = child_dir.join(format!("{name}.rs"));
+                let nested = child_dir.join(name).join("mod.rs");
+                if available.contains(&direct) {
+                    visit(&direct, available, visited, ordered);
+                } else if available.contains(&nested) {
+                    visit(&nested, available, visited, ordered);
+                }
+                i += 3;
+                continue;
+            }
+            i += 1;
+        }
+    }
+    visit(root, &available, &mut visited, &mut ordered);
+    for file in files.iter() {
+        if !visited.contains(file) {
+            ordered.push(file.clone());
+        }
+    }
+    *files = ordered;
+}
+
 fn source_files(dir: &Path, top: bool, found: &mut Vec<PathBuf>) -> Result<(), String> {
     let entries = std::fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries {
@@ -1270,6 +1344,7 @@ fn prepare_units(
             let mut files = Vec::new();
             source_files(&copy, true, &mut files)?;
             files.sort();
+            order_by_mod_decls(&copy.join(&relative), &mut files);
             let mut clean = true;
             for file in files {
                 let Ok(text) = std::fs::read_to_string(&file) else { continue };
