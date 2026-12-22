@@ -677,6 +677,98 @@ enum Step {
 }
 
 /// Rewrites the files of one crate.
+/// Evaluate `#[cfg(...)]` attributes immediately preceding a `match` arm (`Pattern => expr`),
+/// because Rattle's parser does not accept `#[cfg]` on match arms in `.dg` files.
+fn eval_match_arm_cfgs(text: &str, cfg: &Cfg) -> String {
+    let Ok(tokens) = Tokens::lex(text) else {
+        return text.to_string();
+    };
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut i = 0;
+    while i + 3 < tokens.len() {
+        if tokens.is_punct(i, b'#') && tokens.kind(i + 1) == Some(Kind::Open(b'[')) {
+            let close = tokens.partner[i + 1];
+            if tokens.is_ident(i + 2, "cfg")
+                && tokens.kind(i + 3) == Some(Kind::Open(b'('))
+                && tokens.partner[i + 3] + 1 == close
+            {
+                let open_cfg = i + 3;
+                let close_cfg = tokens.partner[open_cfg];
+                // Check if what follows `#[cfg(...)]` is a match arm (`... => ...`).
+                let mut j = close + 1;
+                let mut saw_arrow = false;
+                while j < tokens.len() {
+                    if tokens.is_punct(j, b'=') && tokens.is_punct(j + 1, b'>') {
+                        saw_arrow = true;
+                        break;
+                    }
+                    if matches!(tokens.kind(j), Some(Kind::Open(_))) {
+                        j = tokens.partner[j] + 1;
+                        continue;
+                    }
+                    if tokens.is_punct(j, b';') || tokens.is_punct(j, b',') || tokens.is_punct(j, b'}') {
+                        break;
+                    }
+                    j += 1;
+                }
+                if saw_arrow {
+                    if let Ok(holds) = cfg.holds(&tokens, open_cfg + 1, close_cfg) {
+                        if holds {
+                            // Strip just the `#[cfg(...)]` attribute.
+                            edits.push((tokens.list[i].start, tokens.list[close].end, String::new()));
+                        } else {
+                            // Drop the whole match arm through its trailing comma (or block).
+                            let mut end = j + 2;
+                            if end < tokens.len() && tokens.kind(end) == Some(Kind::Open(b'{')) {
+                                end = tokens.partner[end] + 1;
+                                if end < tokens.len() && tokens.is_punct(end, b',') {
+                                    end += 1;
+                                }
+                            } else {
+                                while end < tokens.len() {
+                                    if matches!(tokens.kind(end), Some(Kind::Open(_))) {
+                                        end = tokens.partner[end] + 1;
+                                        continue;
+                                    }
+                                    if tokens.is_punct(end, b',') {
+                                        end += 1;
+                                        break;
+                                    }
+                                    if tokens.is_punct(end, b'}') {
+                                        break;
+                                    }
+                                    end += 1;
+                                }
+                            }
+                            edits.push((tokens.list[i].start, tokens.list[end.saturating_sub(1)].end, String::new()));
+                        }
+                        i = close + 1;
+                        continue;
+                    }
+                }
+            }
+            i = close + 1;
+            continue;
+        }
+        i += 1;
+    }
+    if edits.is_empty() {
+        return text.to_string();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for (start, end, replacement) in edits {
+        if start < cursor {
+            continue;
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(&replacement);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    out
+}
+
 pub struct Rewriter<'a> {
     pub scope: &'a Scope,
     pub macros: &'a HashMap<String, super::host::MacroCrate>,
@@ -690,6 +782,7 @@ impl Rewriter<'_> {
         let tokens = Tokens::lex(text)?;
         let imports = Imports::of(&tokens);
         let rewritten = self.text(text, &imports, folder, 0)?;
+        let rewritten = eval_match_arm_cfgs(&rewritten, &self.scope.cfg);
         let rewritten = super::forms::inline_local_path_mods(&rewritten, folder)?;
         super::forms::rewrite_unsized_ref_wrappers(&rewritten)
     }

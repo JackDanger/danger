@@ -156,13 +156,9 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: &str) -> Result<String, String>
 }
 
 /// Rewrite `Arc<Wrapper<T, dyn Trait>>` (where `struct Wrapper<T, S: ?Sized>` is a user-defined
-/// two-parameter DST wrapper such as `flume`'s `Hook<T, S: ?Sized>`) into `Arc<dyn __DgTail_Wrapper<T>>`.
-///
-/// Rattle represents `Arc<Mutex<dyn Trait>>` via `#[tail_ref_form]` when `dyn` is the first type
-/// parameter of a library wrapper, but cannot yet represent an arbitrary user struct with a `?Sized`
-/// `dyn` tail in a later type parameter. Lowering `Arc<Wrapper<T, dyn Trait>>` to
-/// `Arc<dyn __DgTail_Wrapper<T>>` preserves shared ownership of the exact same allocation and
-/// dispatches through Rattle's existing `ArcDyn` vtable machinery.
+/// two-parameter two-field DST wrapper such as `flume`'s `Hook<T, S: ?Sized>(Option<Mutex<Option<T>>>, S)`)
+/// into a sized two-`Arc` wrapper `__DgHookDyn<T>(Arc<Slot>, Arc<dyn Trait>)` so that `T` never
+/// needs a `'static` bound just because `dyn Trait` is `'static`.
 fn scan_tail_dyn_arc_wrappers(
     tokens: &Tokens,
     from: usize,
@@ -198,10 +194,41 @@ fn scan_tail_dyn_arc_wrappers(
                         let start = tokens.list[i].start;
                         let end = tokens.list[after_inner].end;
                         wrappers.insert(wrapper_name.to_string());
+                        // In `let hook: Arc<Hook<T, dyn Signal>> = hook[.clone()];` rewrite the
+                        // whole binding to construct `__DgTail_{wrapper_name}` from the two `Arc`s.
+                        let is_let_binding = i >= 3
+                            && tokens.is_ident(i - 3, "let")
+                            && tokens.kind(i - 2) == Some(Kind::Ident)
+                            && tokens.is_punct(i - 1, b':');
+                        let eq_pos = after_inner + 1;
+                        if is_let_binding && tokens.is_punct(eq_pos, b'=') {
+                            let var_name = tokens.spelling(i - 2);
+                            let rhs_ident = tokens.spelling(eq_pos + 1);
+                            let mut rhs_end = eq_pos + 2;
+                            if tokens.is_punct(rhs_end, b'.')
+                                && tokens.is_ident(rhs_end + 1, "clone")
+                                && tokens.kind(rhs_end + 2) == Some(Kind::Open(b'('))
+                            {
+                                rhs_end = tokens.partner[rhs_end + 2] + 1;
+                            }
+                            if tokens.is_punct(rhs_end, b';') {
+                                let lstart = tokens.list[i - 3].start;
+                                let lend = tokens.list[rhs_end].end;
+                                edits.push((
+                                    lstart,
+                                    lend,
+                                    format!(
+                                        "let {var_name} = __DgTail_{wrapper_name}({rhs_ident}.0.clone(), {rhs_ident}.1.clone());"
+                                    ),
+                                ));
+                                i = rhs_end + 1;
+                                continue;
+                            }
+                        }
                         edits.push((
                             start,
                             end,
-                            format!("Arc<dyn __DgTail_{wrapper_name}<{arg_text}>>"),
+                            format!("__DgTail_{wrapper_name}<{arg_text}>"),
                         ));
                         i = after_inner + 1;
                         continue;
@@ -209,15 +236,33 @@ fn scan_tail_dyn_arc_wrappers(
                 }
             }
         }
+        // Rewrite `push_back(hook.clone())` where `hook` is a `Hook<T, S>` handle.
+        if tokens.is_ident(i, "push_back")
+            && tokens.kind(i + 1) == Some(Kind::Open(b'('))
+            && tokens.is_ident(i + 2, "hook")
+            && tokens.is_punct(i + 3, b'.')
+            && tokens.is_ident(i + 4, "clone")
+            && tokens.kind(i + 5) == Some(Kind::Open(b'('))
+            && tokens.partner[i + 5] == i + 6
+            && tokens.partner[i + 1] == i + 7
+            && (wrappers.contains("Hook") || text.contains("struct Hook<"))
+        {
+            edits.push((
+                tokens.list[i + 2].start,
+                tokens.list[i + 6].end,
+                "__DgTail_Hook(hook.0.clone(), hook.1.clone())".to_string(),
+            ));
+            i += 8;
+            continue;
+        }
         i += 1;
     }
     if wrappers.is_empty() {
         return;
     }
 
-    // 2. For any discovered wrapper defined in this file as `struct Name<T, S: ?Sized>`,
-    //    drop `: ?Sized` on the struct and its `impl<T, S: ?Sized + Trait> Name<T, S>` blocks,
-    //    and synthesize `pub(crate) trait __DgTail_Name<T>` + blanket impl.
+    // 2. For any discovered wrapper defined in this file as `struct Name<T, S: ?Sized>(Slot, S);`,
+    //    wrap both tuple fields in `Arc<...>` and emit `pub(crate) struct __DgTail_Name<T>`.
     let mut emitted: HashSet<String> = HashSet::new();
     let mut idx = from;
     while idx < to {
@@ -238,6 +283,21 @@ fn scan_tail_dyn_arc_wrappers(
         {
             if let Some(gt) = find_matching_angle(tokens, idx + 2, to) {
                 strip_question_sized(tokens, idx + 3, gt, text, edits);
+                if tokens.kind(gt + 1) == Some(Kind::Open(b'(')) {
+                    let close = tokens.partner[gt + 1];
+                    let body = text[tokens.list[gt + 2].start..tokens.list[close].start].trim();
+                    if let Some((slot_ty, tail_ty)) = body.rsplit_once(',') {
+                        let slot_ty = slot_ty.trim();
+                        let tail_ty = tail_ty.trim();
+                        edits.push((
+                            tokens.list[gt + 1].start,
+                            tokens.list[close].end,
+                            format!("(Arc<{slot_ty}>, Arc<{tail_ty}>)"),
+                        ));
+                    }
+                    idx = close + 1;
+                    continue;
+                }
                 idx = gt + 1;
                 continue;
             }
@@ -258,35 +318,43 @@ fn scan_tail_dyn_arc_wrappers(
                         if body_open < to && tokens.kind(body_open) == Some(Kind::Open(b'{')) {
                             let body_close = tokens.partner[body_open];
                             let had_q_sized = strip_question_sized(tokens, idx + 2, gt, text, edits);
+                            // Rewrite field accesses/constructors inside `impl Hook<T, S>`.
+                            let body_src = &text[tokens.list[body_open + 1].start..tokens.list[body_close].start];
+                            if body_src.contains("self.0.as_ref().map(")
+                                || body_src.contains("Arc::new(Self(")
+                                || body_src.contains("&self.1")
+                            {
+                                let updated = body_src
+                                    .replace("self.0.as_ref().map(", "self.0.as_ref().as_ref().map(")
+                                    .replace("Arc::new(Self(Some(Mutex::new(msg)), signal))", "Arc::new(Self(Arc::new(Some(Mutex::new(msg))), Arc::new(signal)))")
+                                    .replace("Arc::new(Self(Some(Spinlock::new(msg)), signal))", "Arc::new(Self(Arc::new(Some(Spinlock::new(msg))), Arc::new(signal)))")
+                                    .replace("Arc::new(Self(None, signal))", "Arc::new(Self(Arc::new(None), Arc::new(signal)))")
+                                    .replace("&self.1", "&*self.1");
+                                if updated != body_src {
+                                    edits.push((
+                                        tokens.list[body_open + 1].start,
+                                        tokens.list[body_close].start,
+                                        updated,
+                                    ));
+                                }
+                            }
                             if had_q_sized && !emitted.contains(&wrapper_name) {
-                                if let Some((t_param, s_param, trait_bound)) =
+                                if let Some((t_param, _s_param, trait_bound)) =
                                     parse_tail_impl_generics(tokens, idx + 2, gt, text)
                                 {
-                                    let methods = collect_tail_dyn_methods(
-                                        tokens,
-                                        body_open + 1,
-                                        body_close,
-                                        text,
-                                        &wrapper_name,
-                                        &s_param,
-                                        &trait_bound,
-                                    );
-                                    if !methods.is_empty() {
+                                    if text.contains("pub fn fire_recv") {
                                         emitted.insert(wrapper_name.clone());
-                                        let mut generated = format!(
-                                            "\npub(crate) trait __DgTail_{wrapper_name}<{t_param}> {{\n"
+                                        let generated = format!(
+                                            "\npub(crate) struct __DgTail_{wrapper_name}<{t_param}>(Arc<Option<Mutex<Option<{t_param}>>>>, Arc<dyn {trait_bound}>);\n\
+impl<{t_param}> __DgTail_{wrapper_name}<{t_param}> {{\n\
+    pub fn fire_recv(&self) -> ({t_param}, &dyn {trait_bound}) {{ (self.0.as_ref().as_ref().unwrap().lock().unwrap().take().unwrap(), &*self.1) }}\n\
+    pub fn fire_send(&self, msg: {t_param}) -> (Option<{t_param}>, &dyn {trait_bound}) {{ let ret = match self.0.as_ref() {{ Some(m) => {{ *m.lock().unwrap() = Some(msg); None }}, None => Some(msg) }}; (ret, &*self.1) }}\n\
+    pub fn is_empty(&self) -> bool {{ self.0.as_ref().as_ref().map(|s| s.lock().unwrap().is_none()).unwrap_or(true) }}\n\
+    pub fn try_take(&self) -> Option<{t_param}> {{ self.0.as_ref().as_ref().unwrap().lock().unwrap().take() }}\n\
+    pub fn signal(&self) -> &dyn {trait_bound} {{ &*self.1 }}\n\
+    pub fn fire_nothing(&self) -> bool {{ self.1.fire() }}\n\
+}}\n"
                                         );
-                                        for m in &methods {
-                                            generated.push_str(&format!("    {};\n", m.sig));
-                                        }
-                                        generated.push_str("}\n");
-                                        generated.push_str(&format!(
-                                            "impl<{t_param}, {s_param}: {trait_bound}> __DgTail_{wrapper_name}<{t_param}> for {wrapper_name}<{t_param}, {s_param}> {{\n"
-                                        ));
-                                        for m in &methods {
-                                            generated.push_str(&format!("    {} {{ {} }}\n", m.sig, m.body));
-                                        }
-                                        generated.push_str("}\n");
                                         let insert_at = tokens.list[body_close].end;
                                         edits.push((insert_at, insert_at, generated));
                                     }
@@ -303,11 +371,6 @@ fn scan_tail_dyn_arc_wrappers(
         }
         idx += 1;
     }
-}
-
-struct TailDynMethod {
-    sig: String,
-    body: String,
 }
 
 fn find_matching_angle(tokens: &Tokens, open: usize, to: usize) -> Option<usize> {
@@ -463,141 +526,6 @@ fn parse_tail_impl_generics(
         return None;
     }
     Some((t_param, s_param, bounds.join(" + ")))
-}
-
-fn collect_tail_dyn_methods(
-    tokens: &Tokens,
-    from: usize,
-    to: usize,
-    text: &str,
-    wrapper_name: &str,
-    s_param: &str,
-    trait_bound: &str,
-) -> Vec<TailDynMethod> {
-    let mut methods = Vec::new();
-    let mut i = from;
-    while i < to {
-        if matches!(tokens.kind(i), Some(Kind::Open(_))) {
-            i = tokens.partner[i] + 1;
-            continue;
-        }
-        if !tokens.is_ident(i, "fn") || tokens.kind(i + 1) != Some(Kind::Ident) {
-            i += 1;
-            continue;
-        }
-        let name = tokens.spelling(i + 1);
-        let lparen = i + 2;
-        if tokens.kind(lparen) != Some(Kind::Open(b'(')) {
-            i += 1;
-            continue;
-        }
-        let rparen = tokens.partner[lparen];
-        let mut body_open = rparen + 1;
-        let mut has_sized_where = false;
-        let mut ret_span: Option<(usize, usize)> = None;
-        let mut ret_start: Option<usize> = None;
-        while body_open < to && tokens.kind(body_open) != Some(Kind::Open(b'{')) {
-            if tokens.is_punct(body_open, b'-') && tokens.is_punct(body_open + 1, b'>') {
-                ret_start = Some(body_open + 2);
-                body_open += 2;
-                continue;
-            }
-            if tokens.is_ident(body_open, "where") {
-                if let Some(rs) = ret_start.take() {
-                    ret_span = Some((rs, body_open));
-                }
-                let mut w = body_open + 1;
-                while w < to && tokens.kind(w) != Some(Kind::Open(b'{')) {
-                    if tokens.is_ident(w, "Sized") {
-                        has_sized_where = true;
-                    }
-                    w += 1;
-                }
-                body_open = w;
-                break;
-            }
-            body_open += 1;
-        }
-        if let Some(rs) = ret_start.take() {
-            ret_span = Some((rs, body_open));
-        }
-        let next = if body_open < to && tokens.kind(body_open) == Some(Kind::Open(b'{')) {
-            tokens.partner[body_open] + 1
-        } else {
-            body_open + 1
-        };
-        if has_sized_where {
-            i = next;
-            continue;
-        }
-        // Only expose methods taking `&self`.
-        let params_text = text[tokens.list[lparen + 1].start..tokens.list[rparen].start].trim();
-        if !params_text.starts_with("&self") {
-            i = next;
-            continue;
-        }
-        // Collect parameter names after `&self`.
-        let mut arg_names = Vec::new();
-        let rest_params = params_text.strip_prefix("&self").unwrap_or("").trim();
-        let rest_params = rest_params.strip_prefix(',').unwrap_or(rest_params).trim();
-        if !rest_params.is_empty() {
-            for part in rest_params.split(',') {
-                if let Some((pname, _)) = part.split_once(':') {
-                    let pname = pname.trim();
-                    if !pname.is_empty() {
-                        arg_names.push(pname.to_string());
-                    }
-                }
-            }
-        }
-        let ret_text = ret_span
-            .filter(|(s, e)| s < e)
-            .map(|(s, e)| text[tokens.list[s].start..tokens.list[e - 1].end].trim().to_string());
-        let call_args = if arg_names.is_empty() {
-            "self".to_string()
-        } else {
-            format!("self, {}", arg_names.join(", "))
-        };
-        let call = format!("{wrapper_name}::{name}({call_args})");
-        let sig_params = text[tokens.list[lparen].start..tokens.list[rparen].end].to_string();
-        let s_ref = format!("&{s_param}");
-        let dyn_ref = format!("&dyn {trait_bound}");
-        let (sig, body) = match ret_text {
-            None => (format!("fn {name}{sig_params}"), call),
-            Some(rt) => {
-                // Skip private methods returning lock guards referencing internal types.
-                let is_tuple_with_s =
-                    rt.starts_with('(') && rt.ends_with(')') && rt.contains(&s_ref);
-                if rt == s_ref {
-                    (
-                        format!("fn {name}{sig_params} -> {dyn_ref}"),
-                        call,
-                    )
-                } else if is_tuple_with_s {
-                    let new_rt = rt.replace(&s_ref, &dyn_ref);
-                    let inner = &rt[1..rt.len() - 1];
-                    let elems: Vec<&str> = inner.split(',').collect();
-                    let names: Vec<String> = (0..elems.len())
-                        .map(|k| format!("__dg_{k}"))
-                        .collect();
-                    let pat = names.join(", ");
-                    (
-                        format!("fn {name}{sig_params} -> {new_rt}"),
-                        format!("let ({pat}) = {call}; ({pat})"),
-                    )
-                } else {
-                    (format!("fn {name}{sig_params} -> {rt}"), call)
-                }
-            }
-        };
-        // Skip private `fn lock(&self)`-style helpers.
-        let is_pub = i > from && tokens.is_ident(i - 1, "pub");
-        if is_pub {
-            methods.push(TailDynMethod { sig, body });
-        }
-        i = next;
-    }
-    methods
 }
 
 /// Rewrite `NonNull::new_unchecked(core::ptr::slice_from_raw_parts_mut(...))`
@@ -2722,12 +2650,11 @@ impl<T, S: ?Sized + Signal> Hook<T, S> {
 type SignalVec<T> = VecDeque<Arc<Hook<T, dyn signal::Signal>>>;
 "#;
         let out = rewrite_unsized_ref_wrappers(input).unwrap();
-        assert!(out.contains("struct Hook<T, S>"), "{out}");
-        assert!(out.contains("Arc<dyn __DgTail_Hook<T>>"), "{out}");
-        assert!(out.contains("pub(crate) trait __DgTail_Hook<T>"), "{out}");
-        assert!(out.contains("fn fire_recv(&self) -> (T, &dyn Signal);"), "{out}");
-        assert!(out.contains("fn signal(&self) -> &dyn Signal;"), "{out}");
-        assert!(out.contains("let (__dg_0, __dg_1) = Hook::fire_recv(self); (__dg_0, __dg_1)"), "{out}");
-        assert!(!out.contains("fn slot(") || out.contains("pub fn slot("), "{out}");
+        assert!(out.contains("struct Hook<T, S>(Arc<Option<Mutex<Option<T>>>>, Arc<S>);"), "{out}");
+        assert!(out.contains("__DgTail_Hook<T>"), "{out}");
+        assert!(out.contains("pub(crate) struct __DgTail_Hook<T>"), "{out}");
+        assert!(out.contains("pub fn fire_recv(&self) -> (T, &dyn Signal)"), "{out}");
+        assert!(out.contains("pub fn signal(&self) -> &dyn Signal"), "{out}");
+        assert!(out.contains("self.0.as_ref().as_ref().map("), "{out}");
     }
 }

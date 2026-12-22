@@ -529,7 +529,7 @@ fn source_files(dir: &Path, top: bool, found: &mut Vec<PathBuf>) -> Result<(), S
         }
         if path.is_dir() {
             source_files(&path, false, found)?;
-        } else if name.ends_with(".rs") {
+        } else if name.ends_with(".rs") || name.ends_with(".dg") {
             found.push(path);
         }
     }
