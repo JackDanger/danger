@@ -136,6 +136,24 @@ larger array. Its output matched rustc, the interpreter, both Rattle builds
 and LLVM on x86-64 and AArch64. The proof concerns the iterator model.
 Generated code and timings are checked separately.
 
+## Appending fixed-size slices
+
+The standard library gives [`Vec::extend_from_slice`](../rattle/rattle/library/alloc/src/vec/editing.rt)
+an `#[inline]` hint. Inlining exposes a caller's constant slice length to
+the bulk copy. Capacity checks, allocation and the element-wise `Clone`
+path keep their existing contracts. There is no new lowering rule.
+
+In the [differential program](../rattle/rattle/tools/mir-llvm/tests/programs/vec_extend.rs),
+`append_words` appends each `u64` as eight little-endian bytes. On x86-64
+and AArch64, LLVM 19 generated direct stores with calls only for growth
+and allocation failure. The program also exercises dynamic and empty
+slices and checks that cloned strings are independent.
+
+The backend translates the hint to `inlinehint`. On the gzippy port,
+`--no-inline-hints` produced byte-identical input IR before and after
+the annotation. With hints enabled, the writer's fixed-size append became
+an `i64` store. These code generation checks depend on LLVM's inliner.
+
 ## Narrow integer offsets
 
 In a loop such as `a[base + i] = (base + i) as u16`, LLVM 19 can use the
