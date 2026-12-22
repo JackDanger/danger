@@ -1,50 +1,16 @@
-//! Weak-memory execution-graph verification wired directly to `danger_rt::exec_graph` and
-//! `danger_rt::engines::weak_mem_dpor`.
-//!
-//! Lowers `.dg` atomic `load`, `store`, `rmw`, and `fence` operations into real execution-graph
-//! events, enumerates consistent `(rf, co, fr)` graphs under `x86_64` (TSO), `aarch64` (ARMv8),
-//! or `rc11`, checks publication/SB invariants over actual graphs, and performs invariant-verified
-//! weakest-ordering synthesis when `--optimize` is passed.
-
-use std::collections::{HashMap, HashSet};
+//! Execution graphs for exact two-thread message-passing (MP) and store-buffering
+//! (SB) litmus tests. Do not turn a syntactic walk through loops, branches or
+//! indexed workers into an execution, or guess values for arbitrary Rust.
 
 use danger_rt::engines::weak_mem_dpor::{
     synthesize_weakest_orderings, verify_under_model, ExtendedMemoryModel,
 };
-use danger_rt::exec_graph::{Event as RtEvent, EventKind as RtKind, MemOrder, MemoryModel as RtModel};
+use danger_rt::exec_graph::{
+    Event as RtEvent, EventKind as RtKind, MemOrder, MemoryModel as RtModel,
+};
 
-use crate::ast::{Op, Ordering, Program, Rhs, Stmt, StmtKind};
-use crate::formal::{Finding, MemoryModel, OrderingSuggestion};
-use crate::lexer::render;
-
-#[derive(Debug, Clone)]
-pub(crate) struct Event {
-    pub proc: String,
-    pub line: u32,
-    pub var: String,
-    pub kind: EventKind,
-    pub ordering: Ordering,
-    pub val: u64,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EventKind {
-    Load,
-    Store,
-    Rmw,
-    Fence,
-}
-
-impl EventKind {
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Load => "load",
-            Self::Store => "store",
-            Self::Rmw => "rmw",
-            Self::Fence => "fence",
-        }
-    }
-}
+use crate::ast::{Op, Ordering, Program, Rhs, SharedKind, Stmt, StmtKind};
+use crate::formal::{scalar, Finding, MemoryModel, OrderingSuggestion};
 
 fn to_rt_model(m: MemoryModel) -> ExtendedMemoryModel {
     match m {
@@ -74,88 +40,93 @@ fn from_rt_order(o: MemOrder) -> &'static str {
     }
 }
 
-pub(crate) fn collect_events(proc_name: &str, stmts: &[Stmt], out: &mut Vec<Event>) {
+fn operation(stmt: &Stmt) -> Option<&Op> {
+    match &stmt.kind {
+        StmtKind::Let {
+            rhs: Rhs::Op(op), ..
+        }
+        | StmtKind::Assign { op, .. }
+        | StmtKind::OpStmt(op) => Some(op),
+        _ => None,
+    }
+}
+
+pub(crate) fn collect_orders(stmts: &[Stmt], out: &mut std::collections::HashSet<Ordering>) {
     for stmt in stmts {
-        match &stmt.kind {
-            StmtKind::Let { rhs: Rhs::Op(op), .. }
-            | StmtKind::Assign { op, .. }
-            | StmtKind::OpStmt(op) => {
-                if let Some(ev) = op_event(proc_name, stmt.line, op) {
-                    out.push(ev);
-                }
-            }
-            _ => {}
+        if let Some(op) = operation(stmt) {
+            out.extend(op.orderings());
         }
         for child in stmt.children() {
-            collect_events(proc_name, child, out);
+            collect_orders(child, out);
         }
     }
 }
 
-fn parse_const_val(tokens: &[crate::lexer::Token]) -> u64 {
-    let s = render(tokens).replace('_', "");
-    let s = s.trim();
-    if s == "true" {
-        1
-    } else if s == "false" {
-        0
-    } else {
-        s.parse::<u64>().unwrap_or(1)
+fn litmus(program: &Program) -> Option<Vec<RtEvent>> {
+    if program.procs.len() != 2
+        || program.shared.len() != 2
+        || !program.variants.is_empty()
+        || !program.rust_items.is_empty()
+        || program.models.iter().any(|m| !m.constraints.is_empty())
+    {
+        return None;
     }
-}
-
-fn op_event(proc_name: &str, line: u32, op: &Op) -> Option<Event> {
-    match op {
-        Op::Load { place, order, .. } => Some(Event {
-            proc: proc_name.to_owned(),
-            line,
-            var: place.name.clone(),
-            kind: EventKind::Load,
-            ordering: *order,
-            val: 0,
-        }),
-        Op::Store { place, order, value } => Some(Event {
-            proc: proc_name.to_owned(),
-            line,
-            var: place.name.clone(),
-            kind: EventKind::Store,
-            ordering: *order,
-            val: parse_const_val(value),
-        }),
-        Op::Swap { place, order, value } => Some(Event {
-            proc: proc_name.to_owned(),
-            line,
-            var: place.name.clone(),
-            kind: EventKind::Rmw,
-            ordering: *order,
-            val: parse_const_val(value),
-        }),
-        Op::Fetch { place, order, value, .. } => Some(Event {
-            proc: proc_name.to_owned(),
-            line,
-            var: place.name.clone(),
-            kind: EventKind::Rmw,
-            ordering: *order,
-            val: parse_const_val(value),
-        }),
-        Op::Cas { place, success, new, .. } => Some(Event {
-            proc: proc_name.to_owned(),
-            line,
-            var: place.name.clone(),
-            kind: EventKind::Rmw,
-            ordering: *success,
-            val: parse_const_val(new),
-        }),
-        Op::Fence => Some(Event {
-            proc: proc_name.to_owned(),
-            line,
-            var: "<fence>".to_owned(),
-            kind: EventKind::Fence,
-            ordering: Ordering::SeqCst,
-            val: 0,
-        }),
-        Op::Choose(_) => None,
+    let mut events = Vec::new();
+    for (loc, shared) in program.shared.iter().enumerate() {
+        let SharedKind::Atomic { prim } = &shared.kind else {
+            return None;
+        };
+        if shared.havoc {
+            return None;
+        }
+        events.push(RtEvent {
+            id: loc,
+            thread: 0,
+            loc,
+            kind: RtKind::Init,
+            order: MemOrder::Relaxed,
+            val: scalar::literal(prim, &shared.init)?,
+        });
     }
+    for (index, proc) in program.procs.iter().enumerate() {
+        if proc.index.is_some() || proc.dormant || proc.only.is_some() || proc.body.len() != 2 {
+            return None;
+        }
+        for stmt in &proc.body {
+            let op = operation(stmt)?;
+            let place = op.place()?;
+            if place.index.is_some() {
+                return None;
+            }
+            let loc = program.shared.iter().position(|s| s.name == place.name)?;
+            let SharedKind::Atomic { prim } = &program.shared[loc].kind else {
+                return None;
+            };
+            let (kind, order, val) = match op {
+                Op::Store { order, value, .. } => {
+                    let val = scalar::literal(prim, value)?;
+                    // A read of the same value cannot distinguish the initializer from publication.
+                    if val == events[loc].val {
+                        return None;
+                    }
+                    (RtKind::Store, *order, val)
+                }
+                Op::Load {
+                    order, until: None, ..
+                } => (RtKind::Load, *order, 0),
+                _ => return None,
+            };
+            events.push(RtEvent {
+                id: events.len(),
+                thread: index + 1,
+                loc,
+                kind,
+                order: to_rt_order(order),
+                val,
+            });
+        }
+    }
+    Some(events)
 }
 
 pub fn analyze(
@@ -164,224 +135,81 @@ pub fn analyze(
     model: MemoryModel,
     synthesize: bool,
 ) -> (Vec<Finding>, Vec<OrderingSuggestion>) {
-    let mut findings = Vec::new();
-    let mut suggestions = Vec::new();
-
-    let mut per_proc: Vec<(&str, Vec<Event>)> = Vec::new();
-    let mut loc_ids: HashMap<String, usize> = HashMap::new();
-    for shared in &program.shared {
-        let next = loc_ids.len();
-        loc_ids.entry(shared.name.clone()).or_insert(next);
+    if program.shared.is_empty() || program.procs.is_empty() {
+        return (Vec::new(), Vec::new());
     }
-
-    let mut total_non_init = 0usize;
-    for proc in &program.procs {
-        let mut events = Vec::new();
-        collect_events(&proc.name, &proc.body, &mut events);
-        for ev in &events {
-            if ev.kind != EventKind::Fence {
-                let next = loc_ids.len();
-                loc_ids.entry(ev.var.clone()).or_insert(next);
-                total_non_init += 1;
-            }
-        }
-        per_proc.push((&proc.name, events));
+    let unsupported = || {
+        (vec![Finding::info(module, "weak-mem", None,
+        "no execution-graph verdict: expected two straight-line MP or SB processes on two literal-initialized scalar atomics")], Vec::new())
+    };
+    let Some(events) = litmus(program) else {
+        return unsupported();
+    };
+    let [_, _, a, b, c, d] = events.as_slice() else {
+        return unsupported();
+    };
+    // MP: W(x),W(y) || R(y),R(x). SB: W(x),R(y) || W(y),R(x).
+    if a.loc == b.loc || a.loc != d.loc || b.loc != c.loc {
+        return unsupported();
     }
-
-    if total_non_init == 0 {
-        return (findings, suggestions);
-    }
-
-    // Check MP/SB patterns using the real `danger_rt::exec_graph` enumerator when the trace fits
-    // within exact graph-enumeration bounds (<= 10 events across >= 2 procs).
-    let ext_model = to_rt_model(model);
-    if per_proc.len() >= 2 && total_non_init <= 10 {
-        let mut rt_events: Vec<RtEvent> = Vec::new();
-        let mut meta: HashMap<usize, Event> = HashMap::new();
-        // Add Init events for every referenced location.
-        for &loc_id in loc_ids.values() {
-            let id = rt_events.len();
-            rt_events.push(RtEvent {
-                id,
-                thread: 0,
-                loc: loc_id,
-                kind: RtKind::Init,
-                order: MemOrder::Relaxed,
-                val: 0,
-            });
-        }
-        let mut writer_mp: Option<(usize, usize, u64, u64)> = None; // (data_loc, flag_loc, data_val, flag_val)
-        let mut reader_mp: Option<(usize, usize, usize, usize)> = None; // (flag_r_id, data_r_id, flag_loc, data_loc)
-        let mut sb_stores: Vec<(usize, usize, usize)> = Vec::new(); // (thread, loc, store_id)
-        let mut sb_loads: Vec<(usize, usize, usize)> = Vec::new(); // (thread, loc, load_id)
-
-        for (t_idx, (_, evs)) in per_proc.iter().enumerate() {
-            let thread = t_idx + 1;
-            let mut proc_rt_ids = Vec::new();
-            for ev in evs {
-                let kind = match ev.kind {
-                    EventKind::Load => RtKind::Load,
-                    EventKind::Store => RtKind::Store,
-                    EventKind::Rmw => RtKind::Rmw,
-                    EventKind::Fence => RtKind::Fence,
-                };
-                let loc = if ev.kind == EventKind::Fence { 0 } else { loc_ids[&ev.var] };
-                let id = rt_events.len();
-                rt_events.push(RtEvent {
-                    id,
-                    thread,
-                    loc,
-                    kind,
-                    order: to_rt_order(ev.ordering),
-                    val: ev.val,
-                });
-                meta.insert(id, ev.clone());
-                proc_rt_ids.push(id);
-            }
-            // Detect two-op MP writer (store data; store flag) and MP reader (load flag; load data).
-            let stores: Vec<usize> = proc_rt_ids
-                .iter()
-                .copied()
-                .filter(|&id| rt_events[id].kind == RtKind::Store)
-                .collect();
-            let loads: Vec<usize> = proc_rt_ids
-                .iter()
-                .copied()
-                .filter(|&id| rt_events[id].kind == RtKind::Load)
-                .collect();
-            if stores.len() >= 2 && loads.is_empty() && rt_events[stores[0]].loc != rt_events[stores[1]].loc {
-                writer_mp = Some((
-                    rt_events[stores[0]].loc,
-                    rt_events[stores[1]].loc,
-                    rt_events[stores[0]].val,
-                    rt_events[stores[1]].val,
-                ));
-            }
-            if loads.len() >= 2 && stores.is_empty() && rt_events[loads[0]].loc != rt_events[loads[1]].loc {
-                reader_mp = Some((loads[0], loads[1], rt_events[loads[0]].loc, rt_events[loads[1]].loc));
-            }
-            if stores.len() == 1 && loads.len() == 1 && rt_events[stores[0]].loc != rt_events[loads[0]].loc {
-                sb_stores.push((thread, rt_events[stores[0]].loc, stores[0]));
-                sb_loads.push((thread, rt_events[loads[0]].loc, loads[0]));
-            }
-        }
-
-        // Real execution-graph check for Message Passing (MP).
-        if let (Some((d_loc, f_loc, d_val, f_val)), Some((f_r, d_r, rf_loc, rd_loc))) = (writer_mp, reader_mp) {
-            if f_loc == rf_loc && d_loc == rd_loc {
-                let res = verify_under_model(&rt_events, ext_model, |g| {
-                    !(g.read_val(f_r) == Some(f_val) && g.read_val(d_r) != Some(d_val))
-                });
-                match res {
-                    Ok(graphs) => {
-                        findings.push(Finding::pass(
-                            module,
-                            "weak-mem",
-                            None,
-                            format!(
-                                "exec-graph proved MP publication across {graphs} consistent graph(s) under {}",
-                                model.name()
-                            ),
-                        ));
-                    }
-                    Err(cex) => {
-                        findings.push(Finding::error(
-                            module,
-                            "weak-mem",
-                            None,
-                            format!(
-                                "exec-graph MP violation under {}: flag_read={:?}, data_read={:?} (expected {d_val})",
-                                model.name(),
-                                cex.read_val(f_r),
-                                cex.read_val(d_r)
-                            ),
-                        ));
-                    }
-                }
-                if synthesize {
-                    if let Ok(synth) = synthesize_weakest_orderings(&rt_events, ext_model, |g| {
-                        !(g.read_val(f_r) == Some(f_val) && g.read_val(d_r) != Some(d_val))
-                    }) {
-                        for (id, ord) in synth {
-                            if let Some(ev) = meta.get(&id) {
-                                suggestions.push(OrderingSuggestion {
-                                    proc: ev.proc.clone(),
-                                    var: ev.var.clone(),
-                                    op: ev.kind.label(),
-                                    line: ev.line,
-                                    current: ev.ordering.word(),
-                                    weakest_sound: from_rt_order(ord),
-                                    reason: format!("verified minimal under {} execution graphs", model.name()),
-                                });
-                            }
-                        }
-                    }
-                }
-                return (findings, suggestions);
-            }
-        }
-
-        // Real execution-graph check for Store Buffering (SB).
-        if sb_stores.len() >= 2 && sb_loads.len() >= 2 {
-            let l1 = sb_loads[0].2;
-            let l2 = sb_loads[1].2;
-            let res = verify_under_model(&rt_events, ext_model, |g| {
-                !(g.read_val(l1) == Some(0) && g.read_val(l2) == Some(0))
-            });
-            match res {
-                Ok(graphs) => {
-                    findings.push(Finding::pass(
-                        module,
-                        "weak-mem",
-                        None,
-                        format!(
-                            "exec-graph proved SB exclusion across {graphs} consistent graph(s) under {}",
-                            model.name()
-                        ),
-                    ));
-                }
-                Err(cex) => {
-                    findings.push(Finding::error(
-                        module,
-                        "weak-mem",
-                        None,
-                        format!(
-                            "exec-graph SB violation under {}: both reads observed 0 (r1={:?}, r2={:?})",
-                            model.name(),
-                            cex.read_val(l1),
-                            cex.read_val(l2)
-                        ),
-                    ));
-                }
-            }
-            return (findings, suggestions);
-        }
-    }
-
-    // Fallback for larger multi-loop models: report exact event count checked without false errors.
-    let shared_vars: HashSet<String> = loc_ids.keys().cloned().collect();
-    let mut po_pairs = 0usize;
-    for (_, evs) in &per_proc {
-        for i in 0..evs.len() {
-            for b in evs.iter().skip(i + 1) {
-                if evs[i].kind != EventKind::Fence
-                    && b.kind != EventKind::Fence
-                    && evs[i].var != b.var
-                    && shared_vars.contains(&b.var)
-                {
-                    po_pairs += 1;
-                }
-            }
-        }
-    }
-    findings.push(Finding::pass(
-        module,
-        "weak-mem",
-        None,
-        format!(
-            "checked {po_pairs} po pair(s) ({total_non_init} atomic ops) under {}",
-            model.name()
+    use RtKind::{Load, Store};
+    let (name, reads, forbidden) = match (a.kind, b.kind, c.kind, d.kind) {
+        (Store, Store, Load, Load) => ("MP publication", [c, d], [b.val, events[d.loc].val]),
+        (Load, Load, Store, Store) => ("MP publication", [a, b], [d.val, events[b.loc].val]),
+        (Store, Load, Store, Load) => (
+            "SB exclusion",
+            [b, d],
+            [events[b.loc].val, events[d.loc].val],
         ),
-    ));
-    (findings, suggestions)
+        _ => return unsupported(),
+    };
+    let predicate = |g: &danger_rt::exec_graph::ExecutionGraph| {
+        reads
+            .iter()
+            .map(|ev| g.read_val(ev.id))
+            .ne(forbidden.map(Some))
+    };
+    let rt_model = to_rt_model(model);
+    let mut suggestions = Vec::new();
+    let finding = match verify_under_model(&events, rt_model, predicate) {
+        Ok(0) => Finding::warn(
+            module,
+            "weak-mem",
+            None,
+            "no consistent execution graph; no weak-memory verdict",
+        ),
+        Ok(count) => {
+            if synthesize {
+                if let Ok(orders) = synthesize_weakest_orderings(&events, rt_model, predicate) {
+                    for (id, order) in orders {
+                        let ev = &events[id];
+                        let proc = &program.procs[ev.thread - 1];
+                        suggestions.push(OrderingSuggestion {
+                            proc: proc.name.clone(),
+                            var: program.shared[ev.loc].name.clone(),
+                            op: if ev.kind == Store { "store" } else { "load" },
+                            line: proc.body[(ev.id - 2) % 2].line,
+                            current: from_rt_order(ev.order),
+                            weakest_sound: from_rt_order(order),
+                            reason: format!("preserves {name} in the {} graph model", model.name()),
+                        });
+                    }
+                }
+            }
+            Finding::pass(module, "weak-mem", None, format!(
+                "exec-graph proved {name} across {count} consistent graph(s) under {} (excluded reads {forbidden:?})", model.name()))
+        }
+        Err(graph) => Finding::error(
+            module,
+            "weak-mem",
+            None,
+            format!(
+                "exec-graph {} violation under {}: {name} fails with reads {:?}",
+                if name == "MP publication" { "MP" } else { "SB" },
+                model.name(),
+                reads.map(|ev| graph.read_val(ev.id))
+            ),
+        ),
+    };
+    (vec![finding], suggestions)
 }

@@ -31,7 +31,7 @@ fn detects_relaxed_mp_hazard_on_arm64() {
 }
 
 #[test]
-fn synthesizes_relaxed_for_hint_and_lock_orderings_for_indexed_proc() {
+fn never_synthesizes_orderings_from_flattened_loops_or_indexed_workers() {
     let src = r#"
         shared locked: bool = false;
         shared second_chance: bool = false;
@@ -46,7 +46,8 @@ fn synthesizes_relaxed_for_hint_and_lock_orderings_for_indexed_proc() {
     "#;
     let prog = parse_dg(src);
     let report = analyze_program("spin", Path::new("spin.dg"), &prog, MemoryModel::Arm64, true);
-    assert!(report.findings.iter().any(|f| f.analysis == "weak-mem" && f.severity == Severity::Pass));
+    assert!(report.findings.iter().any(|f| f.analysis == "weak-mem" && f.severity == Severity::Info));
+    assert!(report.orderings.is_empty());
 }
 
 #[test]
