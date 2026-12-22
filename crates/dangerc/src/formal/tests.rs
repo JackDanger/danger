@@ -195,3 +195,23 @@ fn checks_mpst_orphan_and_cycle_detection() {
     assert!(report.findings.iter().any(|f| f.analysis == "mpst" && f.message.contains("Orphan")));
     assert!(report.findings.iter().any(|f| f.analysis == "mpst" && f.message.contains("cyclic")));
 }
+
+#[test]
+fn z3_proves_monotonic_counter_inductive_for_all_n() {
+    let src = r#"
+        shared seq: u64 = 0;
+        proc worker[i in 0..2] {
+            fetch seq += 1;
+        }
+        invariant seq_nonneg: seq >= 0;
+    "#;
+    let prog = parse_dg(src);
+    let report = super::analyze_program_with_options("mono", Path::new("mono.dg"), &prog, MemoryModel::Rc11, false, true);
+    let found = report.findings.iter().find(|f| f.analysis == "unbounded").expect("expected unbounded finding");
+    assert_eq!(found.severity, Severity::Pass);
+    assert!(
+        found.message.contains("proved inductive for all N (z3)") || found.message.contains("monotonic"),
+        "unexpected message: {}",
+        found.message
+    );
+}

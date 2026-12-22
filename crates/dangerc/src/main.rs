@@ -747,7 +747,7 @@ fn run_formal_on_check(invocation: &Invocation, path: &Path) -> Result<bool, Str
     }
     let model = invocation.arch.unwrap_or(formal::MemoryModel::Rc11);
     let synthesize = invocation.optimize || invocation.verbose;
-    let Ok(report) = formal::analyze_path(path, model, synthesize) else {
+    let Ok(report) = formal::analyze_path_with_options(path, model, synthesize, invocation.prove) else {
         return Ok(false);
     };
     if !invocation.json {

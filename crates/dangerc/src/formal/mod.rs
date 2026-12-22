@@ -250,12 +250,13 @@ impl VerifyReport {
     }
 }
 
-pub fn analyze_program(
+pub fn analyze_program_with_options(
     name: &str,
     path: &Path,
     program: &Program,
     model: MemoryModel,
     synthesize: bool,
+    prove: bool,
 ) -> ModuleReport {
     let mut findings = Vec::new();
     let (wm_findings, orderings) = weak_mem::analyze(name, program, model, synthesize);
@@ -265,7 +266,7 @@ pub fn analyze_program(
     findings.extend(durability::analyze(name, program));
     findings.extend(session::analyze(name, program));
     findings.extend(contracts::analyze_module(name, program));
-    findings.extend(unbounded::analyze(name, program));
+    findings.extend(unbounded::analyze_with_smt(name, program, prove));
     findings.extend(bind::analyze(name, path, program));
     findings.extend(translation_val::analyze(name, path, program));
     findings.extend(prob_timing::analyze(name, program));
@@ -278,7 +279,28 @@ pub fn analyze_program(
     }
 }
 
+#[allow(dead_code)]
+pub fn analyze_program(
+    name: &str,
+    path: &Path,
+    program: &Program,
+    model: MemoryModel,
+    synthesize: bool,
+) -> ModuleReport {
+    analyze_program_with_options(name, path, program, model, synthesize, false)
+}
+
+#[allow(dead_code)]
 pub fn analyze_path(path: &Path, model: MemoryModel, synthesize: bool) -> Result<VerifyReport, String> {
+    analyze_path_with_options(path, model, synthesize, false)
+}
+
+pub fn analyze_path_with_options(
+    path: &Path,
+    model: MemoryModel,
+    synthesize: bool,
+    prove: bool,
+) -> Result<VerifyReport, String> {
     let files = collect_dg_files(path)?;
     if files.is_empty() {
         return Err(format!("no .dg models found under {}", path.display()));
@@ -295,7 +317,7 @@ pub fn analyze_path(path: &Path, model: MemoryModel, synthesize: bool) -> Result
             .and_then(|s| s.to_str())
             .unwrap_or("model")
             .to_owned();
-        modules.push(analyze_program(&name, &file, &program, model, synthesize));
+        modules.push(analyze_program_with_options(&name, &file, &program, model, synthesize, prove));
         parsed.push((name, program));
     }
     let cross_module_findings = contracts::analyze_composition(&parsed);

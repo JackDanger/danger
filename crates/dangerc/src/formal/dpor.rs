@@ -1,8 +1,11 @@
-//! Dynamic Partial-Order Reduction (DPOR) & Lipton mover-type reduction (Civl / Armada style).
+//! Sound Lipton mover-type reduction (Civl / Armada style) with cross-process conflict checking.
 //!
-//! Classifies each shared operation in a `proc` as `RightMover` (acquire), `LeftMover` (release),
-//! `BothMover` (local/immutable), or `NonMover` (conflicting shared write/RMW), then counts
-//! reducible atomic blocks (`R* ; N? ; L*`) and estimates interleaving reduction.
+//! Builds a per-location read/write conflict map across all `proc`s. A load is promoted to
+//! `BothMover` only when no other process writes that location (or when it is strictly local);
+//! otherwise it is classified conservatively using its atomic ordering. Counts maximal atomic
+//! mover blocks matching `R* ; N? ; L*`.
+
+use std::collections::{HashMap, HashSet};
 
 use crate::ast::{Op, Program, Rhs, Stmt, StmtKind};
 use crate::formal::Finding;
@@ -15,16 +18,60 @@ enum Mover {
     Non,
 }
 
+#[derive(Debug, Clone)]
+struct TaggedOp {
+    var: Option<String>,
+    writes: bool,
+    mover: Mover,
+}
+
 pub fn analyze(module: &str, program: &Program) -> Vec<Finding> {
+    let mut writers: HashMap<String, HashSet<String>> = HashMap::new();
+    let mut indexed: HashSet<String> = HashSet::new();
+    let mut per_proc: Vec<(&str, Vec<TaggedOp>)> = Vec::new();
+
+    for proc in &program.procs {
+        let mut ops = Vec::new();
+        collect_movers(&proc.body, &mut ops);
+        let is_idx = proc.index.is_some();
+        for op in &ops {
+            if let Some(var) = &op.var {
+                if op.writes {
+                    writers.entry(var.clone()).or_default().insert(proc.name.clone());
+                }
+                if is_idx {
+                    indexed.insert(var.clone());
+                }
+            }
+        }
+        per_proc.push((&proc.name, ops));
+    }
+
     let mut total_ops = 0usize;
     let mut atomic_blocks = 0usize;
     let mut reducible = 0usize;
+    let mut conflict_free_both = 0usize;
 
-    for proc in &program.procs {
-        let mut movers = Vec::new();
-        collect_movers(&proc.body, &mut movers);
-        total_ops += movers.len();
-        let (blocks, saved) = count_mover_blocks(&movers);
+    for (proc_name, ops) in &per_proc {
+        let refined: Vec<Mover> = ops
+            .iter()
+            .map(|op| {
+                let is_conflict_free = op.var.as_deref().is_some_and(|v| {
+                    !indexed.contains(v)
+                        && writers
+                            .get(v)
+                            .is_none_or(|ws| ws.iter().all(|w| w == proc_name))
+                });
+                if is_conflict_free && !op.writes {
+                    conflict_free_both += 1;
+                    Mover::Both
+                } else {
+                    op.mover
+                }
+            })
+            .collect();
+        total_ops += refined.len();
+        let (blocks, saved) = count_mover_blocks(&refined);
         atomic_blocks += blocks;
         reducible += saved;
     }
@@ -38,18 +85,18 @@ pub fn analyze(module: &str, program: &Program) -> Vec<Finding> {
         "dpor-mover",
         None,
         format!(
-            "{total_ops} op(s) reduce to {atomic_blocks} atomic mover block(s) ({reducible} redundant interleaving cut(s))"
+            "{total_ops} op(s) reduce to {atomic_blocks} conflict-verified mover block(s) ({reducible} cut(s), {conflict_free_both} both-mover)"
         ),
     )]
 }
 
-fn collect_movers(stmts: &[Stmt], out: &mut Vec<Mover>) {
+fn collect_movers(stmts: &[Stmt], out: &mut Vec<TaggedOp>) {
     for stmt in stmts {
         match &stmt.kind {
-            StmtKind::Lock { body, .. } => {
-                out.push(Mover::Right);
+            StmtKind::Lock { lock, body, .. } => {
+                out.push(TaggedOp { var: Some(lock.clone()), writes: true, mover: Mover::Right });
                 collect_movers(body, out);
-                out.push(Mover::Left);
+                out.push(TaggedOp { var: Some(lock.clone()), writes: true, mover: Mover::Left });
                 continue;
             }
             StmtKind::Let { rhs: Rhs::Op(op), .. }
@@ -65,14 +112,25 @@ fn collect_movers(stmts: &[Stmt], out: &mut Vec<Mover>) {
     }
 }
 
-fn classify_op(op: &Op) -> Mover {
+fn classify_op(op: &Op) -> TaggedOp {
     match op {
-        Op::Load { order, .. } if order.acquires() => Mover::Right,
-        Op::Store { order, .. } if order.releases() => Mover::Left,
-        Op::Load { .. } => Mover::Both,
-        Op::Store { .. } | Op::Swap { .. } | Op::Fetch { .. } | Op::Cas { .. } => Mover::Non,
-        Op::Fence => Mover::Non,
-        Op::Choose(_) => Mover::Both,
+        Op::Load { place, order, .. } if order.acquires() => {
+            TaggedOp { var: Some(place.name.clone()), writes: false, mover: Mover::Right }
+        }
+        Op::Store { place, order, .. } if order.releases() => {
+            TaggedOp { var: Some(place.name.clone()), writes: true, mover: Mover::Left }
+        }
+        Op::Load { place, .. } => {
+            TaggedOp { var: Some(place.name.clone()), writes: false, mover: Mover::Non }
+        }
+        Op::Store { place, .. }
+        | Op::Swap { place, .. }
+        | Op::Fetch { place, .. }
+        | Op::Cas { place, .. } => {
+            TaggedOp { var: Some(place.name.clone()), writes: true, mover: Mover::Non }
+        }
+        Op::Fence => TaggedOp { var: None, writes: true, mover: Mover::Non },
+        Op::Choose(_) => TaggedOp { var: None, writes: false, mover: Mover::Both },
     }
 }
 

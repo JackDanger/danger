@@ -367,7 +367,7 @@ pub struct Expectation {
 }
 
 /// The five memory orderings, written `@relaxed` and so on. No `@` means `seqcst`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Ordering {
     Relaxed,
     Acquire,

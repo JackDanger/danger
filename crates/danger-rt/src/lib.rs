@@ -1,4 +1,6 @@
 pub mod check;
+pub mod durability;
+pub mod exec_graph;
 pub mod hb;
 pub mod native;
 pub mod net;
