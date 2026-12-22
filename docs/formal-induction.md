@@ -33,6 +33,11 @@ multiple-word predicates and quantified formulas. Requesting induction
 without a state invariant is an error. Without `--prove` this analysis
 does not invoke Z3.
 
+A supported `guarantees tv_...` identity can accompany the invariant.
+Translation validation must first prove that identity independently.
+Induction never assumes a contract. A remaining unsupported or unproved
+contract makes the proof request fail.
+
 ## What a pass establishes
 
 The compiler defines the complete predicate P once and passes it to

@@ -78,20 +78,7 @@ impl Word<'_> {
             [minus, t] if signed && minus.is("-") => (true, t),
             _ => return Err(invalid()),
         };
-        if token.kind != Kind::Literal {
-            return Err(invalid());
-        }
-        let digits = token.text.strip_suffix(self.prim).unwrap_or(&token.text);
-        let (radix, digits) = if let Some(d) = digits.strip_prefix("0x") {
-            (16, d)
-        } else if let Some(d) = digits.strip_prefix("0b") {
-            (2, d)
-        } else if let Some(d) = digits.strip_prefix("0o") {
-            (8, d)
-        } else {
-            (10, digits)
-        };
-        let magnitude = u128::from_str_radix(&digits.replace('_', ""), radix).map_err(|_| invalid())?;
+        let magnitude = u128::from(super::scalar::magnitude(self.prim, token).ok_or_else(invalid)?);
         let modulus = 1u128 << self.bits;
         let limit = if signed { modulus / 2 } else { modulus };
         if magnitude >= limit && !(negative && magnitude == limit) {
@@ -129,6 +116,11 @@ impl Word<'_> {
 
 fn lower_program(program: &Program) -> Result<Words<'_>, String> {
     let (_, infos) = crate::sema::analyze(program).map_err(|e| e.to_string())?;
+    // Translation validation removes only the guarantees it has already proved.
+    // A remaining contract can neither supply an assumption nor inherit a pass.
+    if let Some(contract) = program.contracts.first() {
+        return Err(format!("unproved or unsupported contract `{}`", contract.name));
+    }
     if !program.rust_items.is_empty()
         || !program.auxes.is_empty()
         || !program.params.is_empty()
@@ -139,7 +131,6 @@ fn lower_program(program: &Program) -> Result<Words<'_>, String> {
         || !program.specs.is_empty()
         || !program.refinements.is_empty()
         || !program.monitors.is_empty()
-        || !program.contracts.is_empty()
         || !program.bindings.is_empty()
         || !program.recoveries.is_empty()
         || program.models.iter().any(|m| !m.values.is_empty() || !m.constraints.is_empty())
@@ -327,7 +318,10 @@ mod tests {
             "shared x: u8 = 0; invariant bad: x >= 0 && false;",
             "shared x: u8 = 0; invariant bad: x >= 0; invariant bad: x != 0;",
             "shared x: u8 = 0; assumed invariant assumed_ok: x >= 0;",
+            "shared x: u8 = 0; guarantees wrong: false; invariant bad: x >= 0;",
+            "shared x: u8 = 0; requires assumption: true; invariant bad: x >= 0;",
             "shared x: u8 = 256; invariant bad: x >= 0;",
+            "shared x: i8 = 0x80i8; invariant bad: x < 0;",
             "shared x: i8 = -129; invariant bad: x < 0;",
             "shared x: u8 = 0; invariant bad: x >= -1;",
             "shared x: u8 = 0; invariant bad: x >= 0i8;",
