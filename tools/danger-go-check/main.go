@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"strconv"
 	"strings"
 )
 
@@ -16,7 +17,12 @@ func main() {
 func run(args []string) int {
 	fs := flag.NewFlagSet("danger-go-check", flag.ContinueOnError)
 	jsonOut := fs.Bool("json", false, "emit JSON report")
-	maxStates := fs.Int("max-states", math.MaxInt, "maximum distinct states per entry function")
+	// Validate after parsing, so --json works on either side of a bad limit.
+	var limit *string
+	fs.Func("max-states", "maximum distinct states per entry function (default unlimited)", func(value string) error {
+		limit = &value
+		return nil
+	})
 	entryFilter := fs.String("entry", "", "check only a specific function name")
 	verbose := fs.Bool("verbose", false, "verbose output")
 
@@ -31,8 +37,13 @@ func run(args []string) int {
 	if fs.NArg() > 1 {
 		return emitError(*jsonOut, target, "expected flags followed by at most one Go target")
 	}
-	if *maxStates <= 0 {
-		return emitError(*jsonOut, target, "--max-states needs a positive integer")
+	maxStates := math.MaxInt
+	if limit != nil {
+		n, err := strconv.ParseInt(*limit, 0, strconv.IntSize)
+		if err != nil || n <= 0 {
+			return emitError(*jsonOut, target, "--max-states needs a positive integer")
+		}
+		maxStates = int(n)
 	}
 
 	models, err := extractTarget(target)
@@ -65,7 +76,7 @@ func run(args []string) int {
 			}
 		}
 		for _, entry := range entries {
-			er := exploreEntry(prog, entry, *maxStates)
+			er := exploreEntry(prog, entry, maxStates)
 			totalStates += er.States
 			report.Entries = append(report.Entries, er)
 			switch er.Outcome {
