@@ -82,6 +82,16 @@ the message directly to the receive arms. It still checks the destination type,
 binds the sender, evaluates guards and reports an unhandled message. Even for a
 shared inbox, an ordinary receive without `defer` needs no clone to select the head.
 
+When the direct message contains `vec![value; count]` of a primitive integer,
+a release build can pass the integer once and skip allocating the vector.
+The compiler checks the constructor and the single unguarded arm. Every
+native use must copy a statically in-bounds element into an assignment or
+arithmetic update. An escaping reference, a dynamic index or a possible
+out-of-bounds read keeps the original code. Debug builds and model checking
+still use the vector. [RepeatPayload.antt](proofs/src/RepeatPayload.antt)
+proves `read_update` for an arbitrary continuation after each such read.
+The proof concerns program values and assumes successful allocation.
+
 For an ordered, reliable inbox without deferrals or timeouts, the process
 is its only reader even when other processes can send. On x86-64 Linux,
 if all mailboxes qualify for cross-thread FIFO delivery, the compiler uses

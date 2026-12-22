@@ -575,6 +575,43 @@ fn native_worker_pairs_have_constant_indices_and_no_unused_runtime_tables() {
 }
 
 #[test]
+fn direct_repeated_payload_requires_only_in_bounds_copies() {
+    let source = "enum Packet { Bytes(Vec<u16>) }
+        proc p mailbox<Packet> {
+            let mut sum: u64 = 0;
+            for i in 0u64..2 {
+                send to p: Packet::Bytes(vec![i as u16; 1_024]);
+                receive { Packet::Bytes(buf) => {
+                    aux { assert!(buf[0] == i as u16); }
+                    sum += buf[0] as u64;
+                    sum ^= buf[1023] as u64;
+                } }
+            }
+        }";
+    let (rs, model) = compiles(source);
+    assert!(rs.contains("let __dg_repeated: u16 = i as u16;"));
+    assert!(rs.contains("sum += __dg_repeated as u64;"));
+    assert!(rs.contains("sum ^= __dg_repeated as u64;"));
+    assert!(rs.contains("match Some((__me, __pending))"));
+    assert!(!model.contains("__dg_repeated"));
+    for other in [
+        source.replace("1_024", "0"),
+        source.replace("1023", "1024"),
+        source.replace("1023", "i as usize"),
+        source.replace("sum += buf[0] as u64;", "let p = &buf[0];"),
+        source.replace("sum ^= buf[1023] as u64;", "drop(buf);"),
+        source.replace("buf[0] as u64", "buf.len() as u64"),
+        source.replace("Bytes(buf) =>", "Bytes(buf) if true =>"),
+        source.replace("vec![i as u16; 1_024]", "vec![0u16, 1u16]"),
+        source.replace("i as u16; 1_024", "side_effect(); 1_024"),
+        format!("{source} proc q {{ send to p: Packet::Bytes(vec![1; 1024]); }}"),
+    ] {
+        let (native, _) = compiles(&other);
+        assert!(!native.contains("__dg_repeated"), "{other}");
+    }
+}
+
+#[test]
 fn private_inbox_requires_exclusive_sends_and_no_selective_waits() {
     let inbox = "proc p mailbox<Msg> { send to p: Msg::Ping; receive { Msg::Ping => {} } }";
     let (direct, _) = compiles(&format!("{MESSAGES}{inbox}"));

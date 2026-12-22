@@ -15,6 +15,7 @@ mod model;
 mod fold;
 mod native;
 mod reduction;
+mod repeat_payload;
 mod single_slot;
 mod ops;
 mod parser;

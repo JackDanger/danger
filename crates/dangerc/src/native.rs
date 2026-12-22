@@ -575,8 +575,32 @@ impl Emitter<'_> {
         true
     }
 
-    fn stmts(&mut self, stmts: &[Stmt]) {
-        for s in stmts {
+    fn stmts(&mut self, mut stmts: &[Stmt]) {
+        while let Some((s, tail)) = stmts.split_first() {
+            stmts = tail;
+            let forwarded = match tail {
+                [receive, after @ ..] if self.delivery == Delivery::Direct =>
+                    crate::repeat_payload::forward(self.program, self.proc, s, receive)
+                        .map(|lines| (receive, after, lines)),
+                _ => None,
+            };
+            if let Some((receive, after, lines)) = forwarded {
+                // Keep Rust's original type and pattern checks in every build.
+                self.line("if cfg!(debug_assertions) {");
+                self.depth += 1;
+                self.stmt(s);
+                self.stmt(receive);
+                self.depth -= 1;
+                self.line("} else {");
+                self.depth += 1;
+                for line in lines {
+                    self.line(&line);
+                }
+                self.depth -= 1;
+                self.line("}");
+                stmts = after;
+                continue;
+            }
             self.stmt(s);
         }
     }
