@@ -9,6 +9,29 @@ Run `danger help backends` for setup and `danger build --help` for compiler flag
 | `rattle-o3` | Rattle with `-O3` | x86-64 Linux, or ARM64 macOS / Linux with a `--target`-capable Rattle binary |
 | `llvm` | Rattle MIR, `mir-llvm`, Clang and lld | x86-64 Linux or `--target aarch64` Linux |
 
+## Native AArch64 Linux
+
+On Linux AArch64, build the native compiler once with
+`rattle/rattle/dev/aarch64-native.sh [--library DIR] COMPILER`. `COMPILER` is a
+trusted compiler able to emit aarch64-linux, such as an x86-64 prebuilt
+toolchain's `bin/rattle` run under a `qemu-x86_64` wrapper. When it is older
+than the checkout's library, pass that toolchain's `rattle/library` as
+`--library`: the script first builds the checkout's compiler over it, then the
+checkout with that native compiler.
+
+```sh
+danger toolchain install --version 0.1.24 --target x86_64-unknown-linux-gnu --prefix ~/seed
+printf '#!/bin/sh\nexec qemu-x86_64-static ~/seed/bin/rattle "$@"\n' > ~/seed/rattle-qemu
+chmod +x ~/seed/rattle-qemu
+rattle/rattle/dev/aarch64-native.sh --library ~/seed/rattle/library ~/seed/rattle-qemu
+```
+
+The script writes `build/aarch64/rattle` with `libantt_facade.so` beside it
+(the compiler binds AnTT through `DT_RUNPATH $ORIGIN`). `danger fast` and
+`danger build` then find it with no environment variables, and both default
+to the host's AArch64 target. `danger build` with the `llvm` back end also
+needs clang-19 and lld-19 (`apt install clang-19 lld-19`).
+
 For a standalone `.dg`, the CLI generates one native Rust file with its runtime embedded. Both local rustc and Rattle compile that file. A mixed Cargo package with `.dg` modules uses the fork's own lowering with a Rattle backend. A `.rt` file or project chooses `rattle` by default, `rattle-o3` for `--release` or `llvm` for `--target aarch64`. Choose `--explorer` separately when checking a model.
 
 ### ARM64 data prefetch

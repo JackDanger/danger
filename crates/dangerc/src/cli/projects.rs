@@ -148,7 +148,8 @@ pub(super) fn rattle_run() -> &'static str {
     let runner = std::env::var_os("DANGER_RUNNER").is_some_and(|v| !v.is_empty());
     let local_native = cfg!(all(target_os = "linux", target_arch = "x86_64"))
         || (crate::backend::BuildHost::is_local()
-            && cfg!(all(target_os = "macos", target_arch = "aarch64")));
+            && (cfg!(all(target_os = "macos", target_arch = "aarch64"))
+                || crate::backend::BuildHost::is_aarch64_linux()));
     if runner || local_native {
         "danger run"
     } else {

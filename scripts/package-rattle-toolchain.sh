@@ -180,6 +180,11 @@ if [ -f "$rattle_dir/libantt_facade.dylib" ]; then
   cp -L "$rattle_dir/libantt_facade.dylib" "$stage/bin/libantt_facade.dylib"
   chmod 0755 "$stage/bin/libantt_facade.dylib"
 fi
+# On Linux, rattle links libantt_facade.so beside the executable (DT_RUNPATH $ORIGIN).
+if [ -f "$rattle_dir/libantt_facade.so" ]; then
+  cp -L "$rattle_dir/libantt_facade.so" "$stage/bin/libantt_facade.so"
+  chmod 0755 "$stage/bin/libantt_facade.so"
+fi
 
 # 2. Standard library sources only (dereference symlinks into library/third_party/ so the
 #    archive is completely self-contained with no dangling symlinks).

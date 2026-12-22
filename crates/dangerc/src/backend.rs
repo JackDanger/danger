@@ -112,12 +112,15 @@ pub struct Build<'a> {
 }
 
 /// Default target architecture when `--target` is not passed.
-/// Local Rattle builds default to the host architecture (e.g. AArch64 on Apple Silicon),
-/// while remote builds via `DANGER_BUILD_HOST` keep defaulting to x86-64.
+/// Local Rattle and LLVM builds default to the host architecture (e.g. AArch64
+/// on Apple Silicon or AArch64 Linux), while remote builds via
+/// `DANGER_BUILD_HOST` keep defaulting to x86-64.
 pub fn default_target(backend: Backend) -> Target {
     match backend {
         Backend::Rustc | Backend::Go => Target::host(),
-        Backend::Rattle | Backend::RattleO3 if BuildHost::is_local() => Target::host(),
+        Backend::Rattle | Backend::RattleO3 | Backend::Llvm if BuildHost::is_local() => {
+            Target::host()
+        }
         Backend::Rattle | Backend::RattleO3 | Backend::Llvm => Target::X86_64,
     }
 }
@@ -798,6 +801,23 @@ impl From<std::process::Output> for ExploreOutput {
             exit_code: output.status.code().unwrap_or(1),
             stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
             stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `cargo test` runs with `DANGER_BUILD_HOST` unset, so this holds the
+    /// documented local behaviour; remote setups keep x86-64 defaults.
+    #[test]
+    fn local_builds_default_to_the_host_target() {
+        if BuildHost::is_local() {
+            assert_eq!(default_target(Backend::Rattle), Target::host());
+            assert_eq!(default_target(Backend::RattleO3), Target::host());
+            // LLVM joined Rattle in defaulting to the host on local builds.
+            assert_eq!(default_target(Backend::Llvm), Target::host());
         }
     }
 }

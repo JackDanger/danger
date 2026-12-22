@@ -58,6 +58,32 @@ impl BuildHost {
         env::var("DANGER_BUILD_HOST").map_or(true, |shell| shell.trim().is_empty())
     }
 
+    /// The danger binary itself runs on AArch64 Linux, where the in-repo
+    /// x86-64 `build/rattle` and `build/fast/rattle` binaries cannot execute;
+    /// compiler discovery prefers the native `build/aarch64/rattle` first.
+    pub(crate) fn is_aarch64_linux() -> bool {
+        cfg!(all(target_os = "linux", target_arch = "aarch64"))
+    }
+
+    /// An executable compiler already built in a Rattle checkout. On AArch64
+    /// Linux the x86-64 `build/rattle` and `build/fast/rattle` cannot run, so
+    /// the native `build/aarch64/rattle` is preferred and the x86-64 pair
+    /// remains the only option otherwise.
+    fn built_compiler(sources: &Path) -> Option<PathBuf> {
+        if Self::is_aarch64_linux() {
+            let native = sources.join("build/aarch64/rattle");
+            if executable(&native) {
+                return Some(native);
+            }
+        }
+        [
+            sources.join("build/rattle"),
+            sources.join("build/fast/rattle"),
+        ]
+        .into_iter()
+        .find(|p| executable(p))
+    }
+
     pub(crate) fn local_toolchain(&self) -> Option<LocalToolchain> {
         if !Self::is_local() {
             return None;
@@ -343,14 +369,7 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
             }
         }
         let in_repo_sources = home.root.join("rattle/rattle");
-        let in_repo_compiler = || {
-            [
-                in_repo_sources.join("build/rattle"),
-                in_repo_sources.join("build/fast/rattle"),
-            ]
-            .into_iter()
-            .find(|p| executable(p))
-        };
+        let in_repo_compiler = || Self::built_compiler(&in_repo_sources);
         let compiler = configured("RATTLE").or_else(|| {
             // Accept a normal Rattle installation on PATH when it resolves
             // to the same checkout as its library. Never guess a library
@@ -387,13 +406,7 @@ if [[ -s $kit/linux_logic.list && -x $kit/rattle ]]; then printf 'danger-probe p
             .canonicalize()
             .map_err(|e| format!("cannot open {}: {e}", sources.display()))?;
         let compiler = compiler.unwrap_or_else(|| {
-            let built = sources.join("build/rattle");
-            if executable(&built) {
-                built
-            } else {
-                let fast = sources.join("build/fast/rattle");
-                if executable(&fast) { fast } else { built }
-            }
+            Self::built_compiler(&sources).unwrap_or_else(|| sources.join("build/rattle"))
         });
         if !executable(&compiler) {
             return Err(format!(
@@ -662,6 +675,36 @@ mod tests {
         assert_eq!(env_val("RATTLE_LIBRARY"), Some(tc.join("no-bazel-library")));
         assert_eq!(env_val("MIR_CACHE"), Some(tc.join("mir")));
 
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn built_compiler_prefers_native_aarch64_then_the_x86_64_builds() {
+        let root = std::env::temp_dir().join(format!("danger-host-built-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let sources = root.join("rattle");
+        make_exec(&sources.join("build/rattle"));
+        make_exec(&sources.join("build/fast/rattle"));
+        make_exec(&sources.join("build/aarch64/rattle"));
+        let expected = if BuildHost::is_aarch64_linux() {
+            "build/aarch64/rattle"
+        } else {
+            "build/rattle"
+        };
+        let found = BuildHost::built_compiler(&sources).expect("found a built compiler");
+        assert!(found.ends_with(expected), "got: {}", found.display());
+
+        // Without a native build the x86-64 compilers stay the only option.
+        fs::remove_file(sources.join("build/aarch64/rattle")).unwrap();
+        let found = BuildHost::built_compiler(&sources).expect("found a built compiler");
+        assert!(found.ends_with("build/rattle"), "got: {}", found.display());
+        fs::remove_file(sources.join("build/rattle")).unwrap();
+        let found = BuildHost::built_compiler(&sources).expect("found a built compiler");
+        assert!(
+            found.ends_with("build/fast/rattle"),
+            "got: {}",
+            found.display()
+        );
         let _ = fs::remove_dir_all(&root);
     }
 }

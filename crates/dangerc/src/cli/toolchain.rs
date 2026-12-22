@@ -360,6 +360,14 @@ fn resolve_active_toolchain(target: &str) -> ActiveToolchain {
     }
     if let Ok(home) = crate::home::Home::find() {
         let in_repo = home.root.join("rattle/rattle");
+        // On AArch64 Linux the in-repo x86-64 builds cannot run; prefer the
+        // native `build/aarch64/rattle` there first.
+        if crate::backend::BuildHost::is_aarch64_linux() {
+            let native = in_repo.join("build/aarch64/rattle");
+            if executable(&native) {
+                return ActiveToolchain::InRepo(native);
+            }
+        }
         for cand in [
             in_repo.join("build/rattle"),
             in_repo.join("build/fast/rattle"),
