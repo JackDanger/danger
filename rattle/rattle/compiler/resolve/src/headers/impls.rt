@@ -28,7 +28,7 @@ use crate::headers::{finish, member_ids, scope_of};
 use crate::names::Namespace;
 use crate::scope::{Elision, Scope, Subject, access_of};
 use crate::steps::is_derivable;
-use crate::terms::{TraitBound, intern, intern_bound, trait_arguments};
+use crate::terms::{TraitBound, intern, intern_bound, trait_arguments, trait_of};
 use crate::{Definitions, Error, Feature, ImplError, LevelError};
 use associated::with_associated_types;
 use base::{ItemId, Name};
@@ -624,8 +624,31 @@ fn is_promotable_unsized_impl(
         return false;
     }
     for index in 1..tr.parts().len() {
-        if !matches!(tr.parts().get(index), Some(Part::Witness(_))) {
+        let Some(Part::Witness(bound)) = tr.parts().get(index) else {
             return false;
+        };
+        let Some(super_id) = trait_of(trait_item.own_table().head_at(*bound)) else {
+            return false;
+        };
+        let Some(super_item) = items.find(super_id) else {
+            return false;
+        };
+        if super_item.lang() == Some(LangItem::Drop) {
+            continue;
+        }
+        let ItemKind::Trait(super_tr) = super_item.kind() else {
+            return false;
+        };
+        if !super_tr.methods().is_empty()
+            || !super_tr.final_methods().is_empty()
+            || !super_tr.constants().is_empty()
+        {
+            return false;
+        }
+        for s_idx in 1..super_tr.parts().len() {
+            if !matches!(super_tr.parts().get(s_idx), Some(Part::Witness(_))) {
+                return false;
+            }
         }
     }
     let members = written.members();
@@ -642,8 +665,87 @@ fn is_promotable_unsized_impl(
         if access_of(access) != Some(Access::Shared) {
             return false;
         }
+        if let Some(result) = func.result()
+            && has_elided_reference(result)
+        {
+            return false;
+        }
     }
     true
+}
+
+fn has_elided_reference(root: syntax::Type<'_>) -> bool {
+    let mut stack = vec![root];
+    while let Some(ty) = stack.pop() {
+        match ty.kind() {
+            syntax::TypeKind::Reference {
+                lifetime, target, ..
+            } => {
+                if lifetime.map(|l| l.as_str() == "'_").unwrap_or(true) {
+                    return true;
+                }
+                stack.push(target);
+            }
+            syntax::TypeKind::Path(path) => {
+                if let Some(q) = path.qualifier() {
+                    stack.push(q.ty());
+                }
+                let segments = path.segments();
+                for i in 0..segments.len() {
+                    match segments.element(i).arguments() {
+                        syntax::SegmentArguments::None => {}
+                        syntax::SegmentArguments::Angle(args) => {
+                            for j in 0..args.len() {
+                                match args.element(j) {
+                                    syntax::GenericArgument::Type(inner)
+                                    | syntax::GenericArgument::AssociatedType { ty: inner, .. }
+                                    | syntax::GenericArgument::GenericAssociatedType {
+                                        ty: inner,
+                                        ..
+                                    } => stack.push(inner),
+                                    syntax::GenericArgument::Lifetime(l)
+                                        if l.as_str() == "'_" =>
+                                    {
+                                        return true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        syntax::SegmentArguments::Fn { inputs, output }
+                        | syntax::SegmentArguments::LevelFn { inputs, output, .. } => {
+                            for j in 0..inputs.len() {
+                                stack.push(inputs.element(j));
+                            }
+                            if let Some(out) = output {
+                                stack.push(out);
+                            }
+                        }
+                    }
+                }
+            }
+            syntax::TypeKind::Tuple(elems) => {
+                for i in 0..elems.len() {
+                    stack.push(elems.element(i));
+                }
+            }
+            syntax::TypeKind::Array { element, .. }
+            | syntax::TypeKind::Slice(element)
+            | syntax::TypeKind::Pointer {
+                target: element, ..
+            } => stack.push(element),
+            syntax::TypeKind::Fn { inputs, output, .. } => {
+                for i in 0..inputs.len() {
+                    stack.push(inputs.element(i));
+                }
+                if let Some(out) = output {
+                    stack.push(out);
+                }
+            }
+            _ => {}
+        }
+    }
+    false
 }
 
 fn has_conflicting_ref_impl(
