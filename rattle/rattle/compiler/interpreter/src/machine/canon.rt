@@ -86,6 +86,9 @@ pub(crate) struct Digests {
     /// Static targets never move or end. Parts pointing only to them
     /// keep their complete list of keys as long as the part is shared.
     by_part: HashMap<usize, (Weak<Part>, Vec<u64>)>,
+    /// The most recent program image only. Retain its allocation identity
+    /// without keeping its blocks alive, even when other caches are cleared.
+    read_only: Option<(usize, Weak<Part>, u64, Vec<u64>)>,
     by_type: HashMap<Concrete, u64>,
 }
 
@@ -596,53 +599,87 @@ impl<'t, 'a> Canon<'t, 'a> {
 
     fn memory(&mut self) {
         let world = self.world;
+        self.read_only(world.memory.blocks.read_only());
         let start = self.words.len();
-        let mut symbol_blocks = Vec::new();
+        let mut symbols = Vec::new();
         for part in world.memory.blocks.parts() {
-            let part_key = Arc::as_ptr(part).addr();
-            if let Some((_, ids)) = self.digests.by_part.get(&part_key) {
+            let key = Arc::as_ptr(part).addr();
+            if let Some((_, ids)) = self.digests.by_part.get(&key) {
                 self.words.extend_from_slice(ids);
                 continue;
             }
             let first = self.words.len();
-            let mut is_lasting = true;
-            for found in part.values() {
-                let key = Arc::as_ptr(found).addr();
-                if !self.digests.by_block.contains_key(&key) {
-                    let digest = self.digest(found);
-                    self.digests.by_block.insert(key, (Arc::downgrade(found), digest));
-                }
-                if let Some((_, digest)) = self.digests.by_block.get(&key) {
-                    if !digest.symbols.is_empty() {
-                        is_lasting = false;
-                        let name = self.digests.keys.name(found.name);
-                        symbol_blocks.push((name, key));
-                    }
-                    if digest.pointers.is_empty() {
-                        self.words.push(digest.plain);
-                    } else {
-                        let at = self.words.len();
-                        self.words.push(0x701);
-                        self.words.push(digest.plain);
-                        for (block, address) in digest.pointers.iter() {
-                            is_lasting &= into_block(world, *block, *address, &mut self.words, &mut self.dangling);
-                        }
-                        let id = self.digests.keys.take(&mut self.words, at);
-                        self.word(id);
-                    }
-                } else {
-                    unreachable!();
-                }
-            }
-            if is_lasting {
+            let before = symbols.len();
+            if self.block_keys(part, &mut symbols) && symbols.len() == before {
                 let ids = self.words.get(first..).unwrap_or(&[]).to_vec();
-                self.digests.by_part.insert(part_key, (Arc::downgrade(part), ids));
+                self.digests.by_part.insert(key, (Arc::downgrade(part), ids));
             }
         }
-        // Give symbol occurrences a canonical order independent of block
-        // allocation order. Resolve them again even for a shared block.
-        symbol_blocks.sort_unstable();
-        for (_, key) in symbol_blocks {
+        self.finish_blocks(start, symbols);
+    }
+
+    /// Form a separate sorted key for the program's read-only statics.
+    /// Reuse it only while this exact part is shared and every pointer
+    /// target has a permanent name and base. Symbol addresses still
+    /// participate in the joint alias relation with the rest of the state.
+    fn read_only(&mut self, part: &Arc<Part>) {
+        let key = Arc::as_ptr(part).addr();
+        if let Some((seen, _, row, addresses)) = &self.digests.read_only && *seen == key {
+            self.words.push(*row);
+            self.symbols.extend_from_slice(addresses);
+            return;
+        }
+        let start = self.words.len();
+        let before = self.symbols.len();
+        let mut symbols = Vec::new();
+        let lasting = self.block_keys(part, &mut symbols);
+        self.finish_blocks(start, symbols);
+        if lasting && let Some(row) = self.words.get(start).copied() {
+            let addresses = self.symbols.get(before..).unwrap_or(&[]).to_vec();
+            self.digests.read_only = Some((key, Arc::downgrade(part), row, addresses));
+        }
+    }
+
+    fn block_keys(&mut self, part: &Part, symbols: &mut Vec<(u64, usize)>) -> bool {
+        let world = self.world;
+        let mut lasting = true;
+        for found in part.values() {
+            let key = Arc::as_ptr(found).addr();
+            let digest = match self.digests.by_block.get(&key) {
+                Some((_, digest)) => digest,
+                None => {
+                    let digest = self.digest(found);
+                    self.digests.by_block.insert(key, (Arc::downgrade(found), digest));
+                    let Some((_, stored)) = self.digests.by_block.get(&key) else {
+                        unreachable!();
+                    };
+                    stored
+                }
+            };
+            if !digest.symbols.is_empty() {
+                let name = self.digests.keys.name(found.name);
+                symbols.push((name, key));
+            }
+            if digest.pointers.is_empty() {
+                self.words.push(digest.plain);
+            } else {
+                let at = self.words.len();
+                self.words.push(0x701);
+                self.words.push(digest.plain);
+                for (block, address) in digest.pointers.iter() {
+                    lasting &= into_block(world, *block, *address, &mut self.words, &mut self.dangling);
+                }
+                let id = self.digests.keys.take(&mut self.words, at);
+                self.words.push(id);
+            }
+        }
+        lasting
+    }
+
+    fn finish_blocks(&mut self, start: usize, mut symbols: Vec<(u64, usize)>) {
+        // Give symbols a canonical order by block name within each group.
+        symbols.sort_unstable();
+        for (_, key) in symbols {
             if let Some((_, digest)) = self.digests.by_block.get(&key) {
                 self.symbols.extend_from_slice(&digest.symbols);
             } else {

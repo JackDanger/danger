@@ -148,13 +148,15 @@ orders, type handles and clock counters. The explorer interns each distinct
 structural component once per search. The key for a state contains the
 IDs for its frames, memory and access history, plus thread and platform
 information. The hash maps compare complete sequences, including their
-lengths. The memory key sorts block IDs across all partitions. Accesses
+lengths. The memory key has two fields. One holds the sorted keys of the
+declared read-only statics. The other sorts the keys of every remaining
+block across all dynamic partitions. Both fields retain multiplicity. Accesses
 replicated across history lines are sorted and deduplicated. Atomic write
 messages retain their order. Each wake carries both the address and its view.
 
 Valid function and table pointers carry their target's structural key.
 Separate labels record address equality across symbol occurrences, in
-frame, named block and history order. Two copies of one pointer share a
+frame, read-only block, remaining block and history order. Two copies of one pointer share a
 label. A second pointer to the same target at a different address has its
 own label. This assumes that raw numeric addresses of symbols are opaque.
 
@@ -167,6 +169,17 @@ equality among recorded occurrences in both directions (`alias_kept` and
 This assumes a dictionary that
 compares rows by equality. It covers the representation of normalized
 components. Correct normalization of machine states is a separate obligation.
+
+The memory split preserves every block lookup (`split_restores`).
+An equal pair of partition lookups determines the original lookup
+(`same_memory`). These statements assume faithful routing of each
+initialized block. Part zero shares the program's read-only statics.
+Taking a snapshot and changing a dynamic block leaves that part
+untouched. The explorer reuses its entire key only for the same shared
+allocation, with permanent pointer targets. Copying a part to expose
+an address gives it a new allocation identity. A weak reference guards
+against address reuse. Cached symbol addresses are appended before
+labeling all occurrences together.
 
 Memory and history use sequences of interned 64-word segments. The last
 segment keeps its actual length (`segments_restore`). Transient encoding
@@ -354,7 +367,7 @@ made that:
   with them in place the heap's states merge too, which cut the bounded Peterson search's states
   sixfold.
 - **Shared parts.** A snapshot shares a world's blocks in 64 parts, and its statics and their
-  addresses, so taking one no longer copies every block's entry; the hash keeps a sum per part.
+  addresses. The current explorer also groups read-only statics in a separate shared part.
 - **Waiting snapshots.** Breadth first, a state's ancestors have left the 64-snapshot cache by the
   time it is expanded: rebuilding them ran 84% of all statements. A waiting state now keeps its
   snapshot, and rebuilding runs none.
