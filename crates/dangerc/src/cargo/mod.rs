@@ -481,7 +481,7 @@ fn base64(bytes: &[u8]) -> String {
     text
 }
 
-const UNIT_CACHE_VERSION: &str = "v3";
+const UNIT_CACHE_VERSION: &str = "v6";
 static CACHE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct UnitHasher(u128);

@@ -8,9 +8,11 @@ ghost {
     CanExit, Has, HasAny, HasExpr, HasPattern, HasTy, HasValue, IsReady, depth_of
 };
 
-use crate::draft::{Cleanup, Depth, Target};
+use crate::draft::{Cleanup, Depth, ScopeId, Target};
 use crate::op::{Name, Op, Rvalue, Value};
 use crate::place::{Place, Use};
+use crate::walk::patterns::Mismatch;
+use crate::walk::places::Need;
 use crate::walk::task::Task;
 use crate::walk::tasks::{Tasks, then};
 use crate::walk::{Destination, Walk, Way};
@@ -172,9 +174,15 @@ impl<'a> Walk<'a> {
             }
             ExprKind::Let(pattern, scrutinee) => {
                 let need = self.need_of(pattern);
-                then!(self, todo, after self.place_for_fields(todo, scrutinee, need), [
-                    Task::LetCondition(pattern, scrutinee, otherwise)
-                ]);
+                if need == Need::Move && self.has_unopened_box(scrutinee) {
+                    then!(self, todo, after self.place_for_fields(todo, scrutinee, Need::Read), [
+                        Task::LetConditionDeferred(pattern, scrutinee, otherwise)
+                    ]);
+                } else {
+                    then!(self, todo, after self.place_for_fields(todo, scrutinee, need), [
+                        Task::LetCondition(pattern, scrutinee, otherwise)
+                    ]);
+                }
             }
             _ => then!(self, todo, after self.test_value(todo, condition), [
                 Task::GoOnIf(span, self.subject_of(condition), Some(otherwise))
@@ -208,6 +216,50 @@ impl<'a> Walk<'a> {
         then!(self, todo, after self.match_pattern(todo, pattern, place, Some(otherwise)), [
             Task::ReleaseBindingsLater(scope, pattern)
         ]);
+    }
+
+    pub(crate) fn let_condition_deferred(
+        &mut self,
+        todo: &mut Tasks<'a>,
+        pattern: Pattern,
+        scrutinee: Expr,
+        place: Place,
+        otherwise: Depth,
+    )
+        requires place { Has self.old place }
+        requires otherwise { otherwise < depth_of self.old }
+        requires known {
+            IsReady self.old × HasPattern self.old pattern × HasExpr self.old scrutinee
+        }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        let mismatch = Mismatch {
+            target: Some(otherwise),
+            unpacks: false,
+        };
+        if self.plan_alternatives(pattern, mismatch).is_some() {
+            return then!(self, todo, after self.place_for_fields(todo, scrutinee, Need::Move), [
+                Task::LetCondition(pattern, scrutinee, otherwise)
+            ]);
+        }
+        let scope = self.open.draft.innermost_scope();
+        self.declare_unless_shared(scope, pattern);
+        let span = self.tree.pattern_span(pattern);
+        todo.push(self, Task::ReleaseBindingsLater(scope, pattern));
+        todo.push(self, Task::BindDeferred(pattern));
+        todo.push(self, Task::PlaceForFields(scrutinee, Need::Move));
+        todo.push(self, Task::KeepReachable(span, Some(otherwise)));
+        self.test(todo, pattern, place, mismatch);
+    }
+
+    pub(crate) fn bind_deferred(&mut self, todo: &mut Tasks<'a>, pattern: Pattern, place: Place)
+        requires place { Has self.old place }
+        requires known { IsReady self.old × HasPattern self.old pattern }
+        requires todo { IsSettled self.old todo.old }
+        ensures { Settles self.old self.new todo.new }
+    {
+        self.bind_or_consume(todo, pattern, place, false);
     }
 
     pub(crate) fn go_on_if(
