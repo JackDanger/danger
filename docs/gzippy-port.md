@@ -95,12 +95,13 @@ for atomic reads. The explorer merges states that differ only in time.
 | `window_handoff` | 3,389 | 9,089 |
 | `reorder_window` | 242,287 | 673,337 |
 
-The default 200,000-state limit stopped `reorder_window` before a verdict.
-The last row used a larger limit and depth-first exploration. To repeat it
-and then inspect a lost wakeup, run
+The old 200,000-state default stopped `reorder_window` before a verdict.
+Depth-first exploration and a breadth-first rerun with `--max-states 262144`
+both reached the counts above. To check the model with the current
+unlimited default and then inspect a lost wakeup, run
 
 ```sh
-danger check --explorer mir --module reorder_window --max-states 1500000 -- --depth-first
+danger check --explorer mir --module reorder_window
 danger check --explorer mir --module completion --variant skip_recheck --max-states 750000 -- --depth-first
 ```
 

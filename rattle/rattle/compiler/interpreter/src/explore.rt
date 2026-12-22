@@ -46,7 +46,8 @@ pub struct Exploration {
     /// Whether an atomic read always finds the latest write, which explores only sequentially
     /// consistent runs.
     pub is_sequential: bool,
-    pub max_states: u64,
+    /// Optional cap on distinct states. A non-improving revisit never consumes the budget.
+    pub max_states: Option<u64>,
     /// The statements that one step may run before it is taken to loop forever.
     pub step_budget: u64,
     /// Functions that take no arguments, or a reference to `state`, and return a `bool` that must
@@ -102,7 +103,7 @@ impl Exploration {
             is_fine: false,
             is_sequential: false,
             reduces: false,
-            max_states: 1_000_000,
+            max_states: None,
             step_budget: 10_000_000,
             invariants: Vec::new(),
             properties: Vec::new(),
@@ -185,12 +186,12 @@ impl Footprint {
 /// A state, by how it was first reached: its parent and the picks of the step from there.
 #[derive(Drop)]
 struct Node {
-    parent: u32,
+    parent: usize,
     picks: Vec<u32>,
     preemptions: u32,
 }
 
-const ROOT: u32 = u32::MAX;
+const ROOT: usize = usize::MAX;
 
 /// A machine after replaying a script. `ending` is how the run ended, if it did, and `stopped` is
 /// whether it stopped at a state with no thread that could move.
@@ -229,7 +230,7 @@ struct Explorer<'p> {
     /// The most operations a reduced step ran past where it should have ended, in any state.
     missed_boundaries: u64,
     nodes: Vec<Node>,
-    seen: HashMap<u64, u32>,
+    seen: HashMap<u64, usize>,
     transitions: u64,
     statements: u64,
     endings: u64,
@@ -247,7 +248,7 @@ struct Explorer<'p> {
     has_read_clock: bool,
     /// Snapshots of states waiting to be expanded, taken when they were reached, so that expanding
     /// one needn't replay its steps. Past `max_waiting` a state is rebuilt instead.
-    waiting: HashMap<u32, Snapshot<'p>>,
+    waiting: HashMap<usize, Snapshot<'p>>,
     /// The steps replayed to rebuild states, and the statements they ran.
     rebuilt_steps: u64,
     rebuilt_statements: u64,
@@ -286,7 +287,7 @@ enum Expect {
 #[derive(Drop)]
 #[partial]
 struct Cached<'p> {
-    node: u32,
+    node: usize,
     snapshot: Snapshot<'p>,
     used: u64,
     is_pinned: bool,
@@ -350,7 +351,7 @@ impl<'p> Explorer<'p> {
         &mut self,
         script: Vec<u32>,
         length: usize,
-        more: u32,
+        more: usize,
         trace: Option<&mut String>,
     ) -> Replayed<'p> {
         let steps = self.options.limits.max_interpreted_steps;
@@ -384,7 +385,7 @@ impl<'p> Explorer<'p> {
         }
     }
 
-    fn cached(&mut self, node: u32) -> Option<usize> {
+    fn cached(&mut self, node: usize) -> Option<usize> {
         let index = self.cache.iter().position(|entry| entry.node == node)?;
         self.uses += 1;
         if let Some(entry) = self.cache.get_mut(index) {
@@ -394,7 +395,7 @@ impl<'p> Explorer<'p> {
     }
 
     /// Keeps a snapshot, dropping the one least recently used if the cache is full.
-    fn remember(&mut self, node: u32, snapshot: Snapshot<'p>, is_pinned: bool) {
+    fn remember(&mut self, node: usize, snapshot: Snapshot<'p>, is_pinned: bool) {
         if self.cache.iter().any(|entry| entry.node == node) {
             return;
         }
@@ -422,7 +423,7 @@ impl<'p> Explorer<'p> {
 
     /// Takes the snapshot of a state out of the cache, replaying the steps to it from its nearest
     /// ancestor that the cache holds, and keeping a snapshot of each state on the way.
-    fn rebuild(&mut self, node: u32) -> Result<Cached<'p>, Outcome> {
+    fn rebuild(&mut self, node: usize) -> Result<Cached<'p>, Outcome> {
         if let Some(snapshot) = self.waiting.remove(&node) {
             return Ok(Cached {
                 node,
@@ -438,7 +439,7 @@ impl<'p> Explorer<'p> {
                 break index;
             }
             chain.push(at);
-            match self.nodes.get(at as usize) {
+            match self.nodes.get(at) {
                 Some(found) if found.parent != ROOT => at = found.parent,
                 _ => return Err(Outcome::Faulted(Fault::WrongType)),
             }
@@ -457,7 +458,7 @@ impl<'p> Explorer<'p> {
         }
         let mut last = None;
         for step in chain.iter().rev() {
-            let picks = self.nodes.get(*step as usize).map_or(Vec::new(), |found| found.picks.clone());
+            let picks = self.nodes.get(*step).map_or(Vec::new(), |found| found.picks.clone());
             let length = picks.len();
             let steps = machine.steps_left();
             machine.follow(picks, self.exploration.is_sequential);
@@ -550,10 +551,10 @@ impl<'p> Explorer<'p> {
         }
     }
 
-    fn path(&self, node: u32) -> Vec<u32> {
+    fn path(&self, node: usize) -> Vec<u32> {
         let mut segments = Vec::new();
         let mut at = node;
-        while let Some(found) = self.nodes.get(at as usize) {
+        while let Some(found) = self.nodes.get(at) {
             segments.push(&found.picks);
             at = found.parent;
         }
@@ -569,12 +570,12 @@ impl<'p> Explorer<'p> {
     fn admit(
         &mut self,
         mut reached: Replayed<'p>,
-        parent: u32,
+        parent: usize,
         from: usize,
         child_sleep: Vec<(ThreadId, Footprint)>,
         use_por: bool,
-        frontier: &mut VecDeque<u32>,
-    ) -> Result<Option<u32>, String> {
+        frontier: &mut VecDeque<usize>,
+    ) -> Result<Option<usize>, (Verdict, String)> {
         let preemptions = reached.machine.preemptions();
         if self.exploration.max_preemptions.is_some_and(|most| preemptions > most) {
             self.is_bounded = true;
@@ -593,13 +594,13 @@ impl<'p> Explorer<'p> {
             None => true,
             Some(id) => {
                 self.exploration.max_preemptions.is_some()
-                    && self.nodes.get(id as usize).is_some_and(|node| preemptions < node.preemptions)
+                    && self.nodes.get(id).is_some_and(|node| preemptions < node.preemptions)
             }
         };
         if !is_new {
             if let Some(id) = found {
                 if use_por {
-                    if let Some(existing) = self.sleep.get_mut(id as usize) {
+                    if let Some(existing) = self.sleep.get_mut(id) {
                         let before_len = existing.len();
                         existing.retain(|(tid, _)| child_sleep.iter().any(|(c, _)| c == tid));
                         if existing.len() < before_len {
@@ -607,18 +608,25 @@ impl<'p> Explorer<'p> {
                         }
                     }
                 }
-                let to = self.images.get(id as usize).cloned().unwrap_or_default();
+                let to = self.images.get(id).cloned().unwrap_or_default();
                 if let Err(why) = self.refines(&mut reached.machine, parent, &to) {
                     self.keep(reached.machine, reached.is_shared);
                     let mut script = self.path(parent);
                     script.extend_from_slice(&picks);
-                    return Err(self.counterexample(&why, script, Expect::Nothing));
+                    return Err((Verdict::Fail, self.counterexample(&why, script, Expect::Nothing)));
                 }
             }
             self.keep(reached.machine, reached.is_shared);
             return Ok(found);
         }
-        let id = self.nodes.len() as u32;
+        // Only a distinct state spends a slot. A cheaper path to a known state
+        // under --preemptions needs expanding again even at the exact limit.
+        if found.is_none() && self.exploration.max_states.is_some_and(|n| self.seen.len() as u64 >= n) {
+            self.keep(reached.machine, reached.is_shared);
+            let why = format!("stopped after {} states, the bound that --max-states sets\n", self.seen.len());
+            return Err((Verdict::Incomplete, format!("{why}{}", self.bounds())));
+        }
+        let id = self.nodes.len();
         self.seen.insert(fingerprint, id);
         self.nodes.push(Node {
             parent,
@@ -641,14 +649,14 @@ impl<'p> Explorer<'p> {
 
         if let Some((name, why)) = self.violated(&mut reached.machine) {
             self.keep(reached.machine, reached.is_shared);
-            return Err(self.counterexample(&why, self.path(id), Expect::Invariant(name)));
+            return Err((Verdict::Fail, self.counterexample(&why, self.path(id), Expect::Invariant(name))));
         }
         if !self.exploration.refinements.is_empty() {
             let images = match self.images_of(&mut reached.machine) {
                 Ok(images) => images,
                 Err(why) => {
                     self.keep(reached.machine, reached.is_shared);
-                    return Err(self.counterexample(&why, self.path(id), Expect::Nothing));
+                    return Err((Verdict::Fail, self.counterexample(&why, self.path(id), Expect::Nothing)));
                 }
             };
             let checked = if parent == ROOT {
@@ -659,7 +667,7 @@ impl<'p> Explorer<'p> {
             self.images.push(images);
             if let Err(why) = checked {
                 self.keep(reached.machine, reached.is_shared);
-                return Err(self.counterexample(&why, self.path(id), Expect::Nothing));
+                return Err((Verdict::Fail, self.counterexample(&why, self.path(id), Expect::Nothing)));
             }
         }
         if self.graph.is_some() {
@@ -672,7 +680,7 @@ impl<'p> Explorer<'p> {
                 }
                 Err(why) => {
                     self.keep(reached.machine, reached.is_shared);
-                    return Err(self.counterexample(&why, self.path(id), Expect::Nothing));
+                    return Err((Verdict::Fail, self.counterexample(&why, self.path(id), Expect::Nothing)));
                 }
             }
         }
@@ -747,9 +755,9 @@ impl<'p> Explorer<'p> {
 
     /// Whether a step from `parent` to a state with these images keeps to every refinement: each
     /// image is unchanged, a stutter, or `next` accepts the change.
-    fn refines(&mut self, machine: &mut Machine<'p>, parent: u32, images: &[Vec<Byte>]) -> Result<(), String> {
+    fn refines(&mut self, machine: &mut Machine<'p>, parent: usize, images: &[Vec<Byte>]) -> Result<(), String> {
         let exploration = self.exploration;
-        let Some(before) = self.images.get(parent as usize).cloned() else {
+        let Some(before) = self.images.get(parent).cloned() else {
             return Ok(());
         };
         for (idx, ((refinement, from), to)) in exploration
@@ -828,7 +836,7 @@ impl<'p> Explorer<'p> {
     fn judge_end(
         &mut self,
         machine: &mut Machine<'p>,
-        current: u32,
+        current: usize,
         script: Vec<u32>,
         outcome: Outcome,
     ) -> Option<(Verdict, String)> {
@@ -1038,7 +1046,7 @@ impl<'p> Explorer<'p> {
             && !self.exploration.is_fine
             && !self.exploration.by_replay;
         if let Err(report) = self.admit(root, ROOT, 0, Vec::new(), use_por, &mut frontier) {
-            return (Verdict::Fail, report);
+            return report;
         }
 
         let is_depth_first = self.exploration.is_depth_first;
@@ -1054,12 +1062,6 @@ impl<'p> Explorer<'p> {
                     self.transitions,
                     frontier.len()
                 );
-            }
-            if self.nodes.len() as u64 > self.exploration.max_states {
-                let last = (self.nodes.len() as u32).saturating_sub(1);
-                let why = format!("stopped after {} states; the newest is reached by", self.nodes.len());
-                let report = self.counterexample(&why, self.path(last), Expect::Nothing);
-                return (Verdict::Incomplete, format!("{report}{}", self.bounds()));
             }
             let prefix = if self.exploration.by_replay {
                 self.path(current)
@@ -1080,7 +1082,7 @@ impl<'p> Explorer<'p> {
             let before = self.nodes.len();
             let length = if entry.is_some() { 0 } else { prefix.len() };
             let parent_sleep = if use_por {
-                self.sleep.get(current as usize).cloned().unwrap_or_default()
+                self.sleep.get(current).cloned().unwrap_or_default()
             } else {
                 Vec::new()
             };
@@ -1221,7 +1223,7 @@ impl<'p> Explorer<'p> {
                         return (Verdict::Fail, self.counterexample(&why, script, expect));
                     }
                     None => match self.admit(reached, current, length, child_sleep, use_por, &mut frontier) {
-                        Err(report) => return (Verdict::Fail, report),
+                        Err(report) => return report,
                         Ok(Some(to)) => {
                             if let (Some(graph), Some(thread)) = (&mut self.graph, stepped) {
                                 graph.add_edge(current, to, thread as u32, step_picks, is_stale, step_action);
@@ -1285,7 +1287,7 @@ impl<'p> Explorer<'p> {
     fn replay_only(&mut self, script: Vec<u32>) -> (Verdict, String) {
         let length = script.len();
         let mut violation = None;
-        for steps in 0..=length as u32 {
+        for steps in 0..=length {
             let mut reached = self.replay(script.clone(), 0, steps, None);
             if reached.has_diverged {
                 break;
@@ -1442,7 +1444,7 @@ fn run(
     splitting: &[String],
     reduction: Reduction,
     length: usize,
-    more: u32,
+    more: usize,
     mut trace: Option<&mut String>,
 ) -> (Option<Outcome>, bool) {
     let mut left = more;

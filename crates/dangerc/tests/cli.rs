@@ -463,9 +463,18 @@ fn tests_reuse_binaries_and_keep_incomplete_separate_from_expected_failures() {
     assert_eq!(incomplete.status.code(), Some(2));
     let data = String::from_utf8(incomplete.stdout).unwrap();
     assert!(
-        data.contains("\"outcome\":\"incomplete\"") && data.contains("\"verdict\":null"),
+        data.contains("\"outcome\":\"incomplete\"")
+            && data.contains("\"verdict\":null")
+            && data.contains("\"states\":1,"),
         "{data}"
     );
+    let exact = stdout(p.run(&["check", "my counter.dg", "--max-states=35", "--json"]));
+    assert!(exact.contains("\"states\":35,") && exact.contains("\"outcome\":\"pass\""), "{exact}");
+    let short = p.run(&["check", "my counter.dg", "--max-states=34", "--json"]);
+    assert_eq!(short.status.code(), Some(2));
+    assert!(String::from_utf8(short.stdout).unwrap().contains("\"states\":34,"));
+    #[cfg(target_pointer_width = "64")]
+    stdout(p.run(&["check", "my counter.dg", "--max-states=4294967297"]));
     let bad = p.run(&["test", "my counter.dg", "--max-states=1", "--json"]);
     assert!(!bad.status.success());
     assert!(String::from_utf8(bad.stdout)

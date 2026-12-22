@@ -89,12 +89,11 @@ done
 
 parsed_opts=()
 defaults=()
-has_max_states= no_liveness= no_heap=
+no_liveness= no_heap=
 forward=()
 for arg in ${extra[@]+"${extra[@]}"}; do
   case $arg in
     --no-liveness) no_liveness=1; continue ;;
-    --max-states|--max-states=*) has_max_states=1 ;;
     --no-model-heap|--model-heap) no_heap=1 ;;
     --fine) fine= ;;
   esac
@@ -113,7 +112,6 @@ if [ "${#model[@]}" -gt 0 ]; then
   read -r -a parsed_opts <<< "$explore_opts"
 fi
 [[ -n $no_heap || $rattle_help != *--model-heap* ]] || defaults+=(--model-heap)
-[ -n "$has_max_states" ] || defaults+=(--max-states 200000)
 [ -z "$fine" ] || defaults+=(--fine)
 
 exec "$rattle" interpret --explore ${defaults[@]+"${defaults[@]}"} ${parsed_opts[@]+"${parsed_opts[@]}"} ${forward[@]+"${forward[@]}"} \

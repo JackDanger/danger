@@ -553,7 +553,6 @@ impl Explore<'_> {
             mir_flags.push(format!("{name}/{}", self.edition));
         }
         let mut no_liveness = false;
-        let mut has_max_states = false;
         let mut has_no_model_heap = false;
         let mut has_fine = false;
         let mut extra = Vec::new();
@@ -561,9 +560,6 @@ impl Explore<'_> {
             if arg == "--no-liveness" {
                 no_liveness = true;
                 continue;
-            }
-            if arg == "--max-states" || arg.starts_with("--max-states=") {
-                has_max_states = true;
             }
             if arg == "--no-model-heap" || arg == "--model-heap" {
                 has_no_model_heap = true;
@@ -575,10 +571,6 @@ impl Explore<'_> {
         }
 
         let mut defaults = Vec::new();
-        if !has_max_states {
-            defaults.push("--max-states".to_string());
-            defaults.push("200000".to_string());
-        }
         if self.fine && !has_fine {
             defaults.push("--fine".to_string());
         }

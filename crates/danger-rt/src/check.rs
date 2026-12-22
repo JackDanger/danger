@@ -170,7 +170,7 @@ fn refuse_option(message: String) -> ! {
 
 impl Options {
     pub fn from_args() -> Self {
-        let mut options = Options { max_states: 50_000_000, check_liveness: true };
+        let mut options = Options { max_states: usize::MAX, check_liveness: true };
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
             match arg.as_str() {
@@ -178,8 +178,8 @@ impl Options {
                     let value = args.next().unwrap_or_default();
                     options.max_states = value
                         .replace('_', "")
-                        .parse()
-                        .unwrap_or_else(|_| refuse_option(format!("--max-states takes a number of states, not `{value}`")))
+                        .parse().ok().filter(|&n| n > 0)
+                        .unwrap_or_else(|| refuse_option(format!("--max-states needs a positive integer, got `{value}`")))
                 }
                 "--no-liveness" => options.check_liveness = false,
                 "--fine" => FINE.store(true, std::sync::atomic::Ordering::Relaxed),
@@ -211,7 +211,7 @@ impl Hasher for FoldHasher {
     }
 }
 
-type Fingerprints = HashMap<u64, u32, BuildHasherDefault<FoldHasher>>;
+type Fingerprints = HashMap<u64, usize, BuildHasherDefault<FoldHasher>>;
 
 /// A 64-bit fingerprint, as in TLC: with n distinct states the chance that two collide (and one
 /// is wrongly treated as already explored) is about n²/2⁶⁵, around 1e-4 at fifty million states.
@@ -225,7 +225,7 @@ fn fingerprint<S: Hash>(s: &S) -> u64 {
 /// pairwise-FIFO mailbox: receiving from a given sender is an action under strong fairness.
 #[derive(Clone, Copy)]
 struct Edge {
-    to: u32,
+    to: usize,
     pid: u16,
     sender: u16,
     spurious: bool,
@@ -237,12 +237,12 @@ const NO_SENDER: u16 = u16::MAX;
 /// process is one action, tracked like a receive from one more sender.
 const STRONG_PROCESS: u16 = u16::MAX - 1;
 
-const ROOT: u32 = u32::MAX;
+const ROOT: usize = usize::MAX;
 
 /// What the explorer remembers about each distinct state besides its fingerprint: how it was first
 /// reached. Counterexample states are rebuilt by replaying the steps from the initial state.
 struct Node {
-    parent: u32,
+    parent: usize,
     pid: u16,
 }
 
@@ -372,9 +372,9 @@ struct Explorer<M: Model> {
     seen: Fingerprints,
     liveness: Option<Liveness>,
     /// States that break a constraint: kept, never expanded, and never a stopping point.
-    outside: HashSet<u32>,
+    outside: HashSet<usize>,
     /// The first race on a weak access: its description, the state, and the process that stepped.
-    race: Option<(String, u32, usize)>,
+    race: Option<(String, usize, usize)>,
 }
 
 impl<M: Model> Explorer<M> {
@@ -408,8 +408,8 @@ impl<M: Model> Explorer<M> {
         }
     }
 
-    fn admit(&mut self, state: &M::State, fingerprint: u64, parent: u32, pid: usize) -> u32 {
-        let id = self.nodes.len() as u32;
+    fn admit(&mut self, state: &M::State, fingerprint: u64, parent: usize, pid: usize) -> usize {
+        let id = self.nodes.len();
         self.seen.insert(fingerprint, id);
         self.nodes.push(Node { parent, pid: pid as u16 });
         if let Some(live) = &mut self.liveness {
@@ -465,15 +465,11 @@ impl<M: Model> Explorer<M> {
             }
         }
 
-        let mut frontier: VecDeque<(u32, M::State)> = VecDeque::from([(0, init)]);
+        let mut frontier: VecDeque<(usize, M::State)> = VecDeque::from([(0, init)]);
         let mut transitions: u64 = 0;
         let mut nexts = Vec::new();
         let show_progress = std::env::var_os("DANGER_CHECK_PROGRESS").is_some();
         while let Some((current, state)) = frontier.pop_front() {
-            if self.nodes.len() > options.max_states {
-                println!("stopped after {} states, the bound that --max-states sets", self.nodes.len());
-                return Verdict::Incomplete;
-            }
             let mut enabled = 0u64;
             let mut waiting_on_lock = Vec::new();
             for pid in 0..self.processes {
@@ -513,6 +509,11 @@ impl<M: Model> Explorer<M> {
                     let target = match self.seen.get(&fp) {
                         Some(&id) => id,
                         None => {
+                            // Re-visiting the last admitted state is still allowed at the limit.
+                            if self.nodes.len() >= options.max_states {
+                                println!("stopped after {} states, the bound that --max-states sets", self.nodes.len());
+                                return Verdict::Incomplete;
+                            }
                             let id = self.admit(&next, fp, current, pid);
                             if let Some(broken) = self.invariants.iter().find(|inv| !(inv.holds)(&next)) {
                                 println!("\nINVARIANT VIOLATED: `{}`", broken.name);
@@ -557,12 +558,12 @@ impl<M: Model> Explorer<M> {
                         frontier.push_back((target, next));
                     }
                     if let Some(live) = &mut self.liveness {
-                        live.edges[current as usize].push(Edge { to: target, pid: pid as u16, sender, spurious });
+                        live.edges[current].push(Edge { to: target, pid: pid as u16, sender, spurious });
                     }
                 }
             }
             if let Some(live) = &mut self.liveness {
-                live.enabled[current as usize] = enabled;
+                live.enabled[current] = enabled;
             }
             if enabled == 0 {
                 let unfinished: Vec<usize> =
@@ -615,7 +616,7 @@ impl<M: Model> Explorer<M> {
         verdict
     }
 
-    fn step_to(&self, state: &M::State, pid: usize, target: u32) -> M::State {
+    fn step_to(&self, state: &M::State, pid: usize, target: usize) -> M::State {
         let mut nexts = Vec::new();
         if successors::<M>(state, pid, &mut nexts).is_err() { replay_diverged() }
         let Some(next) = nexts.into_iter().map(|successor| successor.state).find(|s| self.seen.get(&fingerprint(s)) == Some(&target)) else {
@@ -624,10 +625,10 @@ impl<M: Model> Explorer<M> {
         next
     }
 
-    fn path_from_root(&self, mut at: u32) -> Vec<(usize, u32)> {
+    fn path_from_root(&self, mut at: usize) -> Vec<(usize, usize)> {
         let mut steps = Vec::new();
-        while self.nodes[at as usize].parent != ROOT {
-            let node = &self.nodes[at as usize];
+        while self.nodes[at].parent != ROOT {
+            let node = &self.nodes[at];
             steps.push((node.pid as usize, at));
             at = node.parent;
         }
@@ -635,13 +636,13 @@ impl<M: Model> Explorer<M> {
         steps
     }
 
-    fn print_trace(&self, at: u32, extra: Option<(usize, u32)>) {
+    fn print_trace(&self, at: usize, extra: Option<(usize, usize)>) {
         let mut steps = self.path_from_root(at);
         steps.extend(extra);
         self.print_behavior(&steps, None);
     }
 
-    fn print_behavior(&self, steps: &[(usize, u32)], loop_from: Option<usize>) {
+    fn print_behavior(&self, steps: &[(usize, usize)], loop_from: Option<usize>) {
         let mut state = M::init();
         let mut previous = M::describe(&state);
         let plural = if steps.len() == 1 { "" } else { "s" };
@@ -686,13 +687,13 @@ impl<M: Model> Explorer<M> {
         for id in 0..count {
             if p[id] && !q[id] {
                 pending[id] = true;
-                queue.push_back(id as u32);
+                queue.push_back(id);
             }
         }
         let triggers = queue.len();
         while let Some(at) = queue.pop_front() {
-            for edge in &live.edges[at as usize] {
-                let to = edge.to as usize;
+            for edge in &live.edges[at] {
+                let to = edge.to;
                 if !q[to] && !pending[to] {
                     pending[to] = true;
                     reached_from[to] = at;
@@ -700,12 +701,12 @@ impl<M: Model> Explorer<M> {
                 }
             }
         }
-        let prefix_to = |entry: u32| -> Vec<(usize, u32)> {
+        let prefix_to = |entry: usize| -> Vec<(usize, usize)> {
             let mut tail = Vec::new();
             let mut at = entry;
-            while reached_from[at as usize] != ROOT {
-                let before = reached_from[at as usize];
-                let pid = live.edges[before as usize].iter().find(|e| e.to == at).map_or(0, |e| e.pid as usize);
+            while reached_from[at] != ROOT {
+                let before = reached_from[at];
+                let pid = live.edges[before].iter().find(|e| e.to == at).map_or(0, |e| e.pid as usize);
                 tail.push((pid, at));
                 at = before;
             }
@@ -717,7 +718,7 @@ impl<M: Model> Explorer<M> {
 
         let fair: u64 = (0..self.processes).filter(|&pid| M::is_fair(pid)).fold(0, |mask, pid| mask | 1 << pid);
         for (id, &is_pending) in pending.iter().enumerate() {
-            if self.outside.contains(&(id as u32)) {
+            if self.outside.contains(&id) {
                 continue;
             }
             let stuck = live.enabled[id] == 0;
@@ -725,7 +726,7 @@ impl<M: Model> Explorer<M> {
             if is_pending && (stuck || may_stutter) {
                 println!("\nLIVENESS VIOLATED: `{name}`: the system stops before the goal holds");
                 println!("  The trace reaches a state where the left side has held and the right side has not since, and no fair process moves again.");
-                self.print_behavior(&prefix_to(id as u32), None);
+                self.print_behavior(&prefix_to(id), None);
                 if stuck {
                     println!("  (no process can move again)");
                 } else {
@@ -760,7 +761,7 @@ impl<M: Model> Explorer<M> {
         let outside_p: Vec<bool> = live.persistent[k].iter().map(|holds| !holds).collect();
         let fair: u64 = (0..self.processes).filter(|&pid| M::is_fair(pid)).fold(0, |mask, pid| mask | 1 << pid);
         for (id, &bad) in outside_p.iter().enumerate() {
-            if !bad || self.outside.contains(&(id as u32)) {
+            if !bad || self.outside.contains(&id) {
                 continue;
             }
             let stuck = live.enabled[id] == 0;
@@ -768,7 +769,7 @@ impl<M: Model> Explorer<M> {
             if stuck || may_stutter {
                 println!("\nLIVENESS VIOLATED: `{name}`: the system may stop where it does not hold");
                 println!("  The trace ends in a state where it is false and no fair process can move again.");
-                self.print_behavior(&self.path_from_root(id as u32), None);
+                self.print_behavior(&self.path_from_root(id), None);
                 return false;
             }
         }
@@ -776,7 +777,7 @@ impl<M: Model> Explorer<M> {
         if let Some((component, members)) = self.fair_component(&everywhere, Some(&outside_p)) {
             println!("\nLIVENESS VIOLATED: `{name}`: a fair behavior leaves it again and again");
             println!("  Every fair process keeps moving in the cycle, and the cycle passes through states where it is false.");
-            let entry = *component.iter().find(|&&s| outside_p[s as usize]).unwrap_or(&component[0]);
+            let entry = *component.iter().find(|&&s| outside_p[s]).unwrap_or(&component[0]);
             let mut steps = self.path_from_root(entry);
             let loop_from = steps.len();
             for (to, pid) in fair_cycle(&live.edges, entry, &members) {
@@ -793,17 +794,17 @@ impl<M: Model> Explorer<M> {
     /// weak fairness for each fair process, and strong fairness for receiving from each sender.
     /// Streett-style: a component that starves some receive action loses the states where that
     /// action is enabled, and what remains is searched again.
-    fn fair_component(&self, inside: &[bool], required: Option<&[bool]>) -> Option<(Vec<u32>, HashSet<u32>)> {
+    fn fair_component(&self, inside: &[bool], required: Option<&[bool]>) -> Option<(Vec<usize>, HashSet<usize>)> {
         let live = self.liveness.as_ref()?;
         for component in strongly_connected(&live.edges, inside) {
-            let members: HashSet<u32> = component.iter().copied().collect();
+            let members: HashSet<usize> = component.iter().copied().collect();
             let mut stepped = 0u64;
             let mut sometimes_disabled = 0u64;
             let mut taken: HashSet<(u16, u16)> = HashSet::new();
             let mut offered: HashSet<(u16, u16)> = HashSet::new();
             for &s in &component {
-                sometimes_disabled |= !live.enabled[s as usize];
-                for edge in &live.edges[s as usize] {
+                sometimes_disabled |= !live.enabled[s];
+                for edge in &live.edges[s] {
                     if edge.spurious {
                         continue;
                     }
@@ -828,17 +829,17 @@ impl<M: Model> Explorer<M> {
             }
             let starved: HashSet<(u16, u16)> = offered.difference(&taken).copied().collect();
             if starved.is_empty() {
-                if required.is_none_or(|r| component.iter().any(|&s| r[s as usize])) {
+                if required.is_none_or(|r| component.iter().any(|&s| r[s])) {
                     return Some((component, members));
                 }
                 continue;
             }
             let mut rest = vec![false; inside.len()];
             for &s in &component {
-                let offers_starved = live.edges[s as usize]
+                let offers_starved = live.edges[s]
                     .iter()
                     .any(|e| e.sender != NO_SENDER && starved.contains(&(e.pid, e.sender)));
-                rest[s as usize] = !offers_starved;
+                rest[s] = !offers_starved;
             }
             if let Some(found) = self.fair_component(&rest, required) {
                 return Some(found);
@@ -848,13 +849,13 @@ impl<M: Model> Explorer<M> {
     }
 }
 
-fn fair_cycle(edges: &[Vec<Edge>], entry: u32, members: &HashSet<u32>) -> Vec<(u32, u16)> {
-    let shortest = |from: u32, goal: &dyn Fn(Edge) -> bool| -> Vec<(u32, u16)> {
-        let mut parent: HashMap<u32, (u32, u16)> = HashMap::new();
+fn fair_cycle(edges: &[Vec<Edge>], entry: usize, members: &HashSet<usize>) -> Vec<(usize, u16)> {
+    let shortest = |from: usize, goal: &dyn Fn(Edge) -> bool| -> Vec<(usize, u16)> {
+        let mut parent: HashMap<usize, (usize, u16)> = HashMap::new();
         let mut queue = VecDeque::from([from]);
         let mut seen = HashSet::from([from]);
         while let Some(at) = queue.pop_front() {
-            for &edge in &edges[at as usize] {
+            for &edge in &edges[at] {
                 if !members.contains(&edge.to) || edge.spurious {
                     continue;
                 }
@@ -879,7 +880,7 @@ fn fair_cycle(edges: &[Vec<Edge>], entry: u32, members: &HashSet<u32>) -> Vec<(u
     };
     let mut labels: Vec<(u16, u16)> = members
         .iter()
-        .flat_map(|&s| edges[s as usize].iter().filter(|e| members.contains(&e.to) && !e.spurious).map(|e| (e.pid, e.sender)))
+        .flat_map(|&s| edges[s].iter().filter(|e| members.contains(&e.to) && !e.spurious).map(|e| (e.pid, e.sender)))
         .collect();
     labels.sort();
     labels.dedup();
@@ -898,53 +899,53 @@ fn fair_cycle(edges: &[Vec<Edge>], entry: u32, members: &HashSet<u32>) -> Vec<(u
     cycle
 }
 
-fn strongly_connected(edges: &[Vec<Edge>], inside: &[bool]) -> Vec<Vec<u32>> {
+fn strongly_connected(edges: &[Vec<Edge>], inside: &[bool]) -> Vec<Vec<usize>> {
     let count = edges.len();
-    let mut index = vec![u32::MAX; count];
-    let mut low = vec![0u32; count];
+    let mut index = vec![usize::MAX; count];
+    let mut low = vec![0usize; count];
     let mut on_stack = vec![false; count];
     let mut stack = Vec::new();
     let mut components = Vec::new();
-    let mut counter = 0u32;
+    let mut counter = 0usize;
     for root in 0..count {
-        if !inside[root] || index[root] != u32::MAX {
+        if !inside[root] || index[root] != usize::MAX {
             continue;
         }
-        let mut work: Vec<(u32, usize)> = vec![(root as u32, 0)];
+        let mut work: Vec<(usize, usize)> = vec![(root, 0)];
         index[root] = counter;
         low[root] = counter;
         counter += 1;
-        stack.push(root as u32);
+        stack.push(root);
         on_stack[root] = true;
         while let Some(&mut (v, ref mut next_edge)) = work.last_mut() {
-            let out = &edges[v as usize];
+            let out = &edges[v];
             if *next_edge < out.len() {
                 let edge = out[*next_edge];
-                let w = edge.to as usize;
+                let w = edge.to;
                 *next_edge += 1;
                 if !inside[w] || edge.spurious {
                     continue;
                 }
-                if index[w] == u32::MAX {
+                if index[w] == usize::MAX {
                     index[w] = counter;
                     low[w] = counter;
                     counter += 1;
-                    stack.push(w as u32);
+                    stack.push(w);
                     on_stack[w] = true;
-                    work.push((w as u32, 0));
+                    work.push((w, 0));
                 } else if on_stack[w] {
-                    low[v as usize] = low[v as usize].min(index[w]);
+                    low[v] = low[v].min(index[w]);
                 }
             } else {
                 work.pop();
                 if let Some(&(parent, _)) = work.last() {
-                    low[parent as usize] = low[parent as usize].min(low[v as usize]);
+                    low[parent] = low[parent].min(low[v]);
                 }
-                if low[v as usize] == index[v as usize] {
+                if low[v] == index[v] {
                     let mut component = Vec::new();
                     loop {
                         let w = stack.pop().unwrap();
-                        on_stack[w as usize] = false;
+                        on_stack[w] = false;
                         component.push(w);
                         if w == v {
                             break;

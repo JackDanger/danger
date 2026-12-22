@@ -45,7 +45,7 @@ case $host_target in
   aarch64) backend=llvm ;;
   *) echo "error: the fork's toolchain runs on x86-64 and AArch64 Linux, not $host_target; use \`danger check\`" >&2; exit 2 ;;
 esac
-variants=() preemptions=2 max_states=200000 release= output=
+variants=() preemptions=2 max_states= release= output=
 while [ $# -gt 0 ]; do
   case $1 in
     --variant) [ $# -ge 2 ] || { echo "error: --variant takes a name" >&2; exit 2; }; variants+=("$2"); shift 2 ;;
@@ -121,6 +121,7 @@ options=$(sed -n 's/^danger: explore //p' "$work/start.log" | head -1)
 read -ra explore_options <<< "$options"
 bound=()
 [ -n "$preemptions" ] && bound=(--preemptions "$preemptions")
-echo "danger-fork: exploring $name${variants[*]:+ with ${variants[*]}} ${preemptions:+within $preemptions preemptions }and $max_states states" >&2
-"$rattle" interpret --explore --model-heap "${bound[@]}" --max-states "$max_states" "${explore_options[@]}" \
+[ -z "$max_states" ] || bound+=(--max-states "$max_states")
+echo "danger-fork: exploring $name${variants[*]:+ with ${variants[*]}}${preemptions:+ within $preemptions preemptions}${max_states:+ up to $max_states states}" >&2
+"$rattle" interpret --explore --model-heap ${bound[@]+"${bound[@]}"} "${explore_options[@]}" \
   --crate-name "$name" --output "$work/$name.end" "${mirs[@]}" "$model" < /dev/null

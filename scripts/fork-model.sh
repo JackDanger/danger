@@ -17,7 +17,7 @@ INCOMPLETE, which agrees with nothing. The examples default to examples/*.dg.
                      (default DANGER_FORK_ROOT/rattle/rattle)
   FORK_MODEL_DIR     the host directory it works in (default DANGER_FORK_ROOT/fork-model)
   PREEMPTIONS        the explorer's --preemptions (default 2)
-  MAX_STATES         the explorer's --max-states (default 200000)
+  MAX_STATES         optional per-search --max-states limit
   EXPLORE_LIMIT      seconds each exploration may take (default 900)
   CHECK_LIMIT        seconds each \`danger check\` may take (default 600)
   EXTRA_OPTIONS      more explorer options for every run, such as --sequential
@@ -38,7 +38,7 @@ rattle=${RATTLE:-$remote_root/rattle/rattle/build/fast/rattle}
 sources=${RATTLE_SOURCES:-$remote_root/rattle/rattle}
 remote=${FORK_MODEL_DIR:-$remote_root/fork-model}
 preemptions=${PREEMPTIONS:-2}
-max_states=${MAX_STATES:-200000}
+max_states=${MAX_STATES:-}
 explore_limit=${EXPLORE_LIMIT:-900}
 check_limit=${CHECK_LIMIT:-600}
 extra_options=${EXTRA_OPTIONS:-}
@@ -133,7 +133,7 @@ for entry in ${plan[*]}; do
   echo "\$options" > "out/\$label.options"
   start=\$SECONDS
   timeout $explore_limit $rattle interpret --explore --model-heap --preemptions $preemptions \
-    --max-states $max_states $extra_options \$options --crate-name "\$name" --output "bin/\$label.end" "\${mirs[@]}" "bin/\$label.rtm" \
+    ${max_states:+--max-states $max_states} $extra_options \$options --crate-name "\$name" --output "bin/\$label.end" "\${mirs[@]}" "bin/\$label.rtm" \
     > "out/\$label.log" 2>&1 < /dev/null
   echo "exit \$? in \$((SECONDS - start)) s" >> "out/\$label.log"
 done

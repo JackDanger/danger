@@ -146,7 +146,7 @@ Model options
   --rattle-deps     Include local libraries listed in BUILD.bazel
   --explorer NAME   local (standalone .dg) or mir (Rattle toolchain)
   --fine            Explore smaller steps
-  --max-states N    Limit exploration. An incomplete search is not a pass.
+  --max-states N    Optional state limit. By default explore until the search finishes.
   --no-liveness     Skip liveness checks for a model
   --json            Emit one result for a model, Cargo or standalone type check
   -v, --verbose     Show compiler timings
@@ -185,7 +185,7 @@ Model options
   --explorer NAME   local (standalone .dg) or mir (Rattle toolchain)
   --module PATH     Select a model in a Cargo project
   --fine            Use smaller steps in MIR. Local tests run both modes.
-  --max-states N    Limit each search
+  --max-states N    Optional per-search state limit. No limit by default.
   --no-liveness     Skip liveness checks for a model
   --json            Emit one JSON object with all results and counts
   -v, --verbose     Show compiler and test timings

@@ -178,7 +178,8 @@ impl Outcome {
             && (summary.starts_with("INCOMPLETE, the state bound was reached")
                 || output.stdout.lines().any(|s| {
                     s.starts_with("stopped after ")
-                        && s.contains(" states; the newest is reached by")
+                        && (s.contains(" states; the newest is reached by")
+                            || s.ends_with(" states, the bound that --max-states sets"))
                 }));
         let retry_limit = states
             .filter(|_| state_cutoff)
@@ -842,6 +843,10 @@ mod tests {
         assert_eq!(
             retry("stopped after 200001 states; the newest is reached by\nRESULT: INCOMPLETE, 200001 states"),
             Some(262144)
+        );
+        assert_eq!(
+            retry("stopped after 32 states, the bound that --max-states sets\nRESULT: INCOMPLETE, 32 states"),
+            Some(64)
         );
         assert_eq!(
             retry("stopped after 2 states, the bound that --max-states sets\nRESULT: INCOMPLETE, the state bound was reached (0.1s)"),

@@ -74,7 +74,8 @@ danger check counter.dg --variant racy
 - `check` runs one case. Repeat `--variant NAME` to combine variants. Use `--fine` for smaller steps, `--model NAME` for a named parameter set, or `--spec NAME` to explore an abstract specification by itself.
 - `test` reads the file’s `expect` lines. An expected violation matches only if the checker finds the specified failure. The local checker tests both step sizes and checks each eligible specification separately. MIR tests use one mode per run. Set `--fine` to select that mode.
 - `--quick` skips slow expectations. The local checker defers [experimental unwind cases](unwinding.md). A skipped or deferred case has no verdict. With the in-tree Rattle compiler, use `danger test examples/unwind_linear.dg --explorer mir` to run them. Add `--fine` for the second scheduling mode.
-- `--max-states N` limits each search. Defaults are 50,000,000 states locally and 200,000 for MIR. Memory needs depend on the model. Start smaller when exploring an unfamiliar program. `--no-liveness` omits liveness checks. Only use it when that narrower question is intentional.
+- Both explorers run without a state count limit by default. Use `--max-states N` to give each search a budget of N distinct states. Revisits cost no slots. Discovering another state after the budget runs out gives `INCOMPLETE`. Older MIR toolchains may impose their own default. A large search can exhaust memory, and an infinite search may never finish.
+- `--no-liveness` omits liveness checks. Only use it when that narrower question is intentional.
 
 ### Model modules in a Rust package
 

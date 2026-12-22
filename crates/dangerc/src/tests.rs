@@ -988,7 +988,7 @@ fn explore_script_wires_flags_for_dg_and_rattle() {
     assert!(dg_script.contains("'--sequential'"), "{dg_script}");
     assert!(!dg_script.contains("'--no-liveness'"), "--no-liveness must be translated, not passed raw:\n{dg_script}");
     assert!(dg_script.contains("s/--leads-to"), "{dg_script}");
-    assert!(!dg_script.contains("'200000'"), "explicit --max-states must suppress default:\n{dg_script}");
+    assert_eq!(dg_script.matches("'--max-states'").count(), 1, "{dg_script}");
 
     let rt_script = Explore {
         source: &rt,
@@ -1011,7 +1011,7 @@ fn explore_script_wires_flags_for_dg_and_rattle() {
     assert!(!rt_script.contains("danger: explore"), "{rt_script}");
     assert!(rt_script.contains("$rattle_help == *--model-heap*"), "{rt_script}");
     assert!(rt_script.contains("'--model-heap'"), "{rt_script}");
-    assert!(rt_script.contains("'--max-states' '200000'"), "{rt_script}");
+    assert!(!rt_script.contains("--max-states"), "{rt_script}");
 
     let rt_no_heap = Explore {
         source: &rt,

@@ -424,8 +424,18 @@ danger test examples/mixed_cargo --list
 danger check examples/mixed_cargo --module work_queue --spec WorkAccounting
 ```
 
-The CLI sets a default limit of 200,000 states. Use `--max-states N` to change
-it. Treat incomplete or refused runs as missing verdicts. On the MIR path the
+The local and MIR explorers have no default state count limit. Use
+`--max-states N` to stop before admitting a distinct state beyond N. A
+revisit at the limit can still close a cycle. The initial state costs one
+slot. State IDs, parent links and strongly connected component indices
+use the machine's index width. The script's thread and choice numbers
+are separate. [StateBudget.antt](../proofs/src/StateBudget.antt) proves
+`exact_budget` and `no_implicit_cutoff` for finite admission sequences.
+They assume correct recognition of revisits and sufficient resources.
+This does not prove that the state space is finite. Older MIR binaries
+can impose their own defaults.
+
+Treat incomplete or refused runs as missing verdicts. On the MIR path the
 same nonzero status may indicate different outcomes, so inspect `--json` in scripts.
 
 ```sh
