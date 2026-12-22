@@ -279,8 +279,8 @@ struct Liveness {
     p: Vec<Flags>,
     q: Vec<Flags>,
     persistent: Vec<Flags>,
-    // A finite forward graph can only have fair infinite stuttering
-    // at states with no fairness obligation. Record the goal there
+    // A fair behavior can stutter forever only at states with no
+    // fairness obligation. Record the goal at each such state
     // even if all of the corresponding edge pages are later spilled.
     goals_at_rest: Vec<bool>,
     persistent_at_rest: Vec<bool>,
@@ -867,8 +867,8 @@ impl<M: Model> Explorer<M> {
         let name = &self.properties[k].name;
         let (p, q) = (&live.p[k], &live.q[k]);
         let count = self.history.len();
-        if live.edges.all_forward() && live.goals_at_rest[k] {
-            let triggers = (0..count).filter(|&id| p.get(id) && !q.get(id)).count();
+        let triggers = p.count_without(q);
+        if triggers == 0 || (live.goals_at_rest[k] && live.edges.cycle_goals_hold(q)) {
             println!("liveness `{name}` holds (triggered in {triggers} states)");
             return Ok(true);
         }
@@ -881,7 +881,6 @@ impl<M: Model> Explorer<M> {
                 queue.push_back(id);
             }
         }
-        let triggers = queue.len();
         while let Some(at) = queue.pop_front() {
             for edge in live.edges.row(at)?.iter() {
                 let to = edge.to;
@@ -925,7 +924,7 @@ impl<M: Model> Explorer<M> {
                 return Ok(false);
             }
         }
-        if let Some((component, members)) = self.fair_component(&pending, None)? {
+        if let Some((component, members)) = self.fair_component(&|id| pending[id], None)? {
             println!("\nLIVENESS VIOLATED: `{name}`: a fair behavior cycles forever without reaching the goal");
             println!("  Every fair process keeps moving in the cycle, so fairness does not rule it out: the program itself never reaches the goal.");
             let entry = component[0];
@@ -948,13 +947,14 @@ impl<M: Model> Explorer<M> {
     fn check_eventually_always(&self, k: usize) -> io::Result<bool> {
         let live = self.liveness.as_ref().expect("liveness data is kept when properties exist");
         let name = &self.persistence[k].name;
-        if live.edges.all_forward() && live.persistent_at_rest[k] {
+        let goal = &live.persistent[k];
+        if live.persistent_at_rest[k] && live.edges.cycle_goals_hold(goal) {
             println!("liveness `{name}` holds");
             return Ok(true);
         }
-        let outside_p: Vec<bool> = (0..live.edges.len()).map(|id| !live.persistent[k].get(id)).collect();
-        for (id, &bad) in outside_p.iter().enumerate() {
-            if !bad || self.outside.contains(&id) {
+        let outside_p = |id| !goal.get(id);
+        for id in 0..live.edges.len() {
+            if !outside_p(id) || self.outside.contains(&id) {
                 continue;
             }
             if live.edges.row(id)?.permits_stutter(live.fair) {
@@ -964,11 +964,10 @@ impl<M: Model> Explorer<M> {
                 return Ok(false);
             }
         }
-        let everywhere = vec![true; outside_p.len()];
-        if let Some((component, members)) = self.fair_component(&everywhere, Some(&outside_p))? {
+        if let Some((component, members)) = self.fair_component(&|_| true, Some(&outside_p))? {
             println!("\nLIVENESS VIOLATED: `{name}`: a fair behavior leaves it again and again");
             println!("  Every fair process keeps moving in the cycle, and the cycle passes through states where it is false.");
-            let entry = *component.iter().find(|&&s| outside_p[s]).unwrap_or(&component[0]);
+            let entry = *component.iter().find(|&&s| outside_p(s)).unwrap_or(&component[0]);
             let mut steps = self.path_from_root(entry)?;
             let loop_from = steps.len();
             for (to, pid) in fair_cycle(&live.edges, entry, &members, live.fair)? {
@@ -985,11 +984,10 @@ impl<M: Model> Explorer<M> {
     /// weak fairness for each fair process, and strong fairness for receiving from each sender.
     /// Streett-style: a component that starves some receive action loses the states where that
     /// action is enabled, and what remains is searched again.
-    fn fair_component(&self, inside: &[bool], required: Option<&[bool]>) -> io::Result<Option<Component>> {
+    fn fair_component(
+        &self, inside: &dyn Fn(usize) -> bool, required: Option<&dyn Fn(usize) -> bool>,
+    ) -> io::Result<Option<Component>> {
         let live = self.liveness.as_ref().expect("fairness requires the liveness graph");
-        if live.edges.all_forward() {
-            return Ok(None);
-        }
         let mut components = graph::Components::new(&live.edges, inside);
         while let Some(component) = components.next_cycle()? {
             let members: HashSet<usize> = component.iter().copied().collect();
@@ -1025,19 +1023,21 @@ impl<M: Model> Explorer<M> {
             }
             let starved: HashSet<(u16, u16)> = offered.difference(&taken).copied().collect();
             if starved.is_empty() {
-                if required.is_none_or(|r| component.iter().any(|&s| r[s])) {
+                if required.is_none_or(|r| component.iter().any(|&s| r(s))) {
                     return Ok(Some((component, members)));
                 }
                 continue;
             }
-            let mut rest = vec![false; inside.len()];
+            let mut rest = HashSet::new();
             for &s in &component {
                 let offers_starved = live.edges.row(s)?
                     .iter()
                     .any(|e| e.sender != NO_SENDER && starved.contains(&(e.pid, e.sender)));
-                rest[s] = !offers_starved;
+                if !offers_starved {
+                    rest.insert(s);
+                }
             }
-            if let Some(found) = self.fair_component(&rest, required)? {
+            if let Some(found) = self.fair_component(&|id| rest.contains(&id), required)? {
                 return Ok(Some(found));
             }
         }
