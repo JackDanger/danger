@@ -3,6 +3,7 @@
 
 mod blocks;
 mod functions;
+mod literals;
 mod strings;
 mod tables;
 mod traits;
@@ -10,6 +11,7 @@ mod traits;
 fn main() {
     blocks::check();
     functions::check();
+    literals::check();
     strings::check();
     tables::check();
     traits::check();
