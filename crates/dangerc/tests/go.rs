@@ -435,3 +435,89 @@ func Run(items []int) int {
     assert!(build_dir.status.success(), "{}", out_str(&build_dir));
     assert!(out_bin.is_file(), "expected relative -o to resolve from caller cwd");
 }
+
+#[test]
+fn go_overlay_preserves_real_vet_and_test_failures() {
+    let tmp = TempDir::new("go-vet");
+    let module = tmp.0.join("module & space");
+    let cache = tmp.0.join("cache & space");
+    tmp.write("module & space/go.mod", "module example.org/m\n\ngo 1.21\n");
+    tmp.write(
+        "module & space/lib/counter.dg",
+        "shared n: u64 = 0;\nproc worker { store n = 1; }\nexpect [] => pass;\n",
+    );
+    let run = || {
+        danger()
+            .current_dir(&module)
+            .env("DANGER_TARGET_DIR", &cache)
+            .args(["test", "--go", "-count=1", "./lib"])
+            .output()
+            .unwrap()
+    };
+
+    // Neither the package nor its internal tests may bypass vet.
+    tmp.write(
+        "module & space/lib/lib.go",
+        "package lib\nimport \"fmt\"\nfunc Run() { RunCounter(); fmt.Printf(\"%d\", \"bad\") }\n",
+    );
+    tmp.write(
+        "module & space/lib/lib_test.go",
+        "package lib\nimport \"testing\"\nfunc TestRun(t *testing.T) { t.Errorf(\"%d\", \"bad\") }\n",
+    );
+    let vet = run();
+    let text = out_str(&vet);
+    assert!(!vet.status.success(), "{text}");
+    assert!(text.contains("lib.go:3:") && text.contains("fmt.Printf format %d"), "{text}");
+    assert!(text.contains("lib_test.go:3:") && text.contains("Errorf format %d"), "{text}");
+
+    tmp.write("module & space/lib/lib.go", "package lib\nfunc Run() { RunCounter() }\n");
+    tmp.write(
+        "module & space/lib/lib_test.go",
+        r#"package lib
+import ("os"; "testing")
+func TestRun(t *testing.T) {
+    Run()
+    if _, err := os.Stat("counter.dg"); err != nil { t.Fatal(err) }
+    if _, err := os.Stat("counter_dg.go"); !os.IsNotExist(err) { t.Fatal("generated file in package") }
+    t.Fatal("intentional test failure")
+}
+"#,
+    );
+    let test = run();
+    let text = out_str(&test);
+    assert!(!test.status.success() && text.contains("intentional test failure"), "{text}");
+    assert!(!module.join("lib/counter_dg.go").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn go_overlay_keeps_the_callers_toolexec_command() {
+    let tmp = TempDir::new("go-tool");
+    tmp.write("app/go.mod", "module example.org/app\n\ngo 1.21\n");
+    tmp.write("app/handoff.dg", include_str!("../../../examples/go_app/handoff.dg"));
+    tmp.write("app/app.go", "package app\nfunc Run() { RunHandoff() }\n");
+    tmp.write("tool.sh", "echo \"$1\" >> \"$GO_TEST_LOG\"\nexec \"$@\"\n");
+    let wrapper = format!("sh '{}'", tmp.0.join("tool.sh").display());
+    let log = tmp.0.join("calls");
+    for from_env in [false, true] {
+        let mut test = danger();
+        test.current_dir(tmp.0.join("app"))
+            .env("DANGER_TARGET_DIR", tmp.0.join("cache"))
+            .env("GO_TEST_LOG", &log)
+            .args(["test", "--go"]);
+        if from_env {
+            test.env("GOFLAGS", format!("\"-toolexec={wrapper}\""));
+        } else {
+            // Command-line flags override a configured wrapper, including on a cold cache.
+            test.env("GOFLAGS", "-toolexec=missing-default-tool")
+                .args(["-toolexec", &wrapper]);
+        }
+        // A test filter is a value, even when it looks like a tool flag.
+        test.args(["-run", "-toolexec=not-a-tool"]);
+        let out = test.output().unwrap();
+        assert!(out.status.success(), "{}", out_str(&out));
+        let calls = fs::read_to_string(&log).unwrap();
+        assert!(calls.lines().any(|s| s.ends_with("/vet")), "{calls}");
+        fs::remove_file(&log).unwrap();
+    }
+}
