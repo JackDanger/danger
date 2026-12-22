@@ -115,6 +115,14 @@ range is wider than `usize::MAX`, it first chooses between adjacent halves
 and repeats until the remaining width fits a single choice. The search
 can still be large. Use `--max-states` to limit distinct states.
 
+A blocked or finished attempt stops only that choice path. For example,
+one value of a havoc load can block a `load .. until` while a later value
+lets the process move. The checker tries each path from the same state.
+Only moves add edges, but replay counts every attempt. In
+[LocalOracle.antt](../proofs/src/LocalOracle.antt), `sibling_survives` and
+`replay_leaf` show that this rule preserves every move in a finite sequence
+of attempts and recovers it at its original index.
+
 Each local step also has a separate budget of 1,000,000 local transitions.
 Exceeding it reports `INCOMPLETE` with a null JSON verdict, even when a
 test expects an assertion. Check for a long loop between interleaving

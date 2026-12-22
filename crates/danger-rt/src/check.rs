@@ -410,7 +410,12 @@ fn successors<M: Model>(
                 prefix = oracle.next_prefix();
                 Ok(Step::Ran(Successor { state: successor, sender, spurious: oracle.spurious }))
             }
-            Ok(other) => Ok(Step::Stopped(other)),
+            Ok(other) => {
+                // This leaf consumed a choice too. Keep its replay ordinal
+                // and try the next prefix from the original state.
+                prefix = oracle.next_prefix();
+                Ok(Step::Stopped(other))
+            }
         })
     })
 }
@@ -642,8 +647,10 @@ impl<M: Model> Explorer<M> {
                     let Successor { state: next, sender, spurious } = match stepped {
                         Ok(Step::Ran(next)) => next,
                         Ok(Step::Stopped(status)) => {
-                            if status == Status::BlockedOnLock { waiting_on_lock.push(pid); }
-                            break;
+                            if status == Status::BlockedOnLock && waiting_on_lock.last() != Some(&pid) {
+                                waiting_on_lock.push(pid);
+                            }
+                            continue;
                         }
                         Err(StepError::StepLimit) => {
                             println!("stopped after {} states, {} at {} exceeded {STEP_FUEL} local transitions in one step",

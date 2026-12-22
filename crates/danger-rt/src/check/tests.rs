@@ -31,6 +31,85 @@ impl Model for Cycle {
     fn refinements() -> Vec<Box<dyn Refinement<Collision>>> { Vec::new() }
 }
 
+// The first leaf stops and the second choice has its own subtree. Only
+// leaves 3, 4 and 5 move. Every state collides to force exact replay.
+struct Siblings<const DAEMON: bool>;
+impl<const DAEMON: bool> Model for Siblings<DAEMON> {
+    type State = Collision;
+    fn init() -> Collision { Collision(0) }
+    fn processes(_: &Collision) -> usize { 1 }
+    fn process_name(_: usize) -> String { "waiter".into() }
+    fn is_daemon(_: usize) -> bool { DAEMON }
+    fn is_fair(_: usize) -> bool { true }
+    fn is_done(s: &Collision, _: usize) -> bool { s.0 != 0 }
+    fn step(s: &mut Collision, _: usize, oracle: &mut Oracle) -> Status {
+        if s.0 != 0 { return Status::Done; }
+        s.0 = match oracle.choose(3) {
+            0 => {
+                // A stopped attempt must not leak into the next attempt.
+                s.0 = 99;
+                oracle.spurious = true;
+                return Status::Blocked;
+            }
+            1 => match oracle.choose(4) {
+                0 => return Status::Done,
+                1 => return Status::BlockedOnLock,
+                pick => pick - 1,
+            },
+            _ => 3,
+        };
+        Status::Ran
+    }
+    fn location(_: &Collision, _: usize) -> String { "wait".into() }
+    fn describe(s: &Collision) -> Vec<(String, String)> { vec![("value".into(), s.0.to_string())] }
+    fn invariants() -> Vec<Invariant<Collision>> { Vec::new() }
+    fn properties() -> Vec<LeadsTo<Collision>> { Vec::new() }
+    fn refinements() -> Vec<Box<dyn Refinement<Collision>>> { Vec::new() }
+}
+
+#[test]
+fn stopped_siblings_keep_their_ordinals_during_replay() {
+    let root = Collision(0);
+    let mut moves = Vec::new();
+    for (choice, step) in successors::<Siblings<false>>(&root, 0).enumerate() {
+        match step {
+            Ok(Step::Ran(next)) => {
+                assert!(!next.spurious);
+                moves.push((choice, next.state));
+            }
+            Ok(Step::Stopped(_)) => {}
+            Err(_) => panic!("unexpected step failure"),
+        }
+    }
+    assert_eq!(moves, [(3, Collision(1)), (4, Collision(2)), (5, Collision(3))]);
+    for (choice, state) in moves {
+        assert_eq!(replay_choice::<Siblings<false>>(&root, 0, choice), state);
+    }
+}
+
+#[test]
+fn stopped_siblings_neither_hide_errors_nor_cause_deadlock() {
+    let run = |limit| {
+        let options = Options { max_states: limit, check_liveness: false };
+        let history = History::with_settings(8, std::path::PathBuf::new(), 0);
+        let mut ex = Explorer::<Siblings<false>>::new("wait", &options, history);
+        ex.keep = 1;
+        ex.run(&options)
+    };
+    assert!(matches!(run(4), Ok(Verdict::Pass)));
+    assert!(matches!(run(3), Ok(Verdict::Incomplete)));
+}
+
+#[test]
+fn a_blocked_daemon_choice_cannot_hide_a_later_violation() {
+    let options = Options { max_states: 4, check_liveness: false };
+    let history = History::with_settings(8, std::path::PathBuf::new(), 0);
+    let mut ex = Explorer::<Siblings<true>>::new("wait", &options, history);
+    ex.keep = 1;
+    ex.invariants.push(Invariant { name: "under_three".into(), holds: Box::new(|s| s.0 < 3) });
+    assert!(matches!(ex.run(&options), Ok(Verdict::Fail)));
+}
+
 fn cycle(limit: usize) -> (Explorer<Cycle>, Options) {
     let options = Options { max_states: limit, check_liveness: true };
     let history = History::with_settings(4, std::path::PathBuf::new(), 0);
