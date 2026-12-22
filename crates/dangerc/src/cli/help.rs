@@ -196,6 +196,9 @@ In mixed projects, Rust filters and Cargo-only flags select cargo test.
 Use --module to request a specific model. A standalone .rs file
 uses rustc --test. A .dg test checks every expect line. Finding a declared
 violation counts as a successful test. Use danger check for its trace.
+When an expect line has #[expect_local(VERDICT)], both local modes
+require that exact verdict. MIR requires the verdict after =>.
+For a named local violation, use #[expect_local(violates(NAME))].
 
 Model options
   --cargo           Force cargo test, even in a mixed project

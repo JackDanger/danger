@@ -388,7 +388,8 @@ pub(crate) fn local_intro(inv: &Invocation, source: &crate::Source) {
     else {
         return;
     };
-    if expectation.verdict == Verdict::Pass {
+    let expected = expectation.expected(true);
+    if expected == &Verdict::Pass {
         return;
     }
     let file = std::env::current_dir()
@@ -403,7 +404,7 @@ pub(crate) fn local_intro(inv: &Invocation, source: &crate::Source) {
     eprintln!(
         "{} expects `{}` for {}.",
         show.escape_default(),
-        expectation.verdict,
+        expected,
         inv.variants.join(" + ")
     );
     eprintln!(

@@ -283,7 +283,7 @@ impl CargoGuide {
                     } else {
                         if fault.is_none() {
                             if let Some(e) = program.expectations.iter().find(|e| {
-                                e.verdict != Verdict::Pass
+                                e.expected(local) != &Verdict::Pass
                                     && e.variants.len() == 1
                                     && e.model.is_none()
                                     && !e.slow

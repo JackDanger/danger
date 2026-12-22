@@ -361,8 +361,17 @@ pub struct Expectation {
     pub variants: Vec<String>,
     pub model: Option<String>,
     pub verdict: Verdict,
+    pub local_verdict: Option<Verdict>,
     pub slow: bool,
     pub line: u32,
+}
+
+impl Expectation {
+    /// Choose one exact verdict before running the case. The plain verdict
+    /// is also the one Rattle embeds in the MIR model's trace.
+    pub fn expected(&self, local: bool) -> &Verdict {
+        if local { self.local_verdict.as_ref().unwrap_or(&self.verdict) } else { &self.verdict }
+    }
 }
 
 /// The five memory orderings, written `@relaxed` and so on. No `@` means `seqcst`.
