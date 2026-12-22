@@ -901,7 +901,7 @@ impl Rewriter<'_> {
                 };
                 Ok(Step::Replace { first, last: close, text: wrap(text) })
             }
-            Ok(None) => Ok(Step::Continue(close + 1)),
+            Ok(None) => Ok(Step::Continue(if is_built_in && name == "stringify" { close + 1 } else { open + 1 })),
             Err(message) => Ok(Step::Replace { first, last: close, text: compile_error(&message) }),
         }
     }
