@@ -1434,8 +1434,7 @@ impl HostBuild<'_> {
             }
         }
         let cfgs = if is_proc_macro2 { vec!["span_locations".to_string()] } else { output.cfgs.clone() };
-        let uses_shim = is_macro_crate
-            || (!is_proc_macro2 && self.proc_macro2.as_ref().is_some_and(|pm2| self.graph.closure(id).iter().any(|(found, _)| found == pm2)));
+        let uses_shim = is_macro_crate || (!is_proc_macro2 && self.shim.is_some());
         let mut externs = Vec::new();
         for dep in self.graph.normal_deps(id) {
             let rlib = if macro_crates.contains(&dep.package) {
