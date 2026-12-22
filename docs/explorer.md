@@ -38,19 +38,19 @@ first that fails. The code is in the fork's `compiler/interpreter/src/explore.rt
 1. **Enumerated choices by replay.** `Choices` replays a script of picks and records how many
    options each had; the explorer enumerates a step's picks depth first, as the prototype's
    `Oracle` does. The choices are the thread to step, the write an atomic read finds, the waiter a
-   futex wake takes (indexed in thread order, which the hash also uses), whether a sleeper's
+   futex wake takes (indexed in thread order, which the key also uses), whether a sleeper's
    timeout fires, and whether a new mapping reuses the address unmapped last or a fresh one. A
    fresh mapping goes just below the lowest live one, and unmapping the lowest raises that mark
    again, as Linux places them: the heap relies on it to get 2 MB-aligned segments without
    mapping twice, and random fresh addresses made each step run 2.5 times as many statements. A
    stack block always gets a fresh address under a script, and a heap object the address its
    allocator gives it, so heap reuse is that allocator's policy and no other's.
-2. **Canonical state hashing.** A block is named by what it is when it is a static or a thread's
-   copy of one, and otherwise by the lowest free slot of the thread that made it. A pointer hashes
-   as its block's name and offset, an access as its rank among its thread's accesses that the
-   history still holds. Memory hashes as the sum of its blocks' hashes, each cached while its block
-   is unwritten. A pointer into a freed block hashes as the live block and offset its address now
-   falls in, or else as its address. Time, deadlines, streams and the generator are left out.
+2. **Canonical state keys.** State equality compares a complete word sequence.
+   Each static has a kind, owner and item number. Other blocks use the allocating
+   thread and its lowest free slot. A pointer into a live block uses its name and
+   offset. The key stores memory as a sorted list of block IDs, including repeated
+   values. Each ID names one exact sequence of words. A hash match alone cannot
+   eliminate a state. See [component storage](#mir-component-storage).
 3. **Coarse interleaving with `--fine`.** A step runs one thread to its next visible operation: an
    atomic access, a fence, a futex wait or wake, or a spawn. `--fine` also ends a step at every
    plain access after the first spawn. A call into `std::danger` (a mailbox's send or receive, a
@@ -66,13 +66,13 @@ message age. Three options keep that in reach:
   belongs to one of them. A `Drop` or closure that such a crate calls back is then the innermost
   function, so its operations stay visible.
 - `--preemptions N` explores only runs that switch away from a thread that could have gone on at
-  most N times, as CHESS does. Under it the hash includes the last thread to step. A state reached
+  most N times, as CHESS does. Under it the key includes the last thread to step. A state reached
   again with fewer preemptions becomes a new node under its new parent, so the nodes already
   under the old one keep the path their picks were made on. A search that left anything out ends
   `INCOMPLETE`, never `PASS`.
 - `--depth-first` expands the newest state first.
 
-**States are rebuilt, not stored.** A state keeps its fingerprint, its parent and the picks of the
+**Restoring states.** A state keeps its canonical key, its parent and the picks of the
 step from it. A state waiting to be expanded keeps the snapshot it was reached in, up to
 `--waiting` of them (8,192 by default); past that, the explorer restores the nearest ancestor that
 a cache of 64 snapshots holds and replays the steps from there. The first state, and the first
@@ -84,7 +84,7 @@ replays every state from the start on a fresh machine, which checks the cache.
 
 | | `check.rs` | the explorer |
 |---|---|---|
-| Search | breadth first, equality after hashing | breadth first or depth first, 64-bit fingerprints |
+| Search | breadth first, equality after hashing | breadth first or depth first, canonical key equality |
 | Counterexamples | replay of the parent chain's choices | the same |
 | Steps | `(R\|N) L*`: sends and unlocks fold into the step before them | `N* V`: plain work folds into the step that ends at a visible operation |
 | `--fine` | sends and unlocks get their own transitions | plain accesses get their own transitions |
@@ -141,6 +141,30 @@ rows imply equal lists while dictionary bindings remain stable
 faithful storage and a correct equality test. They do not verify the
 operating system or the model's Rust implementations.
 
+## MIR component storage
+
+Two machines can reach the same normalized state with different allocation
+orders, type handles and clock counters. The explorer interns each distinct
+structural component once per search. The key for a state contains the
+IDs for its frames, memory and access history, plus thread and platform
+information. The hash maps compare complete sequences, including their
+lengths. The memory key sorts block IDs across all partitions. Accesses
+replicated across history lines are sorted and deduplicated. Atomic write
+messages retain their order. Each wake carries both the address and its view.
+
+[MIR component proofs](../proofs/src/MirKeys.antt) show that the next ID
+retrieves the newly appended row (`fresh`), that appending rows preserves
+earlier lookups (`stable`), and that using the same ID across snapshots
+gives equal components (`same_code`). This assumes a dictionary that
+compares rows by equality. It covers the representation of normalized
+components. Correct normalization of machine states is a separate obligation.
+
+The dictionary, full keys, traversal records and liveness graph stay in RAM.
+Only the caches indexed by allocation addresses and type handles can be
+discarded. `--waiting` controls queued machine snapshots. `--by-replay`
+reconstructs machines without snapshots, leaving the same state keys in use.
+`scripts/verify-mir-keys.sh` compares the two paths and checks explicit limits.
+
 ## Proof obligations
 
 Except where a proof is named, none of these is proved yet. Each is stated so that a proof in
@@ -154,27 +178,21 @@ Except where a proof is named, none of these is proved yet. Each is stated so th
   reports every race in some explored run. `Races.antt` covers a detector with fewer edges, not
   this one. `--fine` is the cross-check.
 - **Partial steps.** Invariants are judged only at step boundaries, as in the prototype.
-- **Names are injective.** No two live blocks share a name: slots are taken lowest-free per
-  thread and freed with their block, and fixed names hash disjoint tags. With that, equal hashes
-  mean the two states are equal up to renaming blocks, except for collisions.
-- **MIR collisions.** MIR fingerprints are 64 bits and states are never compared.
-  Over n states the chance of any collision is at most n²/2⁶⁵: about 3 in 10⁸ at a million states
-  and 3 in 10⁴ at 10⁸. A collision can only drop a state, so it can turn a `FAIL` into a `PASS`.
-- **Addresses a compare-exchange sees.** Addresses are not hashed, yet a compare-exchange compares
-  them. Two states with one hash must give every comparison the same result. Between live
-  pointers that holds, since equal addresses mean the same block and offset, and those are
-  hashed. A pointer into a freed block hashes as the live block and offset its address now falls
-  in, which fixes its comparison with every live pointer; otherwise it hashes as its raw address,
-  which can only split states. Two pointers into different freed blocks that no live block covers
-  compare as their raw addresses, which their hashes include. The obligation left is that address
-  reuse among mappings is the only reuse a run can observe, given that stack blocks get fresh
-  addresses under a script and heap objects get the program allocator's.
-- **Names lose some merges.** Two states whose threads hold the same blocks in different slots
-  hash apart. That costs states, never verdicts.
-- **What the hash leaves out.** The clock, deadlines and the generator: a run's behavior must not
-  depend on them. Timeouts are a choice that is always enabled, so a sleeper's deadline value never
-  matters. A program that reads the clock may branch on it, so a verdict on one lists the clock
-  among its bounds.
+- **Block names.** Live blocks need distinct names. Slot names retain the
+  complete thread and slot numbers. A separate tag distinguishes fixed names.
+  Distinct slot assignments can split otherwise equivalent states.
+- **Addresses a compare-exchange sees.** The key records exposed and mapped
+  addresses, the next mapping boundary and last unmapped address. A stale
+  pointer falling inside a live block uses that block and offset with a
+  separate tag. Other stale pointers keep their addresses after an unmap.
+  Before any unmap the key distinguishes equality classes of stale addresses
+  in order of first use. This relies on fresh stack allocations and on
+  unexposed addresses being opaque. Pointer arithmetic on dangling values,
+  casts to integers and future allocator choices remain obligations.
+- **Time and input.** The key includes the length of remaining input (a
+  suffix of the same stream) and remaining time on deadlines. It omits
+  the absolute clock and generator state. Dependence on either can invalidate
+  a merge. A verdict lists clock reads among its bounds.
 - **Output streams.** Two states that differ only in what was printed are merged.
 - **Scripted runs differ from seeded ones.** With a script, a futex wait never wakes spuriously,
   and a step runs a thread until its next visible operation instead of for a random length. MIR
@@ -245,17 +263,8 @@ Except where a proof is named, none of these is proved yet. Each is stated so th
   thread whose step was cut still counts as enabled, so a cycle that leaves it out is not taken
   for fair: a reported lasso is a real fair run. No lasso found is a `PASS` only without the bound,
   and a search that `--max-states` stops checks no property.
-- **Dangling pointers.** A pointer into a freed block that no live block covers hashes as one
-  value, whatever its address. Under a script a block's address depends on how many blocks the
-  run placed before it, so hashing it split one state reached by two paths, and a loop that left a
-  reference to a freed temporary, such as `while x.compare_exchange(..).is_err() {}`, never
-  repeated a state: one such thread ran past 50,000 states, and closes at 138 now. The merge is sound if no run
-  can tell such pointers apart. A comparison with a live pointer cannot, since the live one lies in
-  a live block and the dangling one in none. Two dangling pointers compared with each other can,
-  and so can a dangling address cast to an integer; with random placement those already depend
-  on chance, so the explorer claims nothing about them, but that is to be proved harmless.
 - **The prefix before the first spawn.** No history is recorded before a second thread exists, so
-  the hash of that prefix depends only on memory, which one thread determines.
+  the history component of its key is empty.
 
 ## Results
 
@@ -336,8 +345,7 @@ made that:
 A profile of the bounded Peterson search after these finds dropping values 19%, the allocator
 about 15%, interpretation about 40%, snapshots about 10% and hashing about 6%.
 
-**Memory.** A state costs its fingerprint, its parent and its step's picks, plus its snapshot while
-it waits. Peterson's first 20,000 states peak at 787 MB with 8,192 snapshots waiting, the bounded
+**Memory.** These older figures predate canonical key storage. Peterson's first 20,000 states peak at 787 MB with 8,192 snapshots waiting, the bounded
 search at 18 MB. A snapshot costs what its steps wrote since the state before: a few kilobytes for
 Peterson, 700 KB for emitted `epoch_reclamation`.
 

@@ -122,8 +122,8 @@ pub(crate) struct Block {
     pub(crate) holes: Vec<Range>,
     pub(crate) is_exposed: bool,
     pub(crate) is_writable: bool,
-    /// What the block is called in the hash of a state, which, unlike its id, two runs agree on.
-    pub(crate) name: u64,
+    /// What the block is called in a state key, which, unlike its id, two runs agree on.
+    pub(crate) name: Name,
     ghost ends: { addresses.start + addresses.size < 2 ^ 64 - 1 },
 }
 
@@ -298,10 +298,10 @@ pub(crate) struct Memory {
     static_addresses: Arc<BTreeMap<u64, BlockId>>,
     next_id: BlockId,
     last_freed: u64,
-    last_unmapped: u64,
+    pub(crate) last_unmapped: u64,
     /// Under a script, where the next fresh mapping ends: mappings go down from here, as a host
     /// places them, and unmapping the lowest raises it again.
-    mapping_top: u64,
+    pub(crate) mapping_top: u64,
     max_block_bytes: u64,
     has_refused: bool,
     pub(crate) lazy: LazyStatics,
@@ -316,24 +316,26 @@ pub(crate) enum Naming {
     /// it allocated names its next blocks as it did before.
     Slot(ThreadId),
     /// By what it is, such as a static, which only one block at a time is.
-    Fixed(u64),
+    Fixed(Name),
 }
 
-const SLOT_NAME: u64 = 1 << 63;
-
-/// The name of the block of a static or a thread's copy of one: a hash of what it is, kept apart
-/// from the names of slots.
-#[total]
-pub(crate) fn fixed_name(kind: u64, owner: u64, id: u64) -> u64 {
-    let mut hash = kind.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ owner;
-    hash = (hash ^ (hash >> 31)).wrapping_mul(0xff51_afd7_ed55_8ccd) ^ id;
-    hash = (hash ^ (hash >> 33)).wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    (hash ^ (hash >> 29)) & !SLOT_NAME
+/// The complete name is part of state equality. Kind 0 is a slot.
+/// Other kinds carry the static's owner and full item number.
+#[derive(Clone, Copy)]
+pub(crate) struct Name {
+    pub(crate) kind: u64,
+    pub(crate) owner: u64,
+    pub(crate) id: u64,
 }
 
 #[total]
-fn slot_name(thread: ThreadId, slot: usize) -> u64 {
-    SLOT_NAME | ((thread as u64 & 0x7fff_ffff) << 32) | (slot as u64 & 0xffff_ffff)
+pub(crate) fn fixed_name(kind: u64, owner: u64, id: u64) -> Name {
+    Name { kind, owner, id }
+}
+
+#[total]
+fn slot_name(thread: ThreadId, slot: usize) -> Name {
+    Name { kind: 0, owner: thread as u64, id: slot as u64 }
 }
 
 fn check_alignment(pointer: Pointer, align: u64) -> Result<(), Fault> {
@@ -445,7 +447,7 @@ impl Memory {
         !is_too_large
     }
 
-    pub(crate) fn name_of(&self, id: BlockId) -> Option<u64> {
+    pub(crate) fn name_of(&self, id: BlockId) -> Option<Name> {
         self.find(id).map(|block| block.name)
     }
 
@@ -580,7 +582,7 @@ impl Memory {
         Ok(())
     }
 
-    fn take_slot(&mut self, thread: ThreadId) -> u64 {
+    fn take_slot(&mut self, thread: ThreadId) -> Name {
         let slots = Arc::make_mut(&mut self.slots);
         while slots.len() <= thread {
             slots.push(Vec::new());
@@ -600,12 +602,12 @@ impl Memory {
         slot_name(thread, slot)
     }
 
-    fn free_slot(&mut self, name: u64) {
-        if name & SLOT_NAME == 0 {
+    fn free_slot(&mut self, name: Name) {
+        if name.kind != 0 {
             return;
         }
-        let thread = ((name >> 32) & 0x7fff_ffff) as ThreadId;
-        let slot = (name & 0xffff_ffff) as usize;
+        let thread = name.owner as ThreadId;
+        let slot = name.id as usize;
         let word_index = slot / 64;
         let mask = 1u64.wrapping_shl((slot % 64) as u32);
         let is_set = self
