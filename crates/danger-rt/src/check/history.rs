@@ -95,7 +95,7 @@ impl SnapshotFile {
     }
 }
 
-fn read_at(file: &File, bytes: &mut [u8], offset: u64) -> io::Result<()> {
+pub(super) fn read_at(file: &File, bytes: &mut [u8], offset: u64) -> io::Result<()> {
     #[cfg(unix)]
     std::os::unix::fs::FileExt::read_exact_at(file, bytes, offset)?;
     #[cfg(not(unix))]
@@ -118,6 +118,7 @@ pub(super) struct History {
     buckets: usize,
     snapshot_bytes: usize,
     disk: Option<File>,
+    graph_bytes: u64,
     rows: Option<SnapshotFile>,
     rows_disabled: bool,
     directory: PathBuf,
@@ -161,7 +162,7 @@ impl History {
         Self {
             heads: vec![Bucket::EMPTY; block.min(1024)],
             previous: Vec::new(), current: Vec::new(), spilled: 0, block, buckets: block * 8, snapshot_bytes: block * 32,
-            disk: None, rows: None, rows_disabled: limit == 0, directory, limit, reserve: 4096 * MIB as u64,
+            disk: None, graph_bytes: 0, rows: None, rows_disabled: limit == 0, directory, limit, reserve: 4096 * MIB as u64,
         }
     }
 
@@ -282,7 +283,7 @@ impl History {
         let prior = self.rows.as_ref().map_or(0, |r| r.bytes);
         let through = prior.checked_add(bytes as u64)?;
         let log_bytes = (self.spilled as u64).checked_mul(RECORD_BYTES as u64)?;
-        if count == 0 || through.checked_add(log_bytes)? > self.limit {
+        if count == 0 || through.checked_add(log_bytes)?.checked_add(self.graph_bytes)? > self.limit {
             return None;
         }
         check_space(&self.directory, bytes as u64, self.reserve).ok()?;
@@ -317,14 +318,14 @@ impl History {
         self.rows.as_ref()?.read(id)
     }
 
-    fn spill(&mut self) -> io::Result<()> {
-        let bytes = (self.previous.len() as u64).checked_mul(RECORD_BYTES as u64)
-            .ok_or_else(|| io::Error::other("state file block too large"))?;
-        let through = ((self.spilled + self.previous.len()) as u64)
-            .checked_mul(RECORD_BYTES as u64)
+    // Discovery records and liveness edges are necessary for a verdict.
+    // Archived snapshots can be dropped in favor of deterministic replay.
+    fn require_space(&mut self, bytes: u64) -> io::Result<()> {
+        let through = (self.spilled as u64).checked_mul(RECORD_BYTES as u64)
+            .and_then(|n| n.checked_add(self.graph_bytes))
+            .and_then(|n| n.checked_add(bytes))
             .filter(|&n| n <= self.limit)
             .ok_or_else(|| io::Error::other("the state index reached DANGER_STATE_DISK_MB"))?;
-        // The mandatory discovery log always gets first claim on space.
         if self.rows.as_ref().is_some_and(|r| through > self.limit.saturating_sub(r.bytes)) {
             self.discard_rows();
         }
@@ -335,6 +336,26 @@ impl History {
             self.discard_rows();
             check_space(&self.directory, bytes, self.reserve)?;
         }
+        Ok(())
+    }
+
+    pub fn append_graph(&mut self, disk: &mut Option<File>, data: &[u8]) -> io::Result<u64> {
+        self.require_space(data.len() as u64)?;
+        if disk.is_none() {
+            *disk = Some(scratch(&self.directory)?);
+            eprintln!("danger: storing liveness edges in a temporary file in {}", self.directory.display());
+        }
+        let file = disk.as_mut().unwrap();
+        let start = self.graph_bytes;
+        file.write_all(data)?;
+        self.graph_bytes += data.len() as u64;
+        Ok(start)
+    }
+
+    fn spill(&mut self) -> io::Result<()> {
+        let bytes = (self.previous.len() as u64).checked_mul(RECORD_BYTES as u64)
+            .ok_or_else(|| io::Error::other("state file block too large"))?;
+        self.require_space(bytes)?;
         if self.disk.is_none() {
             // One last rehash before the links in old records become immutable.
             self.rehash(self.buckets)?;
