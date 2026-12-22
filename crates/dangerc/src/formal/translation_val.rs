@@ -1,5 +1,5 @@
 //! Translation validation wired directly to `danger_rt::engines::tv_engine::validate_bv_equiv`
-//! (Z3 `QF_BV`) plus atomic `Ordering::*` strength checks against bound Rust files.
+//! (Z3 `QF_BV`) plus a file-wide inventory of `Ordering::*` mentions.
 
 use std::collections::HashSet;
 use std::path::Path;
