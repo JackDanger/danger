@@ -465,11 +465,13 @@ fn print_toolchain_details(dir: &Path) {
         );
     }
     let has_stdlib = dir.join("rattle/library/core/src/lib.rt").is_file();
+    let has_stdlib_built = dir.join("stdlib-built/debug/.complete").is_file();
     let has_mir_llvm = executable(&dir.join("mir-llvm/target/release/mir-llvm"))
         && executable(&dir.join("mir-llvm/compile.sh"));
     println!(
-        "  Contents: bin/rattle{}{}",
+        "  Contents: bin/rattle{}{}{}",
         if has_stdlib { ", rattle/library" } else { "" },
+        if has_stdlib_built { ", stdlib-built" } else { "" },
         if has_mir_llvm { ", mir-llvm" } else { "" }
     );
 }
@@ -703,6 +705,15 @@ fn run_install(args: &[OsString]) -> Result<ExitCode, String> {
         )?
     };
 
+    let sealed_stdlib = match manifest.target.as_str() {
+        "aarch64-apple-darwin" | "aarch64-unknown-linux-gnu" => {
+            crate::daemon::seal_bundled_stdlib(&dest, crate::backend::Target::Aarch64)
+        }
+        "x86_64-unknown-linux-gnu" | "x86_64-apple-darwin" => {
+            crate::daemon::seal_bundled_stdlib(&dest, crate::backend::Target::X86_64)
+        }
+        _ => false,
+    };
     let has_mir_llvm = executable(&dest.join("mir-llvm/target/release/mir-llvm"));
     println!(
         "Installed danger-rattle {} ({}) into {}",
@@ -711,8 +722,9 @@ fn run_install(args: &[OsString]) -> Result<ExitCode, String> {
         dest.display()
     );
     println!(
-        "  rev:      {}\n  contents: bin/rattle, rattle/library{}",
+        "  rev:      {}\n  contents: bin/rattle, rattle/library{}{}",
         manifest.git_rev,
+        if sealed_stdlib { ", stdlib-built" } else { "" },
         if has_mir_llvm { ", mir-llvm" } else { "" }
     );
     if custom_prefix {

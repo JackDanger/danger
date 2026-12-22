@@ -1507,6 +1507,12 @@ pub enum Product {
     Ran(ExitCode),
 }
 
+pub fn watch(request: &Request, verbose: bool) -> Result<(), String> {
+    let host = backend::BuildHost::choose()?;
+    let (work, _lock) = crate::home::project_cache(&request.manifest)?;
+    fast::watch_local_rattle(request, &host, &work, verbose)
+}
+
 pub fn build(request: &Request, run_on_host: Option<&[String]>, verbose: bool) -> Result<Product, String> {
     // Fail before resolving a workspace or running any build scripts.
     if request.backend == Backend::Rustc {

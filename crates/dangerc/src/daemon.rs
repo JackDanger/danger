@@ -141,9 +141,71 @@ pub(crate) fn stdlib_key(
         }
     }
     let lib_dir = tc.sources.join("library");
-    let mut files = Vec::new();
+    let mut files = Vec::with_capacity(512);
+    let mut work_dirs = Vec::with_capacity(64);
     for (crate_name, _) in STDLIB_CRATES {
-        collect_source_stamps(&lib_dir, &lib_dir.join(crate_name).join("src"), &mut files)?;
+        let src_dir = lib_dir.join(crate_name).join("src");
+        let entries = fs::read_dir(&src_dir)
+            .map_err(|e| format!("cannot read {}: {e}", src_dir.display()))?;
+        for entry in entries {
+            let entry = entry.map_err(|e| format!("cannot read {}: {e}", src_dir.display()))?;
+            let ft = entry
+                .file_type()
+                .map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
+            let path = entry.path();
+            if ft.is_dir() {
+                work_dirs.push(path);
+            } else if ft.is_file() || ft.is_symlink() {
+                if let Some(item) = stamp_source_entry(&lib_dir, &entry, &path, ft.is_symlink())? {
+                    files.push(item);
+                }
+            }
+        }
+    }
+    if !work_dirs.is_empty() {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .clamp(1, 8)
+            .min(work_dirs.len());
+        if workers <= 1 {
+            for dir in &work_dirs {
+                collect_source_stamps(&lib_dir, dir, &mut files)?;
+            }
+        } else {
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let chunks = std::thread::scope(|scope| -> Result<Vec<Vec<(String, FileStamp)>>, String> {
+                let mut handles = Vec::with_capacity(workers);
+                for _ in 0..workers {
+                    let lib_dir = &lib_dir;
+                    let work_dirs = &work_dirs;
+                    let next = &next;
+                    handles.push(scope.spawn(move || {
+                        let mut local = Vec::new();
+                        loop {
+                            let idx = next.fetch_add(1, Ordering::Relaxed);
+                            if idx >= work_dirs.len() {
+                                break;
+                            }
+                            collect_source_stamps(lib_dir, &work_dirs[idx], &mut local)?;
+                        }
+                        Ok::<_, String>(local)
+                    }));
+                }
+                let mut out = Vec::with_capacity(workers);
+                for handle in handles {
+                    out.push(
+                        handle
+                            .join()
+                            .map_err(|_| "stdlib fingerprint worker panicked".to_string())??,
+                    );
+                }
+                Ok(out)
+            })?;
+            for chunk in chunks {
+                files.extend(chunk);
+            }
+        }
     }
     files.sort_by(|a, b| a.0.cmp(&b.0));
     // Feed fixed-width stamps to the digest. Formatting every field for
@@ -165,6 +227,29 @@ pub(crate) fn stdlib_key(
     Ok(sha256_bytes(&bytes)[..16].to_string())
 }
 
+fn stamp_source_entry(
+    base: &Path,
+    entry: &fs::DirEntry,
+    path: &Path,
+    is_symlink: bool,
+) -> Result<Option<(String, FileStamp)>, String> {
+    if !matches!(path.extension().and_then(|e| e.to_str()), Some("rt" | "rs")) {
+        return Ok(None);
+    }
+    let stamp = if is_symlink {
+        FileStamp::of(path)
+    } else {
+        entry.metadata().ok().and_then(|m| FileStamp::from_meta(&m))
+    }
+    .ok_or_else(|| format!("cannot read library source {}", path.display()))?;
+    let rel = path
+        .strip_prefix(base)
+        .unwrap_or(path)
+        .to_string_lossy()
+        .into_owned();
+    Ok(Some((rel, stamp)))
+}
+
 fn collect_source_stamps(
     base: &Path,
     dir: &Path,
@@ -179,20 +264,123 @@ fn collect_source_stamps(
         if ft.is_dir() {
             collect_source_stamps(base, &path, out)?;
         } else if ft.is_file() || ft.is_symlink() {
-            if !matches!(path.extension().and_then(|e| e.to_str()), Some("rt" | "rs")) {
-                continue;
+            if let Some(item) = stamp_source_entry(base, &entry, &path, ft.is_symlink())? {
+                out.push(item);
             }
-            let stamp = FileStamp::of(&path)
-                .ok_or_else(|| format!("cannot read library source {}", path.display()))?;
-            let rel = path.strip_prefix(base).unwrap_or(&path).to_string_lossy().into_owned();
-            out.push((rel, stamp));
         }
     }
     Ok(())
 }
 
+/// Content-based SHA-256 of `(target, release, bin/rattle bytes, all stdlib .rt/.rs bytes)`
+/// used to validate prebuilt `stdlib-built/` shipped inside a release toolchain archive.
+pub(crate) fn stdlib_content_sha256(
+    tc: &LocalToolchain,
+    target: Target,
+    release: bool,
+) -> Result<String, String> {
+    let rattle_sha = crate::cli::toolchain::sha256_file(&tc.rattle)?;
+    let lib_dir = tc.sources.join("library");
+    let mut paths = Vec::new();
+    for (crate_name, _) in STDLIB_CRATES {
+        collect_source_paths(&lib_dir, &lib_dir.join(crate_name).join("src"), &mut paths)?;
+    }
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut manifest = format!(
+        "stdlib-content-v1\ntarget={}\nrelease={release}\nrattle={rattle_sha}\n",
+        rattle_target_flag(target).unwrap_or("x86_64-linux"),
+    );
+    for (rel, full) in paths {
+        let file_sha = crate::cli::toolchain::sha256_file(&full)?;
+        manifest.push_str(&format!("{rel}={file_sha}\n"));
+    }
+    Ok(sha256_bytes(manifest.as_bytes()))
+}
+
+fn collect_source_paths(
+    base: &Path,
+    dir: &Path,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(dir)
+        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_source_paths(base, &path, out)?;
+        } else if (ft.is_file() || ft.is_symlink())
+            && matches!(path.extension().and_then(|e| e.to_str()), Some("rt" | "rs"))
+        {
+            let rel = path
+                .strip_prefix(base)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .into_owned();
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+/// If a toolchain installation bundles prebuilt `stdlib-built/<profile>/`,
+/// check whether it matches the current compiler and library sources.
+fn bundled_stdlib_dir(
+    tc: &LocalToolchain,
+    target: Target,
+    release: bool,
+    key: &str,
+    is_arm64: bool,
+) -> Option<PathBuf> {
+    let tc_root = tc.sources.parent()?;
+    let profile = if release { "release" } else { "debug" };
+    let dir = tc_root.join("stdlib-built").join(profile);
+    if !stdlib_complete(&dir, is_arm64) {
+        return None;
+    }
+    // Fast path: `.key` was already stamped for this exact (rattle, sources) FileStamp set.
+    if let Ok(saved) = fs::read_to_string(dir.join(".key")) {
+        if saved.trim() == key {
+            return Some(dir);
+        }
+    }
+    // First-use verification against the archive's `.content-sha256` digest:
+    // immune to mtime/ino changes from tar extraction while rejecting any
+    // subsequent edit to `bin/rattle` or any nested `library/*/src/*.rt` file.
+    let expected = fs::read_to_string(dir.join(".content-sha256")).ok()?;
+    let expected = expected.trim();
+    if expected.len() != 64 {
+        return None;
+    }
+    let actual = stdlib_content_sha256(tc, target, release).ok()?;
+    if actual != expected {
+        return None;
+    }
+    // Best-effort stamp `.key` so subsequent runs take 0 ms.
+    let _ = fs::write(dir.join(".key"), format!("{key}\n"));
+    Some(dir)
+}
+
+/// Stamps `.key` on a bundled `stdlib-built/debug` right after `danger toolchain install`.
+pub(crate) fn seal_bundled_stdlib(tc_root: &Path, target: Target) -> bool {
+    let tc = LocalToolchain {
+        rattle: tc_root.join("bin/rattle"),
+        sources: tc_root.join("rattle"),
+        mir_cache: tc_root.join("stdlib-built"),
+    };
+    let is_arm64 = target == Target::Aarch64;
+    let Ok(key) = stdlib_key(&tc, target, false) else {
+        return false;
+    };
+    bundled_stdlib_dir(&tc, target, false, &key, is_arm64).is_some()
+}
+
 /// Ensures prebuilt `BuiltFiles` for the 7 Rattle standard library crates exist in
-/// `<mir_cache>/stdlib-built/<key>/` and returns the CLI crate specs
+/// `<mir_cache>/stdlib-built/<key>/` (or a verified bundled `stdlib-built/` inside
+/// an installed toolchain) and returns the CLI crate specs
 /// (`core=<dir>/core.rti`, ...) plus the stdlib key.
 pub(crate) fn ensure_stdlib_built(
     tc: &LocalToolchain,
@@ -204,6 +392,9 @@ pub(crate) fn ensure_stdlib_built(
     let is_arm64 = target == Target::Aarch64;
     if stdlib_complete(&dir, is_arm64) {
         return Ok((key, stdlib_specs(&dir)));
+    }
+    if let Some(bundled) = bundled_stdlib_dir(tc, target, release, &key, is_arm64) {
+        return Ok((key, stdlib_specs(&bundled)));
     }
     let parent = dir.parent().ok_or("missing stdlib cache parent")?;
     fs::create_dir_all(parent)
@@ -440,9 +631,17 @@ pub(crate) struct DirectRattleSpec {
 
 impl DirectRattleSpec {
     pub(crate) fn rattle_args(&self, incremental: bool) -> Vec<String> {
+        self.rattle_args_mode(if incremental { Some("--incremental") } else { None })
+    }
+
+    pub(crate) fn rattle_watch_args(&self) -> Vec<String> {
+        self.rattle_args_mode(Some("--watch"))
+    }
+
+    fn rattle_args_mode(&self, mode: Option<&str>) -> Vec<String> {
         let mut args = vec!["build".to_string(), "--unproved".to_string()];
-        if incremental {
-            args.push("--incremental".to_string());
+        if let Some(flag) = mode {
+            args.push(flag.to_string());
         } else if self.backend == Backend::RattleO3 {
             args.push("-O3".to_string());
         }
@@ -497,6 +696,7 @@ pub(crate) fn filter_rattle_stderr(bytes: &[u8]) -> Vec<u8> {
 }
 
 pub(crate) type StderrRewriter<'a> = &'a dyn Fn(&mut Vec<u8>);
+pub(crate) type OwnedStderrRewriter = Box<dyn Fn(&mut Vec<u8>) + Send>;
 
 /// Execute `rattle build --unproved` directly without the persistent daemon
 /// (used for `--backend rattle-o3` or `DANGER_NO_DAEMON=1`). Still reuses the
@@ -534,6 +734,115 @@ pub(crate) fn run_direct_once(
         ));
     }
     require_output(&spec.output, previous)
+}
+
+/// Run `rattle build --unproved --watch` in the foreground, keeping the compiler
+/// session resident in memory and rebuilding on every source file save.
+pub(crate) fn run_watch(
+    spec: &DirectRattleSpec,
+    final_output: Option<&Path>,
+    is_lib: bool,
+    rewrite_stderr: Option<OwnedStderrRewriter>,
+) -> Result<(), String> {
+    if let Some(parent) = spec.output.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    }
+    let mut cmd = Command::new(&spec.rattle);
+    cmd.args(spec.rattle_watch_args())
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(wd) = &spec.work_dir {
+        cmd.current_dir(wd);
+    }
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("cannot run Rattle compiler {}: {e}", spec.rattle.display()))?;
+    let child_stdout = child
+        .stdout
+        .take()
+        .ok_or("cannot capture Rattle watch stdout")?;
+    let child_stderr = child
+        .stderr
+        .take()
+        .ok_or("cannot capture Rattle watch stderr")?;
+
+    let stderr_thread = std::thread::spawn(move || {
+        let mut reader = BufReader::new(child_stderr);
+        let mut line = Vec::new();
+        let stderr = io::stderr();
+        loop {
+            line.clear();
+            match reader.read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {
+                    if line.starts_with(b"note: this build checks no proof") {
+                        continue;
+                    }
+                    if let Some(rewriter) = rewrite_stderr.as_deref() {
+                        rewriter(&mut line);
+                    }
+                    let mut lock = stderr.lock();
+                    let _ = lock.write_all(&line);
+                    let _ = lock.flush();
+                }
+            }
+        }
+    });
+
+    let display_out = final_output.unwrap_or(&spec.output);
+    let mut reader = BufReader::new(child_stdout);
+    let mut line = String::new();
+    let mut round: u64 = 0;
+    let started = Instant::now();
+    loop {
+        line.clear();
+        match reader.read_line(&mut line) {
+            Ok(0) => break,
+            Ok(_) => {
+                round += 1;
+                let status = line.trim();
+                if status == "ok" {
+                    if !is_lib {
+                        if let Some(dest) = final_output {
+                            copy_or_link_executable(&spec.output, dest)?;
+                        }
+                    }
+                    if round == 1 {
+                        let ms = started.elapsed().as_secs_f64() * 1000.0;
+                        if is_lib {
+                            eprintln!("danger: watch #{round} ok ({ms:.1} ms) — watching for changes (Ctrl-C to stop)");
+                        } else {
+                            println!("{}", display_out.display());
+                            let _ = io::stdout().flush();
+                            eprintln!(
+                                "danger: watch #{round} ok ({ms:.1} ms) -> {} (watching for changes, Ctrl-C to stop)",
+                                display_out.display()
+                            );
+                        }
+                    } else if is_lib {
+                        eprintln!("danger: watch #{round} ok");
+                    } else {
+                        println!("{}", display_out.display());
+                        let _ = io::stdout().flush();
+                        eprintln!("danger: watch #{round} ok -> {}", display_out.display());
+                    }
+                } else if status == "failed" {
+                    eprintln!("danger: watch #{round} failed (waiting for next edit)");
+                }
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stderr_thread.join();
+                return Err(format!("cannot read Rattle watch output: {e}"));
+            }
+        }
+    }
+    let _ = child.wait();
+    let _ = stderr_thread.join();
+    Ok(())
 }
 
 // A direct compiler invocation and a new daemon must produce an artifact.
