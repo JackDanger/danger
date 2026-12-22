@@ -7,61 +7,100 @@ use std::path::Path;
 use danger_rt::engines::smt_induction::SmtResult;
 use danger_rt::engines::tv_engine::validate_bv_equiv;
 
-use crate::ast::{Ordering, Program};
+use crate::ast::{Contract, ContractKind, Ordering, Program};
 use crate::formal::bind::find_package_root;
-use crate::formal::weak_mem::collect_events;
+use crate::formal::weak_mem::collect_orders;
 use crate::formal::Finding;
-use crate::lexer::render;
+use crate::lexer::Token;
 
-pub fn analyze(module: &str, dg_path: &Path, program: &Program, prove: bool) -> Vec<Finding> {
-    let mut findings = Vec::new();
-
-    // Check `#[tv]` / `equiv(lhs, rhs)` style `guarantees` contracts using Z3 QF_BV when `--prove`.
-    if prove {
-        for c in &program.contracts {
-            if c.name.starts_with("tv_") {
-                let text = render(&c.expr);
-                if let Some((lhs, rhs)) = text.split_once("==") {
-                    let (lhs, rhs) = (lhs.trim(), rhs.trim());
-                    let smt_lhs = to_bv_smt(lhs);
-                    let smt_rhs = to_bv_smt(rhs);
-                    if let (Some(l), Some(r)) = (smt_lhs, smt_rhs) {
-                        match validate_bv_equiv(64, &["x"], &l, &r) {
-                            SmtResult::Proved => {
-                                findings.push(Finding::pass(
-                                    module,
-                                    "trans-val",
-                                    Some(c.line),
-                                    format!("BV equivalence `{}` proved via Z3 QF_BV", c.name),
-                                ));
-                            }
-                            SmtResult::Counterexample(_) => {
-                                findings.push(Finding::error(
-                                    module,
-                                    "trans-val",
-                                    Some(c.line),
-                                    format!("BV equivalence `{}` DISPROVED via Z3 QF_BV: `{lhs}` != `{rhs}`", c.name),
-                                ));
-                            }
-                            SmtResult::Unavailable => {}
-                        }
-                    }
-                }
+/// A tv_ guarantee is an independent, universally quantified bit-vector
+/// identity. It cannot act as an assumption for invariant induction.
+pub fn discharge<'a>(
+    module: &str,
+    program: &'a Program,
+    findings: &mut Vec<Finding>,
+) -> std::borrow::Cow<'a, Program> {
+    let mut remaining = std::borrow::Cow::Borrowed(program);
+    if program.contracts.iter().any(|c| c.name.starts_with("tv_")) {
+        remaining.to_mut().contracts.retain(|contract| {
+            if !contract.name.starts_with("tv_") {
+                return true;
             }
-        }
+            let result = check_contract(module, contract);
+            let proved = result.severity == super::Severity::Pass;
+            findings.push(result);
+            !proved
+        });
     }
+    remaining
+}
 
+fn check_contract(module: &str, c: &Contract) -> Finding {
+    let name = &c.name;
+    let line = Some(c.line);
+    let unsupported = || {
+        Finding::error(module, "trans-val", line,
+        format!("unsupported 64-bit identity `{name}`: expected `guarantees tv_NAME: x OP N == x OP N;`"))
+    };
+    let [a, b, n, equal, d, e, m] = c.expr.as_slice() else {
+        return unsupported();
+    };
+    if c.kind != ContractKind::Guarantees || !equal.is("==") {
+        return unsupported();
+    }
+    let (Some(lhs), Some(rhs)) = (term(a, b, n), term(d, e, m)) else {
+        return unsupported();
+    };
+    match validate_bv_equiv(64, &["x"], &lhs, &rhs) {
+        SmtResult::Proved => Finding::pass(
+            module,
+            "trans-val",
+            line,
+            format!("64-bit wrapping identity `{name}` proved via Z3 QF_BV"),
+        ),
+        SmtResult::Counterexample(_) => Finding::error(
+            module,
+            "trans-val",
+            line,
+            format!("64-bit wrapping identity `{name}` DISPROVED via Z3 QF_BV"),
+        ),
+        SmtResult::Unavailable => Finding::error(
+            module,
+            "trans-val",
+            line,
+            format!("Z3 could not establish the QF_BV identity `{name}`"),
+        ),
+    }
+}
+
+fn term(var: &Token, op: &Token, value: &Token) -> Option<String> {
+    if !var.is("x") {
+        return None;
+    }
+    let n = super::scalar::literal("u64", std::slice::from_ref(value))?;
+    let op = match op.text.as_str() {
+        "*" => "bvmul",
+        "<<" if n < 64 => "bvshl",
+        ">>" if n < 64 => "bvlshr",
+        "+" => "bvadd",
+        "-" => "bvsub",
+        "&" => "bvand",
+        "|" => "bvor",
+        "^" => "bvxor",
+        _ => return None,
+    };
+    Some(format!("({op} x (_ bv{n} 64))"))
+}
+
+pub fn analyze(module: &str, dg_path: &Path, program: &Program) -> Vec<Finding> {
+    let mut findings = Vec::new();
     if program.bindings.is_empty() {
         return findings;
     }
 
     let mut model_orders: HashSet<Ordering> = HashSet::new();
     for proc in &program.procs {
-        let mut events = Vec::new();
-        collect_events(&proc.name, &proc.body, &mut events);
-        for ev in events {
-            model_orders.insert(ev.ordering);
-        }
+        collect_orders(&proc.body, &mut model_orders);
     }
     if model_orders.is_empty() {
         return findings;
@@ -70,8 +109,12 @@ pub fn analyze(module: &str, dg_path: &Path, program: &Program, prove: bool) -> 
 
     let root = find_package_root(dg_path);
     for binding in &program.bindings {
-        let Some((rel_file, _)) = binding.target.split_once("::") else { continue };
-        let Ok(src) = std::fs::read_to_string(root.join(rel_file)) else { continue };
+        let Some((rel_file, _)) = binding.target.split_once("::") else {
+            continue;
+        };
+        let Ok(src) = std::fs::read_to_string(root.join(rel_file)) else {
+            continue;
+        };
         let mut rust_orders: Vec<Ordering> = Vec::new();
         for (tok, ord) in [
             ("Relaxed", Ordering::Relaxed),
@@ -130,26 +173,6 @@ pub fn analyze(module: &str, dg_path: &Path, program: &Program, prove: bool) -> 
     }
 
     findings
-}
-
-fn to_bv_smt(expr: &str) -> Option<String> {
-    let parts: Vec<&str> = expr.split_whitespace().collect();
-    if parts.len() == 3 && parts[0] == "x" {
-        let n = parts[2].parse::<u64>().ok()?;
-        let op = match parts[1] {
-            "*" => "bvmul",
-            "<<" => "bvshl",
-            ">>" => "bvlshr",
-            "+" => "bvadd",
-            "-" => "bvsub",
-            "&" => "bvand",
-            "|" => "bvor",
-            "^" => "bvxor",
-            _ => return None,
-        };
-        return Some(format!("({op} x (_ bv{n} 64))"));
-    }
-    None
 }
 
 fn rank(o: Ordering) -> u8 {

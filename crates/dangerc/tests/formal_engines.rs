@@ -222,10 +222,12 @@ fn e2e_tv_bv_equiv_pass_and_fail() {
     );
     let out_good = run_check(&good, &["--prove"]);
     let txt_good = combined_of(&out_good);
-    assert!(out_good.status.success(), "expected Z3 QF_BV pass, got:\n{txt_good}");
-    if txt_good.contains("QF_BV") {
-        assert!(txt_good.contains("proved via Z3 QF_BV"), "got:\n{txt_good}");
+    if !Command::new("z3").arg("--version").output().is_ok_and(|out| out.status.success()) {
+        assert!(!out_good.status.success() && txt_good.contains("Z3"), "{txt_good}");
+        return;
     }
+    assert!(out_good.status.success(), "expected Z3 QF_BV pass, got:\n{txt_good}");
+    assert!(txt_good.contains("proved via Z3 QF_BV"), "got:\n{txt_good}");
 
     let bad = write_temp_dg(
         "tv_bad",
@@ -240,10 +242,8 @@ fn e2e_tv_bv_equiv_pass_and_fail() {
     );
     let out_bad = run_check(&bad, &["--prove"]);
     let txt_bad = combined_of(&out_bad);
-    if txt_bad.contains("QF_BV") {
-        assert!(!out_bad.status.success(), "expected Z3 QF_BV disprove, got:\n{txt_bad}");
-        assert!(txt_bad.contains("DISPROVED via Z3 QF_BV"), "got:\n{txt_bad}");
-    }
+    assert!(!out_bad.status.success(), "expected Z3 QF_BV disprove, got:\n{txt_bad}");
+    assert!(txt_bad.contains("DISPROVED via Z3 QF_BV"), "got:\n{txt_bad}");
 }
 
 #[test]

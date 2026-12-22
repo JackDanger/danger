@@ -21,6 +21,7 @@ pub mod durability;
 pub mod pack;
 pub mod prob_timing;
 pub mod refinement;
+mod scalar;
 pub mod session;
 pub mod translation_val;
 pub mod unbounded;
@@ -339,9 +340,14 @@ pub fn analyze_program_with_options(
     findings.extend(abstract_interp::analyze(name, program));
     findings.extend(distributed::analyze(name, program));
     findings.extend(contracts::analyze_module(name, program));
-    findings.extend(unbounded::analyze_with_smt(name, program, prove));
+    let induction = if prove {
+        translation_val::discharge(name, program, &mut findings)
+    } else {
+        std::borrow::Cow::Borrowed(program)
+    };
+    findings.extend(unbounded::analyze_with_smt(name, &induction, prove));
     findings.extend(bind::analyze(name, path, program));
-    findings.extend(translation_val::analyze(name, path, program, prove));
+    findings.extend(translation_val::analyze(name, path, program));
     findings.extend(prob_timing::analyze(name, program));
     findings.extend(pack::analyze(name, program));
 
