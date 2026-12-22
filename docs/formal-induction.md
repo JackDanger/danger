@@ -68,3 +68,19 @@ every finite run. The Rust translation and Z3's answers are trusted inputs
 to that theorem. Run `proofs/check.sh` for the theorem and
 `cargo test -p dangerc formal::` with Z3 available for the translation
 and live solver checks.
+
+## Runtime SMT API
+
+`danger_rt::engines::smt_induction::prove_inductive` checks caller-written
+SMT-LIB terms in two separate solver contexts. The caller supplies a
+faithful state encoding, a transition relation covering every step and
+the same predicate over the current and next variables. The API cannot
+infer that correspondence from the two strings.
+
+The lower-level `run_z3` accepts a single query with a logic selection,
+declarations, assertions, `(check-sat)` and an optional final `(get-model)`.
+The supported syntax excludes quoted symbols, strings and comments.
+A `sat` answer needs a complete model. Z3's `-model` option requests it
+only when satisfiable. For `unsat`, the solver must exit successfully after
+a single answer and a completion marker. The result is `Unavailable` for
+unsupported syntax, missing evidence, solver diagnostics or `unknown`.

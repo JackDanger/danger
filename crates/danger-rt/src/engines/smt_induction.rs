@@ -159,8 +159,12 @@ fn verdict(success: bool, stderr: &[u8], stdout: &[u8]) -> SmtResult {
         return SmtResult::Proved;
     }
     if let Some(model) = text.strip_prefix("sat\ndone\n") {
-        if forms(model).is_some_and(|items| items.len() == 1 && head(items[0]) != "error") {
-            return SmtResult::Counterexample(model.trim().to_owned());
+        let Some(items) = forms(model) else { return SmtResult::Unavailable };
+        if let [outer] = items.as_slice() {
+            let definitions = &outer[1..outer.len() - 1];
+            if forms(definitions).is_some_and(|defs| defs.iter().all(|d| head(d) == "define-fun")) {
+                return SmtResult::Counterexample(model.trim().to_owned());
+            }
         }
     }
     SmtResult::Unavailable
@@ -185,6 +189,8 @@ mod tests {
             "unsat\ndone\n(error)\n",
             "sat\ndone\n",
             "sat\ndone\n(error)\n",
+            "sat\ndone\n((error))\n",
+            "sat\ndone\nunknown\n",
             "sat\ndone\n(\n(define-fun x () Int 0)\n",
         ] {
             assert_eq!(verdict(true, b"", reply.as_bytes()), SmtResult::Unavailable);
