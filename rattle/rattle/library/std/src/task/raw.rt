@@ -1,12 +1,15 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! A waker that is made of a pointer and a table of functions on it.
 
 use core::marker::Unconditional;
+use core::sync::atomic::{AtomicUsize, Ordering};
 use core::task::{Task, Waker};
 use crate::boxed::Box;
 use crate::fmt::{self, Debug, Formatter};
+use crate::intrinsics;
 
 /// A proof can give only functions that are safe at any pointer. It can state a static of this type, since
 /// the fields are public.
@@ -104,6 +107,64 @@ impl Drop for Boxed {
     fn drop(&mut self) {
         if let Some(raw) = &self.0 {
             unsafe { (raw.vtable.drop)(raw.data) };
+        }
+    }
+}
+
+#[derive(Drop)]
+struct InternedVTable {
+    vtable: RawWakerVTable,
+    next: usize,
+}
+
+static INTERNED_VTABLES: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn same_vtable(a: &RawWakerVTable, b: &RawWakerVTable) -> bool {
+    unsafe {
+        intrinsics::retype::<_, usize>(a.clone) == intrinsics::retype::<_, usize>(b.clone)
+            && intrinsics::retype::<_, usize>(a.wake) == intrinsics::retype::<_, usize>(b.wake)
+            && intrinsics::retype::<_, usize>(a.wake_by_ref)
+                == intrinsics::retype::<_, usize>(b.wake_by_ref)
+            && intrinsics::retype::<_, usize>(a.drop) == intrinsics::retype::<_, usize>(b.drop)
+    }
+}
+
+/// Interns a generic-monomorphized `RawWakerVTable` into a process-lifetime `&'static RawWakerVTable`.
+#[partial]
+pub fn __intern_vtable(vtable: RawWakerVTable) -> &'static RawWakerVTable {
+    let mut head = INTERNED_VTABLES.load(Ordering::Acquire);
+    let mut cur = head;
+    while cur != 0 {
+        let ptr: *const InternedVTable = unsafe { intrinsics::retype(cur) };
+        let node: &'static InternedVTable = unsafe { &*ptr };
+        if same_vtable(&node.vtable, &vtable) {
+            return &node.vtable;
+        }
+        cur = node.next;
+    }
+    let raw_ptr = Box::into_raw(Box::new(InternedVTable { vtable, next: head }));
+    let raw: usize = unsafe { intrinsics::retype(raw_ptr) };
+    loop {
+        match INTERNED_VTABLES.compare_exchange(head, raw, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                let node: &'static InternedVTable = unsafe { &*raw_ptr };
+                return &node.vtable;
+            }
+            Err(observed) => {
+                let mut scan = observed;
+                while scan != head && scan != 0 {
+                    let ptr: *const InternedVTable = unsafe { intrinsics::retype(scan) };
+                    let node: &'static InternedVTable = unsafe { &*ptr };
+                    if same_vtable(&node.vtable, &vtable) {
+                        let _ = unsafe { Box::from_raw(raw_ptr) };
+                        return &node.vtable;
+                    }
+                    scan = node.next;
+                }
+                head = observed;
+                unsafe { (*raw_ptr).next = head };
+            }
         }
     }
 }

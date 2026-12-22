@@ -351,17 +351,68 @@ impl Checker<'_> {
             if let Some((LangItem::RefDyn, object)) = self.cx.as_wide(from)
                 && !to_mut
             {
+                if let Some(narrowed) = self.narrowed(object, target) {
+                    self.expect(span, narrowed, target);
+                    let narrowed_ref = self.wide_type(LangItem::RefDyn, target)?;
+                    let up = self.cx.add(ExprKind::Cast(expr), narrowed_ref, span);
+                    return self.call_core_ptr(span, "__dyn_ptr_from_ref", &[target], up, to);
+                }
                 self.expect(span, object, target);
                 return self.call_core_ptr(span, "__dyn_ptr_from_ref", &[target], expr, to);
             }
             if let Some((LangItem::MutDyn, object)) = self.cx.as_wide(from) {
-                self.expect(span, object, target);
                 let helper = if to_mut { "__mut_dyn_ptr_from_mut" } else { "__dyn_ptr_from_mut" };
+                if let Some(narrowed) = self.narrowed(object, target) {
+                    self.expect(span, narrowed, target);
+                    let narrowed_mut = self.wide_type(LangItem::MutDyn, target)?;
+                    let up = self.cx.add(ExprKind::Cast(expr), narrowed_mut, span);
+                    return self.call_core_ptr(span, helper, &[target], up, to);
+                }
+                self.expect(span, object, target);
                 return self.call_core_ptr(span, helper, &[target], expr, to);
             }
-            if !to_mut && let Some((true, object)) = self.cx.as_dyn_ptr(from) {
-                self.expect(span, object, target);
-                return self.call_core_ptr(span, "__dyn_ptr_from_mut_ptr", &[target], expr, to);
+            if let Some((from_mut, object)) = self.cx.as_dyn_ptr(from) {
+                if to_mut && !from_mut {
+                    return None;
+                }
+                let converted = if from_mut && !to_mut {
+                    let const_id = ItemId::root("core").child("ptr").child("ConstDynPtr");
+                    self.cx.items().find_known(const_id)?;
+                    let const_ty = self.cx.make(Head::Named(const_id), &[], &[object]);
+                    self.call_core_ptr(span, "__dyn_ptr_from_mut_ptr", &[object], expr, const_ty)?
+                } else {
+                    expr
+                };
+                if let Some(narrowed) = self.narrowed(object, target) {
+                    self.expect(span, narrowed, target);
+                    return Some(self.cx.add(ExprKind::Cast(converted), to, span));
+                }
+                if from_mut && !to_mut {
+                    self.expect(span, object, target);
+                    return Some(converted);
+                }
+                return None;
+            }
+            if let Some((from_mut, pointee)) = self.cx.as_pointer(from) {
+                if to_mut && !from_mut {
+                    return None;
+                }
+                let thin = if !to_mut && from_mut {
+                    let const_ty = self.cx.make(Head::Pointer { is_mutable: false }, &[], &[pointee]);
+                    self.cx.add(ExprKind::Cast(expr), const_ty, span)
+                } else {
+                    expr
+                };
+                return self.from_sized(thin, to);
+            }
+            if let Some((access, pointee)) = self.cx.as_reference(from) {
+                if to_mut && access != Access::Unique {
+                    return None;
+                }
+                let place = self.pointee(expr, pointee);
+                let ptr_ty = self.cx.make(Head::Pointer { is_mutable: to_mut }, &[], &[pointee]);
+                let thin = self.cx.add(ExprKind::Address(place), ptr_ty, span);
+                return self.from_sized(thin, to);
             }
             return None;
         }
@@ -658,7 +709,7 @@ impl Checker<'_> {
     }
 
     /// `FromSized::from_sized(expr, table)`, which makes every kind of `dyn` pointer.
-    fn from_sized(&mut self, expr: Expr, to: Ty) -> Option<Expr>
+    pub(super) fn from_sized(&mut self, expr: Expr, to: Ty) -> Option<Expr>
         requires { HasExpr self.old.cx expr × HasTy self.old.cx to }
         ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
     {
