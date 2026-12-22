@@ -93,6 +93,7 @@ fn e2e_durability_crash_cut_pass_and_fail() {
         shared header_data: u64 = 0;
         #[durable]
         shared primary_bit: u64 = 0;
+        invariant consistent: primary_bit == 0 || header_data == 1;
         proc writer {
             store header_data = 1;
             store primary_bit = 1;
@@ -111,6 +112,7 @@ fn e2e_durability_crash_cut_pass_and_fail() {
         shared header_data: u64 = 0;
         #[durable]
         shared primary_bit: u64 = 0;
+        invariant consistent: primary_bit == 0 || header_data == 1;
         fn persist_barrier() {}
         proc writer {
             store header_data = 1;

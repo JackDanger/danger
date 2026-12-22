@@ -1,204 +1,220 @@
-//! Crash-consistency and durability verification wired directly to `danger_rt::durability`.
-//!
-//! Lowers `#[durable] shared` declarations, `store` writes, `persist`/`fsync` calls, and
-//! `recovery { .. }` blocks into a real `DurableStore`, then invokes
-//! `danger_rt::durability::check_crash_safety()` to enumerate all `2^k` crash cuts and check
-//! nested crash-during-recovery idempotence.
-
-use std::collections::{HashMap, HashSet};
+//! Crash safety for one straight-line writer and literal recovery assignments.
+//! Compare declared predicates, never a guessed relation between field names.
+//! A persist/flush separates two independent windows of pending writes.
 
 use danger_rt::durability::{check_crash_safety, DurableStore};
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::ast::{Op, Program, Stmt, StmtKind};
-use crate::formal::Finding;
-use crate::lexer::render;
+use super::{scalar, Finding};
+use crate::ast::{InvariantScope, Op, Program, SharedKind, StmtKind};
+use crate::lexer::Token;
 
-const MAX_CRASH_CUT_WRITES: usize = 8;
+type Loc = u64;
+type Words<'a> = BTreeMap<&'a str, (Loc, &'a str)>;
 
-pub fn analyze(module: &str, program: &Program) -> Vec<Finding> {
-    let mut findings = Vec::new();
-    let durable_decls: Vec<(String, u64)> = program
-        .shared
-        .iter()
-        .filter(|s| s.durable)
-        .map(|s| {
-            let init_txt = render(&s.init);
-            let init_val = match init_txt.trim() {
-                "true" => 1,
-                "false" => 0,
-                other => other.parse::<u64>().unwrap_or(0),
-            };
-            (s.name.clone(), init_val)
-        })
-        .collect();
-
-    if durable_decls.is_empty() && program.recoveries.is_empty() {
-        return findings;
+#[derive(Clone, Copy)]
+struct Test {
+    loc: Loc,
+    value: u64,
+    equal: bool,
+}
+impl Test {
+    fn holds(self, disk: &DurableStore) -> bool {
+        (disk.read_durable(self.loc) == Some(self.value)) == self.equal
     }
-
-    let loc_map: HashMap<String, u64> = durable_decls
-        .iter()
-        .enumerate()
-        .map(|(i, (name, _))| (name.clone(), i as u64))
-        .collect();
-    let durable_names: HashSet<String> = loc_map.keys().cloned().collect();
-
-    let mut store = DurableStore::new(
-        durable_decls
-            .iter()
-            .enumerate()
-            .map(|(i, (_, val))| (i as u64, *val)),
-    );
-    let mut had_persist = false;
-    let mut unflushed_vars: Vec<String> = Vec::new();
-
-    for proc in &program.procs {
-        replay_proc(&proc.body, &loc_map, &mut store, &mut had_persist, &mut unflushed_vars);
-    }
-
-    // Parse simple recovery actions: `store var = val;` and `persist`/`fsync`.
-    let recovery_line = program.recoveries.first().map(|r| r.line);
-    let recovery_actions: Vec<RecoveryAction> = program
-        .recoveries
-        .iter()
-        .flat_map(|r| parse_recovery_actions(&render(&r.body), &loc_map))
-        .collect();
-
-    let primary_loc = loc_map.get("primary_bit").copied();
-    let data_loc = loc_map
-        .iter()
-        .find(|(k, _)| *k != "primary_bit" && *k != "primary_unflushed")
-        .map(|(_, &v)| v);
-
-    let result = check_crash_safety(
-        &store,
-        MAX_CRASH_CUT_WRITES,
-        |s| {
-            for act in &recovery_actions {
-                match act {
-                    RecoveryAction::Write(loc, val) => s.write(*loc, *val),
-                    RecoveryAction::Persist => s.persist(),
-                }
-            }
-        },
-        |s| {
-            // Core crash-consistency invariant: if primary_bit flipped to 1, data_loc must have
-            // persisted its new non-zero value too (no flip-before-flush).
-            if let (Some(p), Some(d)) = (primary_loc, data_loc) {
-                if s.read_durable(p) == Some(1) && s.read_durable(d) == Some(0) {
-                    return false;
-                }
-            }
-            true
-        },
-    );
-
-    match result {
-        Ok(cuts) => {
-            if !unflushed_vars.is_empty() && !had_persist {
-                findings.push(Finding::warn(
-                    module,
-                    "durability",
-                    None,
-                    format!(
-                        "durable variable(s) [{}] left unflushed across {cuts} crash cut(s) (no `persist`/`fsync`)",
-                        unflushed_vars.join(", ")
-                    ),
-                ));
-            } else {
-                findings.push(Finding::pass(
-                    module,
-                    "durability",
-                    recovery_line,
-                    format!(
-                        "crash-safety proved across {cuts} crash cut(s) ({} durable var(s), nested recovery checked)",
-                        durable_names.len()
-                    ),
-                ));
-            }
-        }
-        Err((cut_idx, detail)) => {
-            findings.push(Finding::error(
-                module,
-                "durability",
-                None,
-                format!("crash-safety violation at cut #{cut_idx}: {detail}"),
-            ));
-        }
-    }
-
-    findings
 }
 
-#[derive(Debug, Clone)]
-enum RecoveryAction {
-    Write(u64, u64),
+fn test(words: &Words<'_>, expr: &[Token]) -> Option<Test> {
+    let (word, rhs, equal) = match expr {
+        [word] => (word, None, true),
+        [neg, word] if neg.is("!") => (word, None, false),
+        [word, cmp, val] if cmp.is("==") || cmp.is("!=") => (word, Some(val), cmp.is("==")),
+        _ => return None,
+    };
+    let &(loc, ty) = words.get(word.text.as_str())?;
+    let value = match rhs {
+        Some(token) => scalar::literal(ty, std::slice::from_ref(token))?,
+        None if ty == "bool" => 1,
+        _ => return None,
+    };
+    Some(Test { loc, value, equal })
+}
+
+fn flush(tokens: &[Token]) -> bool {
+    let tokens = match tokens {
+        [body @ .., end] if end.is(";") => body,
+        body => body,
+    };
+    matches!(tokens, [name, open, close] if matches!(name.text.as_str(), "persist" | "fsync" | "persist_barrier")
+        && open.is("(") && close.is(")"))
+}
+
+enum Action {
+    Write(Loc, u64),
     Persist,
 }
 
-fn parse_recovery_actions(src: &str, loc_map: &HashMap<String, u64>) -> Vec<RecoveryAction> {
-    let mut actions = Vec::new();
-    for part in src.split(';') {
-        let p = part.trim();
-        if p.contains("persist") || p.contains("fsync") {
-            actions.push(RecoveryAction::Persist);
-            continue;
-        }
-        if let Some(rest) = p.strip_prefix("store ") {
-            if let Some((name, val_s)) = rest.split_once('=') {
-                let name = name.trim();
-                let val_s = val_s.trim();
-                if let Some(&loc) = loc_map.get(name) {
-                    let val = match val_s {
-                        "true" => 1,
-                        "false" => 0,
-                        other => other.parse::<u64>().unwrap_or(0),
-                    };
-                    actions.push(RecoveryAction::Write(loc, val));
-                }
-            }
-        }
-    }
-    actions
+struct Log {
+    initial: BTreeMap<Loc, u64>,
+    actions: Vec<Action>,
+    recovery: BTreeMap<Loc, u64>,
 }
 
-fn replay_proc(
-    stmts: &[Stmt],
-    loc_map: &HashMap<String, u64>,
-    store: &mut DurableStore,
-    had_persist: &mut bool,
-    unflushed_vars: &mut Vec<String>,
-) {
-    for stmt in stmts {
-        if stmt.source.contains("fsync") || stmt.source.contains("persist") {
-            *had_persist = true;
-            store.persist();
-            unflushed_vars.clear();
+fn lower<'a>(program: &'a Program, words: &mut Words<'a>) -> Option<Log> {
+    let [proc] = program.procs.as_slice() else {
+        return None;
+    };
+    if proc.index.is_some()
+        || proc.dormant
+        || proc.only.is_some()
+        || !program.variants.is_empty()
+        || program.recoveries.len() > 1
+        || program.models.iter().any(|m| !m.constraints.is_empty())
+    {
+        return None;
+    }
+    let mut log = Log {
+        initial: BTreeMap::new(),
+        actions: Vec::new(),
+        recovery: BTreeMap::new(),
+    };
+    for shared in program.shared.iter().filter(|s| s.durable) {
+        let SharedKind::Atomic { prim } = &shared.kind else {
+            return None;
+        };
+        let loc = words.len() as Loc;
+        if shared.havoc || words.insert(&shared.name, (loc, prim)).is_some() {
+            return None;
         }
-        if let StmtKind::OpStmt(Op::Store { place, value, .. }) = &stmt.kind {
-            if let Some(&loc) = loc_map.get(&place.name) {
-                let val_s = render(value);
-                let val = match val_s.trim() {
-                    "true" => 1,
-                    "false" => 0,
-                    other => other.parse::<u64>().unwrap_or(1),
-                };
-                store.write(loc, val);
-                if !unflushed_vars.contains(&place.name) {
-                    unflushed_vars.push(place.name.clone());
-                }
+        log.initial
+            .insert(loc, scalar::literal(prim, &shared.init)?);
+    }
+    for stmt in &proc.body {
+        log.actions.push(match &stmt.kind {
+            StmtKind::OpStmt(Op::Store { place, value, .. }) if place.index.is_none() => {
+                let &(loc, ty) = words.get(place.name.as_str())?;
+                Action::Write(loc, scalar::literal(ty, value)?)
             }
-        }
-        if let StmtKind::Rust(toks) = &stmt.kind {
-            let text = render(toks);
-            if text.contains("persist") || text.contains("fsync") {
-                *had_persist = true;
-                store.persist();
-                unflushed_vars.clear();
+            StmtKind::Rust(tokens) if flush(tokens) => Action::Persist,
+            _ => return None,
+        });
+    }
+    // Constant recovery stores are idempotent. Replaying them after a
+    // nested crash always overwrites the same locations with the final values.
+    for block in &program.recoveries {
+        for statement in block.body.split_inclusive(|token| token.is(";")) {
+            let [store, name, eq, val, end] = statement else {
+                return None;
+            };
+            if !store.is("store") || !eq.is("=") || !end.is(";") {
+                return None;
             }
-        }
-        for child in stmt.children() {
-            replay_proc(child, loc_map, store, had_persist, unflushed_vars);
+            let &(loc, ty) = words.get(name.text.as_str())?;
+            log.recovery
+                .insert(loc, scalar::literal(ty, std::slice::from_ref(val))?);
         }
     }
+    Some(log)
+}
+
+impl Log {
+    // For each referenced word an arbitrary subset of pending writes leaves
+    // its last flushed value or the value of *any one* pending write. The
+    // choices are independent for distinct words. This includes every prefix
+    // of the window, since no later writes must be selected. Projecting first
+    // keeps the runtime's subset enumeration at one write per predicate word.
+    fn check(&self, first: Test, second: Test, and: bool) -> Result<(), String> {
+        let a = first.loc;
+        let b = second.loc;
+        let mut base = DurableStore::new([(a, self.initial[&a]), (b, self.initial[&b])]);
+        let mut pending = base.clone();
+        let mut values = BTreeMap::from([(a, BTreeSet::new()), (b, BTreeSet::new())]);
+        for action in self.actions.iter().chain([&Action::Persist]) {
+            if let Action::Write(loc, value) = action {
+                if let Some(writes) = values.get_mut(loc) {
+                    writes.insert(*value);
+                    pending.write(*loc, *value);
+                }
+                continue;
+            }
+            for (loc, writes) in &mut values {
+                writes.insert(base.read_durable(*loc).expect("projected word"));
+            }
+            for &x in &values[&a] {
+                for &y in &values[&b] {
+                    if a == b && x != y {
+                        continue;
+                    }
+                    let mut window = base.clone();
+                    window.write(a, x);
+                    if a != b {
+                        window.write(b, y);
+                    }
+                    check_crash_safety(
+                        &window,
+                        values.len(),
+                        |disk| {
+                            for loc in values.keys() {
+                                if let Some(val) = self.recovery.get(loc) {
+                                    disk.write(*loc, *val);
+                                }
+                            }
+                        },
+                        |disk| {
+                            if and {
+                                first.holds(disk) && second.holds(disk)
+                            } else {
+                                first.holds(disk) || second.holds(disk)
+                            }
+                        },
+                    )
+                    .map_err(|(_, detail)| detail)?;
+                }
+            }
+            pending.persist();
+            base = pending.clone();
+            values.values_mut().for_each(BTreeSet::clear);
+        }
+        Ok(())
+    }
+}
+
+pub fn analyze(module: &str, program: &Program) -> Vec<Finding> {
+    if !program.shared.iter().any(|s| s.durable) && program.recoveries.is_empty() {
+        return Vec::new();
+    }
+    let unavailable = |reason: &str| {
+        Finding::info(
+            module,
+            "durability",
+            None,
+            format!("no crash-safety verdict: {reason}"),
+        )
+    };
+    if program.invariants.is_empty() {
+        return vec![unavailable("no declared state invariant")];
+    }
+    let mut words = Words::new();
+    let Some(log) = lower(program, &mut words) else {
+        return vec![unavailable("requires a single straight-line writer with literal durable stores and constant recovery assignments")];
+    };
+    program.invariants.iter().map(|inv| {
+        let name = &inv.name;
+        let unsupported = || unavailable(&format!("unsupported predicate `{name}`"));
+        if program.invariant_scopes.iter().any(|(n, scope)| n == name && *scope == InvariantScope::Assumed) {
+            return unavailable(&format!("`{name}` is assumed"));
+        }
+        let (left, right, and) = match inv.expr.iter().position(|t| t.is("||") || t.is("&&")) {
+            Some(i) => (&inv.expr[..i], &inv.expr[i+1..], inv.expr[i].is("&&")),
+            None => (&inv.expr[..], &inv.expr[..], true),
+        };
+        let (Some(a), Some(b)) = (test(&words, left), test(&words, right)) else { return unsupported() };
+        let line = inv.expr.first().map(|t| t.line);
+        match log.check(a, b, and) {
+            Ok(()) => Finding::pass(module, "durability", line,
+                format!("crash-safety proved for `{name}` across all crash cuts in the persistence-marker model")),
+            Err(detail) => Finding::error(module, "durability", line,
+                format!("crash-safety violation of `{name}` in the persistence-marker model: {detail}")),
+        }
+    }).collect()
 }
