@@ -3,12 +3,12 @@
 `scripts/corpus.sh` writes this page; do not edit it by hand. Each crate is compiled as a library,
 unproved, with its dependencies from `corpus/crates.lock`, its default features and Cargo's
 unified features, and no build script or procedural macro run.
-Compiler: the fork's dev compiler f52ad66a05042b32.
+Compiler: the fork's dev compiler 0daa3bce2a440bb5.
 
-**92 of 200 crates compile (46.0%).** Counting the 38 versions that are only dependencies: 108 of 238.
-Leaving out the 15 procedural macro crates, which run at build time and never compile with Danger: 92 of 185 (49.7%). A crate's build script never runs, so the `cfg`s it would print are off.
-Before: 89 of 200 (44.5%).
-Newly compiling: anstream, cc, parking_lot_core.
+**93 of 200 crates compile (46.5%).** Counting the 38 versions that are only dependencies: 109 of 238.
+Leaving out the 15 procedural macro crates, which run at build time and never compile with Danger: 93 of 185 (50.3%). A crate's build script never runs, so the `cfg`s it would print are off.
+Before: 92 of 200 (46.0%).
+Newly compiling: socket2.
 
 ## First causes
 
@@ -19,14 +19,14 @@ is counted under "dependency" here, and under its dependencies' causes in the ne
 |---|---|---|---|
 | dependency |  | 65 | syn, hashbrown, rand, thiserror, quote |
 | proc macro | large | 16 | thiserror-impl, proc-macro2, serde_derive, rustversion, yoke-derive |
-| unsized types (`str`, `[T]`, `dyn` as types) | large | 8 | socket2, bytes, anyhow, lock_api, litemap |
 | other | other | 7 | winnow, rustix, futures-task, crossbeam-utils, writeable |
+| unsized types (`str`, `[T]`, `dyn` as types) | large | 7 | bytes, anyhow, lock_api, litemap, phf_shared |
 | const generics wider than 64 bits | medium | 3 | zerocopy, time-core, deranged |
 | std gap: missing API | large | 2 | getrandom, webpki-roots |
 | build script output (`OUT_DIR`) | large | 2 | cpufeatures, serde_core |
 | unsupported syntax | medium | 2 | either, num-bigint |
 | trait resolution gaps | large | 2 | tracing-core, stable_deref_trait |
-| `repr(packed)` | medium | 1 | r-efi |
+| back end | other | 1 | r-efi |
 
 ## What would unlock the most crates
 
@@ -38,8 +38,8 @@ step, and gives the running total of crates that compile.
 
 | Cause | Tier | Blocks | Unlocks alone | Greedy total | Greedy % |
 |---|---|---|---|---|---|
-| proc macro | large | 49 | 24 | 116 | 58.0% |
-| unsized types (`str`, `[T]`, `dyn` as types) | large | 39 | 19 | 135 | 67.5% |
+| proc macro | large | 49 | 24 | 117 | 58.5% |
+| unsized types (`str`, `[T]`, `dyn` as types) | large | 38 | 18 | 135 | 67.5% |
 | other | other | 25 | 7 | 145 | 72.5% |
 | trait resolution gaps | large | 21 | 2 | 164 | 82.0% |
 | build script output (`OUT_DIR`) | large | 13 | 6 | 173 | 86.5% |
@@ -47,7 +47,7 @@ step, and gives the running total of crates that compile.
 | const generics wider than 64 bits | medium | 7 | 5 | 190 | 95.0% |
 | std gap: missing API | large | 6 | 2 | 194 | 97.0% |
 | module behind a macro or `#[path]` | medium | 5 | 2 | 199 | 99.5% |
-| `repr(packed)` | medium | 1 | 1 | 200 | 100.0% |
+| back end | other | 1 | 1 | 200 | 100.0% |
 
 ## Unsupported features named in the source
 
@@ -108,9 +108,9 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 35 | winnow | 1.0.5 | other | this needs a type annotation |
 | 36 | autocfg | 1.5.2 | compiles |  |
 | 37 | regex-syntax | 0.8.12 | compiles |  |
-| 38 | rustix | 1.1.6 | other | can't read /home/builder/corpus/runs/SheT0t/src/rustix-1.1.6/rustix-1.1.6/src/backend.rt: No such file or dire |
+| 38 | rustix | 1.1.6 | other | can't read /home/builder/corpus/runs/aBxHsm/src/rustix-1.1.6/rustix-1.1.6/src/backend.rt: No such file or dire |
 | 39 | heck | 0.5.0 | compiles |  |
-| 40 | socket2 | 0.6.7 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
+| 40 | socket2 | 0.6.7 | compiles |  |
 | 41 | zmij | 1.0.23 | compiles |  |
 | 42 | foldhash | 0.2.0 | compiles |  |
 | 43 | regex-automata | 0.4.19 | compiles |  |
@@ -137,7 +137,7 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 64 | errno | 0.3.15 | compiles |  |
 | 65 | version_check | 0.9.5 | compiles |  |
 | 66 | either | 1.19.0 | unsupported syntax | not supported yet: an associated type of a `for<..>` bound in this part of a header |
-| 67 | tokio | 1.54.2 | dependency | needs bytes, socket2 |
+| 67 | tokio | 1.54.2 | dependency | needs bytes |
 | 68 | slab | 0.4.12 | compiles |  |
 | 69 | fastrand | 2.5.0 | compiles |  |
 | 70 | anyhow | 1.0.105 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
@@ -239,7 +239,7 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 166 | sha1 | 0.11.0 | dependency | needs cpufeatures, digest |
 | 167 | rustc_version | 0.4.1 | compiles |  |
 | 168 | fnv | 1.0.7 | compiles |  |
-| 169 | r-efi | 7.2.0 | `repr(packed)` | reference to packed field is unaligned |
+| 169 | r-efi | 7.2.0 | back end | `r_efi::gpt::PartitionEntry` can't be compiled: its tag, alignment, range, order or discriminants aren't valid |
 | 170 | chacha20 | 0.10.2 | dependency | needs cipher, cpufeatures |
 | 171 | num-bigint | 0.5.1 | unsupported syntax | this `asm!` or `global_asm!` is malformed, or uses what isn't supported yet: a `sym` operand, a `const` that i |
 | 172 | sync_wrapper | 1.0.3 | compiles |  |
@@ -247,7 +247,7 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 174 | zerocopy-derive | 0.8.66 | proc macro |  |
 | 175 | num-integer | 0.1.47 | compiles |  |
 | 176 | adler2 | 2.0.1 | compiles |  |
-| 177 | hyper-util | 0.1.22 | dependency | needs bytes, futures-util, http-body, http, hyper, socket2, tokio, tracing |
+| 177 | hyper-util | 0.1.22 | dependency | needs bytes, futures-util, http-body, http, hyper, tokio, tracing |
 | 178 | tower-http | 0.7.1 | dependency | needs bytes, http |
 | 179 | atomic-waker | 1.1.2 | compiles |  |
 | 180 | time-core | 0.1.9 | const generics wider than 64 bits | not supported yet: const parameters other than `bool`, `char` and integers of up to 64 bits |
