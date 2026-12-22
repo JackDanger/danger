@@ -397,9 +397,7 @@ fn strip_question_sized(
             let (mut start, mut end) = (tokens.list[i].start, tokens.list[i + 1].end);
             if i + 2 < to && tokens.is_punct(i + 2, b'+') {
                 end = tokens.list[i + 2].end;
-            } else if i > from && tokens.is_punct(i - 1, b'+') {
-                start = tokens.list[i - 1].start;
-            } else if i > from && tokens.is_punct(i - 1, b':') {
+            } else if i > from && (tokens.is_punct(i - 1, b'+') || tokens.is_punct(i - 1, b':')) {
                 start = tokens.list[i - 1].start;
             }
             edits.push((start, end, String::new()));
