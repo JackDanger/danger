@@ -87,6 +87,24 @@ pub struct Finding {
     pub message: String,
 }
 
+impl Finding {
+    pub fn pass(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
+        Self { module: module.to_owned(), analysis, severity: Severity::Pass, line, message: message.into() }
+    }
+
+    pub fn info(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
+        Self { module: module.to_owned(), analysis, severity: Severity::Info, line, message: message.into() }
+    }
+
+    pub fn warn(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
+        Self { module: module.to_owned(), analysis, severity: Severity::Warning, line, message: message.into() }
+    }
+
+    pub fn error(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
+        Self { module: module.to_owned(), analysis, severity: Severity::Error, line, message: message.into() }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct OrderingSuggestion {
     pub module: String,

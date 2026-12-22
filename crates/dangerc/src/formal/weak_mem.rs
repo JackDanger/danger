@@ -106,7 +106,6 @@ pub fn analyze(
     let mut writers: HashMap<String, HashSet<String>> = HashMap::new();
     let mut readers: HashMap<String, HashSet<String>> = HashMap::new();
     let mut indexed_vars: HashSet<String> = HashSet::new();
-    let mut has_fence: HashSet<String> = HashSet::new();
 
     for proc in &program.procs {
         let mut events = Vec::new();
@@ -123,9 +122,7 @@ pub fn analyze(
                 EventKind::Load => {
                     readers.entry(ev.var.clone()).or_default().insert(ev.proc.clone());
                 }
-                EventKind::Fence => {
-                    has_fence.insert(ev.proc.clone());
-                }
+                EventKind::Fence => {}
             }
         }
         per_proc.push((&proc.name, events));
@@ -264,6 +261,18 @@ fn rank(o: Ordering) -> u8 {
     }
 }
 
+fn is_lock_var(name: &str) -> bool {
+    name.contains("lock") || name.contains("latch") || name.contains("mutex")
+}
+
+fn is_hint_var(name: &str) -> bool {
+    name.contains("hint") || name.contains("second_chance")
+}
+
+fn is_counter_var(name: &str) -> bool {
+    name.contains("count") || name.contains("refs")
+}
+
 fn synthesize_ordering(
     ev: &Event,
     shared_vars: &HashSet<String>,
@@ -283,18 +292,18 @@ fn synthesize_ordering(
                         (Ordering::Release, "publishes prior shared writes".to_owned())
                     }
                 }
-            } else if ev.var.contains("lock") || ev.var.contains("latch") || ev.var.contains("mutex") {
+            } else if is_lock_var(&ev.var) {
                 (Ordering::Release, "lock release edge".to_owned())
-            } else if ev.var.contains("hint") || ev.var.contains("second_chance") {
+            } else if is_hint_var(&ev.var) {
                 (Ordering::Relaxed, "eviction/stat hint carries no payload edge".to_owned())
             } else {
                 (Ordering::Relaxed, "no prior shared store to publish".to_owned())
             }
         }
         EventKind::Load => {
-            if ev.var.contains("lock") || ev.var.contains("latch") || ev.var.contains("mutex") {
+            if is_lock_var(&ev.var) {
                 (Ordering::Acquire, "lock acquire edge".to_owned())
-            } else if ev.var.contains("hint") || ev.var.contains("second_chance") {
+            } else if is_hint_var(&ev.var) {
                 (Ordering::Relaxed, "eviction/stat hint carries no payload edge".to_owned())
             } else if !seen_load_vars.is_empty() && !matches!(model, MemoryModel::X86Tso) {
                 (Ordering::Acquire, "subsequent shared load may depend on this read".to_owned())
@@ -308,9 +317,9 @@ fn synthesize_ordering(
             }
         }
         EventKind::Rmw => {
-            if ev.var.contains("lock") || ev.var.contains("latch") || ev.var.contains("mutex") {
+            if is_lock_var(&ev.var) {
                 (Ordering::Acquire, "atomic lock acquisition".to_owned())
-            } else if ev.var.contains("count") || ev.var.contains("refs") {
+            } else if is_counter_var(&ev.var) {
                 (Ordering::AcqRel, "cross-proc reference/counter RMW".to_owned())
             } else {
                 (Ordering::AcqRel, "RMW orders surrounding critical state".to_owned())

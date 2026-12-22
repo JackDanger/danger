@@ -110,4 +110,43 @@ fn detects_state_packing_opportunity() {
     "#);
     let report = analyze_program("pack", Path::new("pack.dg"), &prog, MemoryModel::Rc11, false);
     assert!(report.findings.iter().any(|f| f.analysis == "state-pack" && f.message.contains("AtomicU8")));
+
+    let mixed = parse_dg(r#"
+        shared flag_a: bool = false;
+        shared small_id: u8 = 0;
+    "#);
+    let report = analyze_program("pack_mixed", Path::new("pack_mixed.dg"), &mixed, MemoryModel::Rc11, false);
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.analysis == "state-pack" && f.message.contains("AtomicU16") && f.message.contains("9 bits")));
+}
+
+#[test]
+fn binding_check_respects_identifier_boundaries() {
+    assert!(super::bind::contains_item_decl("pub fn commit_inner() {}", "commit_inner"));
+    assert!(!super::bind::contains_item_decl("pub fn commit_inner() {}", "commit"));
+    assert!(!super::bind::contains_item_decl("fn not_commit() {}", "commit"));
+    assert!(super::bind::contains_item_decl("struct Foo {\n}", "Foo"));
+}
+
+#[test]
+fn x86_tso_allows_relaxed_store_store_where_arm64_needs_release() {
+    let src = r#"
+        shared data: u64 = 0;
+        shared ready: bool = false;
+        proc writer {
+            store @relaxed data = 42;
+            store @relaxed ready = true;
+        }
+        proc reader {
+            let r: bool = load @relaxed ready;
+            let d: u64 = load @relaxed data;
+        }
+    "#;
+    let prog = parse_dg(src);
+    let tso = analyze_program("mp", Path::new("mp.dg"), &prog, MemoryModel::X86Tso, true);
+    let arm = analyze_program("mp", Path::new("mp.dg"), &prog, MemoryModel::Arm64, true);
+    assert!(tso.orderings.iter().any(|s| s.var == "ready" && s.weakest_sound == "relaxed"));
+    assert!(arm.orderings.iter().any(|s| s.var == "ready" && s.weakest_sound == "release"));
 }
