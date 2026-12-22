@@ -1,6 +1,6 @@
 # Danger
 
-**`danger build` is a drop-in replacement for `cargo build` in an ordinary Rust workspace** that _also_ gives you the benefits of [Rattle](https://github.com/anthropics/rattle).
+**`danger build` is a drop-in replacement for `cargo build` or `go build` in an ordinary Rust or Go workspace** with formal proofs, instant compilation, and faster-than-Rust production performance.
 
 You can incrementally change `.rs` files to `danger`'s `.dg` files to add compile time formal proofs for concurrency and state modeling.
 
