@@ -4,9 +4,8 @@
 //! Forgetting control flow admits extra steps. It can prevent induction, but cannot
 //! remove an execution. See docs/formal-induction.md for the supported fragment.
 
+use danger_rt::engines::smt_induction::{prove_inductive, SmtResult};
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
-use std::process::{Command, Stdio};
 
 use crate::ast::{FetchOp, InvariantScope, Op, Program, Rhs, SharedKind, Stmt, StmtKind};
 use crate::formal::Finding;
@@ -40,27 +39,20 @@ pub fn analyze_with_smt(module: &str, program: &Program, use_smt: bool) -> Vec<F
         .iter()
         .map(|inv| {
             let line = inv.expr.first().map(|t| t.line);
-            match query(&words, &inv.expr) {
-                Ok(smt) => match run_z3(&smt) {
-                    Ok(()) => Finding::pass(
-                        module,
-                        "unbounded",
-                        line,
-                        format!("invariant `{}` proved inductive for all N (z3)", inv.name),
-                    ),
-                    Err(reason) => Finding::error(
-                        module,
-                        "unbounded",
-                        line,
-                        format!("invariant `{}` failed induction (z3): {reason}", inv.name),
-                    ),
-                },
-                Err(reason) => Finding::error(
+            let result = query(&words, &inv.expr).and_then(Obligation::prove);
+            match result {
+                Ok(()) => Finding::pass(
                     module,
                     "unbounded",
                     line,
-                    format!("invariant `{}` not proved: {reason}", inv.name),
+                    format!(
+                        "invariant `{}` proved inductive under arbitrary sequences of atomic updates (z3)",
+                        inv.name
+                    ),
                 ),
+                Err(reason) => {
+                    Finding::error(module, "unbounded", line, format!("invariant `{}` not proved: {reason}", inv.name))
+                }
             }
         })
         .collect()
@@ -147,7 +139,7 @@ fn lower_program(program: &Program) -> Result<Words<'_>, String> {
         || !program.specs.is_empty()
         || !program.refinements.is_empty()
         || !program.monitors.is_empty()
-        || program.contracts.iter().any(|c| c.kind != crate::ast::ContractKind::Guarantees)
+        || !program.contracts.is_empty()
         || !program.bindings.is_empty()
         || !program.recoveries.is_empty()
         || program.models.iter().any(|m| !m.values.is_empty() || !m.constraints.is_empty())
@@ -244,9 +236,30 @@ fn unparen(tokens: &[Token]) -> &[Token] {
     tokens
 }
 
+// Use a single SMT definition for both occurrences of the predicate, so
+// renaming a variable cannot accidentally change any other term.
+struct Obligation {
+    declarations: String,
+    initial: String,
+    transition: String,
+}
+
+impl Obligation {
+    fn prove(self) -> Result<(), String> {
+        match prove_inductive("QF_BV", &self.declarations, &self.initial, &self.transition, "(inv x)", "(inv y)") {
+            SmtResult::Proved => Ok(()),
+            SmtResult::Counterexample(model) if model.starts_with("base case failed:") => {
+                Err("initial state violates the invariant (z3)".into())
+            }
+            SmtResult::Counterexample(_) => Err("an allowed update can break the invariant (z3 induction step)".into()),
+            SmtResult::Unavailable => Err("z3 unavailable, failed or returned incomplete or unknown evidence".into()),
+        }
+    }
+}
+
 // Match the whole predicate. No source identifier or unchecked token is copied
 // into the query. Other words, reads, and failed CAS operations stutter on x.
-fn query(words: &Words<'_>, predicate: &[Token]) -> Result<String, String> {
+fn query(words: &Words<'_>, predicate: &[Token]) -> Result<Obligation, String> {
     let unsupported = "expected a comparison between one atomic word (optionally masked) and a literal";
     let tokens = unparen(predicate);
     let i = tokens
@@ -280,59 +293,16 @@ fn query(words: &Words<'_>, predicate: &[Token]) -> Result<String, String> {
         _ => return Err(unsupported.into()),
     };
     let bits = word.bits;
-    let init = &word.init;
     let writes = word.writes.iter().cloned().collect::<Vec<_>>().join(" ");
-    Ok(format!(
-        "(set-logic QF_BV)\n\
-         (define-fun inv ((x (_ BitVec {bits}))) Bool ({compare} {a} {b}))\n\
-         (declare-const x (_ BitVec {bits}))\n\
-         (declare-const y (_ BitVec {bits}))\n\
-         (push 1)\n\
-         (assert (not (inv {init})))\n\
-         (check-sat)\n\
-         (pop 1)\n\
-         (assert (inv x))\n\
-         (assert (or (= y x) {writes}))\n\
-         (assert (not (inv y)))\n\
-         (check-sat)\n\
-         (echo \"done\")\n"
-    ))
-}
-
-fn run_z3(smt: &str) -> Result<(), String> {
-    let mut child = Command::new("z3")
-        .args(["-in", "-smt2", "-T:5"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("cannot start z3: {e}"))?;
-    let mut input = child.stdin.take().expect("piped z3 stdin");
-    // Drain stdout/stderr concurrently, including if the solver rejects a large query.
-    let output = std::thread::scope(|scope| {
-        let writer = scope.spawn(move || input.write_all(smt.as_bytes()));
-        let result = child.wait_with_output();
-        writer.join().unwrap().map_err(|e| format!("cannot send query to z3: {e}"))?;
-        result.map_err(|e| format!("cannot read z3 output: {e}"))
-    })?;
-    solver_result(output.status.success(), &output.stderr, &output.stdout)
-}
-
-fn solver_result(success: bool, stderr: &[u8], stdout: &[u8]) -> Result<(), String> {
-    if !success || !stderr.is_empty() {
-        return Err("z3 exited unsuccessfully or reported a diagnostic".into());
-    }
-    // The trailing echo rules out a truncated response after either check.
-    let text = std::str::from_utf8(stdout).map_err(|_| "invalid z3 output")?;
-    if !text.ends_with('\n') {
-        return Err("truncated z3 response".into());
-    }
-    match text.lines().collect::<Vec<_>>().as_slice() {
-        ["unsat", "unsat", "done"] => Ok(()),
-        ["sat", "sat" | "unsat", "done"] => Err("initial state violates the invariant (z3)".into()),
-        ["unsat", "sat", "done"] => Err("an allowed update can break the invariant (z3 induction step)".into()),
-        _ => Err("incomplete, unknown or invalid z3 response".into()),
-    }
+    Ok(Obligation {
+        declarations: format!(
+            "(define-fun inv ((x (_ BitVec {bits}))) Bool ({compare} {a} {b}))\n\
+             (declare-const x (_ BitVec {bits}))\n\
+             (declare-const y (_ BitVec {bits}))"
+        ),
+        initial: format!("(= x {})", word.init),
+        transition: format!("(or (= y x) {writes})"),
+    })
 }
 
 #[cfg(test)]
@@ -340,32 +310,10 @@ mod tests {
     use super::*;
     use crate::formal::Severity;
     use crate::{lexer, parser};
+    use std::process::Command;
 
     fn parse(src: &str) -> Program {
         parser::parse(lexer::lex(src).unwrap()).unwrap()
-    }
-
-    #[test]
-    fn requires_two_unsats_and_clean_completion() {
-        let good = b"unsat\nunsat\ndone\n";
-        assert!(solver_result(true, b"", good).is_ok());
-        assert!(solver_result(false, b"", good).is_err());
-        assert!(solver_result(true, b"error", good).is_err());
-        for i in 0..good.len() {
-            assert!(solver_result(true, b"", &good[..i]).is_err());
-        }
-        for output in [
-            "unsat\ndone\n",
-            "unsat\nunknown\ndone\n",
-            "unknown\nunsat\ndone\n",
-            "unsat\nunsat\nunsat\ndone\n",
-            "(error)\nunsat\nunsat\ndone\n",
-            "sat\nunsat\ndone\n",
-            "unsat\nsat\ndone\n",
-            "sat\nsat\ndone\n",
-        ] {
-            assert!(solver_result(true, b"", output.as_bytes()).is_err(), "{output}");
-        }
     }
 
     #[test]
@@ -416,20 +364,19 @@ mod tests {
         ",
         );
         let words = lower_program(&program).unwrap();
-        let smt = query(&words, &program.invariants[0].expr).unwrap();
+        let goal = query(&words, &program.invariants[0].expr).unwrap();
+        assert!(goal.declarations.contains("(bvslt (bvand x (_ bv127 8)) (_ bv12 8))"));
+        assert_eq!(goal.initial, "(= x (_ bv128 8))");
         for expected in [
-            "(bvslt (bvand x (_ bv127 8)) (_ bv12 8))",
-            "(not (inv (_ bv128 8)))",
+            "(= y x)",
             "(= y (bvadd x (_ bv1 8)))",
             "(= y (_ bv254 8))",
             "(= y (ite (= x (_ bv3 8)) (_ bv4 8) x))",
             "(= y (_ bv5 8))",
-            "(assert (inv x))",
-            "(assert (not (inv y)))",
         ] {
-            assert!(smt.contains(expected), "{smt}");
+            assert!(goal.transition.contains(expected), "{}", goal.transition);
         }
-        assert!(!smt.contains("bv7 "));
+        assert!(!goal.transition.contains("bv7 "));
     }
 
     #[test]

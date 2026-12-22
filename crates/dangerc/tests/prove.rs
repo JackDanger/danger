@@ -10,7 +10,7 @@ const EVEN: &str = "shared seq: u8 = 0;
 proc worker[i in 0..2] { fetch seq += 2; }
 invariant even: (seq & 1) == 0;
 expect [] => pass;";
-const SOLVED: &str = "cat >/dev/null; printf 'unsat\\nunsat\\ndone\\n'";
+const SOLVED: &str = "cat >/dev/null; printf 'unsat\\ndone\\n'";
 const MIR_PASS: &str = "cat > host-input; echo 'RESULT: PASS, 10 states'";
 
 struct Project(PathBuf);
@@ -169,13 +169,20 @@ fn proof_rejects_unsupported_cases_and_wrongly_forwarded_options() {
 #[test]
 fn require_induction_before_either_explorer() {
     let p = Project::new("solver");
-    p.script("z3", "cat >/dev/null; printf 'unsat\\nsat\\ndone\\n'");
+    p.script(
+        "z3",
+        r#"if grep -Fq '(assert (inv x))'; then
+            printf 'sat\ndone\n(\n (define-fun x () (_ BitVec 8) #x02)\n)\n'
+        else
+            printf 'unsat\ndone\n'
+        fi"#,
+    );
     for engine in ["local", "mir"] {
         let out = p.json(
             &["check", "even.dg", "--prove", "--explorer", engine],
             false,
         );
-        assert!(out.contains("unbounded"), "{out}");
+        assert!(out.contains("unbounded") && out.contains("induction step"), "{out}");
         let output = p
             .cmd()
             .env("PATH", "")
@@ -191,6 +198,26 @@ fn require_induction_before_either_explorer() {
             .unwrap();
         let error = result(output, false);
         assert!(error.to_lowercase().contains("z3"), "{error}");
+    }
+    assert!(!p.0.join("host-input").exists());
+}
+
+#[test]
+fn a_clean_base_case_cannot_cover_a_missing_or_invalid_step() {
+    let p = Project::new("protocol");
+    for step in [
+        "printf 'unsat\n'",
+        "printf 'unknown\ndone\n'",
+        "printf 'unsat\nunsat\ndone\n'",
+        "printf 'unsat\ndone\n'; exit 1",
+        "printf 'unsat\ndone\n'; echo diagnostic >&2",
+    ] {
+        p.script(
+            "z3",
+            &format!("if grep -Fq '(assert (inv x))'; then {step}; else printf 'unsat\\ndone\\n'; fi"),
+        );
+        let out = p.json(&["check", "even.dg", "--prove", "--explorer=mir"], false);
+        assert!(out.contains("unbounded") && out.contains("z3"), "{out}");
     }
     assert!(!p.0.join("host-input").exists());
 }

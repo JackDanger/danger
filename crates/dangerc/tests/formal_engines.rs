@@ -170,40 +170,43 @@ fn e2e_csl_framing_pass_and_fail() {
 
 #[test]
 fn e2e_smt_induction_pass_and_fail() {
+    let available = Command::new("z3").arg("--version").output().is_ok();
     let good = write_temp_dg(
         "smt_good",
         r#"
-        shared seq: u64 = 0;
-        proc worker {
-            fetch seq += 1;
-        }
-        invariant seq_nonneg: seq >= 0;
+        shared seq: u8 = 0;
+        proc worker[i in 0..2] { fetch seq += 2; }
+        invariant even: (seq & 1) == 0;
+        expect [] => pass;
         "#,
     );
-    let out_good = run_check(&good, &["--prove"]);
-    let txt_good = stdout_of(&out_good);
-    assert!(out_good.status.success(), "expected Z3 pass, got:\n{txt_good}");
-    assert!(
-        txt_good.contains("proved inductive for all N (z3)") || txt_good.contains("monotonic"),
-        "got:\n{txt_good}"
-    );
+    let out = run_check(&good, &["--prove", "--json"]);
+    let text = combined_of(&out);
+    if available {
+        assert!(out.status.success() && text.contains("proved inductive"), "{text}");
+    } else {
+        assert_eq!(out.status.code(), Some(2), "{text}");
+        assert!(text.contains("z3") && text.contains("unbounded"), "{text}");
+    }
 
-    let bad = write_temp_dg(
-        "smt_bad",
-        r#"
-        shared seq: u64 = 0;
-        proc worker {
-            fetch seq += 1;
+    // The bounded execution passes in every case. A missing induction
+    // obligation must still fail the request before the explorer starts.
+    for (name, initial, body, predicate, expected) in [
+        ("wrap", 1, "fetch x += 1;", "x >= 1", "induction step"),
+        ("hidden", 1, "fetch x += 0; cas x: 2 => 0;", "x >= 1", "induction step"),
+        ("suffix", 0, "fetch x += 1;", "x >= 0 && x != 2", "literal"),
+    ] {
+        let source = format!(
+            "shared x: u8 = {initial}; proc worker {{ {body} }} invariant bad: {predicate}; expect [] => pass;"
+        );
+        let path = write_temp_dg(name, &source);
+        let out = run_check(&path, &["--prove", "--json"]);
+        let text = combined_of(&out);
+        assert_eq!(out.status.code(), Some(2), "{text}");
+        assert!(text.contains("unbounded") && text.contains("bad") && !text.contains("proved inductive"), "{text}");
+        if available || name == "suffix" {
+            assert!(text.contains(expected), "{text}");
         }
-        invariant seq_capped: seq <= 5;
-        "#,
-    );
-    let out_bad = run_check(&bad, &["--prove"]);
-    let txt_bad = stdout_of(&out_bad);
-    // If z3 is installed, expect real CTI error.
-    if txt_bad.contains("(z3)") {
-        assert!(!out_bad.status.success(), "expected Z3 CTI failure, got:\n{txt_bad}");
-        assert!(txt_bad.contains("failed induction (z3)"), "got:\n{txt_bad}");
     }
 }
 
