@@ -92,14 +92,27 @@ fn constraint_of(register: &str) -> Result<String> {
         "reg_byte" => "q".to_string(),
         "xmm_reg" | "ymm_reg" => "x".to_string(),
         "zmm_reg" => "v".to_string(),
+        "vreg" => "w".to_string(),
+        "vreg_low16" => "x".to_string(),
         "kreg" => "^Yk".to_string(),
         explicit if explicit.starts_with('{') => format!("{{{}}}", register_name(explicit)),
         other => return Err(format!("the register class `{other}`")),
     })
 }
 
-/// LLVM's x86 operand modifier for Rust's.
+/// LLVM's operand modifier for Rust's (x86-64 and AArch64).
 fn modifier_of(register: &str, modifier: &str) -> Result<&'static str> {
+    if matches!(register, "vreg" | "vreg_low16") {
+        return Ok(match modifier {
+            "v" => "",
+            "b" => "b",
+            "h" => "h",
+            "s" => "s",
+            "d" => "d",
+            "q" => "q",
+            _ => return Err(format!("the template modifier `{modifier}` on `{register}`")),
+        });
+    }
     let is_vector = matches!(register, "xmm_reg" | "ymm_reg" | "zmm_reg");
     Ok(match (is_vector, modifier) {
         (false, "l") => "b",
@@ -107,6 +120,7 @@ fn modifier_of(register: &str, modifier: &str) -> Result<&'static str> {
         (false, "x") => "w",
         (false, "e") => "k",
         (false, "r") => "q",
+        (false, "w") => "w",
         (true, "x") => "x",
         (true, "y") => "t",
         (true, "z") => "g",

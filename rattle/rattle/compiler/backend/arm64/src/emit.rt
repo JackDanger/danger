@@ -48,6 +48,33 @@ fn prefetch_description(text: &str) -> Option<u32> {
     Some(prefetch_x0(store, level, mode.ends_with("strm")))
 }
 
+/// True when an `asm!` description is a pure comment/empty compiler barrier
+/// whose operands are all `inout`/`inlateout` on `reg` or `vreg` (preserving
+/// input values unchanged into the output tuple).
+fn is_comment_barrier_description(text: &str) -> bool {
+    let mut fields = text.split('\u{1f}');
+    let Some(template) = fields.next() else { return false };
+    let Some(_options) = fields.next() else { return false };
+    // Template must consist solely of whitespace and /* ... */ C-style comments.
+    let mut rest = template.trim();
+    while !rest.is_empty() {
+        let Some(after_open) = rest.strip_prefix("/*") else { return false };
+        let Some(end) = after_open.find("*/") else { return false };
+        rest = after_open[end.wrapping_add(2)..].trim();
+    }
+    let mut any_operand = false;
+    for op in fields {
+        any_operand = true;
+        if !matches!(
+            op,
+            "inout reg" | "inlateout reg" | "inout vreg" | "inlateout vreg"
+        ) {
+            return false;
+        }
+    }
+    any_operand
+}
+
 /// Stack slot info for a local variable or parameter.
 #[derive(Clone, Copy)]
 struct Home {
@@ -517,6 +544,48 @@ impl<'a, 'b> FnCtx<'a, 'b> {
         }
         let text = std::str::from_utf8(&bytes).ok()?;
         prefetch_description(text.trim_end_matches('\0'))
+    }
+
+    /// Recognize a comment-only compiler barrier (`asm!("/*...*/", inout(reg|vreg) x)`)
+    /// where inputs and outputs have identical size; the caller copies `arg_ops[0]` to `to`.
+    #[partial]
+    fn is_comment_barrier(&mut self, fref: &FunctionRef<'_>, operands: &[Operand]) -> bool {
+        let FunctionRef::Function(id, generic) = fref else { return false };
+        if operands.len() != 2 || generic.len() < 3 {
+            return false;
+        }
+        let module = ItemId::root("core").child("inline_asm");
+        if *id != module.child("block") {
+            return false;
+        }
+        let mut args = generic.clone();
+        let Some(GenericArg::Known(desc)) = args.next() else { return false };
+        let Some(GenericArg::Known(input)) = args.next() else { return false };
+        let Some(GenericArg::Known(output)) = args.next() else { return false };
+        let Ok(text) = self.env.lookup(desc) else { return false };
+        let Ok(src) = self.env.lookup(input) else { return false };
+        let Ok(dst) = self.env.lookup(output) else { return false };
+        let Ok(src_layout) = self.types.layout(src) else { return false };
+        let Ok(dst_layout) = self.types.layout(dst) else { return false };
+        if !matches!(self.types.view(text), View::Instance(t) if t == module.child("Text"))
+            || src_layout.size() != dst_layout.size()
+        {
+            return false;
+        }
+        let parts = self.types.arguments_of(text);
+        let Some((next, words)) = parts.split_first() else { return false };
+        if words.len() != 8
+            || !matches!(self.types.view(*next), View::Instance(t) if t == module.child("End"))
+        {
+            return false;
+        }
+        let mut bytes = Vec::new();
+        for &part in words {
+            let View::Const(word) = self.types.view(part) else { return false };
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        let Ok(text) = std::str::from_utf8(&bytes) else { return false };
+        is_comment_barrier_description(text.trim_end_matches('\0'))
     }
 
     /// Resolve a `FunctionRef` into either a direct `ItemKey` or code address loaded into `X16`.
@@ -2396,6 +2465,15 @@ impl<'a, 'b> FnCtx<'a, 'b> {
                         if let Some(&address) = arg_ops.first() {
                             self.load_word(address, X0);
                             self.b.emit(instruction);
+                            continue;
+                        }
+                    }
+                    if self.is_comment_barrier(&fref, &arg_ops) {
+                        if let Some(&input_tuple) = arg_ops.first() {
+                            let th = self.home(to);
+                            if th.size > 0 {
+                                self.write_operand_to(input_tuple, FP, neg_off(th.depth))?;
+                            }
                             continue;
                         }
                     }
