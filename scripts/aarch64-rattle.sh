@@ -37,11 +37,27 @@ while [ $# -gt 0 ]; do
 done
 [ -n "$rattle" ] && [ -n "$sources" ] && [ -n "$mir_llvm" ] && [ -n "$output" ] || { echo "$usage" >&2; exit 2; }
 
+# Each job can take up to 4 GiB, as compile_with_antt assumes; keep to that and
+# the core count, but let PARALLEL override both.
+parallel=${PARALLEL:-$(
+  fit=$(awk '/^MemAvailable/ { print ($2 < 4.3e6 ? 1 : int($2 / 4.3e6)) }' /proc/meminfo)
+  echo $((fit < $(nproc) ? fit : $(nproc)))
+)}
+
 fail() { echo "aarch64-rattle.sh: $*" >&2; exit 1; }
 clang=${CLANG:-clang-19}
 lld=${LLD:-ld.lld}
 tool=${MIR_LLVM_TOOL:-$mir_llvm/target/release/mir-llvm}
-[ "$(uname -m)" = x86_64 ] || fail "runs on x86-64, where the fork's compiler writes the MIR"
+# MIR is written by COMPILER, an x86-64 executable. On x86-64 it runs by itself; on
+# aarch64 it runs under RUN_UNDER, which steps.sh applies where the compiler runs:
+#   RUN_UNDER=qemu-x86_64-static scripts/aarch64-rattle.sh ...
+case $(uname -m) in
+  x86_64) ;;
+  aarch64 | arm64)
+    [ -n "${RUN_UNDER:-}" ] || fail "an aarch64 host needs COMPILER to run under RUN_UNDER (for example RUN_UNDER=qemu-x86_64-static)"
+    ;;
+  *) fail "runs on x86-64, or on aarch64 with RUN_UNDER, where the fork's compiler writes the MIR" ;;
+esac
 [ -x "$rattle" ] || fail "no compiler at $rattle"
 [ -f "$sources/bootstrap/steps.sh" ] || fail "$sources is not the fork's rattle/ folder"
 [ -f "$sources/build/compiler/cli/source-hash/src/lib.rt" ] \
@@ -72,16 +88,43 @@ crate_list=$(
 (
   builtin cd "$sources"
   source bootstrap/steps.sh
+  # crates lists dependencies before their dependents. Each crate's job waits for
+  # its dependencies' codegen-interfaces, the last thing their jobs write, so
+  # crates that only depend on finished crates run at the same time.
+  running=0
   for crate in $crate_list; do
-    options=()
+    waits=()
     for dependency in $(dependencies "$crate"); do
-      dependency=$mir/$(name "$dependency")
-      options+=(--interface "$dependency.interface" --codegen-interface "$dependency.codegen-interface")
+      waits+=("$mir/$(name "$dependency").codegen-interface")
+    done
+    while [ "$running" -ge "$parallel" ]; do
+      if ! wait -n; then exit 1; fi
+      running=$((running - 1))
     done
     echo "  $(name "$crate")" >&2
-    step "$rattle" "$mir" "$crate" interface "${options[@]}" "$(root "$crate")"
-    step "$rattle" "$mir" "$crate" codegen-interface "${options[@]}" "$(root "$crate")"
-    step "$rattle" "$mir" "$crate" mir "${options[@]}" "$(root "$crate")"
+    (
+      for file in ${waits[@]+"${waits[@]}"}; do
+        # A dependency that never writes its interface means the parent
+        # already failed: stop instead of waiting forever.
+        while [ ! -f "$file" ]; do
+          sleep 0.5
+          kill -0 "$PPID" 2>/dev/null || exit 1
+        done
+      done
+      options=()
+      for dependency in $(dependencies "$crate"); do
+        dependency=$mir/$(name "$dependency")
+        options+=(--interface "$dependency.interface" --codegen-interface "$dependency.codegen-interface")
+      done
+      step "$rattle" "$mir" "$crate" interface "${options[@]}" "$(root "$crate")"
+      step "$rattle" "$mir" "$crate" codegen-interface "${options[@]}" "$(root "$crate")"
+      step "$rattle" "$mir" "$crate" mir "${options[@]}" "$(root "$crate")"
+    ) &
+    running=$((running + 1))
+  done
+  while [ "$running" -gt 0 ]; do
+    if ! wait -n; then exit 1; fi
+    running=$((running - 1))
   done
   options=()
   for dependency in $(dependencies compiler/antt); do
