@@ -21,9 +21,35 @@ build host, Danger uses the MIR explorer inside the package by default.
 Run `danger check --explorer local` and `danger test --explorer local`
 to reproduce the isolated checks below without building the package.
 Run `danger check --cargo` to type-check the package separately.
-The normal release build uses Cargo and rustc. The
-round-trip test exchanges gzip streams with Python's gzip implementation
-using one and four workers.
+The normal release build uses Cargo and rustc. The round-trip test
+exchanges gzip streams with Python's gzip implementation using one and
+four workers.
+
+### Which part of the port am I building?
+
+The [manifest](https://github.com/JackDanger/gzippy/blob/6117fc04/Cargo.toml#L58-L86)
+points the library and executable at `src/lib.dg` and `src/main.dg`.
+With the default features, those files have explicit paths to Rust-compatible
+modules. For example, [the scheduler](https://github.com/JackDanger/gzippy/blob/6117fc04/src/infra/mod.dg)
+imports `ring.dg` directly. Cargo and default Danger produce the
+[same executable](../bench/gzippy-2026-12-22/README.md#which-compiler-ran).
+
+On Linux with the Rattle toolchain, build the other configurations separately.
+
+```sh
+danger build --release --locked --backend rattle-o3 -o target/gzippy-rattle
+danger build --release --locked --backend llvm -o target/gzippy-llvm
+python3 danger/scripts/roundtrip.py target/gzippy-rattle
+python3 danger/scripts/roundtrip.py target/gzippy-llvm
+```
+
+Both commands apply `[package.metadata.danger.rattle]`. They enable the
+`danger` configuration, use ten local libraries and omit four unused
+dependencies. The scheduler imports `reorder_window.dg`, which declares
+the model and exports the same production helpers from `ring.dg`.
+Passing `--features danger` to rustc alone leaves module resolution to
+rustc, which looks for `.rs` files. Use the backend flags above for the port.
+Use `danger check` to explore schedules separately.
 
 ### Reproduce a missed wakeup
 

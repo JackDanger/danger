@@ -48,15 +48,15 @@ Danger can [combine unobserved increments](PROTOTYPE.md#unobserved-increments), 
 
 In [gzippy](docs/gzippy-port.md#run-the-current-port), a compressor worker can check whether its own ring slot is free. Previously all workers watched one shared counter. The [proof](https://github.com/JackDanger/gzippy/blob/danger/proofs/src/Ring.antt) shows that both checks grant the same reuse permissions.
 
-| [24 rounds on eight AMD cores](bench/gzippy-2026-12-21/README.md), median ms | Before (rustc) | Port (Cargo or default Danger) | Port (Rattle O3) | Port (Danger LLVM) | LLVM time vs Cargo on the port |
+| [25 rounds on eight AMD cores](bench/gzippy-2026-12-22/README.md), median ms | gzippy main (rustc) | Port (Cargo or default Danger) | Port (Rattle O3) | Port (Danger LLVM) | LLVM time vs Cargo on the port |
 |---|---:|---:|---:|---:|---:|
-| Compression, level 1 | 463.83 | 430.74 | 418.08 | **399.86** | −7.2% |
-| Compression, level 6 | 1,027.21 | **863.62** | 1,153.75 | 897.07 | +3.9% |
-| Decompression | 261.40 | 263.40 | 215.62 | **186.00** | −29.4% |
+| Compression, level 1 | 419.77 | 393.60 | 395.61 | **385.63** | −2.0% |
+| Compression, level 6 | 1,027.17 | **876.05** | 1,152.56 | 897.30 | +2.4% |
+| Decompression | 274.14 | 256.22 | 202.11 | **181.76** | −29.1% |
 
-[Cargo and default Danger](bench/gzippy-2026-12-21/README.md#cargo-versus-danger) produced the same gzippy executable. The new scheduler alone saved 15.9% at level 6 with rustc. Danger LLVM was fastest at level 1 and on the reference decode.
+All three port columns use [gzippy’s `danger` branch](https://github.com/JackDanger/gzippy/tree/6117fc04). Its Cargo targets start in `src/main.dg` and `src/lib.dg`. Both `cargo build --release` and `danger build --release` use rustc and produced identical executables. Both benefit from the scheduler change. At level 6 the port took 14.7% less time than gzippy’s `main` with the same compiler.
 
-Compared with gzippy before the scheduler change, the eight-worker LLVM build cut time by 13.8% at level 1, 12.7% at level 6 and 28.8% on the reference decode. With one worker, level 6 took 5.5% longer. In an earlier run, a [second encoding of the same bytes](https://github.com/JackDanger/gzippy/blob/danger/danger/measurements/scheduler/README.md#five-more-gzip-streams) took 3.1% longer to decode. The Linux Rattle and LLVM builds use the port’s replacement libraries and `--unproved`. The scheduler proofs cover specific decisions in the code.
+On Linux, `danger build --release --backend llvm` and `--backend rattle-o3` select the port’s feature flags and local dependencies. These builds ran without a whole-program proof. LLVM cut decode time by 29.1% on the reference gzip and took 1.5% longer on a [second encoding of the same input](bench/gzippy-2026-12-22/README.md#other-gzip-streams). The [previous comparison](bench/gzippy-2026-12-21/README.md) isolates the scheduler change.
 
 Two compiler changes also sped up gzippy without changing its source.
 
