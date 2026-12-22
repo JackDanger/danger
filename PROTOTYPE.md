@@ -182,18 +182,20 @@ for each `fair strong` item, strong for receiving from each sender, and per acti
 Every trace step names the process, the source statement it moved from and to, and every
 variable that changed.
 
-### Polling on x86-64
+### Polling on x86-64 and ARM64
 
 For loops made entirely of two or more atomic loads paired with conditional
-exits, the first four unsuccessful passes each issue two spin hints. Later
+exits, x86-64 issues two spin hints on each of the first four misses. Later
 retries issue seven hints, giving a remote writer more time to acquire the
-cache line. A successful check exits immediately. Ordinary single-load loops
-keep their tight poll. Every load retains its original ordering.
+cache line. ARM64 issues a single spin hint per unsuccessful pass. A successful
+check exits immediately. Ordinary single-load loops keep their tight poll.
+Every load retains its original ordering.
 
 [Stuttering.antt](proofs/src/Stuttering.antt) proves `backoff_preserves_poll`
 for any exit outcomes and finite delay chosen by a private retry counter,
 assuming each hint leaves program state unchanged. Scheduling and elapsed time
-can change. Disassembly of the Linux workers checks the placement of `pause`.
+can change. Disassembly of the rustc-built workers shows `pause` on x86-64
+Linux and `isb` on Apple silicon after the last conditional exit.
 
 ### A single reusable slot
 

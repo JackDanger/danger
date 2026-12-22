@@ -735,6 +735,9 @@ impl Emitter<'_> {
                 self.line("std::hint::spin_loop(); std::hint::spin_loop();");
                 self.depth -= 1;
                 self.line("}");
+                // A single ARM hint after a complete miss. Long bursts of ISBs
+                // delay observation of a remote store on Apple silicon.
+                self.line("#[cfg(target_arch = \"aarch64\")] { std::hint::spin_loop(); }");
                 self.depth -= 1;
                 self.line("}");
             }

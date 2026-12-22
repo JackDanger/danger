@@ -654,7 +654,10 @@ fn pause_only_after_all_poll_exits_fail() {
     let first = "if load a { break; }";
     let both = format!("{first} if !load b {{ break; }}");
     let rs = probe(&both);
-    assert_eq!(rs.matches("spin_loop()").count(), 7);
+    let (x86, arm) = rs.split_once("#[cfg(target_arch = \"aarch64\")]").unwrap();
+    assert_eq!(x86.matches("spin_loop()").count(), 7);
+    assert_eq!(arm.matches("spin_loop()").count(), 1);
+    assert!(arm.trim_start().starts_with("{ std::hint::spin_loop(); }"));
     assert!(rs.contains("if __dg_retries >= 4"));
     assert!(rs.contains("else { __dg_retries += 1; }"));
     assert!(rs.contains("let mut __dg_retries = 0u8;"));
