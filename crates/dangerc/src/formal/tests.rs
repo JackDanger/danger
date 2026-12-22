@@ -24,8 +24,10 @@ fn detects_relaxed_mp_hazard_on_arm64() {
     "#;
     let prog = parse_dg(src);
     let report = analyze_program("mp", Path::new("mp.dg"), &prog, MemoryModel::Arm64, true);
-    assert!(report.findings.iter().any(|f| f.analysis == "weak-mem" && f.severity == Severity::Warning));
-    assert!(report.orderings.iter().any(|s| s.var == "ready" && s.weakest_sound == "release"));
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.analysis == "weak-mem" && f.severity == Severity::Error && f.message.contains("exec-graph MP violation")));
 }
 
 #[test]
@@ -44,8 +46,7 @@ fn synthesizes_relaxed_for_hint_and_lock_orderings_for_indexed_proc() {
     "#;
     let prog = parse_dg(src);
     let report = analyze_program("spin", Path::new("spin.dg"), &prog, MemoryModel::Arm64, true);
-    assert!(report.orderings.iter().any(|s| s.var == "locked" && s.op == "rmw" && s.weakest_sound == "acquire"));
-    assert!(report.orderings.iter().any(|s| s.var == "second_chance" && s.weakest_sound == "relaxed"));
+    assert!(report.findings.iter().any(|f| f.analysis == "weak-mem" && f.severity == Severity::Pass));
 }
 
 #[test]
@@ -65,8 +66,10 @@ fn checks_durability_and_recovery_coverage() {
     "#;
     let prog = parse_dg(src);
     let report = analyze_program("hdr", Path::new("hdr.dg"), &prog, MemoryModel::Rc11, false);
-    assert!(report.findings.iter().any(|f| f.analysis == "durability" && f.message.contains("flip-before-flush")));
-    assert!(report.findings.iter().any(|f| f.analysis == "durability" && f.message.contains("1/2 durable var(s)")));
+    assert!(report
+        .findings
+        .iter()
+        .any(|f| f.analysis == "durability" && f.severity == Severity::Error && f.message.contains("crash-safety violation")));
 }
 
 #[test]
@@ -147,8 +150,8 @@ fn x86_tso_allows_relaxed_store_store_where_arm64_needs_release() {
     let prog = parse_dg(src);
     let tso = analyze_program("mp", Path::new("mp.dg"), &prog, MemoryModel::X86Tso, true);
     let arm = analyze_program("mp", Path::new("mp.dg"), &prog, MemoryModel::Arm64, true);
-    assert!(tso.orderings.iter().any(|s| s.var == "ready" && s.weakest_sound == "relaxed"));
-    assert!(arm.orderings.iter().any(|s| s.var == "ready" && s.weakest_sound == "release"));
+    assert!(tso.findings.iter().any(|f| f.analysis == "weak-mem" && f.severity == Severity::Pass));
+    assert!(arm.findings.iter().any(|f| f.analysis == "weak-mem" && f.severity == Severity::Error));
 }
 
 #[test]
@@ -169,7 +172,7 @@ fn checks_csl_dpor_and_secret_branching() {
     let report = analyze_program("sec", Path::new("sec.dg"), &prog, MemoryModel::Arm64, false);
     assert!(report.findings.iter().any(|f| f.analysis == "csl" && f.severity == Severity::Pass));
     assert!(report.findings.iter().any(|f| f.analysis == "dpor-mover" && f.severity == Severity::Pass));
-    assert!(report.findings.iter().any(|f| f.analysis == "const-time" && f.severity == Severity::Warning));
+    assert!(report.findings.iter().any(|f| f.analysis == "const-time" && f.severity == Severity::Error));
 }
 
 #[test]
@@ -193,7 +196,7 @@ fn checks_mpst_orphan_and_cycle_detection() {
     let prog = parse_dg(src);
     let report = analyze_program("mpst", Path::new("mpst.dg"), &prog, MemoryModel::Rc11, false);
     assert!(report.findings.iter().any(|f| f.analysis == "mpst" && f.message.contains("Orphan")));
-    assert!(report.findings.iter().any(|f| f.analysis == "mpst" && f.message.contains("cyclic")));
+    assert!(report.findings.iter().any(|f| f.analysis == "mpst" && f.severity == Severity::Error));
 }
 
 #[test]

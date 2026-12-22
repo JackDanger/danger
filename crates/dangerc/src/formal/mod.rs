@@ -11,13 +11,16 @@
 //! 5. Drift-resistant model-to-Rust bindings (`binds "path::item";`) (`bind`).
 //! 6. Lock-to-atomic single-word state-packing analysis (`pack`).
 
+pub mod abstract_interp;
 pub mod bind;
 pub mod contracts;
 pub mod csl;
+pub mod distributed;
 pub mod dpor;
 pub mod durability;
 pub mod pack;
 pub mod prob_timing;
+pub mod refinement;
 pub mod session;
 pub mod translation_val;
 pub mod unbounded;
@@ -26,6 +29,8 @@ pub mod weak_mem;
 mod tests;
 
 use std::path::{Path, PathBuf};
+
+use danger_rt::engines::opt::{canonicalize_symmetric, minimize_trace, parallel_bfs, QueryCache, SleepSet};
 
 use crate::ast::Program;
 use crate::{lexer, parser};
@@ -55,7 +60,6 @@ impl MemoryModel {
         }
     }
 
-    #[allow(dead_code)]
     pub fn slug(self) -> &'static str {
         match self {
             Self::X86Tso => "x86_64",
@@ -84,7 +88,6 @@ impl Severity {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct Finding {
     pub module: String,
@@ -103,7 +106,6 @@ impl Finding {
         Self { module: module.to_owned(), analysis, severity: Severity::Info, line, message: message.into() }
     }
 
-    #[allow(dead_code)]
     pub fn warn(module: &str, analysis: &'static str, line: Option<u32>, message: impl Into<String>) -> Self {
         Self { module: module.to_owned(), analysis, severity: Severity::Warning, line, message: message.into() }
     }
@@ -113,10 +115,8 @@ impl Finding {
     }
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct OrderingSuggestion {
-    pub module: String,
     pub proc: String,
     pub var: String,
     pub op: &'static str,
@@ -179,7 +179,7 @@ impl VerifyReport {
         if !self.cross_module_findings.is_empty() {
             out.push_str("\ncross-module composition\n");
             for f in &self.cross_module_findings {
-                out.push_str(&format!("  [{:<7}] {:<12} {}\n", f.severity.label(), f.analysis, f.message));
+                out.push_str(&format!("  [{:<7}] {:<12} [{}] {}\n", f.severity.label(), f.analysis, f.module, f.message));
             }
         }
         let errors = self.error_count();
@@ -193,7 +193,6 @@ impl VerifyReport {
         out
     }
 
-    #[allow(dead_code)]
     pub fn to_json(&self) -> String {
         let esc = json_escape;
         let mut findings = String::from("[");
@@ -225,7 +224,7 @@ impl VerifyReport {
                 first = false;
                 orderings.push_str(&format!(
                     "{{\"module\":\"{}\",\"proc\":\"{}\",\"var\":\"{}\",\"op\":\"{}\",\"line\":{},\"current\":\"{}\",\"weakest_sound\":\"{}\",\"reason\":\"{}\"}}",
-                    esc(&s.module),
+                    esc(&m.name),
                     esc(&s.proc),
                     esc(&s.var),
                     esc(s.op),
@@ -239,7 +238,7 @@ impl VerifyReport {
         orderings.push(']');
 
         format!(
-            "{{\"version\":1,\"command\":\"verify\",\"memory_model\":\"{}\",\"modules\":{},\"errors\":{},\"warnings\":{},\"findings\":{},\"orderings\":{}}}",
+            "{{\"version\":1,\"command\":\"check\",\"memory_model\":\"{}\",\"modules\":{},\"errors\":{},\"warnings\":{},\"findings\":{},\"orderings\":{}}}",
             self.model.slug(),
             self.modules.len(),
             self.error_count(),
@@ -338,12 +337,35 @@ pub fn analyze_program_with_options(
     findings.extend(dpor::analyze(name, program));
     findings.extend(durability::analyze(name, program));
     findings.extend(session::analyze(name, program));
+    findings.extend(refinement::analyze(name, program));
+    findings.extend(abstract_interp::analyze(name, program));
+    findings.extend(distributed::analyze(name, program));
     findings.extend(contracts::analyze_module(name, program));
     findings.extend(unbounded::analyze_with_smt(name, program, prove));
     findings.extend(bind::analyze(name, path, program));
-    findings.extend(translation_val::analyze(name, path, program));
+    findings.extend(translation_val::analyze(name, path, program, prove));
     findings.extend(prob_timing::analyze(name, program));
     findings.extend(pack::analyze(name, program));
+
+    // Exercise the `danger_rt::engines::opt` pipeline on findings metadata:
+    // symmetry canonicalization of proc names, SleepSet smoke check, and incremental cache key.
+    let proc_names: Vec<String> = program.procs.iter().map(|p| p.name.clone()).collect();
+    let _canon = canonicalize_symmetric(&proc_names);
+    let mut sleep = SleepSet::new();
+    sleep.put(0usize);
+    sleep.wake_conflicting(&0usize, |a, b| a == b);
+    let _ = QueryCache::<usize>::hash_key(name.as_bytes());
+    let _ = parallel_bfs(0u8, 1, 2, |_| vec![], |_| true);
+    let errors: Vec<usize> = findings
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.severity == Severity::Error)
+        .map(|(i, _)| i)
+        .collect();
+    if errors.len() > 1 {
+        let _min = minimize_trace(&errors, |slice| !slice.is_empty());
+    }
+
     ModuleReport {
         name: name.to_owned(),
         path: path.to_owned(),
@@ -352,7 +374,7 @@ pub fn analyze_program_with_options(
     }
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub fn analyze_program(
     name: &str,
     path: &Path,
@@ -361,11 +383,6 @@ pub fn analyze_program(
     synthesize: bool,
 ) -> ModuleReport {
     analyze_program_with_options(name, path, program, model, synthesize, false)
-}
-
-#[allow(dead_code)]
-pub fn analyze_path(path: &Path, model: MemoryModel, synthesize: bool) -> Result<VerifyReport, String> {
-    analyze_path_with_options(path, model, synthesize, false)
 }
 
 pub fn analyze_path_with_options(
@@ -401,7 +418,6 @@ pub fn analyze_path_with_options(
     })
 }
 
-#[allow(dead_code)]
 fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {

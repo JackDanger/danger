@@ -1,16 +1,56 @@
-//! Translation validation (Alive2-style) checking that `.dg` atomic memory orderings are at
-//! least as strong as—and agree with—the `Ordering::*` tokens in bound `.rs` files.
+//! Translation validation wired directly to `danger_rt::engines::tv_engine::validate_bv_equiv`
+//! (Z3 `QF_BV`) plus atomic `Ordering::*` strength checks against bound Rust files.
 
 use std::collections::HashSet;
 use std::path::Path;
+
+use danger_rt::engines::smt_induction::SmtResult;
+use danger_rt::engines::tv_engine::validate_bv_equiv;
 
 use crate::ast::{Ordering, Program};
 use crate::formal::bind::find_package_root;
 use crate::formal::weak_mem::collect_events;
 use crate::formal::Finding;
+use crate::lexer::render;
 
-pub fn analyze(module: &str, dg_path: &Path, program: &Program) -> Vec<Finding> {
+pub fn analyze(module: &str, dg_path: &Path, program: &Program, prove: bool) -> Vec<Finding> {
     let mut findings = Vec::new();
+
+    // Check `#[tv]` / `equiv(lhs, rhs)` style `guarantees` contracts using Z3 QF_BV when `--prove`.
+    if prove {
+        for c in &program.contracts {
+            if c.name.starts_with("tv_") {
+                let text = render(&c.expr);
+                if let Some((lhs, rhs)) = text.split_once("==") {
+                    let (lhs, rhs) = (lhs.trim(), rhs.trim());
+                    let smt_lhs = to_bv_smt(lhs);
+                    let smt_rhs = to_bv_smt(rhs);
+                    if let (Some(l), Some(r)) = (smt_lhs, smt_rhs) {
+                        match validate_bv_equiv(64, &["x"], &l, &r) {
+                            SmtResult::Proved => {
+                                findings.push(Finding::pass(
+                                    module,
+                                    "trans-val",
+                                    Some(c.line),
+                                    format!("BV equivalence `{}` proved via Z3 QF_BV", c.name),
+                                ));
+                            }
+                            SmtResult::Counterexample(_) => {
+                                findings.push(Finding::error(
+                                    module,
+                                    "trans-val",
+                                    Some(c.line),
+                                    format!("BV equivalence `{}` DISPROVED via Z3 QF_BV: `{lhs}` != `{rhs}`", c.name),
+                                ));
+                            }
+                            SmtResult::Unavailable => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     if program.bindings.is_empty() {
         return findings;
     }
@@ -74,7 +114,7 @@ pub fn analyze(module: &str, dg_path: &Path, program: &Program) -> Vec<Finding> 
                     "trans-val",
                     Some(binding.line),
                     format!(
-                        "`{rel_file}` uses stronger/extra ordering(s) [{}] not declared in `{module}` (potential weakening opportunity)",
+                        "`{rel_file}` uses extra ordering(s) [{}] not declared in `{module}`",
                         unmodeled.join(", ")
                     ),
                 ));
@@ -90,6 +130,26 @@ pub fn analyze(module: &str, dg_path: &Path, program: &Program) -> Vec<Finding> 
     }
 
     findings
+}
+
+fn to_bv_smt(expr: &str) -> Option<String> {
+    let parts: Vec<&str> = expr.split_whitespace().collect();
+    if parts.len() == 3 && parts[0] == "x" {
+        let n = parts[2].parse::<u64>().ok()?;
+        let op = match parts[1] {
+            "*" => "bvmul",
+            "<<" => "bvshl",
+            ">>" => "bvlshr",
+            "+" => "bvadd",
+            "-" => "bvsub",
+            "&" => "bvand",
+            "|" => "bvor",
+            "^" => "bvxor",
+            _ => return None,
+        };
+        return Some(format!("({op} x (_ bv{n} 64))"));
+    }
+    None
 }
 
 fn rank(o: Ordering) -> u8 {
