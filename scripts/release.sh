@@ -172,6 +172,13 @@ package() {
   cp -R -- "$mir_llvm/runtime" "$toolchain/mir-llvm/runtime"
   cp -- "$work/cargo/mir-llvm/$target/release/mir-llvm" "$toolchain/mir-llvm/target/release/mir-llvm"
 
+  local antt_root=$root/rattle/antt
+  if [ -x "$antt_root/target/release/antt" ] && [ -d "$antt_root/lib/native" ]; then
+    mkdir -p "$toolchain/antt/target/release"
+    install -m 755 "$antt_root/target/release/antt" "$toolchain/antt/target/release/antt"
+    cp -R -- "$antt_root/lib" "$toolchain/antt/lib"
+  fi
+
   if [ "$target" = x86_64-unknown-linux-gnu ]; then
     mkdir -p "$toolchain/bin" "$toolchain/proofs" "$toolchain/mir/$hash" "$toolchain/scripts"
     cp -RL -- "$debug_kit" "$toolchain/proofs/current"

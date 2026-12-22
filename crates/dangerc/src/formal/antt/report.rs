@@ -135,6 +135,7 @@ pub(super) fn check(
 }
 
 fn diagnostic(report: &Json, src: &Path, source: Source<'_>) -> Option<String> {
+    let mut found = Vec::new();
     for module in report.get("modules").array() {
         for decl in module.get("declaration_reports").array() {
             for error in decl.get("errors").array() {
@@ -154,13 +155,16 @@ fn diagnostic(report: &Json, src: &Path, source: Source<'_>) -> Option<String> {
                     }
                     Source::Project(dir) => format!("{}:{line}", dir.join(relative).display()),
                 };
-                return Some(format!(
+                found.push(format!(
                     "{location}: {}: {}",
                     error.get("kind").text(),
                     error.get("summary").text()
                 ));
             }
         }
+    }
+    if !found.is_empty() {
+        return Some(found.join("\n  "));
     }
     report
         .get("modules")

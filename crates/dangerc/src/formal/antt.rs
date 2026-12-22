@@ -288,7 +288,12 @@ impl Checker {
             let danger = env::var_os("DANGER_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../.."));
-            danger.join("rattle/antt")
+            let bundled = danger.join("lib/danger/toolchain/antt");
+            if bundled.is_dir() {
+                bundled
+            } else {
+                danger.join("rattle/antt")
+            }
         });
         let bin = if let Some(bin) = env::var_os("ANTT") {
             PathBuf::from(bin)
