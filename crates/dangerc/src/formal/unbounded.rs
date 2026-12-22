@@ -262,6 +262,9 @@ impl Obligation {
 fn query(words: &Words<'_>, predicate: &[Token]) -> Result<Obligation, String> {
     let unsupported = "expected a comparison between one atomic word (optionally masked) and a literal";
     let tokens = unparen(predicate);
+    if tokens.iter().any(|t| t.is("&&") || t.is("||")) {
+        return Err("compound predicates are unsupported by scalar induction".into());
+    }
     let i = tokens
         .iter()
         .position(|t| matches!(t.text.as_str(), "==" | "!=" | "<" | "<=" | ">" | ">="))

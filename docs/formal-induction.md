@@ -69,8 +69,8 @@ or incomplete output, and unsupported models leave the obligation unproved.
 `from_runtime_queries`, proves the rule for arbitrary concrete states,
 actions and projections onto a word. Assuming the initial condition admits
 the start, every concrete step is covered by T, and neither query has a
-witness, the predicate holds after every finite run. The Rust translation and Z3's answers are trusted inputs
-to that theorem. Run `proofs/check.sh` for the theorem and
+witness, the predicate holds after every finite run. The Rust translation
+and Z3's answers are trusted inputs to that theorem. Run `proofs/check.sh` for the theorem and
 `cargo test -p dangerc formal::` with Z3 available for the translation
 and live solver checks.
 

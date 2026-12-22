@@ -194,7 +194,7 @@ fn e2e_smt_induction_pass_and_fail() {
     for (name, initial, body, predicate, expected) in [
         ("wrap", 1, "fetch x += 1;", "x >= 1", "induction step"),
         ("hidden", 1, "fetch x += 0; cas x: 2 => 0;", "x >= 1", "induction step"),
-        ("suffix", 0, "fetch x += 1;", "x >= 0 && x != 2", "literal"),
+        ("suffix", 0, "fetch x += 1;", "x >= 0 && x != 2", "compound predicates"),
     ] {
         let source = format!(
             "shared x: u8 = {initial}; proc worker {{ {body} }} invariant bad: {predicate}; expect [] => pass;"
