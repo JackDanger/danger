@@ -74,6 +74,7 @@ run time for `is_x86_feature_detected!` and `is_aarch64_feature_detected!`.
 | `_mm_loadu_ps`, `_mm_storeu_ps` | `sse` | IR: `load`, `store` of `<4 x float>`, `align 1` |
 | `_mm_load_si128`, `_mm_store_si128` | `sse2` | IR: `<2 x i64>`, `align 16` |
 | `_mm_loadu_si128`, `_mm_storeu_si128` | `sse2` | IR: `<2 x i64>`, `align 1` |
+| `_mm_lddqu_si128` | `sse3` | IR: `load` of `<2 x i64>`, `align 1` |
 | `_mm_storel_epi64` | `sse2` | IR: `store` of lane 0 as `i64`, `align 1` |
 | `_mm_setzero_si128`, `_mm_set1_epi8/16/32`, `_mm_set1_epi64x`, `_mm_set_epi64x`, `_mm_set_epi32`, `_mm_setr_epi32`, `_mm_set_epi8`, `_mm_setr_epi8` | `sse2` | IR: `insertelement`, or a constant vector. `set` lists the highest lane first, `setr` the lowest |
 | `_mm_cvtsi32_si128`, `_mm_cvtsi64_si128` | `sse2` | IR: `insertelement` into zero, lane 0 |
@@ -108,6 +109,7 @@ run time for `is_x86_feature_detected!` and `is_aarch64_feature_detected!`.
 | `_mm256_movemask_pd` | `avx` | `llvm.x86.avx.movmsk.pd.256` |
 | `_mm256_cvtps_pd`, `_mm256_cvtpd_ps` | `avx` | IR: `fpext`, `fptrunc` |
 | `_mm256_loadu_si256`, `_mm256_storeu_si256` | `avx` | IR: `<4 x i64>`, `align 1` |
+| `_mm256_lddqu_si256` | `avx` | IR: `load` of `<4 x i64>`, `align 1` |
 | `_mm256_setzero_si256`, `_mm256_set1_epi8/16/32`, `_mm256_set1_epi64x`, `_mm256_set_epi64x`, `_mm256_set_epi32`, `_mm256_setr_epi32`, `_mm256_set_epi8`, `_mm256_setr_epi8`, `_mm256_set_m128i` | `avx` | IR: as the 128-bit ones |
 | `_mm256_castsi128_si256` | `avx` | IR: `shufflevector`; the upper half is undefined in Rust, and zero is a correct choice |
 | `_mm256_castsi256_si128` | `avx` | IR: `shufflevector`, the lower half |

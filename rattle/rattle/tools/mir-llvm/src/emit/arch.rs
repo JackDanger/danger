@@ -31,6 +31,7 @@ static ROWS: &[Row] = &[
     x86("_mm_storeu_ps", "pv", &[]),
     x86("_mm_load_si128", "p", &[]),
     x86("_mm_loadu_si128", "p", &[]),
+    x86("_mm_lddqu_si128", "p", &[]),
     x86("_mm_store_si128", "pv", &[]),
     x86("_mm_storeu_si128", "pv", &[]),
     x86("_mm_storel_epi64", "pv", &[]),
@@ -100,6 +101,7 @@ static ROWS: &[Row] = &[
     x86("_mm256_cvtps_pd", "v", &[]),
     x86("_mm256_cvtpd_ps", "v", &[]),
     x86("_mm256_loadu_si256", "p", &[]),
+    x86("_mm256_lddqu_si256", "p", &[]),
     x86("_mm256_storeu_si256", "pv", &[]),
     x86("_mm256_setzero_si256", "", &[]),
     x86("_mm256_set1_epi8", "b", &[]),
@@ -547,7 +549,7 @@ fn x86_body(name: &str, c: &mut Code) -> Result<Out> {
             let pointer = c.args[0].clone();
             Out::Vector(Q2.into(), c.op(format!("load {Q2}, ptr {pointer}, align 16")))
         }
-        "_mm_loadu_si128" => Out::Vector(Q2.into(), c.load(0, Q2)),
+        "_mm_loadu_si128" | "_mm_lddqu_si128" => Out::Vector(Q2.into(), c.load(0, Q2)),
         "_mm_store_si128" => {
             let a = c.load(1, Q2);
             c.store(0, Q2, &a, 16);
@@ -711,7 +713,7 @@ fn x86_body(name: &str, c: &mut Code) -> Result<Out> {
             Out::Nothing
         }
         "_mm256_loadu_pd" => Out::Vector(PD4.into(), c.load(0, PD4)),
-        "_mm256_loadu_si256" => Out::Vector(Q4.into(), c.load(0, Q4)),
+        "_mm256_loadu_si256" | "_mm256_lddqu_si256" => Out::Vector(Q4.into(), c.load(0, Q4)),
         "_mm256_min_pd" => {
             let (a, b) = (c.load(0, PD4), c.load(1, PD4));
             let less = c.op(format!("fcmp olt {PD4} {a}, {b}"));
