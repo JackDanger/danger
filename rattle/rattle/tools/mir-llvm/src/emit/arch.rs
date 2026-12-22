@@ -173,12 +173,15 @@ static ROWS: &[Row] = &[
     arm("vdupq_n_u32", "w", &[]),
     arm("vdupq_n_u64", "q", &[]),
     arm("vceqq_u8", "vv", &[]),
+    arm("vceqzq_u8", "v", &[]),
     arm("vcgtq_u8", "vv", &[]),
+    arm("vcgtq_u64", "vv", &[]),
     arm("vcltq_u8", "vv", &[]),
     arm("vandq_u8", "vv", &[]),
     arm("vorrq_u8", "vv", &[]),
     arm("veorq_u8", "vv", &[]),
     arm("vbicq_u8", "vv", &[]),
+    arm("vbslq_u32", "vvv", &[]),
     arm("vandq_u64", "vv", &[]),
     arm("vorrq_u64", "vv", &[]),
     arm("veorq_u64", "vv", &[]),
@@ -186,6 +189,7 @@ static ROWS: &[Row] = &[
     arm("vsubq_u8", "vv", &[]),
     arm("vaddq_u32", "vv", &[]),
     arm("vaddq_u64", "vv", &[]),
+    arm("vaddlv_u8", "v", &[]),
     arm("vmaxvq_u8", "v", &[]),
     arm("vminvq_u8", "v", &[]),
     arm("vpmaxq_u8", "vv", &["neon"]),
@@ -201,6 +205,8 @@ static ROWS: &[Row] = &[
     arm("vreinterpretq_u32_u8", "v", &[]),
     arm("vreinterpretq_u8_u64", "v", &[]),
     arm("vreinterpretq_u64_u8", "v", &[]),
+    arm("vreinterpretq_u32_u64", "v", &[]),
+    arm("vreinterpretq_u64_u32", "v", &[]),
     arm("vreinterpretq_u8_p128", "v", &[]),
     arm("vreinterpret_u64_u8", "v", &[]),
     arm("vgetq_lane_u8", "vI", &[]),
@@ -209,6 +215,8 @@ static ROWS: &[Row] = &[
     arm("vgetq_lane_u64", "vI", &[]),
     arm("vget_lane_u64", "vI", &[]),
     arm("vget_low_u8", "v", &[]),
+    arm("vzip1q_u32", "vv", &[]),
+    arm("vzip2q_u32", "vv", &[]),
     arm("vget_high_u8", "v", &[]),
     arm("vextq_u8", "vvI", &[]),
     arm("vmull_p64", "qq", &["aes"]),
@@ -770,7 +778,13 @@ fn arm_body(name: &str, c: &mut Code) -> Result<Out> {
         "vdupq_n_u32" => c.splat(D4, &c.args[0].clone()),
         "vdupq_n_u64" => c.splat(Q2, &c.args[0].clone()),
         "vceqq_u8" => c.compare("eq", V16),
+        "vceqzq_u8" => {
+            let a = c.load(0, V16);
+            let eq = c.op(format!("icmp eq {V16} {a}, zeroinitializer"));
+            Out::Vector(V16.into(), c.op(format!("sext <16 x i1> {eq} to {V16}")))
+        }
         "vcgtq_u8" => c.compare("ugt", V16),
+        "vcgtq_u64" => c.compare("ugt", Q2),
         "vcltq_u8" => c.compare("ult", V16),
         "vandq_u8" => c.binary("and", V16),
         "vorrq_u8" => c.binary("or", V16),
@@ -783,10 +797,21 @@ fn arm_body(name: &str, c: &mut Code) -> Result<Out> {
             let inverted = c.op(format!("xor {V16} {b}, {}", same_lanes(V16, "-1")));
             Out::Vector(V16.into(), c.op(format!("and {V16} {a}, {inverted}")))
         }
+        "vbslq_u32" => {
+            let (mask, a, b) = (c.load(0, D4), c.load(1, D4), c.load(2, D4));
+            let diff = c.op(format!("xor {D4} {a}, {b}"));
+            let selected = c.op(format!("and {D4} {mask}, {diff}"));
+            Out::Vector(D4.into(), c.op(format!("xor {D4} {b}, {selected}")))
+        }
         "vaddq_u8" => c.binary("add", V16),
         "vsubq_u8" => c.binary("sub", V16),
         "vaddq_u32" => c.binary("add", D4),
         "vaddq_u64" => c.binary("add", Q2),
+        "vaddlv_u8" => {
+            let a = c.load(0, "<8 x i8>");
+            let wide = c.op(format!("zext <8 x i8> {a} to {W8}"));
+            Out::Scalar(Ty::Int(IntTy::U16), c.call("i16", "llvm.vector.reduce.add.v8i16", &[(W8, &wide)]))
+        }
         "vmaxvq_u8" | "vminvq_u8" => {
             let a = c.load(0, V16);
             let function = if name == "vmaxvq_u8" { "llvm.vector.reduce.umax.v16i8" } else { "llvm.vector.reduce.umin.v16i8" };
@@ -828,6 +853,11 @@ fn arm_body(name: &str, c: &mut Code) -> Result<Out> {
         "vget_lane_u64" => c.extract("<1 x i64>", 0, Ty::Int(IntTy::U64)),
         "vget_low_u8" => c.shuffle(V16, "<8 x i8>", None, 0..8),
         "vget_high_u8" => c.shuffle(V16, "<8 x i8>", None, 8..16),
+        "vzip1q_u32" | "vzip2q_u32" => {
+            let start = if name == "vzip1q_u32" { 0 } else { 2 };
+            let b = c.load(1, D4);
+            c.shuffle(D4, D4, Some(&b), [0, 4, 1, 5].into_iter().map(|i| i + start))
+        }
         "vextq_u8" => {
             let start = c.imm & 15;
             let b = c.load(1, V16);

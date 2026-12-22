@@ -95,6 +95,17 @@ added:
 - `noalias` on slice parameters (see "Calls and ABI"), which rests on Rust's aliasing rules rather
   than on MIR's semantics
 
+## ARM vector operations
+
+The [NEON table](../rattle/rattle/library/core/src/arch/README.md#aarch64)
+lists the AArch64 intrinsics the compiler lowers directly. The portable
+bodies and LLVM lowering of `vbslq_u32` select each bit independently.
+`vaddlv_u8` widens before it sums. In [NeonMasks.antt](../proofs/src/NeonMasks.antt),
+`select_bit` checks the mask identity and `sum_fits` bounds the widened sum.
+The [differential program](../rattle/rattle/tests/dialect/neon/src/main.rs)
+checks mixed masks, unsigned comparisons across the sign bit, lane order
+and both directions of the 32-bit and 64-bit reinterpretation.
+
 ## Fixed-size array loops
 
 `IntoIter<T, N>` owns a window in an array. Its

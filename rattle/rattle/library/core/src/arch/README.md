@@ -153,8 +153,12 @@ start already walks, or `is_aarch64_feature_detected!` answers false.
 | `vld1q_u8/u16/u32/u64`, `vst1q_u8/u16/u32/u64` | `neon` | IR: `load`, `store` of `<16 x i8>`, `<8 x i16>`, `<4 x i32>`, `<2 x i64>`, `align 1` |
 | `vdupq_n_u8/u16/u32/u64` | `neon` | IR: a splat |
 | `vceqq_u8`, `vcgtq_u8`, `vcltq_u8` | `neon` | IR: `icmp eq`, `ugt`, `ult`, then `sext` |
+| `vceqzq_u8`, `vcgtq_u64` | `neon` | Compare with zero or compare unsigned 64-bit lanes, then sign-extend the mask |
+| `vbslq_u32(mask, a, b)` | `neon` | Select bits with `b ^ (mask & (a ^ b))` |
 | `vandq_u8/u64`, `vorrq_u8/u64`, `veorq_u8/u64`, `vbicq_u8(a, b)` | `neon` | IR: `and`, `or`, `xor`; `and a, (xor b, -1)` |
 | `vaddq_u8/u32/u64`, `vsubq_u8` | `neon` | IR: `add`, `sub` |
+| `vaddlv_u8` | `neon` | Zero-extend all eight lanes to 16 bits before `llvm.vector.reduce.add.v8i16` |
+| `vzip1q_u32`, `vzip2q_u32` | `neon` | Interleave the low or high pair of lanes with `shufflevector` |
 | `vmaxvq_u8`, `vminvq_u8` | `neon` | `llvm.vector.reduce.umax.v16i8`, `llvm.vector.reduce.umin.v16i8` |
 | `vpmaxq_u8` | `neon` | `llvm.aarch64.neon.umaxp.v16i8` |
 | `vqtbl1q_u8` | `neon` | `llvm.aarch64.neon.tbl1.v16i8`; an index of 16 or more gives 0 |

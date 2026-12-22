@@ -82,9 +82,51 @@ fn shuffled() -> bool {
     out[..] == expected_out[..] && joined[..] == expected_joined[..]
 }
 
+// Use the same source with rustc, Rattle and MIR-LLVM. Keep the operands
+// opaque so this exercises code generation even in optimized builds.
+fn masks_and_pairs() {
+    unsafe {
+        let bytes = black_box([0, 1, 0, 128, 255, 0, 17, 0, 255, 255, 255, 255, 255, 255, 255, 255]);
+        let v = vld1q_u8(bytes.as_ptr());
+        assert_eq!(vaddlv_u8(vget_high_u8(v)), 2040);
+        assert_eq!(vaddlv_u8(vget_low_u8(v)), 401);
+        let mut eq = [0u8; 16];
+        vst1q_u8(eq.as_mut_ptr(), vceqzq_u8(v));
+        for i in 0..16 {
+            assert_eq!(eq[i], if bytes[i] == 0 { 255 } else { 0 });
+        }
+
+        let a = vld1q_u32(black_box(&[10, 11, 12, 13]).as_ptr());
+        let b = vld1q_u32(black_box(&[20, 21, 22, 23]).as_ptr());
+        let mut out = [0u32; 4];
+        vst1q_u32(out.as_mut_ptr(), vzip1q_u32(a, b));
+        assert_eq!(out, [10, 20, 11, 21]);
+        vst1q_u32(out.as_mut_ptr(), vzip2q_u32(a, b));
+        assert_eq!(out, [12, 22, 13, 23]);
+        let masks = black_box([0, u32::MAX, 0x5555_5555, 0xaaaa_aaaa]);
+        vst1q_u32(out.as_mut_ptr(), vbslq_u32(vld1q_u32(masks.as_ptr()), a, b));
+        for i in 0..4 {
+            assert_eq!(out[i], ((10 + i as u32) & masks[i]) | ((20 + i as u32) & !masks[i]));
+        }
+
+        let x = vld1q_u64(black_box(&[1u64 << 63, 17]).as_ptr());
+        let y = vld1q_u64(black_box(&[u64::MAX >> 1, 17]).as_ptr());
+        let mut cmp = [0u64; 2];
+        vst1q_u64(cmp.as_mut_ptr(), vcgtq_u64(x, y));
+        assert_eq!(cmp, [u64::MAX, 0]);
+        vst1q_u64(cmp.as_mut_ptr(), vcgtq_u64(y, x));
+        assert_eq!(cmp, [0, 0]);
+        vst1q_u32(out.as_mut_ptr(), vreinterpretq_u32_u64(x));
+        assert_eq!(out, [0, 1 << 31, 17, 0]);
+        vst1q_u64(cmp.as_mut_ptr(), vreinterpretq_u64_u32(a));
+        assert_eq!(cmp, [10 | (11 << 32), 12 | (13 << 32)]);
+    }
+}
+
 fn main() {
+    masks_and_pairs();
     let data: Vec<u8> = (0..300u32).map(|i| (i.wrapping_mul(2654435761) >> 24) as u8 | 0x80).collect();
-    let neon = is_aarch64_feature_detected!("neon");
+    let neon = std::arch::is_aarch64_feature_detected!("neon");
     let mut checked = 0u32;
     for start in 0..17 {
         for length in 0..(data.len() - start) {
