@@ -38,6 +38,26 @@ invariant count_ok: {invariant};
 """
 
 
+def ring(rounds):
+    return f"""param ROUNDS: u64 = {rounds:_};
+shared count: u64 = 0;
+proc worker {{
+    loop {{
+        let mut n: u64 = 0;
+        while n < ROUNDS {{
+            fetch count += 1;
+            n += 1;
+        }}
+        store count = 0;
+    }}
+}}
+invariant count_ok: count <= ROUNDS;
+property visits: always eventually count == ROUNDS;
+property resets: count == ROUNDS leads_to count == 0;
+expect [] => pass;
+"""
+
+
 def run(cli, source, scratch, fine, total, transitions, liveness, limit=None, memory=None, no_disk=False):
     env = os.environ.copy()
     # Resolve against the caller before changing to the generated model's directory.
@@ -95,7 +115,8 @@ def run(cli, source, scratch, fine, total, transitions, liveness, limit=None, me
     if memory is not None and spilled != (not no_disk):
         raise RuntimeError(f"{command} unexpected spill behavior: {data}")
     if liveness and passed:
-        for name in ("finishes", "stable"):
+        names = ("visits", "resets") if source.stem == "ring" else ("finishes", "stable")
+        for name in names:
             if f"liveness `{name}` holds" not in data["stdout"]:
                 raise RuntimeError(f"{name} missing from successful check: {data}")
         if source.stem == "square" and memory and "storing liveness edges" not in data["stderr"]:
@@ -110,12 +131,13 @@ def measure(args, cli, folder):
     if args.large:
         probes.append(("long", 50_000_001, 1))
     if args.cycle:
-        probes.append(("tail", 50_000_001 if args.large else 2_000_001, 1))
+        probes.extend((case, 50_000_001 if args.large else 2_000_001, 1) for case in ("tail", "ring"))
     for name, rounds, workers in probes:
         cycle = name == "tail"
-        liveness = args.liveness or cycle
+        liveness = args.liveness or cycle or name == "ring"
         source = folder / f"{name}.dg"
-        source.write_text(model(rounds, workers, liveness, cycle), encoding="utf-8")
+        code = ring(rounds) if name == "ring" else model(rounds, workers, liveness, cycle)
+        source.write_text(code, encoding="utf-8")
         # Each worker has its initial position, one per increment, and done.
         width = rounds + 2
         total = width ** workers
@@ -123,6 +145,8 @@ def measure(args, cli, folder):
         if cycle:
             # The loop loads the final count and then repeats in place.
             total = transitions = rounds + 3
+        if name == "ring":
+            transitions = total  # One outgoing transition per state.
         common = (cli, source, scratch, args.fine, total, transitions, liveness)
         # Compile this model outside the timed runs. Verify the cutoff too.
         run(*common, limit=1)
@@ -155,7 +179,7 @@ def main():
     parser.add_argument("--work-dir", type=Path, help="parent for the private build and scratch directories")
     parser.add_argument("--large", action="store_true", help="include a 50,000,003-state chain")
     parser.add_argument("--liveness", action="store_true", help="check eventual completion and persistence")
-    parser.add_argument("--cycle", action="store_true", help="also check a chain ending in a perpetual loop")
+    parser.add_argument("--cycle", action="store_true", help="also check a terminal loop and a repeating counter")
     parser.add_argument("--fine", action="store_true", help="check with fine atomicity")
     parser.add_argument("--repeat", type=int, default=1, help="timed runs per case (default: 1)")
     parser.add_argument("--json", action="store_true", help="emit all verified samples as JSON")
