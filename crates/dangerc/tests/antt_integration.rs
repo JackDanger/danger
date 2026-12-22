@@ -82,3 +82,40 @@ fn antt_failing_proof_maps_diagnostic_back_to_dg_line() {
         "expected diagnostic mapped back to `{expected_loc}`, got:\n{txt}"
     );
 }
+
+#[test]
+fn antt_checks_project_proofs_src_and_catches_broken_antt_file() {
+    let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("danger_antt_proj_{}_{}", std::process::id(), id));
+    let proofs_src = dir.join("proofs").join("src");
+    fs::create_dir_all(&proofs_src).unwrap();
+    let cache = dir.join("cache");
+
+    // Valid .dg file with a broken hand-written proof in proofs/src/Broken.antt.
+    let dg_path = dir.join("model.dg");
+    fs::write(
+        &dg_path,
+        "shared seq: u64 = 0;\nproc worker {\n    fetch seq += 1;\n}\ninvariant seq_nonneg: seq >= 0;\n",
+    )
+    .unwrap();
+    fs::write(proofs_src.join("Lib.antt"), "pub mod Broken\n").unwrap();
+    fs::write(
+        proofs_src.join("Broken.antt"),
+        "from Prim.Native.Nat use ℕ\npub bad : ℕ → ℕ\nbad n = \"nope\"\n",
+    )
+    .unwrap();
+
+    let out = run_check(&dg_path, &cache);
+    let txt = combined(&out);
+    if txt.contains("skipped AnTT") {
+        return;
+    }
+    assert!(
+        !out.status.success(),
+        "expected broken proofs/src/Broken.antt to fail danger check, got:\n{txt}"
+    );
+    assert!(
+        txt.contains("Broken.antt") || txt.contains("AnTT proof failed"),
+        "expected Broken.antt failure diagnostic, got:\n{txt}"
+    );
+}
