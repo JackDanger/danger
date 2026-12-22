@@ -49,6 +49,7 @@ struct Invocation {
     list: bool,
     json: bool,
     verbose: bool,
+    watch: bool,
     on_host: bool,
     rattle_deps: bool,
     backend: Option<Backend>,
@@ -113,6 +114,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         list: false,
         json: false,
         verbose: false,
+        watch: false,
         on_host: false,
         rattle_deps: false,
         backend: None,
@@ -143,6 +145,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
             "--quick" => invocation.quick = true,
             "--list" => invocation.list = true,
             "--verbose" => invocation.verbose = true,
+            "--watch" => invocation.watch = true,
             "--json" => invocation.json = true,
             "--on-host" => invocation.on_host = true,
             "--backend" => invocation.backend = Some(Backend::parse(&args.next().ok_or("--backend takes a name")?)?),
@@ -438,7 +441,11 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
         "build" | "run" => {}
         other => return Err(format!("danger {other} reads a .dg file; a Cargo package takes build, run, check or test")),
     }
-    let backend = invocation.backend.unwrap_or(Backend::Rustc);
+    let backend = invocation.backend.unwrap_or(if invocation.watch {
+        Backend::Rattle
+    } else {
+        Backend::Rustc
+    });
     let verdict = invocation.verdict.unwrap_or(false);
     if verdict && backend == Backend::Rustc {
         return Err("rustc gives no verdict: --verdict needs --backend llvm, --backend rattle-o3, or --backend rattle".to_string());
@@ -475,6 +482,10 @@ fn drive_cargo(invocation: &Invocation, manifest: PathBuf) -> Result<ExitCode, S
         output: invocation.output.clone(),
         selection: invocation.selection.clone(),
     };
+    if invocation.watch {
+        cargo::watch(&request, invocation.verbose)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let on_host = invocation.on_host.then_some(invocation.passthrough.as_slice());
     let executable = match cargo::build(&request, on_host, invocation.verbose)? {
         cargo::Product::Library => {
@@ -641,6 +652,7 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
     }
     let backend = match invocation.backend {
         Some(b) => b,
+        None if invocation.watch => Backend::Rattle,
         None if direct.is_rattle => {
             if invocation.target == Some(Target::Aarch64) && !backend::BuildHost::is_local() {
                 Backend::Llvm
@@ -659,7 +671,11 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
         return Err("--target-cpu with Rattle sources needs --backend llvm".into());
     }
     let target = invocation.target.unwrap_or_else(|| backend::default_target(backend));
-    let verdict = invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release));
+    let verdict = if invocation.watch {
+        false
+    } else {
+        invocation.verdict.unwrap_or_else(|| backend::verdict_by_default(backend, target, invocation.release))
+    };
     if library && backend != Backend::Rustc && (invocation.output.is_some() || invocation.target_cpu.is_some()) {
         return Err("Rattle library checks do not link native code. Omit --output and --target-cpu.".into());
     }
@@ -703,6 +719,13 @@ fn drive_direct_source(invocation: &Invocation, mut direct: DirectSource) -> Res
         return cargo::rattle::build(invocation, &build, library);
     }
     let edition = invocation.edition.as_deref().unwrap_or("2021");
+    if invocation.watch {
+        if library {
+            return Err("--watch on a standalone file builds an executable; for libraries use a Cargo project (`danger build --watch --lib`)".into());
+        }
+        build.watch_local_rattle(edition)?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if invocation.command == "check" && invocation.json {
         let output = build.type_check_output(edition, options)?;
         return Ok(cli::report::type_check(invocation, backend, library, &direct.source, output));

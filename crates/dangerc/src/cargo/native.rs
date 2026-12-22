@@ -158,6 +158,7 @@ fn danger_options(
             "-p" => "--package",
             "-v" => "--verbose",
             "-o" => "--output",
+            "-w" => "--watch",
             other => other,
         };
         if !matches!(flag, "--features" | "--variant") && !seen.insert(flag.to_owned()) {
@@ -213,6 +214,7 @@ fn danger_options(
             | "--on-host"
             | "--rattle-deps"
             | "--verbose"
+            | "--watch"
             | "--json"
             | "--fine"
             | "--optimize"
@@ -371,7 +373,7 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
                 continue;
             }
             "--unproved" | "--verdict" | "--trust-deps" | "--target-cpu" | "--variant"
-            | "--model" | "-o" | "--output" | "--module" | "--explorer" | "--spec" | "--fine"
+            | "--model" | "-o" | "--output" | "-w" | "--watch" | "--module" | "--explorer" | "--spec" | "--fine"
             | "--quick" | "--list" | "--max-states" | "--no-liveness" | "--edition" | "--json"
             | "--on-host" | "--rattle-deps" | "--arch" | "--memory-model" | "--strict"
             | "--optimize" | "--synthesize-orderings" => {

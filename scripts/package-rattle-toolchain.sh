@@ -33,6 +33,7 @@ Optional:
   --output DIR              Output directory (default: current directory)
   --git-rev REV             Git revision recorded in manifest.txt
   --no-strip                Do not strip debug symbols from mir-llvm
+  --no-stdlib-built         Do not prebuild stdlib-built/debug into the archive
   -h, --help                Show this message"
 
 fail() { echo "package-rattle-toolchain.sh: $*" >&2; exit 1; }
@@ -46,6 +47,7 @@ target=
 output=.
 git_rev=
 strip_mir_llvm=1
+bundle_stdlib_built=1
 
 while [ $# -gt 0 ]; do
   case $1 in
@@ -58,6 +60,7 @@ while [ $# -gt 0 ]; do
     --output) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; output=$2; shift 2 ;;
     --git-rev) [ $# -ge 2 ] || { echo "$usage" >&2; exit 2; }; git_rev=$2; shift 2 ;;
     --no-strip) strip_mir_llvm=; shift ;;
+    --no-stdlib-built) bundle_stdlib_built=; shift ;;
     -h|--help) echo "$usage"; exit 0 ;;
     *) echo "error: unknown option \`$1\`" >&2; echo "$usage" >&2; exit 2 ;;
   esac
@@ -233,6 +236,87 @@ if [ -d "$library_root/third_party" ]; then
   done
 fi
 
+# 2b. Prebuild stdlib-built/debug when running natively on the target host so a fresh
+#     `danger toolchain install` gets instant (~0.3s) first incremental builds without
+#     waiting for the one-time stdlib compilation.
+if [ -n "$bundle_stdlib_built" ]; then
+  host_os=$(uname -s)
+  host_arch=$(uname -m)
+  native_stdlib_target=
+  is_arm64_stdlib=
+  if [[ $target == aarch64-apple-darwin && $host_os == Darwin && $host_arch == arm64 ]]; then
+    native_stdlib_target="arm64-macos"
+    is_arm64_stdlib=1
+  elif [[ $target == x86_64-unknown-linux-gnu && $host_os == Linux && $host_arch == x86_64 ]]; then
+    native_stdlib_target="x86_64-linux"
+    is_arm64_stdlib=
+  elif [[ $target == aarch64-unknown-linux-gnu && $host_os == Linux && ( $host_arch == aarch64 || $host_arch == arm64 ) ]]; then
+    native_stdlib_target="aarch64-linux"
+    is_arm64_stdlib=1
+  fi
+  if [ -n "$native_stdlib_target" ]; then
+    sb_out="$stage/stdlib-built/debug"
+    mkdir -p "$sb_out"
+    stdlib_list="core,os,access,heap,global,alloc,std"
+    build_sb_crate() {
+      local name=$1; shift
+      local root="$stage/rattle/library/$name/src/lib.rt"
+      local common=(--library-crates "$stdlib_list" --crate-name "$name")
+      if [ "$native_stdlib_target" != "x86_64-linux" ]; then
+        common+=(--target "$native_stdlib_target")
+      fi
+      local dep
+      for dep in "$@"; do
+        common+=(--interface "$sb_out/$dep.rti" --codegen-interface "$sb_out/$dep.rtc")
+      done
+      "$stage/bin/rattle" interface "${common[@]}" \
+        --output "$sb_out/$name.rti" --codegen-output "$sb_out/$name.rtc" "$root" \
+        || fail "failed to prebuild stdlib interface $name"
+      if [ -n "$is_arm64_stdlib" ]; then
+        "$stage/bin/rattle" bodies "${common[@]}" \
+          --output "$sb_out/$name.rtb" "$root" \
+          || fail "failed to prebuild stdlib bodies $name"
+      else
+        "$stage/bin/rattle" bodies "${common[@]}" \
+          --output "$sb_out/$name.rtb" --export-output "$sb_out/$name.rtg" "$root" \
+          || fail "failed to prebuild stdlib bodies $name"
+        local obj_deps=()
+        for dep in "$@"; do obj_deps+=("$sb_out/$dep.rtg"); done
+        "$stage/bin/rattle" object --library-crates "$stdlib_list" --crate-name "$name" \
+          --output "$sb_out/$name.rts" "$sb_out/$name.rtb" "${obj_deps[@]}" \
+          || fail "failed to prebuild stdlib object $name"
+        ln -sf "$name.rts" "$sb_out/$name.rto"
+      fi
+    }
+    echo "package-rattle-toolchain.sh: prebuilding stdlib-built/debug for $native_stdlib_target..." >&2
+    build_sb_crate core
+    build_sb_crate os core & pid_os=$!
+    build_sb_crate global core & pid_global=$!
+    wait "$pid_os" && wait "$pid_global"
+    build_sb_crate access core os & pid_access=$!
+    build_sb_crate alloc core global & pid_alloc=$!
+    wait "$pid_access" && wait "$pid_alloc"
+    build_sb_crate heap core access os
+    build_sb_crate std core access alloc global heap os
+    # Compute the exact content-based SHA-256 expected by `daemon::stdlib_content_sha256`.
+    content_manifest="$work/stdlib-content-manifest.txt"
+    {
+      printf 'stdlib-content-v1\ntarget=%s\nrelease=false\nrattle=%s\n' \
+        "$native_stdlib_target" "$rattle_sha256"
+      (
+        cd "$stage/rattle/library"
+        for crate in core os access heap global alloc std; do
+          find "$crate/src" -type f \( -name '*.rt' -o -name '*.rs' \)
+        done | LC_ALL=C sort
+      ) | while IFS= read -r rel; do
+        printf '%s=%s\n' "$rel" "$(hash256 "$stage/rattle/library/$rel")"
+      done
+    } > "$content_manifest"
+    hash256 "$content_manifest" > "$sb_out/.content-sha256"
+    printf 'ok\n' > "$sb_out/.complete"
+  fi
+fi
+
 # 3. Optional mir-llvm binary, driver scripts, and runtime.
 mir_llvm_sha256=none
 if [ -n "$mir_llvm" ]; then
@@ -329,6 +413,7 @@ sha_path="$archive_path.sha256"
 
 # Collect top-level entries explicitly so archives have no leading "./".
 entries=(bin manifest.txt rattle share)
+[ -d "$stage/stdlib-built" ] && entries+=(stdlib-built)
 [ -d "$stage/mir-llvm" ] && entries+=(mir-llvm)
 
 if tar --version 2>/dev/null | grep -qi 'GNU tar'; then

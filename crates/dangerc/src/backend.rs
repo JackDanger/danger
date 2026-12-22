@@ -196,11 +196,29 @@ impl Build<'_> {
         Ok(())
     }
 
-    fn try_compile_local_rattle(&self, edition: &str) -> Result<bool, String> {
+    pub fn watch_local_rattle(&self, edition: &str) -> Result<(), String> {
+        if self.backend != Backend::Rattle {
+            return Err("--watch requires --backend rattle".into());
+        }
+        if self.verdict {
+            return Err("--watch does not support --verdict (pass --unproved)".into());
+        }
         let host = BuildHost::choose()?;
         let Some(tc) = host.local_toolchain() else {
-            return Ok(false);
+            return Err(
+                "--watch requires a local Rattle toolchain. Install one with `danger toolchain install`."
+                    .into(),
+            );
         };
+        let (spec, _canonical, _stdlib_key) = self.build_local_rattle_spec(&tc, edition)?;
+        crate::daemon::run_watch(&spec, None, false, None)
+    }
+
+    fn build_local_rattle_spec(
+        &self,
+        tc: &LocalToolchain,
+        edition: &str,
+    ) -> Result<(crate::daemon::DirectRattleSpec, PathBuf, String), String> {
         for variant in self.variants {
             validate_feature_name("variant", variant)?;
         }
@@ -209,7 +227,7 @@ impl Build<'_> {
             .canonicalize()
             .unwrap_or_else(|_| self.source.to_path_buf());
         let (stdlib_key, stdlib_specs) =
-            crate::daemon::ensure_stdlib_built(&tc, self.target, self.release)?;
+            crate::daemon::ensure_stdlib_built(tc, self.target, self.release)?;
         let mut extra_options = Vec::new();
         if canonical.extension().and_then(|e| e.to_str()) == Some("rs") {
             extra_options.push("--edition".to_string());
@@ -228,6 +246,26 @@ impl Build<'_> {
             self.crate_name,
             canonical.display()
         )];
+        let spec = crate::daemon::DirectRattleSpec {
+            rattle: tc.rattle.clone(),
+            backend: self.backend,
+            target: self.target,
+            crate_name: self.crate_name.to_string(),
+            output: self.output.to_path_buf(),
+            stdlib_specs,
+            user_specs,
+            extra_options,
+            work_dir: None,
+        };
+        Ok((spec, canonical, stdlib_key))
+    }
+
+    fn try_compile_local_rattle(&self, edition: &str) -> Result<bool, String> {
+        let host = BuildHost::choose()?;
+        let Some(tc) = host.local_toolchain() else {
+            return Ok(false);
+        };
+        let (spec, canonical, stdlib_key) = self.build_local_rattle_spec(&tc, edition)?;
         let mut key_mat = format!(
             "standalone-v1\n{}\n{}\n{}\n{}\n{edition}\n{}\n",
             canonical.display(),
@@ -241,17 +279,6 @@ impl Build<'_> {
             key_mat.push('\n');
         }
         let daemon_key = crate::cli::toolchain::sha256_bytes(key_mat.as_bytes())[..24].to_string();
-        let spec = crate::daemon::DirectRattleSpec {
-            rattle: tc.rattle.clone(),
-            backend: self.backend,
-            target: self.target,
-            crate_name: self.crate_name.to_string(),
-            output: self.output.to_path_buf(),
-            stdlib_specs,
-            user_specs,
-            extra_options,
-            work_dir: None,
-        };
         if self.backend == Backend::Rattle && crate::daemon::enabled() {
             let label = format!("file:{} ({})", self.crate_name, canonical.display());
             crate::daemon::run_via_daemon(&daemon_key, &label, &stdlib_key, &spec, None)?;

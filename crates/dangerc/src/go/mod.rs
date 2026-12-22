@@ -1693,6 +1693,7 @@ fn make_model_invocation(
         list,
         json,
         verbose,
+        watch: false,
         on_host: false,
         rattle_deps: false,
         backend: Some(Backend::Rustc),

@@ -16,6 +16,26 @@ pub(crate) fn options(inv: &Invocation, cargo: bool, rust: bool) -> Result<(), S
     {
         return Err("--rattle-deps requires a Rattle project with a BUILD.bazel. Cargo resolves Rust dependencies automatically.".into());
     }
+    if inv.watch {
+        if cmd != "build" {
+            return Err("--watch applies only to `danger build`".into());
+        }
+        if inv.on_host {
+            return Err("--watch cannot be combined with --on-host".into());
+        }
+        if inv.rattle_deps {
+            return Err("--watch does not yet support --rattle-deps".into());
+        }
+        if inv.file.extension().is_some_and(|e| e == "dg") {
+            return Err("--watch currently supports Cargo projects, .rs files, and .rt files".into());
+        }
+        if matches!(inv.backend, Some(b) if b != Backend::Rattle) {
+            return Err("--watch requires --backend rattle".into());
+        }
+        if inv.verdict == Some(true) {
+            return Err("--watch does not support --verdict (omit --verdict or pass --unproved)".into());
+        }
+    }
     if inv.on_host {
         if cmd != "run" || inv.output.is_some() {
             return Err(

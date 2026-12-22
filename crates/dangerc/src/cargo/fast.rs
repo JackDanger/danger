@@ -179,6 +179,108 @@ pub(super) fn try_local_rattle(
     Ok(Some(super::Product::Executable(final_output)))
 }
 
+/// Runs `rattle build --watch` in the foreground for a Cargo package using the
+/// prebuilt stdlib cache and direct workspace source paths.
+pub(super) fn watch_local_rattle(
+    request: &Request,
+    host_cfg: &backend::BuildHost,
+    work: &Path,
+    verbose: bool,
+) -> Result<(), String> {
+    if request.backend != Backend::Rattle {
+        return Err("--watch requires --backend rattle".into());
+    }
+    if request.verdict {
+        return Err("--watch does not support --verdict (omit --verdict or pass --unproved)".into());
+    }
+    let Some(tc) = host_cfg.local_toolchain() else {
+        return Err(
+            "--watch requires a local Rattle toolchain. Install one with `danger toolchain install`."
+                .into(),
+        );
+    };
+
+    let canonical_manifest = request
+        .manifest
+        .canonicalize()
+        .unwrap_or_else(|_| request.manifest.clone());
+
+    let plan_key = compute_key(
+        &canonical_manifest,
+        request.bin.as_deref(),
+        request.lib,
+        request.backend.name(),
+        request.target.name(),
+        request.release,
+        &request.selection.arguments(),
+    );
+
+    let (stdlib_key, stdlib_specs) =
+        daemon::ensure_stdlib_built(&tc, request.target, request.release)?;
+
+    let plan_path = work.join(format!("fast-plan-{plan_key}.txt"));
+    let plan = match load_plan(&plan_path)
+        .and_then(|mut plan| {
+            refresh_plan(&mut plan, &plan_path, work, &tc.rattle, &stdlib_key).then_some(plan)
+        }) {
+        Some(cached) => cached,
+        None => {
+            if plan_path.exists() {
+                fs::remove_file(&plan_path)
+                    .map_err(|e| format!("cannot retire {}: {e}", plan_path.display()))?;
+            }
+            let built = build_plan(
+                request,
+                &tc.rattle,
+                &stdlib_key,
+                &plan_key,
+                work,
+                verbose,
+            )?;
+            if built.reusable {
+                save_plan(&plan_path, &built)?;
+            }
+            built
+        }
+    };
+
+    if !plan.origins.is_empty() && verbose {
+        eprintln!(
+            "danger: note: {} crate(s) are staged (proc-macros or build scripts); restart --watch after changing Cargo.toml or macro inputs",
+            plan.origins.len()
+        );
+    }
+
+    let stage_units = plan.stage_dir.join("units");
+    let origins = plan.origins.clone();
+    let rewriter: daemon::OwnedStderrRewriter = Box::new(move |buf: &mut Vec<u8>| {
+        rewrite_staged_paths(buf, &stage_units, &origins);
+    });
+
+    let spec = DirectRattleSpec {
+        rattle: tc.rattle.clone(),
+        backend: request.backend,
+        target: request.target,
+        crate_name: if request.lib {
+            "__dg_lib_check".to_string()
+        } else {
+            plan.program.clone()
+        },
+        output: plan.daemon_output.clone(),
+        stdlib_specs,
+        user_specs: plan.user_specs.clone(),
+        extra_options: plan.extra_options.clone(),
+        work_dir: Some(plan.stage_dir.clone()),
+    };
+
+    daemon::run_watch(
+        &spec,
+        request.output.as_deref(),
+        request.lib,
+        Some(rewriter),
+    )
+}
+
 fn compute_key(
     manifest: &Path,
     bin: Option<&str>,

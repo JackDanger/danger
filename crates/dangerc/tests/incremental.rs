@@ -73,6 +73,81 @@ fn daemon_help_and_status_succeed() {
 }
 
 #[test]
+fn watch_flag_validation() {
+    let dir = temp_dir();
+    let target = dir.join("t");
+    let src = dir.join("a.rs");
+    fs::write(&src, "fn main() {}\n").unwrap();
+
+    let bad_cmd = run_danger(&["check", "--watch", src.to_str().unwrap()], &dir, &target, &[]);
+    assert!(!bad_cmd.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_cmd.stderr).contains("--watch applies only to `danger build`"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_cmd.stderr)
+    );
+
+    let bad_backend = run_danger(
+        &["build", "--watch", "--backend", "rustc", src.to_str().unwrap()],
+        &dir,
+        &target,
+        &[],
+    );
+    assert!(!bad_backend.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_backend.stderr).contains("--watch requires --backend rattle"),
+        "stderr: {}",
+        String::from_utf8_lossy(&bad_backend.stderr)
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn watch_rebuilds_live_on_edit() {
+    if !cfg!(unix) || !has_local_rattle_toolchain() {
+        return;
+    }
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+    let dir = temp_dir();
+    let target = dir.join("t");
+    let src = dir.join("live.rs");
+    let out_bin = dir.join("live-bin");
+    fs::write(&src, "fn main() { println!(\"watch-v1\"); }\n").unwrap();
+
+    let mut child = Command::new(danger_bin())
+        .args(["build", "--watch", "-o"])
+        .arg(&out_bin)
+        .arg(&src)
+        .current_dir(&dir)
+        .env("DANGER_TARGET_DIR", &target)
+        .env("MIR_CACHE", shared_mir_cache())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn danger build --watch");
+
+    let mut reader = BufReader::new(child.stdout.take().unwrap());
+    let mut line = String::new();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(Path::new(line.trim()), out_bin.as_path());
+    let run1 = Command::new(&out_bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run1.stdout).trim(), "watch-v1");
+
+    // Edit source while --watch stays resident and wait for the live rebuild line.
+    fs::write(&src, "fn main() { println!(\"watch-v2\"); }\n").unwrap();
+    line.clear();
+    reader.read_line(&mut line).unwrap();
+    assert_eq!(Path::new(line.trim()), out_bin.as_path());
+    let run2 = Command::new(&out_bin).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&run2.stdout).trim(), "watch-v2");
+
+    let _ = child.kill();
+    let _ = child.wait();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn incremental_cargo_edit_error_recovery_and_features() {
     if !cfg!(unix) || !has_local_rattle_toolchain() {
         return;
@@ -393,5 +468,78 @@ done
             assert!(dir.join("relative").is_file());
         }
         let _ = run_danger(&["daemon", "stop"], &p.0, &p.0.join("t"), &[]);
+    }
+
+    #[test]
+    fn bundled_stdlib_built_avoids_rebuilding_until_sources_change() {
+        let p = Project::new();
+        // First build populates `mir/stdlib-built/<key>` via the stub compiler.
+        let first = p.build(&[]).0;
+        let built_dir = Path::new(first.lines().next().unwrap()).parent().unwrap().to_path_buf();
+
+        // Simulate a bundled `stdlib-built/debug` beside `tools/sources/` inside an
+        // installed toolchain, then clear `mir/` completely to prove a cold cache
+        // reuses the bundled artifacts without invoking `rattle interface/bodies`.
+        let bundled = p.0.join("tools/stdlib-built/debug");
+        fs::create_dir_all(&bundled).unwrap();
+        for entry in fs::read_dir(&built_dir).unwrap() {
+            let entry = entry.unwrap();
+            let dst = bundled.join(entry.file_name());
+            if entry.file_type().unwrap().is_symlink() {
+                let target = fs::read_link(entry.path()).unwrap();
+                std::os::unix::fs::symlink(target, dst).unwrap();
+            } else {
+                fs::copy(entry.path(), dst).unwrap();
+            }
+        }
+        // Compute the matching `.content-sha256` manifest.
+        let target_name = if cfg!(target_arch = "aarch64") {
+            if cfg!(target_os = "macos") { "arm64-macos" } else { "aarch64-linux" }
+        } else {
+            "x86_64-linux"
+        };
+        let hash_of = |path: &Path| -> String {
+            let out = Command::new("shasum").args(["-a", "256"]).arg(path).output()
+                .or_else(|_| Command::new("sha256sum").arg(path).output())
+                .unwrap();
+            String::from_utf8(out.stdout).unwrap().split_whitespace().next().unwrap().to_string()
+        };
+        let mut manifest = format!(
+            "stdlib-content-v1\ntarget={target_name}\nrelease=false\nrattle={}\n",
+            hash_of(&p.0.join("tools/rattle"))
+        );
+        let mut crates = ["access", "alloc", "core", "global", "heap", "os", "std"];
+        crates.sort();
+        for name in crates {
+            let rel = format!("{name}/src/lib.rt");
+            let sha = hash_of(&p.0.join("tools/sources/library").join(&rel));
+            manifest.push_str(&format!("{rel}={sha}\n"));
+        }
+        let manifest_path = p.0.join("manifest-tmp.txt");
+        fs::write(&manifest_path, manifest).unwrap();
+        fs::write(bundled.join(".content-sha256"), format!("{}\n", hash_of(&manifest_path))).unwrap();
+
+        // Wipe `mir/` so ONLY the bundled stdlib is available.
+        fs::remove_dir_all(p.0.join("mir")).unwrap();
+        let bundled_canon = bundled.canonicalize().unwrap();
+        let second = p.build(&[]).0;
+        let second_path = Path::new(second.lines().next().unwrap()).canonicalize().unwrap();
+        assert!(
+            second_path.starts_with(&bundled_canon),
+            "expected bundled stdlib hit under {}, got:\n{second}",
+            bundled_canon.display()
+        );
+        assert!(bundled.join(".key").is_file(), "bundled stdlib should stamp .key");
+        assert!(!p.0.join("mir/stdlib-built").exists(), "should not rebuild into mir/");
+
+        // Editing a nested library file must invalidate BOTH `.key` and `.content-sha256`
+        // and fall back to rebuilding into `mir/stdlib-built/`.
+        p.write("tools/sources/library/core/src/extra.rt", "// edited");
+        let third = p.build(&[]).0;
+        let third_path = Path::new(third.lines().next().unwrap()).canonicalize().unwrap();
+        assert!(
+            !third_path.starts_with(&bundled_canon),
+            "edited stdlib must not reuse bundled stdlib:\n{third}"
+        );
     }
 }

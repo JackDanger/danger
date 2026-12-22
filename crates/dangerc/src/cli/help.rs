@@ -60,6 +60,7 @@ llvm to use the port's features and local dependencies.
 Common options
   -r, --release              Enable release settings
   -o, --output PATH          Set the output file for a Danger build
+  -w, --watch                Rebuild automatically on every file save (Rattle)
   -v, --verbose              Show build stages and timings
       --edition YEAR         Set the Rust edition of a .rs file (default 2021)
       --variant NAME         Select a .dg variant (repeatable)
