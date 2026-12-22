@@ -218,3 +218,73 @@ pub fn analyze(module: &str, program: &Program) -> Vec<Finding> {
         }
     }).collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn projected_images_agree_with_all_subsets_of_every_prefix() {
+        // Exhaust every four-step sequence of flushes and binary stores to
+        // either address. Compare against the runtime's full mask enumeration.
+        for code in 0..5usize.pow(4) {
+            let mut n = code;
+            let actions = (0..4)
+                .map(|_| {
+                    let op = n % 5;
+                    n /= 5;
+                    if op == 4 {
+                        Action::Persist
+                    } else {
+                        Action::Write((op / 2) as u64, (op % 2) as u64)
+                    }
+                })
+                .collect();
+            let mut log = Log {
+                initial: BTreeMap::from([(0, 0), (1, 0)]),
+                actions,
+                recovery: BTreeMap::new(),
+            };
+            for repair in [false, true] {
+                if repair {
+                    log.recovery.insert(1, 1);
+                }
+                let published = Test {
+                    loc: 0,
+                    value: 1,
+                    equal: false,
+                };
+                let ready = Test {
+                    loc: 1,
+                    value: 1,
+                    equal: true,
+                };
+                let mut disk = DurableStore::new([(0, 0), (1, 0)]);
+                let full = log.actions.iter().all(|action| {
+                    match action {
+                        Action::Persist => disk.persist(),
+                        Action::Write(loc, val) => disk.write(*loc, *val),
+                    }
+                    check_crash_safety(
+                        &disk,
+                        disk.pending_len().max(1),
+                        |image| {
+                            if repair {
+                                image.write(1, 1);
+                            }
+                        },
+                        |image| {
+                            image.read_durable(0) == Some(0) || image.read_durable(1) == Some(1)
+                        },
+                    )
+                    .is_ok()
+                });
+                assert_eq!(
+                    log.check(published, ready, false).is_ok(),
+                    full,
+                    "case {code}, repair {repair}"
+                );
+            }
+        }
+    }
+}
