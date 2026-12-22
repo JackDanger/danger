@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 mod graph;
 mod history;
-use graph::{Flags, Graph};
+use graph::{Flags, GoalCuts, Graph};
 #[doc(hidden)]
 pub mod packed;
 #[cfg(test)]
@@ -289,7 +289,7 @@ struct Liveness {
     // fairness obligation. Record the goal at each such state
     // even if all of the corresponding edge pages are later spilled.
     goals_at_rest: Vec<bool>,
-    goals_on_returns: Vec<bool>,
+    cuts: GoalCuts,
     persistent_at_rest: Vec<bool>,
     fair: u64,
 }
@@ -482,7 +482,7 @@ impl<M: Model> Explorer<M> {
             q: vec![Flags::default(); properties.len()],
             persistent: vec![Flags::default(); persistence.len()],
             goals_at_rest: vec![true; properties.len()],
-            goals_on_returns: vec![true; properties.len()],
+            cuts: GoalCuts::new(properties.len()),
             persistent_at_rest: vec![true; persistence.len()],
             fair: (0..processes).filter(|&p| M::is_fair(p)).fold(0, |mask, p| mask | 1 << p),
         });
@@ -645,6 +645,9 @@ impl<M: Model> Explorer<M> {
                 }
                 continue;
             }
+            if let Some(live) = &mut self.liveness {
+                live.cuts.begin_row(current, &live.q);
+            }
             let mut enabled = 0u64;
             let mut waiting_on_lock = Vec::new();
             for pid in 0..self.processes {
@@ -736,12 +739,9 @@ impl<M: Model> Explorer<M> {
                         self.remember(next, cursor)?;
                     }
                     if let Some(live) = &mut self.liveness {
-                        if !spurious && target <= current {
-                            for (q, holds) in live.q.iter().zip(&mut live.goals_on_returns) {
-                                *holds &= q.get(current) || q.get(target);
-                            }
-                        }
-                        live.edges.push(Edge { to: target, pid: pid as u16, sender, spurious })?;
+                        let edge = Edge { to: target, pid: pid as u16, sender, spurious };
+                        live.cuts.observe(current, edge, &live.q);
+                        live.edges.push(edge)?;
                     }
                 }
             }
@@ -888,9 +888,9 @@ impl<M: Model> Explorer<M> {
         let (p, q) = (&live.p[k], &live.q[k]);
         let count = self.history.len();
         let triggers = p.count_without(q);
-        // An infinite bad suffix must avoid q at *both* ends of
-        // every non-spurious return edge on its cycle.
-        if triggers == 0 || (live.goals_at_rest[k] && live.goals_on_returns[k]) {
+        // A bad suffix must be able to stutter or complete a cycle
+        // avoiding the goal, including the path back after a return.
+        if triggers == 0 || (live.goals_at_rest[k] && live.cuts.covers_returns(k)) {
             println!("liveness `{name}` holds (triggered in {triggers} states)");
             return Ok(true);
         }

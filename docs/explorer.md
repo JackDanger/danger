@@ -205,11 +205,19 @@ searched separately, reusing space for the largest interval seen.
 
 The checker tests the goal anywhere a fair behavior could stop or
 stutter forever. If these tests pass, `eventually always` needs no
-cycle search when the goal holds throughout the intervals. For
-`leads_to` it suffices for every backward or self transition eligible
-on a cycle to touch the goal at either endpoint. A bad loop would have
-to avoid the goal at both ends. This covers a recurring counter whose
-reset visits the goal.
+cycle search when the goal holds throughout the intervals.
+
+For `leads_to`, it suffices for each backward or self transition eligible
+on a cycle to touch the goal at an endpoint or return across an
+unavoidable goal. To detect the second case, the checker tracks the
+largest target of all non-spurious forward steps. When expansion reaches
+state `g` and that target is at most `g`, no earlier state can step
+past `g` without visiting it. If a goal holds there, the checker remembers
+`g` as the latest cut for that goal. A return to a state below the cut
+can only reach its source again by visiting the goal. This covers a
+counter that must revisit its midpoint on every lap. It takes constant
+extra space per property and avoids allocating cycle search tables
+when all returns are covered and all fair stopping points meet the goal.
 
 Otherwise the checker computes the closure of unsatisfied triggers
 through states where the goal is false. The pending set uses one bit
@@ -224,10 +232,14 @@ can be sought together after each round of pruning.
 The [liveness proofs](../proofs/src/LivePages.antt) cover the next-state
 marker, repeated row lookup, forward graphs (`no_bad_lasso`),
 intervals (`no_bad_recurrence`), gaps (`path_above_cut`), the endpoint
-test (`no_avoiding_loop`) and pruning (`same_old_component`). They assume the finite lasso characterization, faithful
-storage and correct classification of fair stopping points. The graph
-tests compare cyclic components against transitive closure on all
-three-state graphs and subsets.
+test (`no_avoiding_loop`) and pruning (`same_old_component`).
+[LiveCuts.antt](../proofs/src/LiveCuts.antt) proves that the forward
+target bound identifies a cut (`cut_at_row`) and that covered returns
+preclude a cycle avoiding the goal (`no_avoiding_cycle`). These proofs
+assume the finite lasso characterization, faithful storage and correct
+classification of fair stopping points. Tests compare the cut and
+component checks against transitive closure on all three-state graphs
+and subsets.
 
 ## MIR liveness and fair loops
 

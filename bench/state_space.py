@@ -53,6 +53,7 @@ proc worker {{
 }}
 invariant count_ok: count <= ROUNDS;
 property visits: always eventually count == ROUNDS;
+property midpoint: always eventually count == ROUNDS / 2;
 property resets: count == ROUNDS leads_to count == 0;
 expect [] => pass;
 """
@@ -115,7 +116,7 @@ def run(cli, source, scratch, fine, total, transitions, liveness, limit=None, me
     if memory is not None and spilled != (not no_disk):
         raise RuntimeError(f"{command} unexpected spill behavior: {data}")
     if liveness and passed:
-        names = ("visits", "resets") if source.stem == "ring" else ("finishes", "stable")
+        names = ("visits", "midpoint", "resets") if source.stem == "ring" else ("finishes", "stable")
         for name in names:
             if f"liveness `{name}` holds" not in data["stdout"]:
                 raise RuntimeError(f"{name} missing from successful check: {data}")

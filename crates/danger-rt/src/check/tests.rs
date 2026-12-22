@@ -127,6 +127,43 @@ fn colliding_revisits_close_the_cycle_at_exact_capacity() {
     assert!(matches!(ex.run(&options), Ok(Verdict::Incomplete)));
 }
 
+struct Ring<const FAIR: bool, const BYPASS: bool>;
+
+impl<const FAIR: bool, const BYPASS: bool> Model for Ring<FAIR, BYPASS> {
+    type State = usize;
+    fn init() -> usize { 0 }
+    fn processes(_: &usize) -> usize { 1 }
+    fn process_name(_: usize) -> String { "worker".into() }
+    fn is_daemon(_: usize) -> bool { false }
+    fn is_fair(_: usize) -> bool { FAIR }
+    fn is_done(_: &usize, _: usize) -> bool { false }
+    fn step(s: &mut usize, _: usize, oracle: &mut Oracle) -> Status {
+        let skip = BYPASS && *s == 1 && oracle.choose(2) == 1;
+        *s = if skip { 3 } else { (*s + 1) % 5 };
+        Status::Ran
+    }
+    fn location(_: &usize, _: usize) -> String { "tick".into() }
+    fn describe(s: &usize) -> Vec<(String, String)> { vec![("counter".into(), s.to_string())] }
+    fn invariants() -> Vec<Invariant<usize>> { Vec::new() }
+    fn properties() -> Vec<LeadsTo<usize>> {
+        vec![LeadsTo { name: "midpoint".into(), p: Box::new(|_| true), q: Box::new(|&s| s == 2) }]
+    }
+    fn refinements() -> Vec<Box<dyn Refinement<usize>>> { Vec::new() }
+}
+
+#[test]
+fn a_midpoint_goal_needs_both_fair_progress_and_an_unavoidable_visit() {
+    fn run<const FAIR: bool, const BYPASS: bool>(limit: usize) -> Verdict {
+        let options = Options { max_states: limit, check_liveness: true };
+        let history = History::with_settings(8, std::path::PathBuf::new(), 0);
+        Explorer::<Ring<FAIR, BYPASS>>::new("ring", &options, history).run(&options).unwrap()
+    }
+    assert!(matches!(run::<true, false>(5), Verdict::Pass));
+    assert!(matches!(run::<true, false>(4), Verdict::Incomplete));
+    assert!(matches!(run::<false, false>(5), Verdict::Fail));
+    assert!(matches!(run::<true, true>(5), Verdict::Fail));
+}
+
 #[test]
 fn colliding_failure_replays_the_correct_choice_after_eviction() {
     let (mut ex, options) = cycle(5);

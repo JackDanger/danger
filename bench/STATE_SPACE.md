@@ -38,9 +38,9 @@ the final count. This case checks both liveness properties, including
 when `--liveness` is omitted. It has 2,000,004 states and transitions,
 or 50,000,004 with `--large`. The same option also checks a counter
 that resets and counts up again forever. This ring has 2,000,003
-states (50,000,003 with `--large`), as many transitions, and two
-obligations. It must keep reaching the upper limit and reset after
-each visit.
+states (50,000,003 with `--large`) and as many transitions. It must
+keep reaching both the midpoint and the upper limit and reset after
+each visit to the upper limit.
 
 An untimed one-state check builds each checker. Timed runs include CLI
 startup and reuse the build. `--repeat` reports median wall time and states
@@ -83,7 +83,8 @@ requirements. See [how each checker stores states](../docs/explorer.md#local-sta
 
 ## Large loops
 
-The local explorer checks both liveness properties on each model.
+These measurements used the original two liveness properties on each
+model, before the midpoint check was added.
 [Four paired rounds](liveness-epyc.csv) used the same core for both
 versions and reversed the order on each round. The two experiments ran
 separately on a shared AMD EPYC 7282. Each cell reports a median. The
