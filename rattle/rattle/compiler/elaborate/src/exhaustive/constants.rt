@@ -53,16 +53,108 @@ fn find_variant(
             ExprKind::Const(id, _) => return cx.types.item(id).variant(),
             ExprKind::Called(inner) | ExprKind::Ascribe(inner, _) => part = inner,
             ExprKind::Construct(position, written) => match tree.fields(written) {
-                [] => return Some((position, most_variants(cx, ty))),
+                [] => {
+                    if position == 0
+                        && is_option_ty(cx, ty)
+                        && let Some(&inner) = cx.types.children(ty).first()
+                        && let Some(n) = finite_enum_count(cx, inner)
+                    {
+                        return Some((0, n.saturating_add(1)));
+                    }
+                    return Some((position, most_variants(cx, ty)));
+                }
                 &[(_, field)] if is_plain_wrapper(cx, ty) => {
                     fields.push(field);
                     part = field;
                 }
+                &[(_, field)] if position == 1 && is_option_ty(cx, ty) => {
+                    fields.push(field);
+                    let (inner_pos, n) = find_variant(cx, tree, field, fields)?;
+                    return Some((inner_pos.saturating_add(1), n.saturating_add(1)));
+                }
                 _ => return None,
             },
+            ExprKind::Call(_, operands) => {
+                if let &[arg] = tree.exprs(operands)
+                    && is_option_wrapper_of(cx, ty, tree.ty(arg))
+                {
+                    fields.push(arg);
+                    let (inner_pos, n) = find_variant(cx, tree, arg, fields)?;
+                    return Some((inner_pos.saturating_add(1), n.saturating_add(1)));
+                }
+                return None;
+            }
             _ => return None,
         }
     }
+}
+
+fn is_option_wrapper_of(cx: &Context<'_>, wrapper: Ty, inner: Ty) -> bool
+    requires known { HasTy cx.now.types wrapper × HasTy cx.now.types inner }
+{
+    if !is_plain_wrapper(cx, wrapper) {
+        return false;
+    }
+    let Head::Named(id) = cx.types.head(wrapper) else {
+        return false;
+    };
+    let item = cx.types.item(id);
+    let def = cx.types.definition(id);
+    let variants = def.variants();
+    if variants.len() != 1 || variants[0].fields().len() != 1 {
+        return false;
+    }
+    let field_ty = variants[0].fields()[0].ty();
+    let table = item.own_table();
+    if let Head::Named(opt_id) = table.head_at(field_ty)
+        && cx.types.lang(LangItem::Option) == Some(opt_id)
+        && let Some(&opt_inner) = table.children_at(field_ty).first()
+    {
+        return table.head_at(opt_inner) == cx.types.head(inner);
+    }
+    false
+}
+
+fn is_option_ty(cx: &Context<'_>, ty: Ty) -> bool
+    requires known { HasTy cx.now.types ty }
+{
+    matches!(cx.types.head(ty), Head::Named(id) if cx.types.lang(LangItem::Option) == Some(id))
+}
+
+/// Number of unit variants of a plain enum or single-field wrapper chain around one.
+fn finite_enum_count(cx: &Context<'_>, ty: Ty) -> Option<u32>
+    requires known { HasTy cx.now.types ty }
+{
+    let Head::Named(mut id) = cx.types.head(ty) else {
+        return None;
+    };
+    let mut depth: usize = 0;
+    while depth < 8 {
+        depth += 1;
+        let item = cx.types.item(id);
+        let def = cx.types.definition(id);
+        let variants = def.variants();
+        if variants.len() > 1 {
+            if variants.iter().all(|v| v.fields().is_empty()) {
+                return Some(
+                    (variants.len() as u32).saturating_add(def.is_non_exhaustive() as u32),
+                );
+            }
+            return None;
+        }
+        if variants.len() == 1
+            && variants[0].fields().len() == 1
+            && item.generics().imported().is_empty()
+        {
+            let field_ty = variants[0].fields()[0].ty();
+            if let Head::Named(next_id) = item.own_table().head_at(field_ty) {
+                id = next_id;
+                continue;
+            }
+        }
+        return None;
+    }
+    None
 }
 
 /// Whether a type has one variant, and its derives can see no named impl.
