@@ -105,7 +105,6 @@ pub fn analyze(module: &str, dg_path: &Path, program: &Program) -> Vec<Finding> 
     if model_orders.is_empty() {
         return findings;
     }
-    let min_model_rank = model_orders.iter().map(|o| rank(*o)).min().unwrap_or(0);
 
     let root = find_package_root(dg_path);
     for binding in &program.bindings {
@@ -130,56 +129,17 @@ pub fn analyze(module: &str, dg_path: &Path, program: &Program) -> Vec<Finding> 
         if rust_orders.is_empty() {
             continue;
         }
-        let weaker: Vec<&str> = rust_orders
+        let extra = rust_orders
             .iter()
-            .filter(|o| rank(**o) < min_model_rank)
+            .filter(|o| !model_orders.contains(o))
             .map(|o| o.word())
-            .collect();
-        if !weaker.is_empty() {
-            findings.push(Finding::error(
-                module,
-                "trans-val",
-                Some(binding.line),
-                format!(
-                    "unsound lowering in `{rel_file}`: Rust uses weaker ordering(s) [{}] than `{module}` minimum",
-                    weaker.join(", ")
-                ),
-            ));
-        } else {
-            let unmodeled: Vec<&str> = rust_orders
-                .iter()
-                .filter(|o| !model_orders.contains(o))
-                .map(|o| o.word())
-                .collect();
-            if !unmodeled.is_empty() {
-                findings.push(Finding::info(
-                    module,
-                    "trans-val",
-                    Some(binding.line),
-                    format!(
-                        "`{rel_file}` uses extra ordering(s) [{}] not declared in `{module}`",
-                        unmodeled.join(", ")
-                    ),
-                ));
-            } else {
-                findings.push(Finding::pass(
-                    module,
-                    "trans-val",
-                    Some(binding.line),
-                    format!("atomic orderings in `{rel_file}` match `{module}`"),
-                ));
-            }
+            .collect::<Vec<_>>();
+        if !extra.is_empty() {
+            findings.push(Finding::info(module, "trans-val", Some(binding.line), format!(
+                "`{rel_file}` mentions extra ordering(s) [{}]. File-wide names cannot verify a lowering",
+                extra.join(", ")
+            )));
         }
     }
-
     findings
-}
-
-fn rank(o: Ordering) -> u8 {
-    match o {
-        Ordering::Relaxed => 0,
-        Ordering::Acquire | Ordering::Release => 1,
-        Ordering::AcqRel => 2,
-        Ordering::SeqCst => 3,
-    }
 }

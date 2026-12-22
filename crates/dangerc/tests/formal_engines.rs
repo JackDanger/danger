@@ -167,7 +167,7 @@ fn e2e_csl_framing_pass_and_fail() {
     let out_good = run_check(&good, &[]);
     let txt_good = stdout_of(&out_good);
     assert!(out_good.status.success(), "expected CSL pass, got:\n{txt_good}");
-    assert!(txt_good.contains("CSL ResourceHeap + BorrowStack verified"), "got:\n{txt_good}");
+    assert!(txt_good.contains("exclusive lock permissions checked in 1 lexical lock region"), "got:\n{txt_good}");
 }
 
 #[test]
