@@ -100,6 +100,13 @@ proves `exact_budget` and `no_implicit_cutoff` for finite admission sequences.
 These proofs assume that the implementation collects every live epoch and
 recognizes revisits correctly. They do not verify the Go source extractor.
 
+Taking a local step alone can save work, but repeating that choice on a
+loop could hide another runnable goroutine. The checker takes a local
+step alone only when it reaches a new state. On a revisit it considers all
+enabled steps. [GoLocalCycles.antt](../proofs/src/GoLocalCycles.antt)
+proves `no_reduced_cycle` for this rule. The discovery index strictly
+increases along each step taken alone under this optimization.
+
 Only queued states keep execution snapshots. Expanded states keep their
 keys, trace steps and parent indices, so available memory and machine index
 width still bound exploration. The [limit tests](../tools/danger-go-check/limits_test.go)
@@ -167,7 +174,7 @@ Danger's Go support has been verified end-to-end on both the bundled Go examples
 repositories:
 
 - **`examples/go_app`** (mixed Go module + `handoff.dg` + `pool.go`):
-  - `danger check` verifies `handoff.dg` (`PASS`) and `main` / `RunWorkerPool` (`1,552 states`, `PASS`)
+  - `danger check` verifies `handoff.dg` (`PASS`) and `main` / `RunWorkerPool` (`2,349 states`, `PASS`)
   - `danger test` checks all 4 `.dg` expectations (`4 matched, 0 failed`) and runs `go test ./...` with `-overlay`
   - `danger build` & `GOOS=linux GOARCH=amd64 danger build` produce native & Linux x86-64 ELF binaries with zero untracked `*_dg.go` files
 - **`github.com/JackDanger/deepeval-go`** (42 Go files, concurrent LLM evaluation runner):
