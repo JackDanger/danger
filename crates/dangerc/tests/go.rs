@@ -322,3 +322,116 @@ fn dual_cargo_and_go_directory_handles_both_flags_gracefully() {
         .unwrap();
     assert!(cargo_check.status.success(), "{}", out_str(&cargo_check));
 }
+
+#[test]
+fn go_rootless_multi_package_module_and_standalone_go_dir() {
+    let tmp = TempDir::new("go-rootless");
+    let cache = tmp.0.join("cache");
+
+    // 1. Multi-package Go module with NO `.go` files at root (like deepeval-go)
+    let mod_dir = tmp.0.join("libmod");
+    fs::create_dir_all(mod_dir.join("evaluate")).unwrap();
+    fs::write(mod_dir.join("go.mod"), "module example.com/libmod\n\ngo 1.21\n").unwrap();
+    fs::write(
+        mod_dir.join("evaluate/eval.go"),
+        r#"package evaluate
+
+import "sync"
+
+func Run(items []int) int {
+	ch := make(chan int, len(items))
+	var wg sync.WaitGroup
+	for i := range items {
+		wg.Add(1)
+		go func(v int) {
+			defer wg.Done()
+			ch <- v
+		}(i)
+	}
+	go func() {
+		wg.Wait()
+		close(ch)
+	}()
+	total := 0
+	for v := range ch {
+		total += v
+	}
+	return total
+}
+"#,
+    )
+    .unwrap();
+
+    // `danger build` at module root falls back to `./...` instead of failing with "no Go files"
+    let build = danger()
+        .current_dir(&mod_dir)
+        .env("DANGER_TARGET_DIR", &cache)
+        .arg("build")
+        .output()
+        .unwrap();
+    assert!(build.status.success(), "{}", out_str(&build));
+
+    // `danger check ./...` works cleanly
+    let check_wild = danger()
+        .current_dir(&mod_dir)
+        .env("DANGER_TARGET_DIR", &cache)
+        .args(["check", "./..."])
+        .output()
+        .unwrap();
+    assert!(check_wild.status.success(), "{}", out_str(&check_wild));
+    assert!(
+        String::from_utf8_lossy(&check_wild.stdout).contains("PASS  Run"),
+        "{}",
+        out_str(&check_wild)
+    );
+
+    // `danger check /abs/path/to/subpkg` resolves ancestor go.mod cleanly from outside
+    let check_sub = danger()
+        .current_dir(&tmp.0)
+        .env("DANGER_TARGET_DIR", &cache)
+        .arg("check")
+        .arg(mod_dir.join("evaluate"))
+        .output()
+        .unwrap();
+    assert!(check_sub.status.success(), "{}", out_str(&check_sub));
+    assert!(
+        String::from_utf8_lossy(&check_sub.stdout).contains("PASS  Run"),
+        "{}",
+        out_str(&check_sub)
+    );
+
+    // 2. Standalone Go directory without go.mod (like tcp-tee)
+    let standalone = tmp.0.join("standalone");
+    fs::create_dir_all(&standalone).unwrap();
+    fs::write(
+        standalone.join("main.go"),
+        "package main\nimport \"sync\"\nfunc main() {\n\tvar wg sync.WaitGroup\n\twg.Add(1)\n\tgo func() { defer wg.Done() }()\n\twg.Wait()\n}\n",
+    )
+    .unwrap();
+
+    let check_dir = danger()
+        .current_dir(&tmp.0)
+        .env("DANGER_TARGET_DIR", &cache)
+        .arg("check")
+        .arg(&standalone)
+        .output()
+        .unwrap();
+    assert!(check_dir.status.success(), "{}", out_str(&check_dir));
+    assert!(
+        String::from_utf8_lossy(&check_dir.stdout).contains("RESULT: PASS"),
+        "{}",
+        out_str(&check_dir)
+    );
+
+    let out_bin = tmp.0.join("standalone_bin");
+    let build_dir = danger()
+        .current_dir(&tmp.0)
+        .env("DANGER_TARGET_DIR", &cache)
+        .arg("build")
+        .arg(&standalone)
+        .args(["-o", "standalone_bin"])
+        .output()
+        .unwrap();
+    assert!(build_dir.status.success(), "{}", out_str(&build_dir));
+    assert!(out_bin.is_file(), "expected relative -o to resolve from caller cwd");
+}

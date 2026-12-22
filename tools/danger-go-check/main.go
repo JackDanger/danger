@@ -25,10 +25,7 @@ func run(args []string) int {
 	}
 	target := "."
 	if fs.NArg() > 0 {
-		target = fs.Arg(0)
-	}
-	if target == "./..." {
-		target = "."
+		target = normalizeGoTarget(fs.Arg(0))
 	}
 
 	models, err := extractTarget(target)
@@ -134,6 +131,28 @@ func run(args []string) int {
 		fmt.Printf("RESULT: INCOMPLETE, %d states\n", totalStates)
 	}
 	return report.ExitCode
+}
+
+func normalizeGoTarget(raw string) string {
+	switch raw {
+	case "", "...", "./...", ".\\...":
+		return "."
+	}
+	if strings.HasSuffix(raw, "/...") {
+		trimmed := strings.TrimSuffix(raw, "/...")
+		if trimmed == "" {
+			return "."
+		}
+		return trimmed
+	}
+	if strings.HasSuffix(raw, "\\...") {
+		trimmed := strings.TrimSuffix(raw, "\\...")
+		if trimmed == "" {
+			return "."
+		}
+		return trimmed
+	}
+	return raw
 }
 
 func emitError(jsonOut bool, target, msg string) int {

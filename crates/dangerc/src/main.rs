@@ -87,7 +87,7 @@ fn parse_args_from(mut args: impl Iterator<Item = String>) -> Result<Invocation,
         return Err("`danger emit` takes one .dg source file".into());
     }
     if !is_cargo && !is_dg && direct.is_none() {
-        return Err(format!("{} is not a Cargo project, Rattle project or .rs, .rt or .dg file. See `danger {command} --help`.", file.display()));
+        return Err(format!("{} is not a Cargo project, Go project, Rattle project or .rs, .go, .rt or .dg file. See `danger {command} --help`.", file.display()));
     }
     if command == "test" && !is_cargo && direct.is_some() && !rust {
         return Err(format!("`danger test` takes a .dg file, .rs file or Cargo package. For Rattle use `danger check {}`.",file.display()));

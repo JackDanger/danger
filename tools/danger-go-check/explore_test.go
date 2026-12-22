@@ -611,3 +611,148 @@ func main() {
 	}
 }
 
+func TestDeferFuncWithReturnDoesNotStackOverflow(t *testing.T) {
+	src := `package main
+
+import "sync"
+
+func main() {
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		defer func() {
+			if true {
+				return
+			}
+		}()
+	}()
+	wg.Wait()
+}
+`
+	res := checkGoSource(t, src)
+	if res.Outcome != "pass" {
+		t.Fatalf("expected defer func with early return to run remaining defers and pass, got %s (%+v)", res.Outcome, res.Finding)
+	}
+}
+
+func TestUnnamedReceiverMethodInlineDoesNotPanic(t *testing.T) {
+	src := `package main
+
+import "sync"
+
+type Tag struct{}
+
+func (Tag) Kind() int { return 1 }
+
+func main() {
+	var wg sync.WaitGroup
+	t := Tag{}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_ = t.Kind()
+	}()
+	wg.Wait()
+}
+`
+	res := checkGoSource(t, src)
+	if res.Outcome != "pass" {
+		t.Fatalf("expected unnamed receiver method call to pass without panicking, got %s (%+v)", res.Outcome, res.Finding)
+	}
+}
+
+func TestGenericReceiverMethodAndExplicitEntry(t *testing.T) {
+	dir := t.TempDir()
+	src := `package work
+
+import "sync"
+
+type Box[T any] struct {
+	mu sync.Mutex
+	ch chan int
+}
+
+func (b *Box[T]) worker(wg *sync.WaitGroup) {
+	defer wg.Done()
+	for range b.ch {
+		b.mu.Lock()
+		b.mu.Unlock()
+	}
+}
+
+func (b *Box[T]) Run() {
+	b.ch = make(chan int, 2)
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go b.worker(&wg)
+	b.ch <- 1
+	close(b.ch)
+	wg.Wait()
+}
+`
+	file := filepath.Join(dir, "box.go")
+	if err := os.WriteFile(file, []byte(src), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	models, err := extractTarget(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 1 {
+		t.Fatalf("expected 1 model, got %d", len(models))
+	}
+	if _, ok := models[0].Funcs["Box.Run"]; !ok {
+		t.Fatalf("expected generic method Box.Run in Funcs, got keys %v", models[0].Funcs)
+	}
+	res := exploreEntry(models[0], "Box.Run", 20000)
+	if res.Outcome != "pass" {
+		t.Fatalf("expected Box.Run to pass, got %s (%+v)", res.Outcome, res.Finding)
+	}
+}
+
+func TestRangeLoopClosureCapture(t *testing.T) {
+	src := `package main
+
+import "sync"
+
+func main() {
+	var wg sync.WaitGroup
+	items := []int{1, 2}
+	ch := make(chan int, 2)
+	for i := range items {
+		wg.Add(1)
+		go func(v int) {
+			defer wg.Done()
+			ch <- v
+		}(i)
+	}
+	wg.Wait()
+	close(ch)
+	for range ch {
+	}
+}
+`
+	res := checkGoSource(t, src)
+	if res.Outcome != "pass" {
+		t.Fatalf("expected range loop goroutine pool to pass, got %s (%+v)", res.Outcome, res.Finding)
+	}
+}
+
+func TestNormalizeGoTargetWildcard(t *testing.T) {
+	cases := map[string]string{
+		"":            ".",
+		"...":         ".",
+		"./...":       ".",
+		"./pkg/...":   "./pkg",
+		"/tmp/a/...":  "/tmp/a",
+		"/tmp/a/b.go": "/tmp/a/b.go",
+	}
+	for in, want := range cases {
+		if got := normalizeGoTarget(in); got != want {
+			t.Errorf("normalizeGoTarget(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+

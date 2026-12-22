@@ -199,6 +199,38 @@ func extractFiles(pkgDir, baseDir string, files []string) (*ProgramModel, error)
 		ex.prog.Funcs[name] = fm
 	}
 
+	// Pass 2b: Lower struct methods as "Type.Method" so `--entry Type.Method` works.
+	var structNames []string
+	for stName := range ex.methodDecls {
+		structNames = append(structNames, stName)
+	}
+	sort.Strings(structNames)
+	for _, stName := range structNames {
+		methods := ex.methodDecls[stName]
+		var mnames []string
+		for mn := range methods {
+			mnames = append(mnames, mn)
+		}
+		sort.Strings(mnames)
+		for _, mn := range mnames {
+			md := methods[mn]
+			fullName := stName + "." + mn
+			capturedShared := make(map[string]string)
+			capturedTypes := make(map[string]string)
+			if md.Recv != nil && len(md.Recv.List) > 0 && len(md.Recv.List[0].Names) > 0 {
+				rn := md.Recv.List[0].Names[0].Name
+				if rn != "" && rn != "_" {
+					key := fullName + "::" + rn
+					capturedShared[rn] = key
+					capturedTypes[rn] = stName
+					capturedTypes[key] = stName
+				}
+			}
+			fm := ex.lowerFunc(fullName, md, capturedShared, capturedTypes, nil)
+			ex.prog.Funcs[fullName] = fm
+		}
+	}
+
 	// Determine entry points.
 	calledByMain := make(map[string]bool)
 	if mainDecl, ok := ex.funcDecls["main"]; ok {
@@ -406,6 +438,10 @@ func classifyFieldType(t ast.Expr) *structFieldInfo {
 	switch tt := t.(type) {
 	case *ast.StarExpr:
 		return classifyFieldType(tt.X)
+	case *ast.IndexExpr:
+		return classifyFieldType(tt.X)
+	case *ast.IndexListExpr:
+		return classifyFieldType(tt.X)
 	case *ast.ChanType:
 		info.IsChan = true
 		info.TypeName = "chan"
@@ -439,6 +475,10 @@ func classifyFieldType(t ast.Expr) *structFieldInfo {
 func baseTypeName(t ast.Expr) string {
 	switch tt := t.(type) {
 	case *ast.StarExpr:
+		return baseTypeName(tt.X)
+	case *ast.IndexExpr:
+		return baseTypeName(tt.X)
+	case *ast.IndexListExpr:
 		return baseTypeName(tt.X)
 	case *ast.Ident:
 		return tt.Name
@@ -712,6 +752,15 @@ func findClosureCaptures(body *ast.BlockStmt, params map[string]bool) map[string
 					}
 				}
 			}
+		case *ast.RangeStmt:
+			if s.Tok == token.DEFINE {
+				if id, ok := s.Key.(*ast.Ident); ok && id.Name != "_" {
+					declaredOuter[id.Name] = true
+				}
+				if id, ok := s.Value.(*ast.Ident); ok && id.Name != "_" {
+					declaredOuter[id.Name] = true
+				}
+			}
 		case *ast.GoStmt:
 			if fl, ok := s.Call.Fun.(*ast.FuncLit); ok {
 				closureParams := make(map[string]bool)
@@ -754,6 +803,14 @@ func findClosureCaptures(body *ast.BlockStmt, params map[string]bool) map[string
 					if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
 						declaredOuter[id.Name] = true
 					}
+				}
+			}
+			if rs, ok := child.(*ast.RangeStmt); ok && rs.Tok == token.DEFINE {
+				if id, ok := rs.Key.(*ast.Ident); ok && id.Name != "_" {
+					declaredOuter[id.Name] = true
+				}
+				if id, ok := rs.Value.(*ast.Ident); ok && id.Name != "_" {
+					declaredOuter[id.Name] = true
 				}
 			}
 			if ds, ok := child.(*ast.DeclStmt); ok {
@@ -859,10 +916,35 @@ func (fb *funcBuilder) lowerBlock(blk *ast.BlockStmt) {
 }
 
 func (fb *funcBuilder) emitDefers(loc Loc) {
-	for i := len(fb.defers) - 1; i >= 0; i-- {
-		fb.lowerStmt(fb.defers[i])
+	if len(fb.defers) == 0 {
+		return
 	}
-	_ = loc
+	savedDefers := fb.defers
+	savedInlining := fb.inlining
+	savedBreaks := fb.inlineBreaks
+	savedRetDst := fb.retDst
+	fb.defers = nil
+	for i := len(savedDefers) - 1; i >= 0; i-- {
+		if blk, ok := savedDefers[i].(*ast.BlockStmt); ok {
+			// A `return` inside `defer func() { ... }()` exits only the deferred closure,
+			// not the enclosing function, and must never re-enter outer defers.
+			fb.inlining = true
+			fb.inlineBreaks = nil
+			fb.retDst = ""
+			fb.lowerBlock(blk)
+			fb.emitDefers(loc)
+			endPC := len(fb.fn.Insts)
+			for _, jmpIdx := range fb.inlineBreaks {
+				fb.fn.Insts[jmpIdx].Target = endPC
+			}
+		} else {
+			fb.lowerStmt(savedDefers[i])
+		}
+	}
+	fb.defers = savedDefers
+	fb.inlining = savedInlining
+	fb.inlineBreaks = savedBreaks
+	fb.retDst = savedRetDst
 }
 
 // resolveSharedKey checks if an AST expression refers to a shared variable or struct field.
@@ -1134,7 +1216,11 @@ func (fb *funcBuilder) lowerCallExpr(call *ast.CallExpr, loc Loc) (Expr, bool) {
 		if stType := fb.resolveStructType(sel.X); stType != "" {
 			if methods, ok := fb.ex.methodDecls[stType]; ok {
 				if md, ok := methods[method]; ok && fb.ex.inlineDepth < 4 {
-					return fb.inlineFunctionCall(md, md.Recv.List[0].Names[0].Name, target, call.Args, loc), true
+					recvAlias := ""
+					if md.Recv != nil && len(md.Recv.List) > 0 && len(md.Recv.List[0].Names) > 0 {
+						recvAlias = md.Recv.List[0].Names[0].Name
+					}
+					return fb.inlineFunctionCall(md, recvAlias, target, call.Args, loc), true
 				}
 			}
 		}
@@ -1754,6 +1840,45 @@ func (fb *funcBuilder) lowerAssignOne(lhs, rhs ast.Expr, tok token.Token, loc Lo
 		}
 	}
 
+	// Handle `self.ch = make(chan T, cap)` for struct fields / shared channel targets.
+	if capExpr, ok := fb.ex.matchMakeChanExpr(rhs); ok {
+		if key, ok := fb.resolveSharedKey(lhs); ok {
+			capConst := 0
+			capValExpr := ConstInt(0)
+			if capExpr != nil {
+				if v, ok := fb.ex.evalConstInt(capExpr); ok {
+					capConst = int(v)
+				}
+				capValExpr = fb.lowerExpr(capExpr, loc)
+			}
+			if sd, ok := fb.ex.prog.Shared[key]; ok {
+				sd.IsChan = true
+				sd.ChanCap = capConst
+			} else {
+				fb.ex.prog.Shared[key] = &SharedDecl{
+					Name:    key,
+					IsChan:  true,
+					ChanCap: capConst,
+					Loc:     loc,
+				}
+			}
+			fb.chanVars[key] = true
+			fb.fn.HasConcur = true
+			srcCap := "0"
+			if capExpr != nil {
+				srcCap = exprText(capExpr)
+			}
+			fb.emit(Inst{
+				Kind:   OpMakeChan,
+				Loc:    loc,
+				Source: fmt.Sprintf("%s = make(chan, %s)", exprText(lhs), srcCap),
+				Dst:    key,
+				Expr:   capValExpr,
+			})
+			return
+		}
+	}
+
 	// Compound assignments: +=, -=, *=, /=
 	var rhsExpr Expr
 	if tok != token.ASSIGN && tok != token.DEFINE {
@@ -2011,7 +2136,7 @@ func (fb *funcBuilder) lowerGoStmt(gs *ast.GoStmt, loc Loc) {
 		// Bind channel/sync args passed by reference into a specialized wrapper if needed.
 		fb.ex.closureSeq++
 		cname := fmt.Sprintf("%s$go_%s%d", fb.fn.Name, fn.Name, fb.ex.closureSeq)
-		if targetDecl, ok := fb.ex.funcDecls[fn.Name]; ok {
+		if targetDecl, ok := fb.ex.funcDecls[fn.Name]; ok && fb.ex.inlineDepth < 4 {
 			capturedShared := make(map[string]string)
 			capturedTypes := make(map[string]string)
 			if targetDecl.Type != nil && targetDecl.Type.Params != nil {
@@ -2023,6 +2148,10 @@ func (fb *funcBuilder) lowerGoStmt(gs *ast.GoStmt, loc Loc) {
 								capturedShared[pn.Name] = key
 							} else if aid, ok := call.Args[idx].(*ast.Ident); ok && (fb.chanVars[aid.Name] || fb.mutexVars[aid.Name] || fb.wgVars[aid.Name] || fb.atomicVars[aid.Name]) {
 								capturedShared[pn.Name] = aid.Name
+							} else if u, ok := call.Args[idx].(*ast.UnaryExpr); ok && u.Op == token.AND {
+								if aid, ok := u.X.(*ast.Ident); ok && (fb.chanVars[aid.Name] || fb.mutexVars[aid.Name] || fb.wgVars[aid.Name] || fb.atomicVars[aid.Name]) {
+									capturedShared[pn.Name] = aid.Name
+								}
 							}
 							if st := fb.resolveStructType(call.Args[idx]); st != "" {
 								capturedTypes[pn.Name] = st
@@ -2032,7 +2161,9 @@ func (fb *funcBuilder) lowerGoStmt(gs *ast.GoStmt, loc Loc) {
 					}
 				}
 			}
+			fb.ex.inlineDepth++
 			fm := fb.ex.lowerFunc(cname, targetDecl, capturedShared, capturedTypes, nil)
+			fb.ex.inlineDepth--
 			fb.ex.prog.Funcs[cname] = fm
 			fb.emit(Inst{
 				Kind:     OpSpawn,
@@ -2054,18 +2185,42 @@ func (fb *funcBuilder) lowerGoStmt(gs *ast.GoStmt, loc Loc) {
 		// go p.worker(...)
 		if stType := fb.resolveStructType(fn.X); stType != "" {
 			if methods, ok := fb.ex.methodDecls[stType]; ok {
-				if md, ok := methods[fn.Sel.Name]; ok {
+				if md, ok := methods[fn.Sel.Name]; ok && fb.ex.inlineDepth < 4 {
 					fb.ex.closureSeq++
 					cname := fmt.Sprintf("%s$go_%s_%s%d", fb.fn.Name, stType, fn.Sel.Name, fb.ex.closureSeq)
 					target := fb.lowerSyncRef(fn.X)
 					capturedShared := map[string]string{}
 					capturedTypes := map[string]string{target: stType}
-					if len(md.Recv.List) > 0 && len(md.Recv.List[0].Names) > 0 {
+					if md.Recv != nil && len(md.Recv.List) > 0 && len(md.Recv.List[0].Names) > 0 {
 						rn := md.Recv.List[0].Names[0].Name
 						capturedShared[rn] = target
 						capturedTypes[rn] = stType
 					}
+					if md.Type != nil && md.Type.Params != nil {
+						idx := 0
+						for _, p := range md.Type.Params.List {
+							for _, pn := range p.Names {
+								if idx < len(call.Args) {
+									if key, ok := fb.resolveSharedKey(call.Args[idx]); ok {
+										capturedShared[pn.Name] = key
+									} else if aid, ok := call.Args[idx].(*ast.Ident); ok && (fb.chanVars[aid.Name] || fb.mutexVars[aid.Name] || fb.wgVars[aid.Name] || fb.atomicVars[aid.Name]) {
+										capturedShared[pn.Name] = aid.Name
+									} else if u, ok := call.Args[idx].(*ast.UnaryExpr); ok && u.Op == token.AND {
+										if aid, ok := u.X.(*ast.Ident); ok && (fb.chanVars[aid.Name] || fb.mutexVars[aid.Name] || fb.wgVars[aid.Name] || fb.atomicVars[aid.Name]) {
+											capturedShared[pn.Name] = aid.Name
+										}
+									}
+									if st := fb.resolveStructType(call.Args[idx]); st != "" {
+										capturedTypes[pn.Name] = st
+									}
+								}
+								idx++
+							}
+						}
+					}
+					fb.ex.inlineDepth++
 					fm := fb.ex.lowerFunc(cname, md, capturedShared, capturedTypes, nil)
+					fb.ex.inlineDepth--
 					fb.ex.prog.Funcs[cname] = fm
 					fb.emit(Inst{
 						Kind:     OpSpawn,

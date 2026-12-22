@@ -318,15 +318,88 @@ pub(crate) fn build_overlay(
     Ok(Some(overlay_path))
 }
 
+/// Returns true if `dir` directly contains any non-test `.go` or `.dg` files.
+fn has_root_go_or_dg_files(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        let path = entry.path();
+        let Ok(ft) = entry.file_type() else {
+            return false;
+        };
+        if !ft.is_file() {
+            return false;
+        }
+        path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+            (n.ends_with(".go") && !n.ends_with("_test.go") && !n.ends_with("_dg.go"))
+                || n.ends_with(".dg")
+        })
+    })
+}
+
+/// Returns true if `dir` directly contains any `.go` file.
+fn dir_has_go_files(dir: &Path) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        entry.file_type().is_ok_and(|ft| ft.is_file())
+            && entry
+                .path()
+                .extension()
+                .is_some_and(|ext| ext == "go")
+    })
+}
+
+/// Finds the nearest ancestor `go.mod` for a directory, stopping if a closer Cargo/Rattle root exists
+/// unless `force_go` is set.
+fn ancestor_go_mod(dir: &Path, force_go: bool) -> Option<PathBuf> {
+    let abs = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    for ancestor in abs.ancestors() {
+        if let Some(go_mod) = manifest_of(ancestor) {
+            if !force_go && crate::cargo::manifest_of(ancestor).is_some() {
+                return None;
+            }
+            return Some(go_mod);
+        }
+        if !force_go
+            && (crate::cargo::manifest_of(ancestor).is_some()
+                || crate::cli::rattle_entry(ancestor).is_some())
+        {
+            return None;
+        }
+    }
+    None
+}
+
+/// Normalizes a Go package pattern (`./...`, `...`, `subpkg/...`) into a filesystem directory for `danger-go-check`.
+fn normalize_go_check_target(mod_dir: &Path, pkg: &OsString) -> PathBuf {
+    let raw = pkg.to_string_lossy();
+    let trimmed = raw
+        .strip_suffix("/...")
+        .or_else(|| raw.strip_suffix("\\..."))
+        .unwrap_or(&raw);
+    if matches!(trimmed, "" | "." | "./" | ".\\" | "...") {
+        return mod_dir.to_path_buf();
+    }
+    mod_dir.join(trimmed)
+}
+
 /// Locates or auto-compiles `tools/danger-go-check` (zero external dependencies) into Danger's cache.
 pub(crate) fn ensure_go_checker(verbose: bool) -> Result<PathBuf, String> {
     let exe_name = format!("danger-go-check{}", std::env::consts::EXE_SUFFIX);
-    // 1. Check beside the running `danger` executable (installed release).
+    // 1. Check beside the running `danger` executable (installed release), including through symlinks.
     if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            let sibling = dir.join(&exe_name);
-            if sibling.is_file() {
-                return Ok(sibling);
+        for candidate in [Some(exe.clone()), exe.canonicalize().ok()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(dir) = candidate.parent() {
+                let sibling = dir.join(&exe_name);
+                if sibling.is_file() {
+                    return Ok(sibling);
+                }
             }
         }
     }
@@ -503,6 +576,14 @@ pub(crate) fn dispatch(args: &[OsString]) -> Result<Option<ExitCode>, String> {
                 return drive_dg_go_backend(&cmd, tail).map(Some);
             }
             return Ok(None);
+        }
+        if p.is_dir() && !force_cargo {
+            if let Some(go_mod) = ancestor_go_mod(p, force_go) {
+                return drive_go_module(&cmd, &go_mod, tail, force_go).map(Some);
+            }
+            if dir_has_go_files(p) {
+                return drive_go_dir(&cmd, p, tail).map(Some);
+            }
         }
     }
 
@@ -875,6 +956,130 @@ fn drive_go_file(cmd: &str, file: &Path, args: &[OsString]) -> Result<ExitCode, 
     }
 }
 
+/// Handles `danger check|build|run|test DIR` for a standalone Go directory without `go.mod`.
+fn drive_go_dir(cmd: &str, dir: &Path, args: &[OsString]) -> Result<ExitCode, String> {
+    let abs_dir = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
+    match cmd {
+        "check" => {
+            let mut checker_args: Vec<OsString> = Vec::new();
+            let mut verbose = false;
+            let mut i = 0;
+            while i < args.len() {
+                if args[i] == "--" {
+                    checker_args.extend_from_slice(&args[i + 1..]);
+                    break;
+                }
+                let s = args[i].to_str().unwrap_or("");
+                if s == "--go" {
+                    // consumed
+                } else if s == "--verbose" || s == "-v" {
+                    verbose = true;
+                    checker_args.push("--verbose".into());
+                } else if s == "--json" {
+                    checker_args.push("--json".into());
+                } else if s == "--max-states" || s == "--entry" {
+                    checker_args.push(args[i].clone());
+                    if let Some(v) = args.get(i + 1) {
+                        checker_args.push(v.clone());
+                        i += 1;
+                    }
+                } else if s.starts_with("--max-states=") || s.starts_with("--entry=") {
+                    checker_args.push(args[i].clone());
+                } else if Path::new(s) == dir
+                    || Path::new(s).canonicalize().ok().is_some_and(|c| c == abs_dir)
+                {
+                    // passed at end
+                } else if s.starts_with('-') {
+                    return Err(format!("unknown option `{s}` for `danger check {}`", dir.display()));
+                }
+                i += 1;
+            }
+            let checker = ensure_go_checker(verbose)?;
+            let status = Command::new(&checker)
+                .args(&checker_args)
+                .arg(&abs_dir)
+                .status()
+                .map_err(|e| format!("cannot run {}: {e}", checker.display()))?;
+            Ok(ExitCode::from(status.code().unwrap_or(1) as u8))
+        }
+        "build" | "run" | "test" => {
+            let mut go_args: Vec<OsString> = vec![cmd.into()];
+            let mut prog_args: Vec<OsString> = Vec::new();
+            let mut after_sep = false;
+            let mut i = 0;
+            while i < args.len() {
+                if !after_sep && args[i] == "--" {
+                    after_sep = true;
+                    i += 1;
+                    continue;
+                }
+                if after_sep {
+                    prog_args.push(args[i].clone());
+                    i += 1;
+                    continue;
+                }
+                let s = args[i].to_str().unwrap_or("");
+                if matches!(s, "--go" | "--backend=go" | "--release" | "-r") {
+                    i += 1;
+                    continue;
+                }
+                if s == "--backend" {
+                    i += 2;
+                    continue;
+                }
+                if s == "--output" || s == "-o" {
+                    go_args.push("-o".into());
+                    if let Some(v) = args.get(i + 1) {
+                        let out = Path::new(v);
+                        let resolved = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
+                        go_args.push(resolved.into_os_string());
+                        i += 1;
+                    }
+                } else if let Some(val) = s.strip_prefix("-o=") {
+                    let out = Path::new(val);
+                    let resolved = std::path::absolute(out).unwrap_or_else(|_| out.to_path_buf());
+                    go_args.push(format!("-o={}", resolved.display()).into());
+                } else if Path::new(s) == dir
+                    || Path::new(s).canonicalize().ok().is_some_and(|c| c == abs_dir)
+                {
+                    // replaced with "."
+                } else {
+                    go_args.push(args[i].clone());
+                }
+                i += 1;
+            }
+            let mut files: Vec<OsString> = std::fs::read_dir(&abs_dir)
+                .map_err(|e| format!("cannot read {}: {e}", abs_dir.display()))?
+                .flatten()
+                .filter_map(|e| {
+                    let ft = e.file_type().ok()?;
+                    if !ft.is_file() {
+                        return None;
+                    }
+                    let name = e.file_name();
+                    let s = name.to_str()?;
+                    if !s.ends_with(".go") || s.ends_with("_dg.go") {
+                        return None;
+                    }
+                    if cmd != "test" && s.ends_with("_test.go") {
+                        return None;
+                    }
+                    Some(name)
+                })
+                .collect();
+            files.sort();
+            if files.is_empty() {
+                go_args.push(".".into());
+            } else {
+                go_args.extend(files);
+            }
+            go_args.extend(prog_args);
+            run_go_command(&go_args, Some(&abs_dir))
+        }
+        _ => Err(format!("unsupported command `danger {cmd}` for Go directory")),
+    }
+}
+
 /// Handles `danger build|run|test|check` inside a Go module (`go.mod`).
 fn drive_go_module(
     cmd: &str,
@@ -956,7 +1161,9 @@ fn drive_go_module(
             "--output" => {
                 go_flags.push("-o".into());
                 let v = args.get(i + 1).ok_or("--output takes a path")?;
-                go_flags.push(v.clone());
+                let resolved = std::path::absolute(Path::new(v))
+                    .unwrap_or_else(|_| PathBuf::from(v));
+                go_flags.push(resolved.into_os_string());
                 i += 1;
             }
             other if other.starts_with("--max-states=") => {
@@ -965,26 +1172,47 @@ fn drive_go_module(
             other if other.starts_with("--entry=") => {
                 entry_filter = Some(other["--entry=".len()..].to_string());
             }
+            other if other.starts_with("-o=") => {
+                let val = &other["-o=".len()..];
+                let resolved = std::path::absolute(Path::new(val))
+                    .unwrap_or_else(|_| PathBuf::from(val));
+                go_flags.push(format!("-o={}", resolved.display()).into());
+            }
             other if other.starts_with('-') => {
                 if matches!(other, "-v" | "-run" | "-race" | "-count" | "-bench" | "-cover" | "-short") {
                     has_go_test_flag = true;
                 }
-                go_flags.push(args[i].clone());
-                if matches!(other, "-o" | "-tags" | "-run" | "-count" | "-ldflags" | "-gcflags" | "-bench" | "-timeout" | "-coverprofile") {
+                if other == "-o" {
+                    go_flags.push("-o".into());
                     if let Some(v) = args.get(i + 1) {
-                        go_flags.push(v.clone());
+                        let resolved = std::path::absolute(Path::new(v))
+                            .unwrap_or_else(|_| PathBuf::from(v));
+                        go_flags.push(resolved.into_os_string());
                         i += 1;
+                    }
+                } else {
+                    go_flags.push(args[i].clone());
+                    if matches!(other, "-tags" | "-run" | "-count" | "-ldflags" | "-gcflags" | "-bench" | "-timeout" | "-coverprofile") {
+                        if let Some(v) = args.get(i + 1) {
+                            go_flags.push(v.clone());
+                            i += 1;
+                        }
                     }
                 }
             }
             other => {
                 let p = Path::new(other);
-                // If positional arg is the module dir itself or go.mod, omit duplicating it as a subpackage unless it's a subpackage/pattern.
-                let is_mod_self = p
-                    .canonicalize()
-                    .ok()
-                    .is_some_and(|c| c == mod_dir || c == go_mod.canonicalize().unwrap_or_else(|_| go_mod.to_path_buf()));
-                if !is_mod_self {
+                let go_mod_canon = go_mod.canonicalize().unwrap_or_else(|_| go_mod.to_path_buf());
+                if let Ok(c) = p.canonicalize() {
+                    if c == mod_dir || c == go_mod_canon {
+                        // Omit duplicating the module root itself.
+                    } else if let Ok(rel) = c.strip_prefix(&mod_dir) {
+                        let rel_str = rel.to_string_lossy().replace('\\', "/");
+                        go_pkgs.push(format!("./{rel_str}").into());
+                    } else {
+                        go_pkgs.push(args[i].clone());
+                    }
+                } else {
                     go_pkgs.push(args[i].clone());
                 }
             }
@@ -1001,7 +1229,11 @@ fn drive_go_module(
             }
             go_args.extend(go_flags);
             if go_pkgs.is_empty() {
-                go_args.push(".".into());
+                if has_root_go_or_dg_files(&mod_dir) {
+                    go_args.push(".".into());
+                } else {
+                    go_args.push("./...".into());
+                }
             } else {
                 go_args.extend(go_pkgs);
             }
@@ -1015,7 +1247,11 @@ fn drive_go_module(
             }
             go_args.extend(go_flags);
             if go_pkgs.is_empty() {
-                go_args.push(".".into());
+                if has_root_go_or_dg_files(&mod_dir) {
+                    go_args.push(".".into());
+                } else {
+                    go_args.push("./...".into());
+                }
             } else {
                 go_args.extend(go_pkgs);
             }
@@ -1115,7 +1351,7 @@ fn drive_go_module(
                 checker_args.push(ef.into());
             }
             let target_dir = if let Some(pkg) = go_pkgs.first() {
-                mod_dir.join(pkg)
+                normalize_go_check_target(&mod_dir, pkg)
             } else {
                 mod_dir.clone()
             };
