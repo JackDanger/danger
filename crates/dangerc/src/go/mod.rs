@@ -18,7 +18,8 @@ use std::time::Instant;
 
 use crate::ast::Only;
 use crate::backend::{Backend, ExploreOutput};
-use crate::cli::quoted;
+use crate::cargo::json::Json;
+use crate::cli::{quoted, report::Outcome};
 use crate::home::Home;
 use crate::{helpers, sema, suite, Invocation, Source};
 
@@ -1116,13 +1117,34 @@ fn drive_go_module(
     let mut toolexec = None;
 
     let mut i = 0;
+    let mut forwarded = false;
     while i < args.len() {
         if args[i] == "--" {
-            prog_args.extend_from_slice(&args[i + 1..]);
-            break;
+            if !matches!(cmd, "check" | "test") {
+                prog_args.extend_from_slice(&args[i + 1..]);
+                break;
+            }
+            forwarded = true;
+            i += 1;
+            continue;
         }
         let s = args[i].to_str().unwrap_or("");
         match s {
+            // Explorer limits are valid on either side of the separator.
+            // Normalize once so the two engines use the same decimal count.
+            _ if s == "--max-states" || s.starts_with("--max-states=") => {
+                if max_states.is_some() {
+                    return Err("pass --max-states only once".into());
+                }
+                let value = s.strip_prefix("--max-states=").or_else(|| {
+                    i += 1;
+                    args.get(i).and_then(|v| v.to_str())
+                });
+                let n = value.and_then(|s| s.parse::<usize>().ok()).filter(|&n| n > 0)
+                    .ok_or("--max-states needs a positive integer")?;
+                max_states = Some(n.to_string());
+            }
+            _ if forwarded => prog_args.push(args[i].clone()),
             "--go" | "--backend=go" | "--release" | "-r" => {}
             "--backend" => {
                 let v = args.get(i + 1).and_then(|v| v.to_str()).ok_or("--backend needs a name")?;
@@ -1161,11 +1183,6 @@ fn drive_go_module(
                 entry_filter = Some(v.to_string());
                 i += 1;
             }
-            "--max-states" => {
-                let v = args.get(i + 1).and_then(|v| v.to_str()).ok_or("--max-states takes a number")?;
-                max_states = Some(v.to_string());
-                i += 1;
-            }
             "--output" => {
                 go_flags.push("-o".into());
                 let v = args.get(i + 1).ok_or("--output takes a path")?;
@@ -1173,9 +1190,6 @@ fn drive_go_module(
                     .unwrap_or_else(|_| PathBuf::from(v));
                 go_flags.push(resolved.into_os_string());
                 i += 1;
-            }
-            other if other.starts_with("--max-states=") => {
-                max_states = Some(other["--max-states=".len()..].to_string());
             }
             other if other.starts_with("--entry=") => {
                 entry_filter = Some(other["--entry=".len()..].to_string());
@@ -1281,6 +1295,9 @@ fn drive_go_module(
             let model_only = list || quick || module_filter.is_some() || json;
             let go_only = force_go || has_go_test_flag || !go_pkgs.is_empty();
 
+            if max_states.is_some() && (go_only || models.is_empty()) {
+                return Err("--max-states requires .dg model tests".into());
+            }
             if !go_only && !models.is_empty() {
                 let selected = select_dg_models(&models, module_filter.as_deref())?;
                 let with_expects: Vec<(String, PathBuf)> = selected
@@ -1289,7 +1306,7 @@ fn drive_go_module(
                         Source::load(p).is_ok_and(|s| !s.program.expectations.is_empty())
                     })
                     .collect();
-                if !with_expects.is_empty() || model_only {
+                if !with_expects.is_empty() || model_only || max_states.is_some() {
                     if with_expects.is_empty() {
                         return Err(format!(
                             "no .dg models with `expect` lines found in {}",
@@ -1350,7 +1367,7 @@ fn drive_go_module(
                     json,
                     verbose,
                     max_states.as_deref(),
-                );
+                ).map(|status| ExitCode::from(status.code()));
             }
 
             // Case B: `--go` only, or Go module with no `.dg` models -> run `danger-go-check`.
@@ -1404,7 +1421,7 @@ fn drive_go_module(
                 module_name(go_mod).unwrap_or_else(|| mod_dir.display().to_string()),
                 models.len()
             );
-            let dg_exit = run_dg_checks(
+            let dg_status = run_dg_checks(
                 &models,
                 &[],
                 None,
@@ -1421,11 +1438,12 @@ fn drive_go_module(
                 .status()
                 .map_err(|e| format!("cannot run {}: {e}", checker.display()))?;
             let go_code = go_status.code().unwrap_or(1) as u8;
-            if dg_exit != ExitCode::SUCCESS {
-                Ok(dg_exit)
-            } else {
-                Ok(ExitCode::from(go_code))
+            if dg_status == CheckStatus::Pass || go_code == 1 {
+                return Ok(ExitCode::from(go_code));
             }
+            // A Go-only PASS on the last line must not describe the whole module.
+            println!("RESULT: {} (combined Go and .dg checks)", dg_status.name().to_uppercase());
+            Ok(ExitCode::from(dg_status.code()))
         }
         _ => Err(format!("unsupported command `danger {cmd}` for Go module")),
     }
@@ -1458,6 +1476,48 @@ fn select_dg_models(
     Ok(matched)
 }
 
+// Combine all checks in a Go module in any order. A known counterexample
+// survives another entry's cutoff, just as in the Go checker itself.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum CheckStatus {
+    Pass,
+    Incomplete,
+    Fail,
+    Refused,
+    Error,
+}
+
+impl CheckStatus {
+    fn read(name: &str) -> Self {
+        match name {
+            "pass" => Self::Pass,
+            "incomplete" => Self::Incomplete,
+            "fail" => Self::Fail,
+            "refused" => Self::Refused,
+            _ => Self::Error,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Pass => "pass",
+            Self::Incomplete => "incomplete",
+            Self::Fail => "fail",
+            Self::Refused => "refused",
+            Self::Error => "error",
+        }
+    }
+
+    fn code(self) -> u8 {
+        match self {
+            Self::Pass => 0,
+            Self::Fail => 1,
+            Self::Incomplete | Self::Error => 2,
+            Self::Refused => 3,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_dg_checks(
     models: &[(String, PathBuf)],
@@ -1468,8 +1528,8 @@ fn run_dg_checks(
     json: bool,
     verbose: bool,
     max_states: Option<&str>,
-) -> Result<ExitCode, String> {
-    let mut overall = ExitCode::SUCCESS;
+) -> Result<CheckStatus, String> {
+    let mut overall = CheckStatus::Pass;
     let mut passthrough = Vec::new();
     if let Some(ms) = max_states {
         passthrough.push("--max-states".to_string());
@@ -1484,13 +1544,12 @@ fn run_dg_checks(
         source.generate(model_name)?;
         let bin = source.build_checker(variants)?;
         let output = suite::local_check(&bin, &source, &inv, fine, spec_name, false)?;
+        let status = CheckStatus::read(Outcome::read(&output).status);
+        overall = overall.max(status);
         if json {
-            let code = crate::cli::report::check(&inv, "local", output);
-            if code != ExitCode::SUCCESS {
-                overall = code;
-            }
+            let _ = crate::cli::report::check(&inv, "local", output);
         } else {
-            let mark = if output.exit_code == 0 { "PASS" } else { "FAIL" };
+            let mark = status.name().to_uppercase();
             let summary = output
                 .stdout
                 .lines()
@@ -1498,11 +1557,11 @@ fn run_dg_checks(
                 .find(|l| l.starts_with("RESULT: "))
                 .unwrap_or("");
             println!("  {mark}  {label}.dg  {summary}");
-            if output.exit_code != 0 {
+            if status != CheckStatus::Pass {
                 for line in output.stdout.lines().filter(|l| !l.trim().is_empty()) {
                     println!("        {line}");
                 }
-                overall = ExitCode::from(output.exit_code as u8);
+                eprint!("{}", output.stderr);
             }
         }
     }
@@ -1553,6 +1612,8 @@ fn run_mixed_go_check_json(
     let mut dg_results = Vec::new();
     let mut dg_failed = 0usize;
     let mut dg_passed = 0usize;
+    let mut dg_incomplete = 0usize;
+    let mut overall = CheckStatus::Pass;
     for (label, path) in models {
         let mut source = Source::load(path)?;
         source.show_timings = false;
@@ -1561,18 +1622,18 @@ fn run_mixed_go_check_json(
         source.generate(None)?;
         let bin = source.build_checker(&[])?;
         let output: ExploreOutput = suite::local_check(&bin, &source, &inv, fine, None, false)?;
-        let ok = output.exit_code == 0;
-        if ok {
-            dg_passed += 1;
-        } else {
-            dg_failed += 1;
+        let result = Outcome::read(&output);
+        let status = CheckStatus::read(result.status);
+        overall = overall.max(status);
+        match status {
+            CheckStatus::Pass => dg_passed += 1,
+            CheckStatus::Incomplete => dg_incomplete += 1,
+            _ => dg_failed += 1,
         }
-        let outcome = if ok { "pass" } else { "fail" };
         dg_results.push(format!(
-            "{{\"module\":{},\"outcome\":{},\"exit_code\":{}}}",
+            "{{\"module\":{},{}}}",
             quoted(label),
-            quoted(outcome),
-            output.exit_code
+            result.json(&output, status != CheckStatus::Pass)
         ));
     }
 
@@ -1581,31 +1642,25 @@ fn run_mixed_go_check_json(
         .arg(target_dir)
         .output()
         .map_err(|e| format!("cannot run {}: {e}", checker.display()))?;
-    let go_stdout = String::from_utf8_lossy(&go_out.stdout).trim().to_string();
-    let go_ok = go_out.status.success();
-    let go_json = if go_stdout.starts_with('{') {
-        go_stdout
-    } else {
-        format!(
-            "{{\"outcome\":\"error\",\"error\":{}}}",
-            quoted(&String::from_utf8_lossy(&go_out.stderr))
-        )
-    };
-
-    let all_ok = dg_failed == 0 && go_ok;
-    let outcome = if all_ok { "pass" } else { "fail" };
-    let exit_code = if all_ok {
-        0u8
-    } else if !go_ok {
-        go_out.status.code().unwrap_or(1) as u8
-    } else {
-        1u8
-    };
-    let verdict = if all_ok { "\"pass\"" } else { "null" };
+    // Exit 2 can mean either a state cutoff or a checker error.
+    let stdout = String::from_utf8_lossy(&go_out.stdout);
+    let go_json = stdout.trim();
+    let report = Json::parse(go_json).map_err(|e| {
+        format!("invalid Go checker report: {e}\n{}", String::from_utf8_lossy(&go_out.stderr))
+    })?;
+    let go = CheckStatus::read(report.get("outcome").text());
+    if go_out.status.code() != Some(go.code().into())
+        || (go == CheckStatus::Pass) != (report.get("verdict").text() == "pass")
+    {
+        return Err("Go checker status and verdict disagree".into());
+    }
+    overall = overall.max(go);
+    let exit_code = overall.code();
+    let verdict = if overall == CheckStatus::Pass { "\"pass\"" } else { "null" };
     println!(
-        "{{\"version\":1,\"command\":\"check\",\"kind\":\"go_mixed_check\",\"input\":{},\"outcome\":{},\"verdict\":{verdict},\"exit_code\":{exit_code},\"dg_passed\":{dg_passed},\"dg_failed\":{dg_failed},\"dg_results\":[{}],\"go\":{go_json}}}",
+        "{{\"version\":1,\"command\":\"check\",\"kind\":\"go_mixed_check\",\"input\":{},\"outcome\":{},\"verdict\":{verdict},\"exit_code\":{exit_code},\"dg_passed\":{dg_passed},\"dg_failed\":{dg_failed},\"dg_incomplete\":{dg_incomplete},\"dg_results\":[{}],\"go\":{go_json}}}",
         quoted(&mod_dir.to_string_lossy()),
-        quoted(outcome),
+        quoted(overall.name()),
         dg_results.join(",")
     );
     Ok(ExitCode::from(exit_code))

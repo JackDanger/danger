@@ -82,6 +82,20 @@ returns exit code 2 with JSON `"outcome":"incomplete"` and `"verdict":null`.
 An invalid limit also exits with code 2 and gives `"outcome":"error"`.
 A failing entry takes precedence over incomplete entries in the summary.
 
+In a Go module, `danger check --json -- --max-states 5` applies the same
+limit as `danger check --json --max-states 5`. Each `.dg` model and Go entry
+gets its own budget. A mixed report includes the state count for each
+model and counts cutoffs in `dg_incomplete` separately from `dg_failed`.
+A cutoff in either language makes the combined result incomplete unless
+another check finds a failure, refuses to run or reports an error.
+`danger test` also honors the limit for `.dg` expectations. An incomplete
+case cannot match an expectation.
+
+[GoCheckSummary.antt](../proofs/src/GoCheckSummary.antt) proves that a
+mixed check passes exactly when every component passes (`mixed_pass`).
+A later check cannot turn a cutoff into a pass (`cutoff_survives`).
+The proof assumes each checker reports its status correctly.
+
 The visited set compares [complete encoded keys](../tools/danger-go-check/state_key.go).
 Two schedules can agree on program locations and values while only one
 orders a read after a write. The key includes each goroutine's clock,
