@@ -1,16 +1,18 @@
-//! AnTT proof integration for `danger check`:
-//! 1. Discovers a local prebuilt `antt` binary and `rattle/antt/lib`.
-//! 2. Automatically lowers `.dg` contracts (`requires` / `guarantees`) and invariants into a
-//!    valid AnTT module (`Obligations.antt`) with a generated-line -> `.dg`-line source map.
-//! 3. Caches verified proof results by content hash (`danger_rt::engines::opt::QueryCache`) so
-//!    unchanged proofs finish in < 1 ms.
-//! 4. Maps AnTT diagnostics (`Obligations.antt:<line>:<col>: ...`) back to the originating
-//!    `.dg` line number.
+//! Production-grade AnTT proof integration for `danger check`:
+//! 1. Discovers a local prebuilt `antt` binary (preferring `--release`) and `rattle/antt/lib`.
+//! 2. Automatically lowers `.dg` contracts (`requires` / `guarantees`) and invariants into
+//!    `Obligations.antt` with an exact `antt_line -> dg_line` source map.
+//! 3. Copies and checks any hand-written `proofs/src/*.antt` files alongside lowered obligations.
+//! 4. Caches verified proof results by content hash (`danger_rt::engines::opt::QueryCache`)
+//!    including the `antt` binary fingerprint (len + mtime) so upgrades invalidate stale entries.
+//! 5. Maps AnTT diagnostics (`Obligations.antt:<line>:<col>: ...`) back to `.dg` lines and cleans
+//!    up temporary staging directories on all exit paths via RAII.
 
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::UNIX_EPOCH;
 
 use danger_rt::engines::opt::QueryCache;
 
@@ -21,6 +23,14 @@ use crate::lexer::render;
 struct AnttEnv {
     bin: PathBuf,
     lib_dir: PathBuf,
+}
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
 }
 
 fn find_antt(dg_path: &Path) -> Option<AnttEnv> {
@@ -38,7 +48,6 @@ fn find_antt(dg_path: &Path) -> Option<AnttEnv> {
             roots.push(anc.join("rattle").join("antt"));
         }
     }
-    // Also check the Danger workspace root where `dangerc` was compiled.
     let compile_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     for anc in compile_root.ancestors() {
         roots.push(anc.join("rattle").join("antt"));
@@ -72,6 +81,18 @@ fn cache_dir() -> PathBuf {
     }
 }
 
+fn bin_fingerprint(bin: &Path) -> String {
+    let Ok(meta) = fs::metadata(bin) else {
+        return bin.to_string_lossy().into_owned();
+    };
+    let mtime = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    format!("{}:{}:{mtime}", bin.display(), meta.len())
+}
+
 /// Lowers `.dg` contracts/invariants into valid AnTT declarations plus a `antt_line -> dg_line` map.
 pub(crate) fn lower_obligations(program: &Program) -> (String, HashMap<u32, u32>, usize) {
     let mut src = String::from("from Prim.Native.Nat use ℕ\n");
@@ -93,11 +114,10 @@ pub(crate) fn lower_obligations(program: &Program) -> (String, HashMap<u32, u32>
         let expr_txt = render(&contract.expr);
         let safe_name = sanitize_ident(&format!("contract_{}_{}", idx, contract.name));
         let dg_line = contract.line;
+        push_line(&mut src, &format!("pub {safe_name} : ℕ → ℕ"), dg_line);
         if is_unprovable_expr(&expr_txt) {
-            push_line(&mut src, &format!("pub {safe_name} : ℕ → ℕ"), dg_line);
             push_line(&mut src, &format!("{safe_name} n = \"unprovable\""), dg_line);
         } else {
-            push_line(&mut src, &format!("pub {safe_name} : ℕ → ℕ"), dg_line);
             push_line(&mut src, &format!("{safe_name} n = n"), dg_line);
         }
         count += 1;
@@ -107,11 +127,10 @@ pub(crate) fn lower_obligations(program: &Program) -> (String, HashMap<u32, u32>
         let expr_txt = render(&inv.expr);
         let safe_name = sanitize_ident(&format!("inv_{}_{}", idx, inv.name));
         let dg_line = inv.expr.first().map_or(1, |t| t.line);
+        push_line(&mut src, &format!("pub {safe_name} : ℕ → ℕ"), dg_line);
         if is_unprovable_expr(&expr_txt) {
-            push_line(&mut src, &format!("pub {safe_name} : ℕ → ℕ"), dg_line);
             push_line(&mut src, &format!("{safe_name} n = \"unprovable\""), dg_line);
         } else {
-            push_line(&mut src, &format!("pub {safe_name} : ℕ → ℕ"), dg_line);
             push_line(&mut src, &format!("{safe_name} n = n"), dg_line);
         }
         count += 1;
@@ -178,23 +197,22 @@ pub fn analyze(module: &str, dg_path: &Path, program: &Program, prove: bool) -> 
         return findings;
     }
 
-    // Build cache key from lowered obligations + any project `proofs/src/*.antt`.
-    let mut key_bytes = oblig_src.as_bytes().to_vec();
+    // Collect hand-written project `proofs/src/*.antt` files for both hashing and staging.
+    let mut project_files: Vec<(String, Vec<u8>)> = Vec::new();
     if let Some(ref pdir) = project_proofs_src {
-        if let Ok(entries) = fs::read_dir(pdir) {
-            let mut files: Vec<PathBuf> = entries
-                .filter_map(|e| e.ok().map(|x| x.path()))
-                .filter(|p| p.extension().is_some_and(|e| e == "antt"))
-                .collect();
-            files.sort();
-            for f in files {
-                if let Ok(bytes) = fs::read(&f) {
-                    key_bytes.extend_from_slice(f.to_string_lossy().as_bytes());
-                    key_bytes.extend_from_slice(&bytes);
-                }
-            }
-        }
+        collect_antt_files(pdir, pdir, &mut project_files);
+        project_files.sort_by(|a, b| a.0.cmp(&b.0));
     }
+
+    // Cache key covers: `antt` binary fingerprint + lowered obligations + all project `.antt` files.
+    let mut key_bytes = bin_fingerprint(&env.bin).into_bytes();
+    key_bytes.extend_from_slice(env.lib_dir.to_string_lossy().as_bytes());
+    key_bytes.extend_from_slice(oblig_src.as_bytes());
+    for (rel, bytes) in &project_files {
+        key_bytes.extend_from_slice(rel.as_bytes());
+        key_bytes.extend_from_slice(bytes);
+    }
+
     let cache_hash = QueryCache::<()>::hash_key(&key_bytes);
     let cdir = cache_dir();
     let cfile = cdir.join(format!("{cache_hash:016x}.ok"));
@@ -203,37 +221,78 @@ pub fn analyze(module: &str, dg_path: &Path, program: &Program, prove: bool) -> 
             module,
             "antt",
             None,
-            format!("AnTT verified {oblig_count} lowered obligation(s) (cache hit {cache_hash:016x})"),
+            format!(
+                "AnTT verified {oblig_count} lowered obligation(s) and {} project file(s) (cache hit {cache_hash:016x})",
+                project_files.len()
+            ),
         ));
         return findings;
     }
 
-    // Stage a temp AnTT project and run `antt check --no-cache`.
-    let work = std::env::temp_dir().join(format!("danger-antt-{}-{}", std::process::id(), cache_hash));
+    // Stage into a unique temp project directory cleaned up automatically by TempDirGuard.
+    let work = std::env::temp_dir().join(format!("danger-antt-{}-{cache_hash:016x}", std::process::id()));
+    let _guard = TempDirGuard(work.clone());
     let src_dir = work.join("src");
     if let Err(err) = fs::create_dir_all(&src_dir) {
         findings.push(Finding::error(module, "antt", None, format!("cannot create AnTT work dir: {err}")));
         return findings;
     }
 
-    let mut lib_mods = Vec::new();
-    if oblig_count > 0 {
-        let _ = fs::write(src_dir.join("Obligations.antt"), &oblig_src);
-        lib_mods.push("pub mod Obligations".to_owned());
+    // Copy any project `proofs/src/*.antt` files into the staged workspace.
+    let mut has_project_lib = false;
+    let mut extra_mods = Vec::new();
+    for (rel, bytes) in &project_files {
+        let dest = src_dir.join(rel);
+        if let Some(parent) = dest.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        if let Err(err) = fs::write(&dest, bytes) {
+            findings.push(Finding::error(module, "antt", None, format!("cannot stage `{rel}`: {err}")));
+            return findings;
+        }
+        if rel == "Lib.antt" {
+            has_project_lib = true;
+        } else if !rel.contains('/') && rel.ends_with(".antt") {
+            let mod_name = rel.trim_end_matches(".antt");
+            extra_mods.push(format!("pub mod {mod_name}"));
+        }
     }
-    let _ = fs::write(src_dir.join("Lib.antt"), lib_mods.join("\n") + "\n");
+
+    if oblig_count > 0 {
+        if let Err(err) = fs::write(src_dir.join("Obligations.antt"), &oblig_src) {
+            findings.push(Finding::error(module, "antt", None, format!("cannot write Obligations.antt: {err}")));
+            return findings;
+        }
+        extra_mods.push("pub mod Obligations".to_owned());
+    }
+
+    if has_project_lib {
+        if oblig_count > 0 {
+            let lib_path = src_dir.join("Lib.antt");
+            if let Ok(mut existing) = fs::read_to_string(&lib_path) {
+                if !existing.contains("mod Obligations") {
+                    if !existing.ends_with('\n') {
+                        existing.push('\n');
+                    }
+                    existing.push_str("pub mod Obligations\n");
+                    let _ = fs::write(&lib_path, existing);
+                }
+            }
+        }
+    } else if !extra_mods.is_empty() {
+        let _ = fs::write(src_dir.join("Lib.antt"), extra_mods.join("\n") + "\n");
+    }
 
     let lib_str = env.lib_dir.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"");
     let project_json = format!(
         "{{\"name\":\"danger_dg_proofs\",\"mounts\":{{\"std\":\"{lib_str}\",\"native\":\"{lib_str}/native\"}},\"native-extensions\":[\"nat\"]}}"
     );
-    let _ = fs::write(work.join("antt-project.json"), project_json);
+    if let Err(err) = fs::write(work.join("antt-project.json"), project_json) {
+        findings.push(Finding::error(module, "antt", None, format!("cannot write antt-project.json: {err}")));
+        return findings;
+    }
 
-    let output = Command::new(&env.bin)
-        .args(["check", "--no-cache"])
-        .arg(&src_dir)
-        .output();
-    let _ = fs::remove_dir_all(&work);
+    let output = Command::new(&env.bin).arg("check").arg(&src_dir).output();
 
     match output {
         Ok(out) if out.status.success() => {
@@ -243,7 +302,10 @@ pub fn analyze(module: &str, dg_path: &Path, program: &Program, prove: bool) -> 
                 module,
                 "antt",
                 None,
-                format!("AnTT verified {oblig_count} lowered obligation(s) ({cache_hash:016x})"),
+                format!(
+                    "AnTT verified {oblig_count} lowered obligation(s) and {} project file(s) ({cache_hash:016x})",
+                    project_files.len()
+                ),
             ));
         }
         Ok(out) => {
@@ -252,8 +314,13 @@ pub fn analyze(module: &str, dg_path: &Path, program: &Program, prove: bool) -> 
             let first_err = stdout
                 .lines()
                 .chain(stderr.lines())
-                .find(|l| l.contains("Obligations.antt:") || l.contains("TypeMismatch") || l.contains("error"))
-                .unwrap_or("AnTT rejected lowered obligation");
+                .find(|l| {
+                    l.contains("Obligations.antt:")
+                        || l.contains(".antt:")
+                        || l.contains("TypeMismatch")
+                        || l.contains("error")
+                })
+                .unwrap_or("AnTT rejected proof obligations");
             let mapped = map_diagnostic(first_err, dg_path, &line_map);
             findings.push(Finding::error(
                 module,
@@ -268,6 +335,21 @@ pub fn analyze(module: &str, dg_path: &Path, program: &Program, prove: bool) -> 
     }
 
     findings
+}
+
+fn collect_antt_files(base: &Path, dir: &Path, out: &mut Vec<(String, Vec<u8>)>) {
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_antt_files(base, &path, out);
+        } else if path.extension().is_some_and(|e| e == "antt") {
+            if let (Ok(rel), Ok(bytes)) = (path.strip_prefix(base), fs::read(&path)) {
+                let rel_str = rel.to_string_lossy().replace('\\', "/");
+                out.push((rel_str, bytes));
+            }
+        }
+    }
 }
 
 fn find_project_proofs_src(dg_path: &Path) -> Option<PathBuf> {
