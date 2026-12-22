@@ -178,14 +178,21 @@ error writing or reading a required page stops verification. The page
 index, current page, eight cached pages and cycle search still use RAM.
 Very large branching factors or strongly connected graphs can exhaust it.
 
-If every non-spurious transition increases the state number, no such
-transition can lie on a cycle. The checker also tests the goal wherever
-the program could stop or stutter forever under the selected fairness
-conditions. If every such state satisfies the goal, the property holds
-without a cycle search. Otherwise it uses the ordinary property checks.
+For each non-spurious transition to an earlier or equal state number,
+the checker records the interval from target through source. It merges
+overlapping intervals and neighbors that share a page. A cycle through
+state `s` must have an edge from `s` or higher to `s` or lower, so every
+vertex of the cycle lies in the recorded intervals. A gap between
+intervals cannot be crossed backwards. Each interval can therefore be
+searched separately, reusing space for the largest interval seen.
+
+If the goal holds throughout these intervals and anywhere a fair
+behavior can stop or stutter forever, the property holds without a
+cycle search. A long prefix before a terminal loop can pass this way.
+Otherwise the ordinary fairness and reachability checks apply.
 The [liveness proofs](../proofs/src/LivePages.antt) cover the next-state
-marker, repeated row lookup and this sufficient pass condition
-(`no_bad_lasso`). They assume the finite lasso characterization, faithful
+marker, repeated row lookup, forward graphs (`no_bad_lasso`),
+intervals (`no_bad_recurrence`) and gaps (`path_above_cut`). They assume the finite lasso characterization, faithful
 storage and correct classification of fair stopping points. The graph
 tests compare cyclic components against transitive closure on all
 three-state graphs and subsets.

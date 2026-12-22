@@ -11,7 +11,7 @@ import tempfile
 import time
 
 
-def model(rounds, workers, liveness=False):
+def model(rounds, workers, liveness=False, cycle=False):
     if workers == 1:
         worker = "worker"
         invariant = "count <= ROUNDS"
@@ -23,6 +23,7 @@ def model(rounds, workers, liveness=False):
         properties = f"""property finishes: eventually count == {workers} * ROUNDS;
 property stable: eventually always count == {workers} * ROUNDS;
 """
+    tail = "\n    loop { let end = load count; }" if cycle else ""
     return f"""param ROUNDS: u64 = {rounds:_};
 shared count: u64 = 0;
 proc {worker} {{
@@ -30,7 +31,7 @@ proc {worker} {{
     while n < ROUNDS {{
         fetch count += 1;
         n += 1;
-    }}
+    }}{tail}
 }}
 invariant count_ok: {invariant};
 {properties}expect [] => pass;
@@ -108,18 +109,25 @@ def measure(args, cli, folder):
     probes = [("chain", 2_000_001, 1), ("square", 1_024, 2)]
     if args.large:
         probes.append(("long", 50_000_001, 1))
+    if args.cycle:
+        probes.append(("tail", 50_000_001 if args.large else 2_000_001, 1))
     for name, rounds, workers in probes:
+        cycle = name == "tail"
+        liveness = args.liveness or cycle
         source = folder / f"{name}.dg"
-        source.write_text(model(rounds, workers, args.liveness), encoding="utf-8")
+        source.write_text(model(rounds, workers, liveness, cycle), encoding="utf-8")
         # Each worker has its initial position, one per increment, and done.
         width = rounds + 2
         total = width ** workers
         transitions = workers * (width - 1) * width ** (workers - 1)
-        common = (cli, source, scratch, args.fine, total, transitions, args.liveness)
+        if cycle:
+            # The loop loads the final count and then repeats in place.
+            total = transitions = rounds + 3
+        common = (cli, source, scratch, args.fine, total, transitions, liveness)
         # Compile this model outside the timed runs. Verify the cutoff too.
         run(*common, limit=1)
         cases = [("default", {})]
-        if name != "long":
+        if rounds < 50_000_000:
             cases.extend([
                 ("exact", dict(limit=total, memory=32)),
                 ("short", dict(limit=total - 1, memory=32)),
@@ -132,7 +140,7 @@ def measure(args, cli, folder):
                 samples.append(elapsed)
             median = statistics.median(samples)
             yield {
-                "liveness": args.liveness,
+                "liveness": liveness,
                 "model": name, "case": case, "fine": args.fine, "outcome": outcome,
                 "states": states, "transitions": transitions if outcome == "pass" else None,
                 "max_states": options.get("limit"), "spilled": spilled, "seconds": samples,
@@ -147,6 +155,7 @@ def main():
     parser.add_argument("--work-dir", type=Path, help="parent for the private build and scratch directories")
     parser.add_argument("--large", action="store_true", help="include a 50,000,003-state chain")
     parser.add_argument("--liveness", action="store_true", help="check eventual completion and persistence")
+    parser.add_argument("--cycle", action="store_true", help="also check a chain ending in a perpetual loop")
     parser.add_argument("--fine", action="store_true", help="check with fine atomicity")
     parser.add_argument("--repeat", type=int, default=1, help="timed runs per case (default: 1)")
     parser.add_argument("--json", action="store_true", help="emit all verified samples as JSON")

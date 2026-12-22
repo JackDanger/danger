@@ -33,6 +33,11 @@ count stays at the final value. The benchmark requires both verdicts on
 successful runs. It also checks that the 32 MiB grid run pages liveness
 edges to disk. See [liveness storage](../docs/explorer.md#liveness-storage).
 
+Add `--cycle` to include a single worker that loops forever reading
+the final count. This case checks both liveness properties, including
+when `--liveness` is omitted. It has 2,000,004 states and transitions,
+or 50,000,004 with `--large`.
+
 An untimed one-state check builds each checker. Timed runs include CLI
 startup and reuse the build. `--repeat` reports median wall time and states
 per second. `--json` includes every timing sample, the state limit and the

@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::fs::File;
 use std::io;
 use std::mem::size_of;
+use std::ops::Range;
 use std::rc::Rc;
 
 const PAGE: usize = 2048;
@@ -32,6 +33,11 @@ impl Flags {
             self.words[self.count / 64] |= 1 << (self.count % 64);
         }
         self.count += 1;
+    }
+
+    pub fn count_without(&self, goal: &Self) -> usize {
+        debug_assert_eq!(self.count, goal.count);
+        self.words.iter().zip(&goal.words).map(|(p, q)| (p & !q).count_ones() as usize).sum()
     }
 
     pub fn get(&self, i: usize) -> bool {
@@ -164,7 +170,9 @@ impl Row {
 #[derive(Default)]
 pub(super) struct Graph {
     count: usize,
-    back_edge: bool,
+    // Each non-spurious edge t <- s with t <= s covers [t, s].
+    // Store their union, also coalescing intervals on the same page.
+    regions: Vec<Range<usize>>,
     current: Page,
     pending: Vec<Edge>,
     hot: Vec<Rc<Page>>,
@@ -179,12 +187,21 @@ impl Graph {
         self.count
     }
 
-    pub fn all_forward(&self) -> bool {
-        !self.back_edge
+    pub fn cycle_goals_hold(&self, goal: &Flags) -> bool {
+        self.regions.iter().all(|range| range.clone().all(|id| goal.get(id)))
     }
 
     pub fn push(&mut self, mut edge: Edge) -> io::Result<()> {
-        self.back_edge |= !edge.spurious && edge.to <= self.count;
+        if !edge.spurious && edge.to <= self.count {
+            // Sources arrive in increasing order. The new interval can
+            // only overlap a suffix. No more than one start per page.
+            let mut start = edge.to;
+            while self.regions.last().is_some_and(|r| (r.end - 1) / PAGE >= start / PAGE) {
+                start = start.min(self.regions.pop().unwrap().start);
+            }
+            self.regions.try_reserve(1).map_err(io::Error::other)?;
+            self.regions.push(start..self.count + 1);
+        }
         if edge.to == self.count + 1 {
             edge.to = ROOT;
         }
@@ -248,6 +265,14 @@ impl Graph {
         data.resize(size, 0);
         history::read_at(self.disk.as_ref().ok_or_else(invalid)?, &mut data, off)?;
         let page = Rc::new(Page::decode(&data, self.count)?);
+        // Only full pages can spill. Validate the last row once per
+        // load, never once per outgoing edge during traversal.
+        if (index + 1) * PAGE == self.count {
+            let first = page.runs.last().ok_or_else(invalid)?.1;
+            if page.edges[first..].iter().any(|e| e.to == ROOT) {
+                return Err(invalid());
+            }
+        }
         if cache.len() == 8 {
             cache.pop_back();
         }
@@ -263,9 +288,6 @@ impl Graph {
         let end = page.runs.partition_point(|&(first, _)| first <= id % PAGE);
         let first = page.runs[end - 1].1;
         let end = page.runs.get(end).map_or(page.edges.len(), |&(_, off)| off);
-        if id + 1 == self.count && page.edges[first..end].iter().any(|e| e.to == ROOT) {
-            return Err(invalid());
-        }
         Ok(Row { page, id, first, end })
     }
 }
@@ -275,7 +297,9 @@ impl Graph {
 /// Skip acyclic singletons without allocating a vector for each.
 pub(super) struct Components<'a> {
     graph: &'a Graph,
-    inside: &'a [bool],
+    inside: &'a dyn Fn(usize) -> bool,
+    regions: std::slice::Iter<'a, Range<usize>>,
+    region: Range<usize>,
     root: usize,
     counter: usize,
     index: Vec<usize>,
@@ -285,65 +309,89 @@ pub(super) struct Components<'a> {
 }
 
 impl<'a> Components<'a> {
-    pub fn new(graph: &'a Graph, inside: &'a [bool]) -> Self {
-        debug_assert_eq!(graph.len(), inside.len());
+    pub fn new(graph: &'a Graph, inside: &'a dyn Fn(usize) -> bool) -> Self {
         Self {
-            graph, inside, root: 0, counter: 0,
-            index: vec![ROOT; inside.len()], low: vec![ROOT; inside.len()],
+            graph, inside, regions: graph.regions.iter(), region: 0..0,
+            root: 0, counter: 0, index: Vec::new(), low: Vec::new(),
             stack: Vec::new(), work: Vec::new(),
         }
     }
 
-    fn visit(&mut self, id: usize) {
-        self.index[id] = self.counter;
-        self.low[id] = self.counter;
+    // A cut between regions cannot be crossed from right to left.
+    // Thus no cycle can use two regions. Reuse just the largest
+    // region's scratch space and skip any acyclic prefix or suffix.
+    fn start_region(&mut self, range: Range<usize>) -> io::Result<()> {
+        for slots in [&mut self.index, &mut self.low] {
+            slots.clear();
+            slots.try_reserve_exact(range.len()).map_err(io::Error::other)?;
+            slots.resize(range.len(), ROOT);
+        }
+        self.root = range.start;
+        self.region = range;
+        self.counter = 0;
+        Ok(())
+    }
+
+    fn visit(&mut self, id: usize) -> io::Result<()> {
+        let slot = id - self.region.start;
+        self.index[slot] = self.counter;
+        self.low[slot] = self.counter;
         self.counter += 1;
+        self.stack.try_reserve(1).map_err(io::Error::other)?;
+        self.work.try_reserve(1).map_err(io::Error::other)?;
         self.stack.push(id);
         self.work.push((id, 0));
+        Ok(())
     }
 
     pub fn next_cycle(&mut self) -> io::Result<Option<Vec<usize>>> {
         loop {
             if self.work.is_empty() {
-                while self.root < self.inside.len() && (!self.inside[self.root] || self.index[self.root] != ROOT) {
+                while self.root < self.region.end
+                    && (!(self.inside)(self.root) || self.index[self.root - self.region.start] != ROOT)
+                {
                     self.root += 1;
                 }
-                if self.root == self.inside.len() {
-                    return Ok(None);
+                if self.root == self.region.end {
+                    let Some(range) = self.regions.next() else { return Ok(None) };
+                    self.start_region(range.clone())?;
+                    continue;
                 }
-                self.visit(self.root);
+                self.visit(self.root)?;
             }
+            let base = self.region.start;
             let (v, next) = *self.work.last().unwrap();
             let row = self.graph.row(v)?;
             if let Some(edge) = row.get(next) {
                 self.work.last_mut().unwrap().1 += 1;
                 let w = edge.to;
-                if !self.inside[w] || edge.spurious {
+                if edge.spurious || !self.region.contains(&w) || !(self.inside)(w) {
                     continue;
                 }
-                if self.index[w] == ROOT {
-                    self.visit(w);
-                } else if self.low[w] != ROOT {
-                    self.low[v] = self.low[v].min(self.index[w]);
+                if self.index[w - base] == ROOT {
+                    self.visit(w)?;
+                } else if self.low[w - base] != ROOT {
+                    self.low[v - base] = self.low[v - base].min(self.index[w - base]);
                 }
                 continue;
             }
             self.work.pop();
             if let Some(&(parent, _)) = self.work.last() {
-                self.low[parent] = self.low[parent].min(self.low[v]);
+                self.low[parent - base] = self.low[parent - base].min(self.low[v - base]);
             }
-            if self.low[v] != self.index[v] {
+            if self.low[v - base] != self.index[v - base] {
                 continue;
             }
             if self.stack.last() == Some(&v) && !row.iter().any(|e| e.to == v && !e.spurious) {
                 self.stack.pop();
-                self.low[v] = ROOT;
+                self.low[v - base] = ROOT;
                 continue;
             }
             let mut component = Vec::new();
             loop {
                 let w = self.stack.pop().unwrap();
-                self.low[w] = ROOT;
+                self.low[w - base] = ROOT;
+                component.try_reserve(1).map_err(io::Error::other)?;
                 component.push(w);
                 if w == v {
                     return Ok(Some(component));
@@ -388,7 +436,7 @@ mod tests {
             graph.finish(id, &mut history).unwrap();
         }
         graph.seal();
-        assert!(graph.all_forward());
+        assert!(graph.regions.is_empty());
         assert_eq!(graph.hot.iter().map(|p| p.edges.len()).sum::<usize>(), 4);
         for id in 0..n {
             assert_eq!(flags.get(id), id.is_multiple_of(3));
@@ -411,7 +459,7 @@ mod tests {
             }
         }).collect();
         let graph = graph_of(&rows);
-        assert!(!graph.all_forward());
+        assert!(!graph.regions.is_empty());
         assert_eq!(graph.index.len(), 10);
         for i in (0..n).rev() {
             assert_eq!(graph.row(i).unwrap().iter().collect::<Vec<_>>(), rows[i]);
@@ -419,8 +467,7 @@ mod tests {
         graph.disk.as_ref().unwrap().set_len(0).unwrap();
         graph.cache.borrow_mut().clear();
         assert!(graph.row(0).is_err());
-        let all = vec![true; n];
-        assert!(Components::new(&graph, &all).next_cycle().is_err());
+        assert!(Components::new(&graph, &|_| true).next_cycle().is_err());
     }
 
     #[test]
@@ -466,7 +513,8 @@ mod tests {
                         }
                     }
                 }
-                let mut components = Components::new(&graph, &inside);
+                let keep = |id| inside[id];
+                let mut components = Components::new(&graph, &keep);
                 let mut labels = [None; 3];
                 while let Some(group) = components.next_cycle().unwrap() {
                     for &i in &group {
@@ -481,6 +529,48 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn disjoint_loops_use_local_scratch_and_bridging_edges_join_regions() {
+        let n = PAGE * 6 + 5;
+        let first = PAGE + 42;
+        let second = 3 * PAGE + 1;
+        let third = 5 * PAGE + 3;
+        let mut rows: Vec<_> = (0..n).map(|i| {
+            if i + 1 == n { vec![] } else { vec![edge(i + 1, 0)] }
+        }).collect();
+        rows[first].push(edge(first, 1));
+        rows[second + 2].push(edge(second, 1));
+        rows[third + 4].push(edge(third, 1));
+        rows[n - 1].push(Edge { spurious: true, ..edge(0, 0) });
+        let graph = graph_of(&rows);
+        assert_eq!(graph.regions, [first..first+1, second..second+3, third..third+5]);
+        let mut goal = Flags::default();
+        let mut wrong = Flags::default();
+        for i in 0..n {
+            let on_cycle = i == first || (second..second + 3).contains(&i)
+                || (third..third + 5).contains(&i);
+            goal.push(on_cycle);
+            wrong.push(i != second + 1);
+        }
+        assert!(graph.cycle_goals_hold(&goal));
+        assert!(!graph.cycle_goals_hold(&wrong));
+        assert_eq!(goal.count_without(&wrong), 1);
+        let mut components = Components::new(&graph, &|_| true);
+        for len in [1, 3, 5] {
+            assert_eq!(components.next_cycle().unwrap().unwrap().len(), len);
+            assert_eq!(components.index.len(), len);
+        }
+        assert!(components.next_cycle().unwrap().is_none());
+
+        rows[n - 1].push(edge(second + 1, 0));
+        let joined = graph_of(&rows);
+        assert_eq!(joined.regions, [first..first + 1, second..n]);
+        let mut components = Components::new(&joined, &|_| true);
+        assert_eq!(components.next_cycle().unwrap().unwrap(), [first]);
+        assert_eq!(components.next_cycle().unwrap().unwrap().len(), n - second);
+        assert!(components.next_cycle().unwrap().is_none());
     }
 
     #[test]
