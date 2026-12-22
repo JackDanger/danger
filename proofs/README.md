@@ -33,6 +33,7 @@ that contains `lib/native`.
 | `src/DarwinFd.antt` | The argument to Darwin's descriptor controls fits its stack slot and a successful descriptor is distinct from the error sentinel. |
 | `src/RepeatPayload.antt` | A by-value update from any in-bounds element of a repeated vector sees the original value. |
 | `src/StateBudget.antt` | For any finite sequence of discoveries and revisits, an explicit budget accepts exactly the sequences that fit. Without a budget the policy never cuts off a search. |
+| `src/ReplayVisit.antt` | One walk checks the invariant at every script prefix, including the empty prefix, and retains the first failure even if later steps repair it. |
 | `src/MirKeys.antt` | Interning a new MIR component assigns it the next ID. Older IDs remain valid across any number of insertions, so equal IDs denote equal rows even after replay. Address labels preserve symbol aliasing. Segment keys reconstruct the full record. Separating declared read-only statics preserves every block lookup. |
 | `src/LivePages.antt` | Repeated graph rows preserve edge destinations and labels. Strictly forward recurrent edges cannot form a cycle. If every possible fair stopping point meets the goal, a forward graph has no bad lasso. |
 | `src/StateHistory.antt` | Moving a prefix of the discovery log or the packed row queue to storage preserves lookups. Deterministic replay can resume midway. A colliding hash never suffices to identify two states. Interned snapshot components round-trip and preserve order. |
