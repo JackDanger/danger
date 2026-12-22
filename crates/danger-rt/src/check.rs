@@ -266,6 +266,12 @@ struct Edge {
     spurious: bool,
 }
 
+impl Edge {
+    fn strong_action(self) -> Option<(u16, u16)> {
+        (!self.spurious && self.sender != NO_SENDER).then_some((self.pid, self.sender))
+    }
+}
+
 const NO_SENDER: u16 = u16::MAX;
 
 /// Marks a step of a strongly fair process that received nothing: under strong fairness the whole
@@ -283,6 +289,7 @@ struct Liveness {
     // fairness obligation. Record the goal at each such state
     // even if all of the corresponding edge pages are later spilled.
     goals_at_rest: Vec<bool>,
+    goals_on_returns: Vec<bool>,
     persistent_at_rest: Vec<bool>,
     fair: u64,
 }
@@ -475,6 +482,7 @@ impl<M: Model> Explorer<M> {
             q: vec![Flags::default(); properties.len()],
             persistent: vec![Flags::default(); persistence.len()],
             goals_at_rest: vec![true; properties.len()],
+            goals_on_returns: vec![true; properties.len()],
             persistent_at_rest: vec![true; persistence.len()],
             fair: (0..processes).filter(|&p| M::is_fair(p)).fold(0, |mask, p| mask | 1 << p),
         });
@@ -728,6 +736,11 @@ impl<M: Model> Explorer<M> {
                         self.remember(next, cursor)?;
                     }
                     if let Some(live) = &mut self.liveness {
+                        if !spurious && target <= current {
+                            for (q, holds) in live.q.iter().zip(&mut live.goals_on_returns) {
+                                *holds &= q.get(current) || q.get(target);
+                            }
+                        }
                         live.edges.push(Edge { to: target, pid: pid as u16, sender, spurious })?;
                     }
                 }
@@ -875,35 +888,28 @@ impl<M: Model> Explorer<M> {
         let (p, q) = (&live.p[k], &live.q[k]);
         let count = self.history.len();
         let triggers = p.count_without(q);
-        if triggers == 0 || (live.goals_at_rest[k] && live.edges.cycle_goals_hold(q)) {
+        // An infinite bad suffix must avoid q at *both* ends of
+        // every non-spurious return edge on its cycle.
+        if triggers == 0 || (live.goals_at_rest[k] && live.goals_on_returns[k]) {
             println!("liveness `{name}` holds (triggered in {triggers} states)");
             return Ok(true);
         }
-        let mut reached_from = vec![ROOT; count];
-        let mut pending = vec![false; count];
-        let mut queue = VecDeque::new();
-        for (id, waiting) in pending.iter_mut().enumerate() {
-            if p.get(id) && !q.get(id) {
-                *waiting = true;
-                queue.push_back(id);
-            }
-        }
-        while let Some(at) = queue.pop_front() {
-            for edge in live.edges.row(at)?.iter() {
-                let to = edge.to;
-                if !q.get(to) && !pending[to] {
-                    pending[to] = true;
-                    reached_from[to] = at;
-                    queue.push_back(edge.to);
-                }
-            }
-        }
+        let pending = live.edges.pending(p, q, None)?;
         let prefix_to = |entry: usize| -> io::Result<Vec<(usize, usize)>> {
+            if p.get(entry) {
+                return self.path_from_root(entry);
+            }
+            let mut reached_from = Vec::new();
+            reached_from.try_reserve_exact(count).map_err(io::Error::other)?;
+            reached_from.resize(count, ROOT);
+            live.edges.pending(p, q, Some(&mut reached_from))?;
             let mut tail = Vec::new();
             let mut at = entry;
             while reached_from[at] != ROOT {
                 let before = reached_from[at];
-                let pid = live.edges.row(before)?.iter().find(|e| e.to == at).map_or(0, |e| e.pid as usize);
+                let edge = live.edges.row(before)?.iter().find(|e| e.to == at)
+                    .ok_or_else(|| io::Error::other("missing predecessor edge in liveness trace"))?;
+                let pid = edge.pid as usize;
                 tail.push((pid, at));
                 at = before;
             }
@@ -913,27 +919,29 @@ impl<M: Model> Explorer<M> {
             Ok(steps)
         };
 
-        for (id, &is_pending) in pending.iter().enumerate() {
-            if !is_pending || self.outside.contains(&id) {
-                continue;
-            }
-            let row = live.edges.row(id)?;
-            if row.permits_stutter(live.fair) {
-                let stuck = row.get(0).is_none();
-                println!("\nLIVENESS VIOLATED: `{name}`: the system stops before the goal holds");
-                println!("  The trace reaches a state where the left side has held and the right side has not since, and no fair process moves again.");
-                self.print_behavior(&prefix_to(id)?, None)?;
-                if stuck {
-                    println!("  (no process can move again)");
-                } else {
-                    println!("  (only processes without fairness can move, and they may never do so)");
+        if !live.goals_at_rest[k] {
+            for id in 0..count {
+                if !pending.get(id) || self.outside.contains(&id) {
+                    continue;
                 }
-                return Ok(false);
+                let row = live.edges.row(id)?;
+                if row.permits_stutter(live.fair) {
+                    let stuck = row.get(0).is_none();
+                    println!("\nLIVENESS VIOLATED: `{name}`: the system stops before the goal holds");
+                    println!("  The trace reaches a state where the left side has held and the right side has not since, and no fair process moves again.");
+                    self.print_behavior(&prefix_to(id)?, None)?;
+                    if stuck {
+                        println!("  (no process can move again)");
+                    } else {
+                        println!("  (only processes without fairness can move, and they may never do so)");
+                    }
+                    return Ok(false);
+                }
             }
         }
-        if let Some((component, members)) = self.fair_component(&|id| pending[id], None)? {
+        if let Some((component, members)) = live.edges.fair_component(live.fair, &|id| pending.get(id), None)? {
             println!("\nLIVENESS VIOLATED: `{name}`: a fair behavior cycles forever without reaching the goal");
-            println!("  Every fair process keeps moving in the cycle, so fairness does not rule it out: the program itself never reaches the goal.");
+            println!("  The cycle respects fairness, but the program never reaches the goal.");
             let entry = component[0];
             let mut steps = prefix_to(entry)?;
             let loop_from = steps.len();
@@ -960,20 +968,22 @@ impl<M: Model> Explorer<M> {
             return Ok(true);
         }
         let outside_p = |id| !goal.get(id);
-        for id in 0..live.edges.len() {
-            if !outside_p(id) || self.outside.contains(&id) {
-                continue;
-            }
-            if live.edges.row(id)?.permits_stutter(live.fair) {
-                println!("\nLIVENESS VIOLATED: `{name}`: the system may stop where it does not hold");
-                println!("  The trace ends in a state where it is false and no fair process can move again.");
-                self.print_behavior(&self.path_from_root(id)?, None)?;
-                return Ok(false);
+        if !live.persistent_at_rest[k] {
+            for id in 0..live.edges.len() {
+                if !outside_p(id) || self.outside.contains(&id) {
+                    continue;
+                }
+                if live.edges.row(id)?.permits_stutter(live.fair) {
+                    println!("\nLIVENESS VIOLATED: `{name}`: the system may stop where it does not hold");
+                    println!("  The trace ends in a state where it is false and no fair process can move again.");
+                    self.print_behavior(&self.path_from_root(id)?, None)?;
+                    return Ok(false);
+                }
             }
         }
-        if let Some((component, members)) = self.fair_component(&|_| true, Some(&outside_p))? {
+        if let Some((component, members)) = live.edges.fair_component(live.fair, &|_| true, Some(&outside_p))? {
             println!("\nLIVENESS VIOLATED: `{name}`: a fair behavior leaves it again and again");
-            println!("  Every fair process keeps moving in the cycle, and the cycle passes through states where it is false.");
+            println!("  The cycle respects fairness and passes through states where the property is false.");
             let entry = *component.iter().find(|&&s| outside_p(s)).unwrap_or(&component[0]);
             let mut steps = self.path_from_root(entry)?;
             let loop_from = steps.len();
@@ -986,69 +996,75 @@ impl<M: Model> Explorer<M> {
         println!("liveness `{name}` holds");
         Ok(true)
     }
+}
 
+impl Graph {
     /// Finds a strongly connected set of `inside` states that a fair behavior can stay in forever:
     /// weak fairness for each fair process, and strong fairness for receiving from each sender.
     /// Streett-style: a component that starves some receive action loses the states where that
     /// action is enabled, and what remains is searched again.
     fn fair_component(
-        &self, inside: &dyn Fn(usize) -> bool, required: Option<&dyn Fn(usize) -> bool>,
+        &self, fair: u64, inside: &dyn Fn(usize) -> bool, required: Option<&dyn Fn(usize) -> bool>,
     ) -> io::Result<Option<Component>> {
-        let live = self.liveness.as_ref().expect("fairness requires the liveness graph");
-        let mut components = graph::Components::new(&live.edges, inside);
-        while let Some(component) = components.next_cycle()? {
-            let members: HashSet<usize> = component.iter().copied().collect();
-            let mut stepped = 0u64;
-            let mut sometimes_disabled = 0u64;
-            let mut taken: HashSet<(u16, u16)> = HashSet::new();
-            let mut offered: HashSet<(u16, u16)> = HashSet::new();
-            for &s in &component {
-                let row = live.edges.row(s)?;
-                sometimes_disabled |= !row.enabled();
-                for edge in row.iter() {
-                    if edge.spurious {
-                        continue;
-                    }
-                    if edge.sender != NO_SENDER {
-                        offered.insert((edge.pid, edge.sender));
-                    }
-                    if members.contains(&edge.to) {
-                        stepped |= 1 << edge.pid;
-                        if edge.sender != NO_SENDER {
-                            taken.insert((edge.pid, edge.sender));
+        // Removing vertices cannot join two different components. Search
+        // their remainders together in the next pass, freeing the previous
+        // traversal and never recursing on the process stack.
+        let mut remaining: Option<HashSet<usize>> = None;
+        loop {
+            let keep = |id| remaining.as_ref().map_or_else(|| inside(id), |set| set.contains(&id));
+            let mut rest = HashSet::new();
+            let mut components = graph::Components::new(self, &keep);
+            while let Some(component) = components.next_cycle()? {
+                if required.is_some_and(|r| !component.iter().any(|&s| r(s))) {
+                    continue;
+                }
+                let members: HashSet<usize> = component.iter().copied().collect();
+                let mut stepped = 0u64;
+                let mut sometimes_disabled = 0u64;
+                let mut taken: HashSet<(u16, u16)> = HashSet::new();
+                let mut offered: HashSet<(u16, u16)> = HashSet::new();
+                for &s in &component {
+                    let row = self.row(s)?;
+                    sometimes_disabled |= !row.enabled();
+                    for edge in row.iter() {
+                        if edge.spurious {
+                            continue;
+                        }
+                        if let Some(action) = edge.strong_action() {
+                            offered.insert(action);
+                        }
+                        if members.contains(&edge.to) {
+                            stepped |= 1 << edge.pid;
+                            if let Some(action) = edge.strong_action() {
+                                taken.insert(action);
+                            }
                         }
                     }
                 }
-            }
-            if stepped == 0 {
-                continue;
-            }
-            let weakly_unfair = (0..self.processes)
-                .any(|pid| M::is_fair(pid) && stepped & (1 << pid) == 0 && sometimes_disabled & (1 << pid) == 0);
-            if weakly_unfair {
-                continue;
-            }
-            let starved: HashSet<(u16, u16)> = offered.difference(&taken).copied().collect();
-            if starved.is_empty() {
-                if required.is_none_or(|r| component.iter().any(|&s| r(s))) {
+                if stepped == 0 {
+                    continue;
+                }
+                if fair & !(stepped | sometimes_disabled) != 0 {
+                    continue;
+                }
+                let starved: HashSet<(u16, u16)> = offered.difference(&taken).copied().collect();
+                if starved.is_empty() {
                     return Ok(Some((component, members)));
                 }
-                continue;
-            }
-            let mut rest = HashSet::new();
-            for &s in &component {
-                let offers_starved = live.edges.row(s)?
-                    .iter()
-                    .any(|e| e.sender != NO_SENDER && starved.contains(&(e.pid, e.sender)));
-                if !offers_starved {
-                    rest.insert(s);
+                for &s in &component {
+                    let offers_starved = self.row(s)?.iter()
+                        .filter_map(Edge::strong_action)
+                        .any(|action| starved.contains(&action));
+                    if !offers_starved {
+                        rest.insert(s);
+                    }
                 }
             }
-            if let Some(found) = self.fair_component(&|id| rest.contains(&id), required)? {
-                return Ok(Some(found));
+            if rest.is_empty() {
+                return Ok(None);
             }
+            remaining = Some(rest);
         }
-        Ok(None)
     }
 }
 

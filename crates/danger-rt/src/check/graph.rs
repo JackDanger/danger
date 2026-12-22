@@ -35,6 +35,19 @@ impl Flags {
         self.count += 1;
     }
 
+    fn without(&self, goal: &Self) -> io::Result<Self> {
+        debug_assert_eq!(self.count, goal.count);
+        let mut words = Vec::new();
+        words.try_reserve_exact(self.words.len()).map_err(io::Error::other)?;
+        words.extend(self.words.iter().zip(&goal.words).map(|(p, q)| p & !q));
+        Ok(Self { words, count: self.count })
+    }
+
+    fn include(&mut self, i: usize) {
+        debug_assert!(i < self.count);
+        self.words[i / 64] |= 1 << (i % 64);
+    }
+
     pub fn count_without(&self, goal: &Self) -> usize {
         debug_assert_eq!(self.count, goal.count);
         self.words.iter().zip(&goal.words).map(|(p, q)| (p & !q).count_ones() as usize).sum()
@@ -185,6 +198,35 @@ pub(super) struct Graph {
 impl Graph {
     pub fn len(&self) -> usize {
         self.count
+    }
+
+    /// Reachable from a trigger without passing through the goal. Stream
+    /// the initial layer in discovery order rather than enqueuing it.
+    /// Record predecessors only if a violation needs a witness.
+    pub fn pending(
+        &self, p: &Flags, q: &Flags, parents: Option<&mut [usize]>,
+    ) -> io::Result<Flags> {
+        let mut pending = p.without(q)?;
+        if p.words.iter().zip(&q.words).map(|(p, q)| (p | q).count_ones() as usize).sum::<usize>() == self.count {
+            return Ok(pending);
+        }
+        let mut parents = parents;
+        let mut triggers = (0..self.count).filter(|&id| p.get(id) && !q.get(id));
+        let mut queue = VecDeque::new();
+        while let Some(at) = triggers.next().or_else(|| queue.pop_front()) {
+            for edge in self.row(at)?.iter() {
+                let to = edge.to;
+                if !q.get(to) && !pending.get(to) {
+                    pending.include(to);
+                    if let Some(ref mut prev) = parents {
+                        prev[to] = at;
+                    }
+                    queue.try_reserve(1).map_err(io::Error::other)?;
+                    queue.push_back(to);
+                }
+            }
+        }
+        Ok(pending)
     }
 
     pub fn cycle_goals_hold(&self, goal: &Flags) -> bool {
@@ -571,6 +613,83 @@ mod tests {
         assert_eq!(components.next_cycle().unwrap().unwrap(), [first]);
         assert_eq!(components.next_cycle().unwrap().unwrap().len(), n - second);
         assert!(components.next_cycle().unwrap().is_none());
+    }
+
+    #[test]
+    fn spurious_offer_does_not_hide_a_fair_subcycle() {
+        // The action at 0 must be taken, so 0 cannot recur without
+        // reaching the goal at 3. State 1 has no such obligation.
+        let offer = Edge { sender: 5, ..edge(3, 1) };
+        for spurious in [true, false] {
+            let graph = graph_of(&[
+                vec![edge(1, 0), offer],
+                vec![edge(2, 0), Edge { spurious, ..offer }],
+                vec![edge(0, 0), edge(1, 0)],
+                vec![],
+            ]);
+            let found = graph.fair_component(3, &|id| id != 3, None).unwrap();
+            if spurious {
+                let (_, members) = found.unwrap();
+                assert_eq!(members, [1, 2].into_iter().collect());
+                let steps = super::super::fair_cycle(&graph, 1, &members, 3).unwrap();
+                assert_eq!(steps, [(2, 0), (1, 0)]);
+            } else {
+                assert!(found.is_none());
+            }
+            // A subcycle that never visits 0 cannot witness a
+            // persistence failure confined to that state.
+            assert!(graph.fair_component(3, &|id| id != 3, Some(&|id| id == 0)).unwrap().is_none());
+        }
+    }
+
+    #[test]
+    fn pending_matches_fixed_point_and_reconstructs_only_triggered_paths() {
+        // Include every three-state graph and every choice of trigger and
+        // goal. A spurious edge may occur in the finite prefix.
+        for bits in 0..512 {
+            let mut rows = vec![Vec::new(); 3];
+            for (id, row) in rows.iter_mut().enumerate() {
+                for to in 0..3 {
+                    if bits & (1 << (3 * id + to)) != 0 {
+                        row.push(Edge { spurious: id == 1, ..edge(to, 0) });
+                    }
+                }
+            }
+            let graph = graph_of(&rows);
+            for predicates in 0..64 {
+                let (mut p, mut q) = (Flags::default(), Flags::default());
+                let mut reachable = [false; 3];
+                for (id, seed) in reachable.iter_mut().enumerate() {
+                    p.push(predicates & (1 << id) != 0);
+                    q.push(predicates & (8 << id) != 0);
+                    *seed = p.get(id) && !q.get(id);
+                }
+                for _ in 0..3 {
+                    for (id, row) in rows.iter().enumerate() {
+                        for edge in row {
+                            reachable[edge.to] |= reachable[id] && !q.get(edge.to);
+                        }
+                    }
+                }
+                let mut parents = [ROOT; 3];
+                let pending = graph.pending(&p, &q, None).unwrap();
+                let recorded = graph.pending(&p, &q, Some(&mut parents)).unwrap();
+                for (id, &expected) in reachable.iter().enumerate() {
+                    assert_eq!(pending.get(id), expected);
+                    assert_eq!(recorded.get(id), expected);
+                    if expected {
+                        let mut at = id;
+                        for _ in 0..3 {
+                            assert!(!q.get(at));
+                            if p.get(at) { break; }
+                            assert!(rows[parents[at]].iter().any(|e| e.to == at));
+                            at = parents[at];
+                        }
+                        assert!(p.get(at));
+                    }
+                }
+            }
+        }
     }
 
     #[test]

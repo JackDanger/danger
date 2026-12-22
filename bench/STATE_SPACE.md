@@ -36,7 +36,11 @@ edges to disk. See [liveness storage](../docs/explorer.md#liveness-storage).
 Add `--cycle` to include a single worker that loops forever reading
 the final count. This case checks both liveness properties, including
 when `--liveness` is omitted. It has 2,000,004 states and transitions,
-or 50,000,004 with `--large`.
+or 50,000,004 with `--large`. The same option also checks a counter
+that resets and counts up again forever. This ring has 2,000,003
+states (50,000,003 with `--large`), as many transitions, and two
+obligations. It must keep reaching the upper limit and reset after
+each visit.
 
 An untimed one-state check builds each checker. Timed runs include CLI
 startup and reuse the build. `--repeat` reports median wall time and states

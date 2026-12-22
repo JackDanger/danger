@@ -194,13 +194,28 @@ vertex of the cycle lies in the recorded intervals. A gap between
 intervals cannot be crossed backwards. Each interval can therefore be
 searched separately, reusing space for the largest interval seen.
 
-If the goal holds throughout these intervals and anywhere a fair
-behavior can stop or stutter forever, the property holds without a
-cycle search. A long prefix before a terminal loop can pass this way.
-Otherwise the ordinary fairness and reachability checks apply.
+The checker tests the goal anywhere a fair behavior could stop or
+stutter forever. If these tests pass, `eventually always` needs no
+cycle search when the goal holds throughout the intervals. For
+`leads_to` it suffices for every backward or self transition eligible
+on a cycle to touch the goal at either endpoint. A bad loop would have
+to avoid the goal at both ends. This covers a recurring counter whose
+reset visits the goal.
+
+Otherwise the checker computes the closure of unsatisfied triggers
+through states where the goal is false. The pending set uses one bit
+per state. Triggers are scanned in order, so only later discoveries
+enter the queue. A failing check can rerun that traversal to build the
+predecessor list for its counterexample. The finite prefix may include
+spurious steps. In the recurrent part, a spurious step can neither
+supply a strong action nor eliminate a state for offering one.
+Removing states cannot merge components, so strongly fair subcycles
+can be sought together after each round of pruning.
+
 The [liveness proofs](../proofs/src/LivePages.antt) cover the next-state
 marker, repeated row lookup, forward graphs (`no_bad_lasso`),
-intervals (`no_bad_recurrence`) and gaps (`path_above_cut`). They assume the finite lasso characterization, faithful
+intervals (`no_bad_recurrence`), gaps (`path_above_cut`), the endpoint
+test (`no_avoiding_loop`) and pruning (`same_old_component`). They assume the finite lasso characterization, faithful
 storage and correct classification of fair stopping points. The graph
 tests compare cyclic components against transitive closure on all
 three-state graphs and subsets.
