@@ -701,12 +701,59 @@ fn precompute_closed_integer_folds_only() {
 fn bulk_send_only_for_pure_fifo_producers() {
     let source = include_str!("../../../bench/native/stream.dg");
     let (rs, model) = compiles(source);
-    assert!(rs.contains("__mailboxes.send_batch("));
+    assert!(rs.contains("__mailboxes.send_fifo("));
+    assert!(rs.contains("__dg_next(__mailboxes, __me, &mut __inbox)"));
+    assert!(!rs.contains("__mailboxes.send_batch("));
+    assert!(!model.contains("__dg_next"));
     assert!(!model.contains("send_batch("));
-    for change in [source.replace("Value(i)", "Value(i + 1)"),
-                   source.replace("proc producer {", "proc producer { let extra: u64 = 1;")] {
-        assert!(!compiles(&change).0.contains("__mailboxes.send_batch("));
+    for change in [
+        source.replace("proc producer {", "proc producer[k in 0..2] {"),
+        format!("{source}\nproc p {{ if true {{ send to consumer: Item::Value(3); }} }}"),
+        format!("{source}\nproc p {{ let to: Pid<Item> = pid::consumer(); send to to: Item::Value(3); }}"),
+        source.replace("log!(", "send to consumer: Item::Value(0); log!("),
+    ] {
+        let native = compiles(&change).0;
+        assert!(native.contains("__mailboxes.send_batch("));
+        assert!(!native.contains("__dg_next"));
     }
+    for change in [source.replace("Value(i)", "Value(i + 1)"),
+                   source.replace("proc producer {", "proc producer { let extra: u64 = 1;"),
+                   source.replace("mailbox<Item>", "mailbox<Item>(unordered)")] {
+        let native = compiles(&change).0;
+        assert!(!native.contains("__mailboxes.send_batch("));
+        assert!(!native.contains("__dg_next"));
+    }
+}
+
+#[test]
+fn a_range_preserves_the_actual_sender_across_receive_sites() {
+    let (source, _) = compiles(r#"
+        param first: u64 = 4;
+        enum Packet { Seq(u64) }
+        proc reader mailbox<Packet> {
+            receive { Packet::Seq(x) from who => { log!("start {who:?} {x}"); } }
+            for j in 1..first {
+                receive { Packet::Seq(x) from who => { log!("more {who:?} {x}"); } }
+            }
+        }
+        proc writer { for value in 0..first { send to reader: Packet::Seq(value); } }
+        expect [] => pass;
+    "#);
+    assert_eq!(source.matches("__dg_next(__mailboxes, __me, &mut __inbox)").count(), 2);
+    let dir = tempfile_dir("range");
+    let input = dir.join("range.rs");
+    let output = dir.join(format!("range{}", std::env::consts::EXE_SUFFIX));
+    std::fs::write(&input, source).unwrap();
+    Build {
+        source: &input, project_root: None, crate_name: "range", variants: &[],
+        backend: Backend::Rustc, target: Target::host(), release: true, target_cpu: None,
+        verdict: false, output: &output,
+    }.run().unwrap();
+    let run = std::process::Command::new(&output).output().unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+    assert!(run.status.success());
+    assert_eq!(String::from_utf8_lossy(&run.stdout),
+        "start sender 1 0\nmore sender 1 1\nmore sender 1 2\nmore sender 1 3\n");
 }
 
 #[test]

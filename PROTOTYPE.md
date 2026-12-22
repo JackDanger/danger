@@ -91,7 +91,22 @@ channel. The `no_defer` proof below applies to the (sender, payload) pair.
 This relies on the standard library implementing a blocking FIFO correctly.
 
 For a finite producer whose entire body sends the loop index in a plain
-enum constructor to one fixed FIFO, the compiler uses the shared queue.
+enum constructor to one fixed FIFO, the compiler checks for other senders.
+If one unindexed process is the only sender in the program, it publishes
+just the first message. The receiver waits for that message and remembers
+its sender. It reconstructs each remaining payload from the next index
+and the constant upper bound. An empty range sends nothing. After the last
+index, another receive waits on the empty queue as usual. Both threads
+still run. The explorer still considers the individual sends.
+
+This chooses the native schedule where all sends run consecutively.
+[RangeInbox.antt](proofs/src/RangeInbox.antt) connects individual FIFO
+appends to the sequence (`same_fifo`), proves the first and subsequent
+receives (`first_and_cursor`, `cursor_step`), and covers the empty case
+(`empty_blocks`) and the `u64` limit (`next_index`). It assumes a pure
+constructor and a reliable FIFO with one reader.
+
+With several possible senders the compiler keeps the shared queue.
 It constructs up to 256 messages outside the mutex and publishes that
 chunk under one lock. An empty queue swaps buffers with the producer.
 Existing messages always precede the new chunk. The receiver can run

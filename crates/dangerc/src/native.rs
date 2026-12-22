@@ -72,6 +72,7 @@ fn fifo_only(body: &[Stmt]) -> bool {
 enum Delivery {
     Shared,
     Batched,
+    Range,
     Private,
     Direct,
 }
@@ -108,9 +109,50 @@ fn delivery(proc: &Proc, private: bool) -> Delivery {
     }
 }
 
+struct Burst<'a> {
+    target: &'a str,
+    var: &'a str,
+    iter: String,
+    limit: &'a str,
+    message: String,
+}
+
+impl Burst<'_> {
+    fn publish(&self, single: bool) -> String {
+        let Self { target, var, iter, message, .. } = self;
+        if single {
+            // Publish a real first message, preserving blocking and sender identity.
+            // In particular an empty producer never unblocks a receive.
+            format!("if let Some({var}) = ({iter}).next() {{ __mailboxes.send_fifo(pid::{target}().index(), __me, __addressed(pid::{target}(), {message}).1); }}")
+        } else {
+            format!("__mailboxes.send_batch(pid::{target}().index(), __me, ({iter}).map(|{var}| __addressed(pid::{target}(), {message}).1));")
+        }
+    }
+
+    fn reader(&self, out: &mut String) {
+        let Self { target, var, limit, message, .. } = self;
+        // Reconstruct outside receive arms, where local names could shadow the constructor.
+        writeln!(out, "
+fn __dg_next(__mailboxes: &danger_rt::native::Mailboxes<__Message>, __me: usize,
+             __cursor: &mut (usize, std::ops::Range<u64>)) -> (usize, __Message) {{
+    if let Some({var}) = __cursor.1.next() {{
+        return (__cursor.0, __addressed(pid::{target}(), {message}).1);
+    }}
+    let __first = __mailboxes.receive(__me, |_| true, None).unwrap();
+    *__cursor = (__first.0, 1u64..{limit});
+    __first
+}}").unwrap();
+    }
+}
+
+fn no_sends(body: &[Stmt]) -> bool {
+    body.iter().all(|s| !matches!(s.kind, StmtKind::Send { .. })
+        && s.children().iter().all(|child| no_sends(child)))
+}
+
 // Only a complete finite producer with a plain integer tuple constructor.
 // A call, custom iterator or computed address could wait on the recipient.
-fn bulk_producer(proc: &Proc, program: &Program, fifo: &BTreeSet<String>) -> Option<String> {
+fn bulk_producer<'a>(proc: &'a Proc, program: &Program, fifo: &BTreeSet<String>) -> Option<Burst<'a>> {
     if proc.daemon || proc.dormant || proc.mailbox.is_some() || program.unwinds {
         return None;
     }
@@ -135,8 +177,7 @@ fn bulk_producer(proc: &Proc, program: &Program, fifo: &BTreeSet<String>) -> Opt
     {
         return None;
     }
-    Some(format!("__mailboxes.send_batch(pid::{}().index(), __me, ({}).map(|{}| __addressed(pid::{}(), {}).1));",
-        to.text, render(iter), var, to.text, render(message)))
+    Some(Burst { target: &to.text, var, iter: render(iter), limit: &limit.text, message: render(message) })
 }
 
 pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
@@ -216,6 +257,18 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
     let mail = program.procs.iter().any(|p| p.mailbox.is_some() && delivery(p, private) != Delivery::Direct);
     let producers: BTreeMap<_, _> = program.procs.iter()
         .filter_map(|p| bulk_producer(p, program, &batched).map(|code| (&p.name, code))).collect();
+    // With a single sender, a finite, pure sequence can be represented by its
+    // first element and a cursor. An indexed producer could run more than once.
+    let range = producers.first_key_value().and_then(|(sender, burst)| {
+        program.procs.iter().all(|p| if &p.name == *sender {
+            p.index.is_none()
+        } else {
+            no_sends(&p.body)
+        }).then_some(burst)
+    });
+    if let Some(burst) = range {
+        burst.reader(&mut out);
+    }
     let transport = if producers.is_empty() && !batched.is_empty() && program.procs.iter()
         .filter(|p| p.mailbox.is_some()).all(|p| batched.contains(&p.name))
     {
@@ -251,8 +304,14 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
             out.push_str("    __gates.wait(__me);\n");
         }
         writeln!(out, "    let me = Pid::<{}>::new(__me);", gen::message_type(proc)).unwrap();
-        let delivery = delivery(proc, private);
-        if delivery == Delivery::Batched {
+        let delivery = if range.is_some_and(|burst| burst.target == proc.name) {
+            Delivery::Range
+        } else {
+            delivery(proc, private)
+        };
+        if delivery == Delivery::Range {
+            out.push_str("    let mut __inbox = (0usize, 0u64..0u64);\n");
+        } else if delivery == Delivery::Batched {
             out.push_str("    let __inbox = __mailboxes.reader(__me);\n");
         } else if delivery == Delivery::Private {
             // Like the global mailbox, never drop messages left queued at exit or on unwind.
@@ -261,8 +320,8 @@ pub fn generate(program: &Program, symbols: &Symbols, name: &str) -> String {
         let mut emitter = Emitter {
             out: String::new(), depth: 1, symbols, program, proc, aligned: &aligned, waits: &waits, exclusive: &exclusive, batched: &batched, delivery, channel, fresh: 0,
         };
-        if let Some(code) = producers.get(&proc.name) {
-            emitter.line(code);
+        if let Some(burst) = producers.get(&proc.name) {
+            emitter.line(&burst.publish(range.is_some()));
         } else {
             emitter.stmts(&proc.body);
         }
@@ -534,6 +593,7 @@ impl Emitter<'_> {
                 let address = gen::target(target, &self.symbols.procs);
                 let value = render(message);
                 match self.delivery {
+                    Delivery::Range => unreachable!("a range receiver cannot send"),
                     Delivery::Direct => self.line(&format!("let (_, __pending) = __addressed({address}, {value});")),
                     Delivery::Private => self.line(&format!(
                         "{{ let (_, __message) = __addressed({address}, {value}); __inbox.push_back((__me, __message)); }}"
@@ -573,6 +633,8 @@ impl Emitter<'_> {
                 };
                 if self.delivery == Delivery::Direct {
                     self.line("match Some((__me, __pending)) {");
+                } else if self.delivery == Delivery::Range {
+                    self.line("match Some(__dg_next(__mailboxes, __me, &mut __inbox)) {");
                 } else if self.delivery == Delivery::Batched {
                     self.line("match Some(__mailboxes.receive_fifo(__me, __inbox)) {");
                 } else if self.delivery == Delivery::Private {
