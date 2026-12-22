@@ -6,7 +6,7 @@ From a checkout with a release CLI, Python 3 and Cargo, run
 python3 bench/state_space.py --cli target/release/danger
 python3 bench/state_space.py --cli target/release/danger --fine --repeat 3 --json
 python3 bench/state_space.py --cli target/release/danger --large
-python3 bench/state_space.py --cli target/release/danger --large --liveness
+python3 bench/state_space.py --cli target/release/danger --large --liveness --cycle
 ```
 
 The script generates models with `expect [] => pass` and runs
@@ -80,3 +80,54 @@ case. This model has one outstanding state at a time. A branching
 protocol can take much longer per state, and checking liveness requires
 extra memory for edges. The local and MIR checkers have different storage
 requirements. See [how each checker stores states](../docs/explorer.md#local-state-storage).
+
+## Large loops
+
+The local explorer checks both liveness properties on each model.
+[Four paired rounds](liveness-epyc.csv) used the same core for both
+versions and reversed the order on each round. The two experiments ran
+separately on a shared AMD EPYC 7282. Each cell reports a median. The
+checker's own timer excludes building the model. Peak RSS comes from
+GNU time and includes CLI startup.
+
+| Model | States and transitions | Change | Time before | Time after | Peak MiB before | Peak MiB after |
+|---|---:|---|---:|---:|---:|---:|
+| Final loop | 50,000,004 | `4578d881` → `5cfd0266` | 33.78 s | 23.26 s | 2,582 | 245.5 |
+| Repeating counter | 50,000,003 | `5cfd0266` → `eb6d8fa2` | 29.92 s | 22.97 s | 2,968.5 | 250.5 |
+
+For each row, the number of transitions equals the number of distinct
+states. The final loop repeatedly reads the completed count. A cycle
+cannot include the long prefix. The repeating counter makes the whole
+counting range recur. Every return to a lower state number touches the
+target of each progress property. Either end of that transition can
+satisfy the target. The [proofs](../proofs/src/LivePages.antt) explain
+both shortcuts. Neither removes a state from the safety check.
+
+The commit IDs identify the measured runtime sources on `main`.
+Other CLI work landed in parallel. These timings use the local explorer
+and do not measure the speed of native binaries.
+
+## Fine-grained Paxos
+
+Run `danger check examples/paxos.dg --explorer local --fine`. Each
+[measured run](paxos-fine-epyc.csv) passed with 20,132,271 states and
+94,301,628 transitions, including the safety refinement to consensus.
+That refinement does not check fairness.
+
+| Runtime | Check time | Peak RSS | Sampled read calls | Peak sampled scratch |
+|---|---:|---:|---:|---:|
+| Packed frontier, `f07c47f4` | 750.56 s | 256.5 MiB | 553,642,515 | 594 MiB |
+| Archive wide queues, `6c6894b0` | 317.68 s | 279 MiB | 151,111,661 | 594 MiB |
+| Also archive on distant revisits, `2575900d` | 164.54 s | 283.1 MiB | 4,285,996 | 1,071 MiB |
+
+The slow run spent 357 seconds in the kernel. A distant revisit could
+require many reads to rebuild an evicted state. Saving an extra copy of
+the compact rows cut sampled read calls by 99.2% and kernel time to
+5.27 seconds. This cost about 477 MiB of additional scratch space.
+
+These are single diagnostic runs on a shared machine. The baseline
+and subsequent runs used different pinned cores. GNU time recorded CPU
+time and maximum RSS. A one-second sampler recorded the process's
+`syscr` count in `/proc/PID/io` and sizes of open state files via
+`/proc/PID/fd`. Counts are sampled before exit and include cached reads.
+They do not measure physical disk traffic.

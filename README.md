@@ -86,12 +86,17 @@ Run `danger` in a checkout to see what it found. Then run `danger check`.
 - **Rust package** — Danger runs Cargo and tells you what was type-checked. Try `danger demo` to see a model without adding files to the package.
 - **Package with concurrency models** — Danger discovers the models under `src/` and checks each default case. A standard install runs self-contained models locally. Use `danger test` for all expected results, including deliberately broken variants, or `danger check --cargo` for Rust alone.
 
-A search has no default state-count limit. The [local checker](docs/explorer.md#local-state-storage)
-can spill older records to disk. A [50,000,003-state run](bench/STATE_SPACE.md) took about 21 seconds
-on one AMD core. Larger models can still exhaust time, memory or disk. For a
-quick first pass, use `danger check --max-states 200000`. If the search stops
-at that limit, `INCOMPLETE` means there is no verdict. Run again without the flag
-to explore the rest of the model.
+The local and MIR explorers have no default state-count limit. For a quick
+first pass, try `danger check --max-states 200000`. If another distinct state
+would exceed the limit, `INCOMPLETE` means there is no verdict. Omit the flag
+to start a fresh search without that limit.
+
+The [local explorer](docs/explorer.md#local-state-storage) can move older
+records to disk. It checked two progress properties on a
+[50,000,003-state repeating counter](bench/STATE_SPACE.md#large-loops)
+in about 23 seconds on one AMD core. The [MIR explorer](docs/gzippy-port.md#checking-inside-the-package)
+checked 242,287 states inside gzippy’s reorder window. It keeps state keys
+in memory. Both explorers need a finite model and enough time and storage.
 
 For a Cargo workspace you can use the commands you already know.
 
