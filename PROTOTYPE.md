@@ -166,10 +166,11 @@ checker's verdicts have fixtures in `crates/dangerc/tests/fixtures/`.
 
 ## What the checker reports
 
-The checker runs an exhaustive BFS over the reachable states. It stores fingerprints only and
-rebuilds counterexamples by replaying from the initial state, so every counterexample is a
-shortest one. A `model` block's `constraint`s bound the search: a state that breaks one is
-checked but not expanded. A run reports one of:
+The local checker explores reachable states in breadth-first order. It compares full states
+on a hash match and can [page older records to disk](docs/explorer.md#local-state-storage).
+Replaying the recorded choices gives a shortest path to a safety violation. A `model`
+block's `constraint`s bound the search. A state that breaks a constraint is checked and
+left unexpanded. A run reports one of:
 
 * **Safety violations:**
   * `INVARIANT VIOLATED`;

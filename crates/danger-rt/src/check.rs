@@ -6,6 +6,8 @@ use std::mem::size_of;
 use std::rc::Rc;
 
 mod history;
+#[doc(hidden)]
+pub mod packed;
 #[cfg(test)]
 mod tests;
 use history::History;
@@ -113,6 +115,12 @@ impl<S> Refinement<S> for Transition<S> {
 pub trait Model {
     type State: Clone + Eq + Hash + Debug;
 
+    /// Generated programs can share identical globals, process locals
+    /// and mailboxes across a wide search frontier.
+    fn snapshots() -> Option<Box<dyn packed::Codec<Self::State>>> {
+        None
+    }
+
     fn init() -> Self::State;
     fn processes(s: &Self::State) -> usize;
     fn process_name(pid: usize) -> String;
@@ -202,6 +210,10 @@ impl Options {
 /// states. Even a deliberately constant Hash implementation is safe here
 /// because every candidate must also pass model equality.
 struct StateHash(u64);
+
+impl Default for StateHash {
+    fn default() -> Self { Self(1) }
+}
 
 impl Hasher for StateHash {
     #[inline]
@@ -420,6 +432,8 @@ struct Explorer<M: Model> {
     recent: VecDeque<Rc<M::State>>,
     cached_end: usize,
     keep: usize,
+    packed: Option<packed::Cache<M::State>>,
+    tried_packing: bool,
     liveness: Option<Liveness>,
     /// States that break a constraint: kept, never expanded, and never a stopping point.
     outside: HashSet<usize>,
@@ -454,6 +468,8 @@ impl<M: Model> Explorer<M> {
             recent: VecDeque::new(),
             cached_end: 0,
             keep: 65_536,
+            packed: None,
+            tried_packing: false,
             liveness,
             outside: HashSet::new(),
             race: None,
@@ -476,7 +492,7 @@ impl<M: Model> Explorer<M> {
         Ok(id)
     }
 
-    fn remember(&mut self, state: M::State) -> io::Result<()> {
+    fn remember(&mut self, state: M::State, cursor: usize) -> io::Result<()> {
         // Sample as queues and model-owned vectors grow. At least the
         // previous successor remains available for a linear chain.
         if self.recent.is_empty() || self.history.len().is_multiple_of(1024) {
@@ -485,8 +501,24 @@ impl<M: Model> Explorer<M> {
             let estimate = size.0.saturating_mul(2).saturating_add(size_of::<M::State>() + 64);
             self.keep = self.keep.min((self.history.snapshot_bytes() / estimate).max(1));
         }
-        while self.recent.len() >= self.keep {
-            self.recent.pop_front();
+        while self.recent.len() >= if self.packed.is_some() { (self.keep / 8).max(1) } else { self.keep } {
+            let id = self.cached_end - self.recent.len();
+            let evicted = self.recent.pop_front().unwrap();
+            // No extra indexing on narrow searches. Start packing when
+            // a pending BFS node would have to be replayed to expand it.
+            if !self.tried_packing && id >= cursor {
+                self.tried_packing = true;
+                self.packed = M::snapshots().map(|codec| {
+                    packed::Cache::new(codec, self.history.snapshot_bytes() * 7 / 8, id)
+                });
+            }
+            if let Some(cache) = &mut self.packed {
+                if cache.push(id, &evicted).is_none() {
+                    // Too many distinct values or a change in shape.
+                    // The complete discovery log remains authoritative.
+                    self.packed = None;
+                }
+            }
         }
         self.recent.try_reserve(1).map_err(io::Error::other)?;
         self.recent.push_back(Rc::new(state));
@@ -498,6 +530,9 @@ impl<M: Model> Explorer<M> {
         let first = self.cached_end - self.recent.len();
         if (first..self.cached_end).contains(&id) {
             return Ok(Rc::clone(&self.recent[id - first]));
+        }
+        if let Some(snapshot) = self.packed.as_ref().and_then(|cache| cache.get(id)) {
+            return Ok(Rc::new(snapshot));
         }
         // A hash hit on an evicted state is *not* evidence of equality.
         // Reconstruct the state without consulting the visited table, so
@@ -512,7 +547,15 @@ impl<M: Model> Explorer<M> {
         }
         let mut state = M::init();
         for (pid, choice) in path.into_iter().rev() {
-            state = replay_choice::<M>(&state, pid as usize, choice);
+            if choice == 0 {
+                // No previous alternatives to enumerate. The intermediate
+                // state is private to this replay, so step it in place.
+                let ran = catch_unwind(AssertUnwindSafe(|| M::step(&mut state, pid as usize, &mut Oracle::new(Vec::new()))));
+                crate::hb::take();
+                if !matches!(ran, Ok(Status::Ran)) { replay_diverged() }
+            } else {
+                state = replay_choice::<M>(&state, pid as usize, choice);
+            }
         }
         if fingerprint(&state) != self.history.record(id)?.hash { replay_diverged() }
         Ok(Rc::new(state))
@@ -557,7 +600,7 @@ impl<M: Model> Explorer<M> {
             }
         }
 
-        self.remember(init)?;
+        self.remember(init, 0)?;
         let mut cursor = 0;
         let mut transitions: u64 = 0;
         let show_progress = std::env::var_os("DANGER_CHECK_PROGRESS").is_some();
@@ -602,7 +645,12 @@ impl<M: Model> Explorer<M> {
                     enabled |= 1 << pid;
                     transitions += 1;
                     let fp = fingerprint(&next);
-                    let known = self.history.find(fp, |id| Ok(*self.state(id)? == next))?;
+                    let known = self.history.find(fp, |id| {
+                        if let Some(same) = self.packed.as_ref().and_then(|cache| cache.matches(id, &next)) {
+                            return Ok(same);
+                        }
+                        Ok(*self.state(id)? == next)
+                    })?;
                     let target = match known {
                         Some(id) => id,
                         None => {
@@ -645,7 +693,7 @@ impl<M: Model> Explorer<M> {
                         }
                     }
                     if known.is_none() {
-                        self.remember(next)?;
+                        self.remember(next, cursor)?;
                     }
                     if let Some(live) = &mut self.liveness {
                         live.edges[current].push(Edge { to: target, pid: pid as u16, sender, spurious });

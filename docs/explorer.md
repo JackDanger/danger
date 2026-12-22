@@ -120,14 +120,24 @@ missing bit rules out a match before any disk read. Set bits alone
 never qualify a state as visited.
 Each file record uses 33 bytes. Only the two most recent blocks stay
 in RAM alongside the bucket heads and a cache of recent states.
-Liveness still requires space for the graph. Wide queues and distant
-back edges may make replay expensive.
+
+When an unexpanded state would leave that cache, generated programs
+start sharing repeated values across snapshots. Each row stores the
+dictionary indexes of the globals, each process's locals, and the
+ordered mailboxes. Dictionary lookups use full equality. A search can
+compare a candidate directly with those values. The 16-bit indexes
+are private to the cache. If a dictionary fills, the checker drops
+the cache and falls back to replay. State numbers remain host-sized.
+Wide queues and distant back edges can still make replay expensive.
+Liveness requires additional memory for the graph.
 
 [StateHistory.antt](../proofs/src/StateHistory.antt) checks that a
 prefix split preserves lookup (`split_lookup`), that deterministic
 replay composes (`resume`), and that bucket lookup skips unequal
 states (`collision_skipped`, `hit_is_equal`). The bit filter preserves every inserted bit
-(`inserted_bit_stays`). These statements assume
+(`inserted_bit_stays`). Component lists round-trip in order and equal
+rows imply equal lists while dictionary bindings remain stable
+(`restored`, `same_row`). These statements assume
 faithful storage and a correct equality test. They do not verify the
 operating system or the model's Rust implementations.
 

@@ -61,3 +61,61 @@ fn exhausted_storage_cannot_finish_a_search() {
     ex.history = History::with_settings(2, std::path::PathBuf::new(), 0);
     assert!(ex.run(&options).is_err());
 }
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+struct TestState {
+    g: Collision,
+    workers: Vec<Collision>,
+    net: crate::Net<Collision>,
+}
+
+crate::model_snapshots!(TestSnapshots, TestState, Collision, Collision, { workers: Collision });
+
+fn snapshot(id: usize) -> TestState {
+    TestState {
+        g: Collision(id % 2),
+        workers: vec![Collision(0), Collision(id % 3)],
+        net: crate::Net { boxes: vec![vec![(id % 2, Collision(id % 5))], vec![]] },
+    }
+}
+
+#[test]
+fn compact_rows_compare_all_values_even_when_their_hashes_collide() {
+    let mut rows = packed::Cache::new(Box::new(TestSnapshots::default()), 16_384, 47);
+    for id in 47..4047 {
+        rows.push(id, &snapshot(id)).unwrap();
+    }
+    assert!(rows.get(47).is_none());
+    assert!(rows.get(4047).is_none());
+    for id in 3500..4047 {
+        let state = snapshot(id);
+        assert_eq!(rows.get(id), Some(state.clone()));
+        assert_eq!(rows.matches(id, &state), Some(true));
+        let mut different = state.clone();
+        different.g.0 += 1;
+        assert_eq!(rows.matches(id, &different), Some(false));
+        let mut different = state.clone();
+        different.workers.swap(0, 1);
+        assert_eq!(rows.matches(id, &different), Some(different == state));
+        let mut different = state.clone();
+        different.net.boxes[0][0].0 += 1;
+        assert_eq!(rows.matches(id, &different), Some(false));
+        let mut different = state.clone();
+        different.net.boxes[0][0].1.0 += 1;
+        assert_eq!(rows.matches(id, &different), Some(false));
+    }
+}
+
+#[test]
+fn a_failed_snapshot_never_replaces_a_valid_row() {
+    let mut rows = packed::Cache::new(Box::new(TestSnapshots::default()), 16_384, 0);
+    let mut state = snapshot(0);
+    rows.push(0, &state).unwrap();
+    state.workers.clear();
+    assert!(rows.push(1, &state).is_none());
+    assert!(rows.get(1).is_none());
+    assert_eq!(rows.get(0), Some(snapshot(0)));
+    let mut small = packed::Cache::new(Box::new(TestSnapshots::default()), 16, 0);
+    assert!(small.push(0, &state).is_none());
+    assert!(small.get(0).is_none());
+}

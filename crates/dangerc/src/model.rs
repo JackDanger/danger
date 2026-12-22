@@ -192,6 +192,11 @@ pub fn generate(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constr
         writeln!(out, "    pub {0}: Vec<{0}Locals>,", proc.name).unwrap();
     }
     out.push_str("    pub net: danger_rt::Net<__Message>,\n}\n\n");
+    out.push_str("danger_rt::model_snapshots!(__Snapshots, State, Globals, __Message, {\n");
+    for proc in &program.procs {
+        writeln!(out, "    {0}: {0}Locals,", proc.name).unwrap();
+    }
+    out.push_str("});\n\n");
 
     out.push_str(&gen::view_struct(program, symbols));
     out.push_str(&model_impl(program, symbols, infos, constraints));
@@ -879,6 +884,7 @@ fn top_level_range(iter: &[Token]) -> Option<usize> {
 
 fn model_impl(program: &Program, symbols: &Symbols, infos: &[ProcInfo], constraints: &[Tokens]) -> String {
     let mut out = String::from("pub struct TheModel;\n\nimpl danger_rt::Model for TheModel {\n    type State = State;\n\n");
+    out.push_str("    fn snapshots() -> Option<Box<dyn danger_rt::check::packed::Codec<State>>> {\n        Some(Box::new(__Snapshots::default()))\n    }\n\n");
     out.push_str("    fn init() -> State {\n        State {\n            g: Globals::new(),\n");
     for proc in &program.procs {
         let n = &proc.name;
