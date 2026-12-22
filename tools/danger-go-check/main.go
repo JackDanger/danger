@@ -129,7 +129,11 @@ func run(args []string) int {
 				fmt.Printf("  PASS  %s (%s:%d)  %d states\n", er.Entry, er.File, er.Line, er.States)
 			}
 		case "incomplete":
-			fmt.Printf("  INCOMPLETE  %s (%s:%d)  stopped after %d states (increase --max-states)\n", er.Entry, er.File, er.Line, er.States)
+			reason := er.Reason
+			if reason == "" {
+				reason = "increase --max-states"
+			}
+			fmt.Printf("  INCOMPLETE  %s (%s:%d)  stopped after %d states (%s)\n", er.Entry, er.File, er.Line, er.States, reason)
 		case "fail":
 			f := er.Finding
 			fmt.Printf("  FAIL  %s (%s:%d)  %s\n", er.Entry, f.File, f.Line, strings.ToUpper(string(f.Kind)))

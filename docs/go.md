@@ -96,6 +96,21 @@ mixed check passes exactly when every component passes (`mixed_pass`).
 A later check cannot turn a cutoff into a pass (`cutoff_survives`).
 The proof assumes each checker reports its status correctly.
 
+The Go extractor follows resolved helper functions, methods and goroutine
+calls. If execution reaches a recursive call, the entry returns
+`incomplete` with a source location in `reason`. Increasing the state
+limit cannot resolve recursion. Model construction stops with an error
+if it would exceed 512 active bodies or expand more than 8 MiB of nested
+body source per package. These bounds protect the extractor from deep
+or exponentially repeated code. They do not count runtime states.
+
+[GoCallExpansion.antt](../proofs/src/GoCallExpansion.antt) checks the rule
+for a path of resolved declarations. Re-entering an active declaration
+stops the path (`repeated_stops`), as does resource exhaustion
+(`exhausted_stops`). A successful expansion preserves the whole path
+(`no_short_success`). This assumes the extractor resolves the declarations
+and maintains the active call stack correctly.
+
 The visited set compares [complete encoded keys](../tools/danger-go-check/state_key.go).
 Two schedules can agree on program locations and values while only one
 orders a read after a write. The key includes each goroutine's clock,

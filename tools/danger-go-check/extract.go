@@ -39,7 +39,9 @@ type extractor struct {
 	methodDecls map[string]map[string]*ast.FuncDecl // "StructType" -> "MethodName" -> decl
 	closureSeq  int
 	tempSeq     int
-	inlineDepth int
+	active      map[*ast.FuncDecl]bool
+	expanded    int
+	expandErr   error
 	comments    []*ast.CommentGroup
 }
 
@@ -133,6 +135,7 @@ func extractFiles(pkgDir, baseDir string, files []string) (*ProgramModel, error)
 			Funcs:   make(map[string]*FuncModel),
 			Shared:  make(map[string]*SharedDecl),
 		},
+		active:      make(map[*ast.FuncDecl]bool),
 		consts:      make(map[string]int64),
 		boolConsts:  make(map[string]bool),
 		structs:     make(map[string]*structDef),
@@ -195,7 +198,10 @@ func extractFiles(pkgDir, baseDir string, files []string) (*ProgramModel, error)
 	sort.Strings(funcNames)
 	for _, name := range funcNames {
 		fd := ex.funcDecls[name]
-		fm := ex.lowerFunc(name, fd, nil, nil, nil)
+		fm := ex.lowerFunc(name, fd, nil, nil, ex.locOf(fd.Pos()))
+		if ex.expandErr != nil {
+			return nil, ex.expandErr
+		}
 		ex.prog.Funcs[name] = fm
 	}
 
@@ -226,7 +232,10 @@ func extractFiles(pkgDir, baseDir string, files []string) (*ProgramModel, error)
 					capturedTypes[key] = stName
 				}
 			}
-			fm := ex.lowerFunc(fullName, md, capturedShared, capturedTypes, nil)
+			fm := ex.lowerFunc(fullName, md, capturedShared, capturedTypes, ex.locOf(md.Pos()))
+			if ex.expandErr != nil {
+				return nil, ex.expandErr
+			}
 			ex.prog.Funcs[fullName] = fm
 		}
 	}
@@ -612,7 +621,7 @@ func (ex *extractor) lowerFunc(
 	fd *ast.FuncDecl,
 	capturedShared map[string]string,
 	capturedTypes map[string]string,
-	extraParams []string,
+	callSite Loc,
 ) *FuncModel {
 	fm := &FuncModel{
 		Name: name,
@@ -691,10 +700,6 @@ func (ex *extractor) lowerFunc(
 			}
 		}
 	}
-	for _, ep := range extraParams {
-		fm.Params = append(fm.Params, ep)
-		fb.localVars[ep] = true
-	}
 
 	// Pre-scan for variables captured by nested `go func(...)` closures so we promote them to shared!
 	captured := findClosureCaptures(fd.Body, fb.localVars)
@@ -711,8 +716,7 @@ func (ex *extractor) lowerFunc(
 		}
 	}
 
-	fb.lowerBlock(fd.Body)
-	fb.emitDefers(ex.locOf(fd.Body.Rbrace))
+	fb.lowerBody(fd, callSite, ex.locOf(fd.Body.Rbrace))
 	fb.emit(Inst{
 		Kind:   OpReturn,
 		Loc:    ex.locOf(fd.Body.Rbrace),
@@ -1199,7 +1203,7 @@ func (fb *funcBuilder) lowerCallExpr(call *ast.CallExpr, loc Loc) (Expr, bool) {
 			}
 		}
 		// Top-level helper function inlining
-		if fd, exists := fb.ex.funcDecls[id.Name]; exists && fb.ex.inlineDepth < 4 {
+		if fd, exists := fb.ex.funcDecls[id.Name]; exists {
 			return fb.inlineFunctionCall(fd, "", "", call.Args, loc), true
 		}
 	}
@@ -1215,7 +1219,7 @@ func (fb *funcBuilder) lowerCallExpr(call *ast.CallExpr, loc Loc) (Expr, bool) {
 		// Check struct method inlining first if target is a known struct instance!
 		if stType := fb.resolveStructType(sel.X); stType != "" {
 			if methods, ok := fb.ex.methodDecls[stType]; ok {
-				if md, ok := methods[method]; ok && fb.ex.inlineDepth < 4 {
+				if md, ok := methods[method]; ok {
 					recvAlias := ""
 					if md.Recv != nil && len(md.Recv.List) > 0 && len(md.Recv.List[0].Names) > 0 {
 						recvAlias = md.Recv.List[0].Names[0].Name
@@ -1393,10 +1397,44 @@ func (fb *funcBuilder) resolveStructType(e ast.Expr) string {
 	return ""
 }
 
-func (fb *funcBuilder) inlineFunctionCall(fd *ast.FuncDecl, recvAlias, recvTarget string, args []ast.Expr, loc Loc) Expr {
-	fb.ex.inlineDepth++
-	defer func() { fb.ex.inlineDepth-- }()
+// Expand known functions and methods until a declaration repeats on the
+// current path. Mark that exact call site, so recursion in an untaken branch
+// or an unrelated function does not stop a different entry.
+func (fb *funcBuilder) lowerBody(fd *ast.FuncDecl, loc, end Loc) {
+	ex := fb.ex
+	if ex.expandErr != nil {
+		return
+	}
+	if ex.active[fd] {
+		fb.emit(Inst{
+			Kind:    OpUnsupportedCall,
+			Loc:     loc,
+			Message: "recursive call to " + fd.Name.Name + " is unsupported",
+		})
+		return
+	}
+	// Acyclic graphs can still expand exponentially. Bound the extractor's
+	// stack and duplicated source per package, independently of state counts.
+	if len(ex.active) > 0 {
+		const maxDepth, maxBytes = 512, 8 << 20
+		size := int(fd.Body.End() - fd.Body.Pos())
+		if len(ex.active) >= maxDepth {
+			ex.expandErr = fmt.Errorf("%s: Go call expansion budget exhausted at %s (%d active bodies)", loc, fd.Name.Name, maxDepth)
+			return
+		}
+		if size > maxBytes-ex.expanded {
+			ex.expandErr = fmt.Errorf("%s: Go call expansion budget exhausted at %s (limit %d bytes)", loc, fd.Name.Name, maxBytes)
+			return
+		}
+		ex.expanded += size
+	}
+	ex.active[fd] = true
+	defer delete(ex.active, fd)
+	fb.lowerBlock(fd.Body)
+	fb.emitDefers(end)
+}
 
+func (fb *funcBuilder) inlineFunctionCall(fd *ast.FuncDecl, recvAlias, recvTarget string, args []ast.Expr, loc Loc) Expr {
 	retTmp := fb.newTemp()
 	// Save builder state that belongs to the outer function.
 	savedDefers := fb.defers
@@ -1439,8 +1477,7 @@ func (fb *funcBuilder) inlineFunctionCall(fd *ast.FuncDecl, recvAlias, recvTarge
 		}
 	}
 
-	fb.lowerBlock(fd.Body)
-	fb.emitDefers(loc)
+	fb.lowerBody(fd, loc, loc)
 	endPC := len(fb.fn.Insts)
 	for _, jmpIdx := range fb.inlineBreaks {
 		fb.fn.Insts[jmpIdx].Target = endPC
@@ -2122,7 +2159,7 @@ func (fb *funcBuilder) lowerGoStmt(gs *ast.GoStmt, loc Loc) {
 				capturedShared[at] = at
 			}
 		}
-		fm := fb.ex.lowerFunc(cname, fd, capturedShared, capturedTypes, nil)
+		fm := fb.ex.lowerFunc(cname, fd, capturedShared, capturedTypes, loc)
 		fb.ex.prog.Funcs[cname] = fm
 		fb.emit(Inst{
 			Kind:     OpSpawn,
@@ -2136,7 +2173,7 @@ func (fb *funcBuilder) lowerGoStmt(gs *ast.GoStmt, loc Loc) {
 		// Bind channel/sync args passed by reference into a specialized wrapper if needed.
 		fb.ex.closureSeq++
 		cname := fmt.Sprintf("%s$go_%s%d", fb.fn.Name, fn.Name, fb.ex.closureSeq)
-		if targetDecl, ok := fb.ex.funcDecls[fn.Name]; ok && fb.ex.inlineDepth < 4 {
+		if targetDecl, ok := fb.ex.funcDecls[fn.Name]; ok {
 			capturedShared := make(map[string]string)
 			capturedTypes := make(map[string]string)
 			if targetDecl.Type != nil && targetDecl.Type.Params != nil {
@@ -2161,9 +2198,8 @@ func (fb *funcBuilder) lowerGoStmt(gs *ast.GoStmt, loc Loc) {
 					}
 				}
 			}
-			fb.ex.inlineDepth++
-			fm := fb.ex.lowerFunc(cname, targetDecl, capturedShared, capturedTypes, nil)
-			fb.ex.inlineDepth--
+
+			fm := fb.ex.lowerFunc(cname, targetDecl, capturedShared, capturedTypes, loc)
 			fb.ex.prog.Funcs[cname] = fm
 			fb.emit(Inst{
 				Kind:     OpSpawn,
@@ -2185,7 +2221,7 @@ func (fb *funcBuilder) lowerGoStmt(gs *ast.GoStmt, loc Loc) {
 		// go p.worker(...)
 		if stType := fb.resolveStructType(fn.X); stType != "" {
 			if methods, ok := fb.ex.methodDecls[stType]; ok {
-				if md, ok := methods[fn.Sel.Name]; ok && fb.ex.inlineDepth < 4 {
+				if md, ok := methods[fn.Sel.Name]; ok {
 					fb.ex.closureSeq++
 					cname := fmt.Sprintf("%s$go_%s_%s%d", fb.fn.Name, stType, fn.Sel.Name, fb.ex.closureSeq)
 					target := fb.lowerSyncRef(fn.X)
@@ -2218,9 +2254,8 @@ func (fb *funcBuilder) lowerGoStmt(gs *ast.GoStmt, loc Loc) {
 							}
 						}
 					}
-					fb.ex.inlineDepth++
-					fm := fb.ex.lowerFunc(cname, md, capturedShared, capturedTypes, nil)
-					fb.ex.inlineDepth--
+
+					fm := fb.ex.lowerFunc(cname, md, capturedShared, capturedTypes, loc)
 					fb.ex.prog.Funcs[cname] = fm
 					fb.emit(Inst{
 						Kind:     OpSpawn,

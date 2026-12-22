@@ -314,6 +314,7 @@ type explorer struct {
 	prog      *ProgramModel
 	visited   map[string]struct{}
 	lockGraph map[string]map[string]Loc // lockA -> lockB -> acquisition Loc
+	stopped   string
 }
 
 func exploreEntry(prog *ProgramModel, entry string, maxStates int) EntryReport {
@@ -427,6 +428,11 @@ func exploreEntry(prog *ProgramModel, entry string, maxStates int) EntryReport {
 
 		// 3. Generate all enabled transitions from cur.
 		transitions, violation, invWarn := ex.stepAll(cur, entry, nodes, curIdx)
+		if ex.stopped != "" {
+			report := incomplete(len(nodes))
+			report.Reason = ex.stopped
+			return report
+		}
 		if violation != nil {
 			return EntryReport{
 				Entry:   entry,
@@ -682,6 +688,10 @@ func (ex *explorer) stepAll(cur *execState, entry string, nodes []bfsNode, curId
 			continue
 		}
 		inst := ex.instOf(g)
+		if inst.Kind == OpUnsupportedCall {
+			ex.stopped = fmt.Sprintf("%s: %s", inst.Loc, inst.Message)
+			return nil, nil, nil
+		}
 		if isPureLocal(inst.Kind) {
 			ns, step, finding := ex.execLocal(cur, gi, inst, entry, nodes, curIdx)
 			if finding != nil {

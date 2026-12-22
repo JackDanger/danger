@@ -62,6 +62,7 @@ const (
 	OpAtomicCAS     // Dst = atomic.CAS(Var, OldExpr, NewExpr)
 	OpAssert        // inline //danger:invariant <expr>
 	OpPanic         // explicit panic(...)
+	OpUnsupportedCall // stop this entry if execution reaches an unexpanded call
 )
 
 // SelectCase represents one case inside a Go select statement.
@@ -201,6 +202,7 @@ type EntryReport struct {
 	Outcome    string   `json:"outcome"` // "pass", "fail", "incomplete"
 	States     int      `json:"states"`
 	Finding    *Finding `json:"finding,omitempty"`
+	Reason     string   `json:"reason,omitempty"`
 }
 
 // CheckReport is the top-level JSON report emitted by danger-go-check --json.
