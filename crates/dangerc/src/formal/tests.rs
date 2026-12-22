@@ -229,3 +229,41 @@ fn network_analysis_reports_the_mailbox_instead_of_simulating_a_sample_node() {
         assert!(findings[0].message.contains("0..=2 copies"));
     }
 }
+
+#[test]
+fn weak_memory_uses_initial_values_and_exact_store_order() {
+    let source = "shared x: u8 = 3;
+                  shared y: u8 = 4;
+                  proc a { store @relaxed x = 8; let r = load @relaxed y; }
+                  proc b { store @relaxed y = 7; let s = load @relaxed x; }";
+    let check = |text: &str| {
+        let (findings, _) = super::weak_mem::analyze("sb", &parse_dg(text), MemoryModel::Arm64, true);
+        findings.into_iter().next().unwrap()
+    };
+    let sb = check(source);
+    assert_eq!(sb.severity, Severity::Error);
+    assert!(sb.message.contains("Some(4)") && sb.message.contains("Some(3)"));
+    for unsupported in [
+        source.replace("x = 8", "x = 2 + 6"),
+        source.replace("x = 8", "x = 3"),
+        source.replace("store @relaxed x = 8; let r = load @relaxed y;", "let r = load @relaxed y; store @relaxed x = 8;"),
+    ] {
+        assert_eq!(check(&unsupported).severity, Severity::Info);
+    }
+}
+
+#[test]
+fn malformed_or_assumed_translation_contracts_are_never_discharged() {
+    for src in [
+        "guarantees tv_shift: x * 0 == x << 64;",
+        "guarantees tv_nested: x + 0 == x << 0 || false;",
+        "requires tv_assumed: x * 8 == x << 3;",
+        "guarantees tv_width: x * 8u8 == x << 3;",
+    ] {
+        let program = parse_dg(src);
+        let mut findings = Vec::new();
+        let remaining = super::translation_val::discharge("tv", &program, &mut findings);
+        assert_eq!(remaining.contracts.len(), 1);
+        assert_eq!(findings[0].severity, Severity::Error);
+    }
+}
