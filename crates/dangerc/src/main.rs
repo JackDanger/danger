@@ -69,6 +69,13 @@ struct Invocation {
     strict: bool,
 }
 
+impl Invocation {
+    // --by-replay still searches all schedules, rebuilding each from its picks.
+    fn scripted_replay(&self) -> bool {
+        self.passthrough.iter().any(|s| s == "--replay" || s.starts_with("--replay="))
+    }
+}
+
 fn version() -> String {
     let release = option_env!("DANGER_RELEASE_VERSION").unwrap_or("development");
     format!("Danger {release} ({} {})", std::env::consts::OS, std::env::consts::ARCH)
@@ -864,7 +871,11 @@ fn drive_loaded_model(invocation: &Invocation, file: &Path, mut source: Source, 
 }
 
 fn verdict_of(output: &str) -> Option<Verdict> {
+    let mut replay = false;
     for line in output.lines() {
+        // The MIR interpreter indents the ending under the replay trace.
+        if line == "Replay:" { replay = true; }
+        let line = if replay { line.strip_prefix("  ").unwrap_or(line) } else { line };
         for kind in ["INVARIANT", "TRANSITION", "REFINEMENT", "LIVENESS"] {
             if let Some(rest) = line.strip_prefix(&format!("{kind} VIOLATED: `")) {
                 let name = rest.split('`').next().unwrap_or_default();

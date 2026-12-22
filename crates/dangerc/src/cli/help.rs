@@ -172,6 +172,7 @@ Examples
   danger check lib.rs --json
   danger check --explorer mir --bin server --max-states 50000
   danger check counter.dg --variant racy
+  danger check counter.dg --explorer mir -- --replay 0
   danger check src/main.rt -- --preemptions 2
   danger check --module work_queue --spec WorkAccounting
   danger check --module queue --explorer local
@@ -179,6 +180,9 @@ Examples
 Without a configured Rattle host, each Cargo model runs locally in
 isolation. Cargo targets, features and in-crate checks require MIR.
 A unique --variant, --spec or --model selects its module automatically.
+
+MIR --replay PICKS runs a single script. REPLAYED gives no search
+verdict. Use --by-replay to explore all schedules by replaying choices.
 
 Use danger check --message-format=json for Cargo’s message stream.
 A Rust type check alone gives no concurrency verdict. Use danger test

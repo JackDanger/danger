@@ -159,7 +159,18 @@ subprocess.run(case["replay"], check=False)
 
 `test` exits zero when all executed cases match, including an expected counterexample. `complete` means every planned expectation got a verdict and none were skipped or deferred. Check both `complete` and `failed`. A valid result can still disagree with its expectation.
 
-Local `check` exits 0 on a pass, 1 on a violation, 2 on an incomplete search and 3 on a refusal. Command or setup errors can also return 2. The MIR explorer can return 1 for either a failure or an incomplete search. Use `outcome` to distinguish `pass`, `fail`, `incomplete`, `refused` and `error`. A null verdict establishes nothing.
+Local `check` exits 0 on a pass, 1 on a violation, 2 on an incomplete search and 3 on a refusal. Command or setup errors can also return 2. The MIR explorer can return 1 for either a failure or an incomplete search. Use `outcome` to distinguish `pass`, `fail`, `incomplete`, `refused`, `replayed` and `error`. A null verdict establishes nothing.
+
+Use `danger check counter.dg --explorer mir --json -- --replay 0` to run a script of picks.
+For a package with multiple models, select the model with `--module NAME`. The picks can
+also be comma-separated in a file, as in `--replay @picks.txt`. For a local toolchain,
+relative paths start in the directory where you run Danger. For remote replay, use
+a path on the MIR host. Danger forwards the path without reading the file locally.
+
+A successful script exits 0 with `outcome: "replayed"` and `verdict: null`, even if the
+script ends before the program does. It cannot satisfy `expect [] => pass` or `--prove`.
+A reproduced violation reports `fail` and a divergent script reports `incomplete`.
+The separate `--by-replay` flag rebuilds states during a full search.
 
 ## Locate generated files
 
