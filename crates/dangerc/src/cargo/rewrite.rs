@@ -784,6 +784,7 @@ impl Rewriter<'_> {
         let rewritten = self.text(text, &imports, folder, 0)?;
         let rewritten = eval_match_arm_cfgs(&rewritten, &self.scope.cfg);
         let rewritten = super::forms::inline_local_path_mods(&rewritten, folder)?;
+        let rewritten = rewrite_nonstatic_try_transmute(&rewritten);
         super::forms::rewrite_unsized_ref_wrappers(&rewritten)
     }
 
@@ -1158,6 +1159,20 @@ impl Rewriter<'_> {
     }
 }
 
+/// `tokio/src/util/typeid.rs` implements a zero-copy `try_transmute` optimization via dtolnay's
+/// `nonstatic_typeid` trick (`mem::transmute::<&dyn NonStaticAny, &(dyn NonStaticAny + 'static)>`),
+/// which relies on `TypeId::of::<T>()` being a witness-free intrinsic. In Rattle `TypeId::of::<T>()`
+/// requires a `Spelled` witness unavailable for unbounded `Src`, so fall back to `Err(x)`.
+fn rewrite_nonstatic_try_transmute(text: &str) -> String {
+    if text.contains("fn nonstatic_typeid")
+        && text.contains("trait NonStaticAny")
+        && text.contains("pub(super) unsafe fn try_transmute<Src, Target: 'static>(x: Src) -> Result<Target, Src>")
+    {
+        return "pub(super) unsafe fn try_transmute<Src, Target: 'static>(x: Src) -> Result<Target, Src> {\n    Err(x)\n}\n".to_string();
+    }
+    text.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1324,5 +1339,25 @@ pub use serde_core::{Deserialize, Serialize};
         let rewritten = rewriter.file(input, Path::new(".")).unwrap();
         assert!(!rewritten.contains("serde_derive"), "proc-macro reference remained:\n{rewritten}");
         assert!(rewritten.contains("pub use serde_core::{Deserialize, Serialize};"), "normal crate use was stripped:\n{rewritten}");
+    }
+
+    #[test]
+    fn rewrites_nonstatic_try_transmute_fallback() {
+        let input = r#"
+pub(super) unsafe fn try_transmute<Src, Target: 'static>(x: Src) -> Result<Target, Src> {
+    if nonstatic_typeid::<Src>() == TypeId::of::<Target>() {
+        todo!()
+    } else {
+        Err(x)
+    }
+}
+fn nonstatic_typeid<T: ?Sized>() -> TypeId {
+    trait NonStaticAny { fn get_type_id(&self) -> TypeId where Self: 'static; }
+    todo!()
+}
+"#;
+        let out = rewrite_nonstatic_try_transmute(input);
+        assert!(out.contains("Err(x)"));
+        assert!(!out.contains("NonStaticAny"));
     }
 }
