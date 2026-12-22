@@ -3,12 +3,12 @@
 `scripts/corpus.sh` writes this page; do not edit it by hand. Each crate is compiled as a library,
 unproved, with its dependencies from `corpus/crates.lock`, its default features and Cargo's
 unified features, and no build script or procedural macro run.
-Compiler: the fork's dev compiler 7effa91a546c971f.
+Compiler: the fork's dev compiler f52ad66a05042b32.
 
-**89 of 200 crates compile (44.5%).** Counting the 38 versions that are only dependencies: 105 of 238.
-Leaving out the 15 procedural macro crates, which run at build time and never compile with Danger: 89 of 185 (48.1%). A crate's build script never runs, so the `cfg`s it would print are off.
-Before: 86 of 200 (43.0%).
-Newly compiling: mio, signal-hook-registry, uuid.
+**92 of 200 crates compile (46.0%).** Counting the 38 versions that are only dependencies: 108 of 238.
+Leaving out the 15 procedural macro crates, which run at build time and never compile with Danger: 92 of 185 (49.7%). A crate's build script never runs, so the `cfg`s it would print are off.
+Before: 89 of 200 (44.5%).
+Newly compiling: anstream, cc, parking_lot_core.
 
 ## First causes
 
@@ -17,16 +17,16 @@ is counted under "dependency" here, and under its dependencies' causes in the ne
 
 | Cause | Tier | Crates | Examples |
 |---|---|---|---|
-| dependency |  | 66 | syn, hashbrown, rand, thiserror, quote |
+| dependency |  | 65 | syn, hashbrown, rand, thiserror, quote |
 | proc macro | large | 16 | thiserror-impl, proc-macro2, serde_derive, rustversion, yoke-derive |
-| other | other | 10 | winnow, rustix, bytes, futures-task, either |
-| unsized types (`str`, `[T]`, `dyn` as types) | large | 6 | socket2, anyhow, lock_api, litemap, phf_shared |
-| std gap: missing API | large | 4 | getrandom, cc, parking_lot_core, webpki-roots |
+| unsized types (`str`, `[T]`, `dyn` as types) | large | 8 | socket2, bytes, anyhow, lock_api, litemap |
+| other | other | 7 | winnow, rustix, futures-task, crossbeam-utils, writeable |
 | const generics wider than 64 bits | medium | 3 | zerocopy, time-core, deranged |
+| std gap: missing API | large | 2 | getrandom, webpki-roots |
 | build script output (`OUT_DIR`) | large | 2 | cpufeatures, serde_core |
+| unsupported syntax | medium | 2 | either, num-bigint |
 | trait resolution gaps | large | 2 | tracing-core, stable_deref_trait |
 | `repr(packed)` | medium | 1 | r-efi |
-| unsupported syntax | medium | 1 | num-bigint |
 
 ## What would unlock the most crates
 
@@ -38,14 +38,14 @@ step, and gives the running total of crates that compile.
 
 | Cause | Tier | Blocks | Unlocks alone | Greedy total | Greedy % |
 |---|---|---|---|---|---|
-| proc macro | large | 49 | 24 | 113 | 56.5% |
-| other | other | 40 | 17 | 132 | 66.0% |
-| unsized types (`str`, `[T]`, `dyn` as types) | large | 32 | 9 | 144 | 72.0% |
-| trait resolution gaps | large | 21 | 2 | 163 | 81.5% |
-| build script output (`OUT_DIR`) | large | 13 | 6 | 172 | 86.0% |
-| unsupported syntax | medium | 9 | 3 | 180 | 90.0% |
-| std gap: missing API | large | 9 | 4 | 187 | 93.5% |
-| const generics wider than 64 bits | medium | 7 | 5 | 194 | 97.0% |
+| proc macro | large | 49 | 24 | 116 | 58.0% |
+| unsized types (`str`, `[T]`, `dyn` as types) | large | 39 | 19 | 135 | 67.5% |
+| other | other | 25 | 7 | 145 | 72.5% |
+| trait resolution gaps | large | 21 | 2 | 164 | 82.0% |
+| build script output (`OUT_DIR`) | large | 13 | 6 | 173 | 86.5% |
+| unsupported syntax | medium | 11 | 5 | 183 | 91.5% |
+| const generics wider than 64 bits | medium | 7 | 5 | 190 | 95.0% |
+| std gap: missing API | large | 6 | 2 | 194 | 97.0% |
 | module behind a macro or `#[path]` | medium | 5 | 2 | 199 | 99.5% |
 | `repr(packed)` | medium | 1 | 1 | 200 | 100.0% |
 
@@ -100,7 +100,7 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 27 | sha2 | 0.11.3 | dependency | needs cpufeatures, digest |
 | 28 | serde_core | 1.0.230 | build script output (`OUT_DIR`) | no macro named `include` is in scope |
 | 29 | log | 0.4.35 | compiles |  |
-| 30 | cc | 1.15.0 | std gap: missing API | `BoxOsStr` doesn't implement `Borrow<RefOsStr>` |
+| 30 | cc | 1.15.0 | compiles |  |
 | 31 | rand_chacha | 0.10.1 | dependency | needs ppv-lite86 |
 | 32 | once_cell | 1.21.4 | compiles |  |
 | 33 | smallvec | 1.16.7 | compiles |  |
@@ -108,7 +108,7 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 35 | winnow | 1.0.5 | other | this needs a type annotation |
 | 36 | autocfg | 1.5.2 | compiles |  |
 | 37 | regex-syntax | 0.8.12 | compiles |  |
-| 38 | rustix | 1.1.6 | other | can't read /home/builder/corpus/runs/bwtud6/src/rustix-1.1.6/rustix-1.1.6/src/backend.rt: No such file or dire |
+| 38 | rustix | 1.1.6 | other | can't read /home/builder/corpus/runs/SheT0t/src/rustix-1.1.6/rustix-1.1.6/src/backend.rt: No such file or dire |
 | 39 | heck | 0.5.0 | compiles |  |
 | 40 | socket2 | 0.6.7 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
 | 41 | zmij | 1.0.23 | compiles |  |
@@ -120,7 +120,7 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 47 | equivalent | 1.0.3 | compiles |  |
 | 48 | find-msvc-tools | 0.1.18 | compiles |  |
 | 49 | pin-project-lite | 0.2.19 | compiles |  |
-| 50 | bytes | 1.12.2 | other | this member's type isn't that of `std::fmt::Write::write_fmt` |
+| 50 | bytes | 1.12.2 | unsized types (`str`, `[T]`, `dyn` as types) | a type parameter can't be `str`, a slice or a `dyn`, even with `?Sized`, so write that type in its place, or m |
 | 51 | http | 1.6.0 | dependency | needs bytes |
 | 52 | zerocopy | 0.8.66 | const generics wider than 64 bits | not supported yet: const parameters other than `bool`, `char` and integers of up to 64 bits |
 | 53 | regex | 1.13.2 | compiles |  |
@@ -136,21 +136,21 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 63 | futures-task | 0.3.34 | other | a borrowed value doesn't live long enough |
 | 64 | errno | 0.3.15 | compiles |  |
 | 65 | version_check | 0.9.5 | compiles |  |
-| 66 | either | 1.19.0 | other | this member's type isn't that of `std::io::output::Write::write_fmt` |
+| 66 | either | 1.19.0 | unsupported syntax | not supported yet: an associated type of a `for<..>` bound in this part of a header |
 | 67 | tokio | 1.54.2 | dependency | needs bytes, socket2 |
 | 68 | slab | 0.4.12 | compiles |  |
 | 69 | fastrand | 2.5.0 | compiles |  |
 | 70 | anyhow | 1.0.105 | unsized types (`str`, `[T]`, `dyn` as types) | this has no size, so it has to be behind a reference, or in a type such as `Box` |
 | 71 | percent-encoding | 2.3.2 | compiles |  |
 | 72 | semver | 1.0.28 | compiles |  |
-| 73 | parking_lot_core | 0.10.0 | std gap: missing API | `Atomic<*mut ThreadData>` has no method `fetch_byte_sub` in scope |
+| 73 | parking_lot_core | 0.10.0 | compiles |  |
 | 74 | rustversion | 1.0.23 | proc macro |  |
 | 75 | http-body | 1.1.0 | dependency | needs bytes, http |
 | 76 | generic-array | 1.4.5 | dependency | needs rustversion |
 | 77 | ryu | 1.0.23 | compiles |  |
 | 78 | toml_edit | 0.25.22+spec-1.1.0 | dependency | needs indexmap, toml_datetime, toml_parser, winnow |
 | 79 | hyper | 1.13.1 | dependency | needs bytes, h2, http-body, http, tokio |
-| 80 | parking_lot | 0.13.0 | dependency | needs lock_api, parking_lot_core |
+| 80 | parking_lot | 0.13.0 | dependency | needs lock_api |
 | 81 | tinystr | 0.8.5 | dependency | needs displaydoc, zerovec |
 | 82 | lock_api | 0.5.0 | unsized types (`str`, `[T]`, `dyn` as types) | the address, the size and the type's name of a `?Sized` value aren't supported yet |
 | 83 | zerovec | 0.11.9 | dependency | needs yoke, zerofrom, zerovec-derive |
@@ -229,7 +229,7 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 156 | rustls-pki-types | 1.16.0 | compiles |  |
 | 157 | flate2 | 1.1.11 | compiles |  |
 | 158 | tokio-util | 0.7.20 | dependency | needs bytes, tokio |
-| 159 | clap_builder | 4.6.10 | dependency | needs anstream |
+| 159 | clap_builder | 4.6.10 | unsized types (`str`, `[T]`, `dyn` as types) | not supported yet: `str`, a slice or a `dyn` as an argument of this trait |
 | 160 | tokio-rustls | 0.26.6 | dependency | needs rustls, tokio |
 | 161 | nom | 8.0.0 | other | a generic type may not live long enough |
 | 162 | anstyle | 1.0.15 | compiles |  |
@@ -268,6 +268,6 @@ behind any `cfg`, so it is an upper bound on what a compile would hit.
 | 195 | hex | 0.4.3 | compiles |  |
 | 196 | tower-layer | 0.3.3 | compiles |  |
 | 197 | async-trait | 0.1.92 | proc macro |  |
-| 198 | anstream | 1.0.1 | other | this member's type isn't that of `std::io::output::Write::write_fmt` |
+| 198 | anstream | 1.0.1 | compiles |  |
 | 199 | anstyle-parse | 1.0.1 | compiles |  |
 | 200 | try-lock | 0.2.5 | compiles |  |

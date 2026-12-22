@@ -14,7 +14,7 @@ use crate::checker::coercions::lent_as;
 use crate::{Expr, ExprKind};
 use base::Span;
 use resolve::Method;
-use types::{Access, LangItem, Receiver, Ty};
+use types::{Access, Head, LangItem, Receiver, Ty};
 
 impl<'src> Checker<'src> {
     /// A search whose pick is called, unless the body has an error.
@@ -174,8 +174,63 @@ impl<'src> Checker<'src> {
     {
         match self.search_shared_pin(place, inherent, in_scope)? {
             Some(pick) => Ok(Some(pick)),
-            None => self.search_lent(place, name, in_scope),
+            None => match self.search_lent(place, name, in_scope)? {
+                Some(pick) => Ok(Some(pick)),
+                None => self.search_const_pointer(place, name, in_scope),
+            },
         }
+    }
+
+    /// In Rust, a `*mut T` receiver coerces to `*const T` for trait/inherent method lookup.
+    fn search_const_pointer(
+        &mut self,
+        place: Expr,
+        name: &str,
+        in_scope: &[Method<'src>],
+    ) -> Search<'src>
+        requires { HasExpr self.old.cx place × All (HasMethod self.old.cx) in_scope.now }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × IfOk result (λ found. IfSome found (HasPick self.new.cx))
+        }
+    {
+        let Some((true, target)) = self.cx.as_pointer(self.cx.ty(place)) else {
+            return Ok(None);
+        };
+        let const_ptr = self
+            .cx
+            .make(Head::Pointer { is_mutable: false }, &[], &[target]);
+        let inherent = self.cx.inherent_methods(name, const_ptr);
+        if inherent.is_empty() && in_scope.is_empty() {
+            return Ok(None);
+        }
+        if let Some((method, self_ty)) =
+            self.probe(const_ptr, Receiver::Value, inherent.as_slice(), in_scope)?
+        {
+            let value = self.pass(place);
+            let receiver = self.cx.add(ExprKind::Cast(value), const_ptr, self.cx.span(place));
+            return Ok(Some(Pick {
+                method,
+                self_ty,
+                receiver,
+            }));
+        }
+        if let Some((method, self_ty)) = self.probe(
+            const_ptr,
+            Receiver::Reference(Access::Shared),
+            inherent.as_slice(),
+            in_scope,
+        )? {
+            let value = self.pass(place);
+            let cast = self.cx.add(ExprKind::Cast(value), const_ptr, self.cx.span(place));
+            let receiver = self.borrow(Access::Shared, cast);
+            return Ok(Some(Pick {
+                method,
+                self_ty,
+                receiver,
+            }));
+        }
+        Ok(None)
     }
 
     /// A boxed `dyn`'s own `call_once` comes before the box's, which calls it.
