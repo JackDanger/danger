@@ -1190,8 +1190,8 @@ fn prepare_units(
         if !prep.allow_native_links {
             if let Some(output) = output.filter(|output| !output.linked_libs.is_empty()) {
                 return Err(format!(
-                    "{}'s build script links native code ({}). Use `danger build --backend llvm --unproved` or `danger build --cargo` for native dependencies. \
-                     For Rattle or proved builds, supply a Rust implementation in [package.metadata.danger.rattle.dependencies].",
+                    "{}'s build script links native code ({}). Use `danger build --backend llvm --unproved`, `danger build --backend rattle` (x86_64), or `danger build --cargo` for native dependencies. \
+                     For proved builds, supply a Rust implementation in [package.metadata.danger.rattle.dependencies].",
                     package.name,
                     output.linked_libs.join(", ")
                 ));
@@ -1560,7 +1560,10 @@ fn build_native(request: &Request, run_on_host: Option<&[String]>, verbose: bool
     let prep = PrepareOptions {
         release: request.release,
         model_check: None,
-        allow_native_links: request.backend == Backend::Llvm && !request.verdict,
+        allow_native_links: !request.verdict
+            && (request.backend == Backend::Llvm
+                || (request.backend == Backend::Rattle
+                    && request.target == backend::Target::X86_64)),
         is_local_host: backend::BuildHost::is_local(),
     };
     let (prepared, stats) = prepare_units(&graph, &work, &units, &outputs, &crates, &prep)?;

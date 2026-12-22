@@ -74,9 +74,87 @@ done < "$dir/crates.tsv"
 program=${names[${#names[@]}-1]}
 quiet() { grep -v '^note: this build checks no proof' >&2 || true; }
 
+hosted_rattle() {
+  # Build scripts linked C libraries, which only the system linker and libc can start. Rattle
+  # compiles each crate to an object, \`rattle imports\` gives the program's main and foreign
+  # references, the system linker makes that and the libraries an image, and \`rattle link\` adds
+  # the Rattle code to the image, as Bazel's rattle_binary does with cc_deps.
+  [ "$target" = x86_64 ] || { echo "a Rattle build that links native libraries needs --target x86_64" >&2; exit 2; }
+  command -v "$clang" > /dev/null || { echo "a Rattle build that links native libraries needs $clang and ld.lld on PATH" >&2; exit 1; }
+  require_sources
+  local std_key std_dir stage c deps dep rtg below i name root
+  std_key=$(
+    {
+      "${hash256_cmd[@]}" < "$rattle"
+      cd "$sources/library"
+      LC_ALL=C find . -type f \( -name '*.rt' -o -name '*.rs' \) -print0 | LC_ALL=C sort -z | xargs -0 "${hash256_cmd[@]}"
+    } | "${hash256_cmd[@]}" | cut -c1-16
+  )
+  std_dir=${MIR_CACHE:-$fork_root/mir}/stdlib-built/$std_key-$build_mode
+  if [ ! -f "$std_dir/.complete" ]; then
+    mkdir -p "$(dirname -- "$std_dir")"
+    stage=$(mktemp -d "$std_dir.XXXXXX")
+    for c in "${crates[@]}"; do
+      flags=(--library-crates "$crate_list" --crate-name "$c")
+      [ "$build_mode" != release ] || flags+=(--no-debug-assertions "$c")
+      rtg=()
+      for dep in $(deps_of "$c"); do
+        flags+=(--interface "$stage/$dep.rti" --codegen-interface "$stage/$dep.rtc")
+        rtg+=("$stage/$dep.rtg")
+      done
+      "$rattle" interface "${flags[@]}" --output "$stage/$c.rti" --codegen-output "$stage/$c.rtc" "$sources/library/$c/src/lib.rt"
+      "$rattle" bodies "${flags[@]}" --output "$stage/$c.rtb" --export-output "$stage/$c.rtg" "$sources/library/$c/src/lib.rt"
+      object_flags=(--library-crates "$crate_list" --crate-name "$c")
+      [ "$build_mode" != release ] || object_flags+=(--no-debug-assertions "$c")
+      "$rattle" object "${object_flags[@]}" --output "$stage/$c.rto" "$stage/$c.rtb" ${rtg[@]+"${rtg[@]}"}
+    done
+    : > "$stage/.complete"
+    mv -T "$stage" "$std_dir" 2> /dev/null || find "$stage" -depth -delete
+  fi
+  local out=$dir/out
+  mkdir -p "$out"
+  std_interfaces=() std_exports=() objects=()
+  for c in core std; do std_interfaces+=(--interface "$std_dir/$c.rti" --codegen-interface "$std_dir/$c.rtc"); done
+  for c in "${crates[@]}"; do std_exports+=("$std_dir/$c.rtg"); objects+=("$std_dir/$c.rto"); done
+  declare -A closure
+  for i in "${!names[@]}"; do
+    name=${names[$i]} root=${roots[$i]}
+    interfaces=("${std_interfaces[@]}") below=()
+    if [ "${below_of[$i]}" != - ]; then
+      IFS=, read -r -a deps <<< "${below_of[$i]}"
+      for dep in "${deps[@]}"; do
+        interfaces+=(--interface "$out/$dep.rti" --codegen-interface "$out/$dep.rtc")
+        below+=("$dep") ; [ -z "${closure[$dep]:-}" ] || below+=(${closure[$dep]})
+      done
+    fi
+    closure[$name]=$(printf '%s\n' ${below[@]+"${below[@]}"} | LC_ALL=C sort -u | tr '\n' ' ')
+    exports=("${std_exports[@]}")
+    for dep in ${closure[$name]}; do exports+=("$out/$dep.rtg"); done
+    common=(--crate-name "$name" --library-crates "$crate_list" ${options[@]+"${options[@]}"} "${interfaces[@]}")
+    (cd -- "$dir" && "$rattle" interface "${common[@]}" --output "$out/$name.rti" --codegen-output "$out/$name.rtc" "$root")
+    (cd -- "$dir" && "$rattle" bodies "${common[@]}" --output "$out/$name.rtb" --export-output "$out/$name.rtg" "$root")
+    (cd -- "$dir" && "$rattle" object "${common[@]}" --output "$out/$name.rto" "$out/$name.rtb" "${exports[@]}")
+    objects+=("$out/$name.rto")
+  done
+  native_args=()
+  while IFS= read -r word; do
+    [ -z "$word" ] || native_args+=("${word//@DIR@/$dir}")
+  done < "$dir/native-links.txt"
+  "$rattle" imports --crate-name "$program" --output "$out/$program.imports.o" "${objects[@]}"
+  "$clang" --target=x86_64-unknown-linux-gnu -fuse-ld=lld "$out/$program.imports.o" -Wl,--start-group ${native_args[@]+"${native_args[@]}"} -Wl,--end-group \
+    -lpthread -ldl -lm -o "$out/$program.image"
+  "$rattle" link --unproved --crate-name "$program" --image "$out/$program.image" --output "$output" "${objects[@]}" 2> >(quiet)
+}
+
 case $backend in
   rattle|rattle-o3) [ -n "$check" ] || {
     [ -z "$target_cpu" ] || { echo "--target-cpu is for the llvm back end" >&2; exit 2; }
+    if [ -s "$dir/native-links.txt" ]; then
+      [ "$backend" = rattle ] || { echo "only --backend rattle links native libraries; use --backend llvm for an optimized build" >&2; exit 2; }
+      below_of=("${below[@]}")
+      hosted_rattle
+      exit 0
+    fi
     inputs=() optimize=()
     for i in "${!names[@]}"; do
       deps=core,std

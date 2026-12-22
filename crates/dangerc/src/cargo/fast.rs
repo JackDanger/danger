@@ -103,14 +103,17 @@ pub(super) fn try_local_rattle(
             if plan_path.exists() {
                 fs::remove_file(&plan_path).map_err(|e| format!("cannot retire {}: {e}", plan_path.display()))?;
             }
-            let built = build_plan(
+            let Some(built) = build_plan(
                 request,
                 &tc.rattle,
                 &stdlib_key,
                 &plan_key,
                 work,
                 verbose,
-            )?;
+            )?
+            else {
+                return Ok(None);
+            };
             if built.reusable {
                 save_plan(&plan_path, &built)?;
             }
@@ -229,14 +232,17 @@ pub(super) fn watch_local_rattle(
                 fs::remove_file(&plan_path)
                     .map_err(|e| format!("cannot retire {}: {e}", plan_path.display()))?;
             }
-            let built = build_plan(
+            let Some(built) = build_plan(
                 request,
                 &tc.rattle,
                 &stdlib_key,
                 &plan_key,
                 work,
                 verbose,
-            )?;
+            )?
+            else {
+                return Err("`--watch` does not support packages that link native libraries yet; run `danger build --backend rattle` without `--watch`".into());
+            };
             if built.reusable {
                 save_plan(&plan_path, &built)?;
             }
@@ -317,7 +323,7 @@ fn build_plan(
     plan_key: &str,
     work: &Path,
     verbose: bool,
-) -> Result<FastPlan, String> {
+) -> Result<Option<FastPlan>, String> {
     let platform = metadata::TargetPlatform::for_build(request.target, true);
     let started = Instant::now();
     let graph = metadata::Graph::load(&request.manifest, work, &request.selection, platform)?;
@@ -351,6 +357,16 @@ fn build_plan(
             started.elapsed().as_secs_f64(),
             outputs.len()
         );
+    }
+    if request.backend == Backend::Rattle
+        && request.target == backend::Target::X86_64
+        && units_list.iter().any(|u| {
+            outputs
+                .get(&u.package)
+                .is_some_and(|o| !o.linked_libs.is_empty())
+        })
+    {
+        return Ok(None);
     }
     let started = Instant::now();
     let crates = host::build(&graph, &outputs, work, &macros)?;
@@ -531,7 +547,7 @@ fn build_plan(
     // dependencies. Let Cargo decide when to execute them. Macro expansion
     // also depends on host crates outside the target's source inventory.
     let reusable = macros.is_empty() && !graph.packages.values().any(|pkg| pkg.has_build_script);
-    Ok(FastPlan {
+    Ok(Some(FastPlan {
         reusable,
         program: prepared.program,
         daemon_output,
@@ -545,7 +561,7 @@ fn build_plan(
         origins: prepared.origins,
         user_specs,
         extra_options,
-    })
+    }))
 }
 
 fn refresh_plan(plan: &mut FastPlan, plan_path: &Path, work: &Path, rattle_path: &Path, stdlib_key: &str) -> bool {
