@@ -4,6 +4,20 @@
 
 use std::io::Write;
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
+
+/// Returns whether `z3` is available on `PATH`, probed once per process.
+pub fn z3_available() -> bool {
+    static AVAILABLE: OnceLock<bool> = OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        Command::new("z3")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .is_ok_and(|s| s.success())
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SmtResult {
