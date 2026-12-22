@@ -198,9 +198,46 @@ impl Options {
     }
 }
 
-/// A bucket selector. Equality is always checked on the actual model state.
+/// A word-at-a-time bucket selector for generated, integer-heavy model
+/// states. Even a deliberately constant Hash implementation is safe here
+/// because every candidate must also pass model equality.
+struct StateHash(u64);
+
+impl Hasher for StateHash {
+    #[inline]
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0.rotate_left(5) ^ value).wrapping_mul(0x517c_c1b7_2722_0a95);
+    }
+
+    #[inline]
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        let (words, tail) = bytes.as_chunks::<8>();
+        for word in words {
+            self.write_u64(u64::from_ne_bytes(*word));
+        }
+        if !tail.is_empty() {
+            let mut word = [0u8; 8];
+            word[..tail.len()].copy_from_slice(tail);
+            self.write_u64(u64::from_ne_bytes(word));
+        }
+    }
+
+    #[inline]
+    fn finish(&self) -> u64 {
+        // Spread the last field into both the bucket and the skip mask.
+        let mixed = (self.0 ^ (self.0 >> 32)).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        mixed ^ (mixed >> 32)
+    }
+}
+
+#[inline]
 fn fingerprint<S: Hash>(s: &S) -> u64 {
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    let mut hasher = StateHash(1);
     s.hash(&mut hasher);
     hasher.finish()
 }
