@@ -10,7 +10,7 @@ would confound compiler and CPU differences.
 
 | Column | Source | Build |
 |---|---|---|
-| Danger | Native Rust emitted by the Danger CLI from the checked `.dg` | Danger's release rustc flags, edition 2021 and `-O` |
+| Danger | Checked `.dg` | `danger build --release` with the default backend |
 | Danger via Rattle O3 (`dgo3`) | Same Rust emitted by Danger | Unproved Rattle O3 release |
 | Rattle | Handwritten `.rs` | Rattle O3 release through `scripts/rattle-build.sh`, unproved |
 | rustc | The same handwritten `.rs` | `rustc --edition=2021 -O` |
@@ -94,10 +94,12 @@ Use an empty staging directory. On a Danger checkout with Cargo, run
 python3 bench/compare.py stage target/compare
 ```
 
-This checks both model granularities, emits the native programs and copies
-the inputs and scripts into the staging directory. On the benchmark host,
-set up the [Rattle toolchain](../docs/backends.md) and run the following in
-that directory. If using a second machine, transfer the directory first.
+This checks both model granularities, emits Rust for the optional Rattle O3
+comparison and copies the models, Rust baselines and scripts into the
+staging directory. Transfer that directory if using a second machine.
+On the benchmark host, install the same version of Danger and set up the
+[Rattle toolchain](../docs/backends.md). Run the following in the staging
+directory. Pass `--cli /path/to/danger` to `build` to use a specific CLI.
 
 ```sh
 python3 compare.py build .

@@ -26,6 +26,7 @@ def stage(folder, tasks, cli):
             base = ROOT / "bench/native" / name
         model = ROOT / "examples/peterson.dg" if name == "peterson" else base.with_suffix(".dg")
         subprocess.run([cli, "test", model], cwd=ROOT, check=True)
+        shutil.copyfile(model, folder / f"{name}.dg")
         # Ask the CLI for the generated directory. Installed CLIs and concurrent
         # checkouts can have different cache roots and source-specific subpaths.
         emitted = subprocess.check_output([cli, "emit", model], cwd=ROOT, text=True).rstrip("\r\n")
@@ -33,21 +34,29 @@ def stage(folder, tasks, cli):
         shutil.copyfile(base.with_suffix(".rs"), folder / f"{name}.rs")
 
 
-def build(folder, tasks, tools=TOOLS):
+def build(folder, tasks, tools=TOOLS, cli="danger"):
     if (platform.system(), platform.machine()) != ("Linux", "x86_64"):
         raise SystemExit("Rattle O3 requires an x86-64 Linux benchmark host")
+    executable = shutil.which(cli)
+    if executable is None:
+        raise SystemExit(f"cannot find {cli!r} on the build host. Use --cli PATH to select Danger.")
+    # Resolve relative paths before changing cwd to the staging directory.
+    executable = Path(executable).absolute()
     subprocess.run(["rustc", "-Vv"], check=True)
     failures = []
     for name in tasks:
         for tool in tools:
             binary = f"{name}-{tool}"
-            source = f"{name}_danger.rs" if tool in ("danger", "dgo3") else f"{name}.rs"
-            if tool in ("rattle", "dgo3"):
+            if tool == "danger":
+                # Include the stock CLI's actual release settings and codegen.
+                cmd = [executable, "build", "--release", f"{name}.dg", "-o", binary]
+            elif tool in ("rattle", "dgo3"):
+                source = f"{name}_danger.rs" if tool == "dgo3" else f"{name}.rs"
                 cmd = ["bash", "rattle-build.sh", "--release", "--backend", "rattle-o3",
                        source, binary]
             else:
                 cmd = ["rustc", "--edition=2021", "-O", "-C", "strip=debuginfo",
-                       "--crate-name", name, source, "-o", binary]
+                       "--crate-name", name, f"{name}.rs", "-o", binary]
             (folder / binary).unlink(missing_ok=True)
             with (folder / f"{binary}.log").open("w") as log:
                 result = subprocess.run(cmd, cwd=folder, stdout=log, stderr=log)
@@ -136,7 +145,7 @@ if __name__ == "__main__":
     parser.add_argument("step", choices=["stage", "build", "measure"])
     parser.add_argument("folder", type=Path)
     parser.add_argument("--tasks", nargs="+", choices=TASKS, default=TASKS)
-    parser.add_argument("--cli", default="./danger")
+    parser.add_argument("--cli", help="Danger executable (stage defaults to ./danger, build to danger on PATH)")
     parser.add_argument("--rounds", type=int, default=100)
     parser.add_argument("--warmups", type=int, default=3)
     parser.add_argument("--seed", type=int, default=42)
@@ -154,9 +163,9 @@ if __name__ == "__main__":
         parser.error("use separate files for elapsed time and CPU usage")
     folder = args.folder.resolve()
     if args.step == "stage":
-        stage(folder, args.tasks, args.cli)
+        stage(folder, args.tasks, args.cli or "./danger")
     elif args.step == "build":
-        build(folder, args.tasks, tools)
+        build(folder, args.tasks, tools, args.cli or "danger")
     else:
         measure(folder, args.tasks, args.rounds, args.seed, args.csv, args.warmups, args.cpu_csv, tools)
         if not args.defer_parity:
