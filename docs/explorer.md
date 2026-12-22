@@ -220,6 +220,44 @@ storage and correct classification of fair stopping points. The graph
 tests compare cyclic components against transitive closure on all
 three-state graphs and subsets.
 
+## MIR liveness and fair loops
+
+The MIR checker keeps its liveness graph in memory. It checks places
+where a run can stop before looking for loops. A loop needs a fresh
+edge to an earlier or equal state number. Without one, the checker
+skips the cycle search. Otherwise it uses an explicit stack and visits
+one cyclic component at a time. States retained after strong fairness
+pruning share the next pass. The search reuses its stacks and visits
+only those states again.
+
+A stale read can occur on the way to a loop. Inside a loop it can
+neither satisfy a strong action nor cause a state to be removed for
+offering that action. For each weakly fair thread, the reported loop
+includes a step of the thread or visits a state where it cannot move.
+The entry itself can witness this. The loop also takes every strongly
+fair action offered in the selected component.
+
+[MirFairness.antt](../proofs/src/MirFairness.antt) proves that a fair
+loop survives the fresh-offer pruning rule and that extending the walk
+preserves a thread's witness. [LivePages.antt](../proofs/src/LivePages.antt)
+proves the forward-edge shortcut and that pruning cannot join components.
+These arguments assume the graph and the paths reconstructed from it
+faithfully represent the recorded steps.
+
+From `rattle/rattle`, run
+`compiler/interpreter/explore/verify-liveness.sh build/fast/rattle`.
+It compiles the graph checker with Rattle, compares all three-state
+graphs and subsets with transitive closure, checks the reported picks
+for weak and strong fairness, and exercises a million-state acyclic graph.
+
+On Linux, run `scripts/verify-mir-liveness.sh` from the repository root
+to exercise the full MIR interpreter. It builds a chain of 210,003
+atomic stores and checks both liveness properties with no state limit,
+at the measured state count and one state short. The last run must
+report `INCOMPLETE` and show a schedule without claiming a counterexample.
+Set `RATTLE` and `RATTLE_SOURCES` to use a matching compiler and library
+from another checkout.
+
 ## MIR component storage
 
 Two machines can reach the same normalized state with different allocation
