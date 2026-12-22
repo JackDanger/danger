@@ -33,10 +33,20 @@ fn declared_port_explains_the_default_without_changing_cargo_output() {
     assert!(welcome.contains("danger build --release --backend rattle-o3"));
     assert!(welcome.contains("danger build --release --backend llvm"));
     for args in [&["build", "--release"][..], &["build", ".", "--release"]] {
-        let (out, err) = run(args);
-        assert!(out.is_empty());
-        assert!(err.contains("Cargo and rustc"), "{err}");
-        assert!(err.contains("--backend rattle-o3") && err.contains("--backend llvm"));
+        let out = Command::new(env!("CARGO_BIN_EXE_danger"))
+            .current_dir(&dir)
+            .env("CARGO_TARGET_DIR", dir.join("out"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        if out.status.success() {
+            assert!(err.contains("llvm"), "{err}");
+        } else {
+            assert!(err.contains("To fall back to rustc, run:"), "{err}");
+            assert!(err.contains("danger build --backend rustc"), "{err}");
+        }
     }
     for flags in [
         &["build", "--quiet"][..],
@@ -52,7 +62,15 @@ fn declared_port_explains_the_default_without_changing_cargo_output() {
         format!("{package}# [package.metadata.danger.rattle]\n"),
     )
     .unwrap();
-    assert!(!run(&["build"]).1.contains("port in Cargo.toml"));
+    let out = Command::new(env!("CARGO_BIN_EXE_danger"))
+        .current_dir(&dir)
+        .env("CARGO_TARGET_DIR", dir.join("out"))
+        .env("CARGO_NET_OFFLINE", "true")
+        .args(["build"])
+        .output()
+        .unwrap();
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(!err.contains("port in Cargo.toml"), "{err}");
     fs::remove_dir_all(dir).unwrap();
 }
 

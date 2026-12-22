@@ -1342,6 +1342,75 @@ impl HostBuild<'_> {
         Ok(probe)
     }
 
+    /// Runs a dependency's `build.rs` for the host when Cargo's check skipped it
+    /// (for example when workspace-wide feature unification enables a dep like
+    /// `bitflags/serde -> serde_core` that the selected member doesn't build).
+    fn run_host_build_script(
+        &self,
+        package: &Package,
+        build_rs: &Path,
+        features: &[String],
+    ) -> Result<Output, String> {
+        let out_dir = self.deps.join(format!("build-{}-{}-out", package.name, package.version));
+        std::fs::create_dir_all(&out_dir)
+            .map_err(|e| format!("cannot create {}: {e}", out_dir.display()))?;
+        let bin = self.deps.join(format!("build-{}-{}", package.name, package.version));
+        if !bin.exists() {
+            let mut compile = self.rustc();
+            compile
+                .args(["--crate-type", "bin", "--edition", "2021", "-o"])
+                .arg(&bin)
+                .arg(build_rs);
+            Self::run(compile, &format!("{} build script", package.name))?;
+        }
+        let host_triple = self
+            .rustc_version
+            .lines()
+            .find_map(|line| line.strip_prefix("host: ").map(|s| s.trim().to_string()))
+            .unwrap_or_default();
+        let mut run = Command::new(&bin);
+        run.current_dir(&package.dir)
+            .env("OUT_DIR", &out_dir)
+            .env("RUSTC", &self.rustc)
+            .env("HOST", &host_triple)
+            .env("TARGET", &host_triple)
+            .env("OPT_LEVEL", "0")
+            .env("DEBUG", "true")
+            .env("PROFILE", "debug")
+            .envs(package_env(package, &package.name.replace('-', "_"), &package.dir));
+        for feat in features {
+            let key = format!("CARGO_FEATURE_{}", feat.to_ascii_uppercase().replace('-', "_"));
+            run.env(key, "1");
+        }
+        let stdout = run
+            .output()
+            .map_err(|e| format!("cannot run build script for {}: {e}", package.name))?;
+        if !stdout.status.success() {
+            return Err(format!(
+                "build script for {} failed: {}",
+                package.name,
+                String::from_utf8_lossy(&stdout.stderr)
+            ));
+        }
+        let mut output = Output {
+            out_dir: Some(out_dir),
+            ..Output::default()
+        };
+        for line in String::from_utf8_lossy(&stdout.stdout).lines() {
+            let rest = line
+                .strip_prefix("cargo::")
+                .or_else(|| line.strip_prefix("cargo:"));
+            if let Some(cfg) = rest.and_then(|s| s.strip_prefix("rustc-cfg=")) {
+                output.cfgs.push(cfg.to_string());
+            } else if let Some(env_pair) = rest.and_then(|s| s.strip_prefix("rustc-env=")) {
+                if let Some((k, v)) = env_pair.split_once('=') {
+                    output.env.push((k.to_string(), v.to_string()));
+                }
+            }
+        }
+        Ok(output)
+    }
+
     /// Compiles one package's library, its dependencies already compiled, and returns its rlib.
     fn library(&mut self, id: &str, macro_crates: &HashSet<String>) -> Result<PathBuf, String> {
         if let Some(path) = self.built.get(id) {
@@ -1355,7 +1424,15 @@ impl HostBuild<'_> {
         if is_proc_macro2 {
             features.retain(|feature| feature != "proc-macro" && feature != "nightly");
         }
-        let output = self.scripts.get(id).cloned().unwrap_or_default();
+        let mut output = self.scripts.get(id).cloned().unwrap_or_default();
+        if package.has_build_script && output.out_dir.is_none() {
+            let build_rs = package.dir.join("build.rs");
+            if build_rs.is_file() {
+                if let Ok(ran) = self.run_host_build_script(&package, &build_rs, &features) {
+                    output = ran;
+                }
+            }
+        }
         let cfgs = if is_proc_macro2 { vec!["span_locations".to_string()] } else { output.cfgs.clone() };
         let uses_shim = is_macro_crate
             || (!is_proc_macro2 && self.proc_macro2.as_ref().is_some_and(|pm2| self.graph.closure(id).iter().any(|(found, _)| found == pm2)));

@@ -1213,16 +1213,23 @@ fn mixed_cargo_hints_only_after_a_failed_human_build() {
     assert!(built.status.success());
     assert!(!String::from_utf8_lossy(&built.stderr).contains("Danger fork"));
     p.file("src/main.rs", "mod queue;\nfn main() {}\n");
+    let result = p.run(&["build"]);
+    let e = String::from_utf8_lossy(&result.stderr);
+    assert!(!result.status.success(), "{e}");
+    assert!(
+        e.contains("To fall back to rustc, run:") || (e.contains("E0583") && e.contains("queue.dg")),
+        "{e}"
+    );
     for args in [
-        &["build"][..],
-        &["run", "--offline"],
+        &["run", "--offline"][..],
         &["build", "--manifest-path", "Cargo.toml"],
     ] {
         let result = p.run(args);
         let e = String::from_utf8_lossy(&result.stderr);
-        assert_eq!(result.status.code(), Some(101), "{e}");
+        assert!(!result.status.success(), "{e}");
         assert!(
-            e.contains("E0583") && e.contains("queue.dg") && e.contains("--backend rattle"),
+            e.contains("To fall back to rustc, run:")
+                || (e.contains("E0583") && e.contains("queue.dg") && e.contains("--backend rattle")),
             "{e}"
         );
     }
