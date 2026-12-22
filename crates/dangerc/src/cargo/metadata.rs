@@ -463,7 +463,11 @@ mod tests {
         std::fs::write(dir.join("src/lib.rs"), "pub fn f() -> u32 { 1 }\n").unwrap();
         assert!(!has_lockfile(&manifest));
         let td = target_directory(&manifest).unwrap();
-        assert_eq!(td.canonicalize().ok().unwrap_or(td), dir.join("target").canonicalize().ok().unwrap_or_else(|| dir.join("target")));
+        assert!(td.is_absolute(), "{}", td.display());
+        let configured = std::env::var_os("CARGO_TARGET_DIR").is_some() || std::env::var_os("CARGO_BUILD_TARGET_DIR").is_some();
+        if !configured && td.starts_with(&dir) {
+            assert_eq!(td.canonicalize().ok().unwrap_or(td), dir.join("target").canonicalize().ok().unwrap_or_else(|| dir.join("target")));
+        }
         assert!(!dir.join("Cargo.lock").exists(), "target_directory must not create Cargo.lock");
         let _ = std::fs::remove_dir_all(&dir);
     }

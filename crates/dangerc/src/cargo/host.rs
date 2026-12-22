@@ -1282,6 +1282,7 @@ struct HostBuild<'a> {
     deps: PathBuf,
     sources: PathBuf,
     built: HashMap<String, PathBuf>,
+    native_built: HashMap<String, PathBuf>,
     definitions: HashMap<String, Vec<MacroDef>>,
     shim: Option<PathBuf>,
     probe: Option<PathBuf>,
@@ -1360,7 +1361,11 @@ impl HostBuild<'_> {
             || (!is_proc_macro2 && self.proc_macro2.as_ref().is_some_and(|pm2| self.graph.closure(id).iter().any(|(found, _)| found == pm2)));
         let mut externs = Vec::new();
         for dep in self.graph.normal_deps(id) {
-            let rlib = self.built.get(&dep.package).cloned().ok_or_else(|| format!("{} is compiled before its dependency {}", package.name, dep.package))?;
+            let rlib = if macro_crates.contains(&dep.package) {
+                self.native(&dep.package, macro_crates)?
+            } else {
+                self.built.get(&dep.package).cloned().ok_or_else(|| format!("{} is compiled before its dependency {}", package.name, dep.package))?
+            };
             externs.push((dep.extern_name, rlib));
         }
         if uses_shim {
@@ -1454,6 +1459,74 @@ impl HostBuild<'_> {
         }
         self.built.insert(id.to_string(), rlib.clone());
         Ok(rlib)
+    }
+
+    /// Whether a package reaches a procedural macro crate or proc-macro2, so the shim's build of it
+    /// differs from rustc's own.
+    fn reaches_macros(&self, id: &str, macro_crates: &HashSet<String>) -> bool {
+        self.graph
+            .closure(id)
+            .iter()
+            .any(|(found, _)| macro_crates.contains(found) || self.proc_macro2.as_deref() == Some(found.as_str()))
+    }
+
+    /// Compiles a package as rustc itself would, against the toolchain's `proc_macro`, and returns
+    /// its rlib, or for a procedural macro crate its dylib. A host library that derives with a
+    /// macro crate needs the real macro, which the instrumented rlib no longer exports.
+    fn native(&mut self, id: &str, macro_crates: &HashSet<String>) -> Result<PathBuf, String> {
+        if let Some(path) = self.native_built.get(id) {
+            return Ok(path.clone());
+        }
+        if !self.reaches_macros(id, macro_crates) {
+            return self.library(id, macro_crates);
+        }
+        let package = self.graph.package(id)?.clone();
+        let lib = package.lib.clone().ok_or_else(|| format!("{} has no library", package.name))?;
+        let features: Vec<String> = self.graph.node(id).features;
+        let output = self.scripts.get(id).cloned().unwrap_or_default();
+        let mut externs = Vec::new();
+        for dep in self.graph.normal_deps(id) {
+            let path = self.native(&dep.package, macro_crates)?;
+            externs.push((dep.extern_name, path));
+        }
+        let kind = if lib.is_proc_macro { "proc-macro" } else { "rlib" };
+        let mut key = vec!["native".to_string(), id.to_string(), kind.to_string(), lib.edition.clone(), self.rustc_version.clone()];
+        key.extend(features.iter().cloned());
+        key.extend(output.cfgs.iter().cloned());
+        key.extend(externs.iter().map(|(name, path)| format!("{name}={}", path.display())));
+        let hash = digest(&key.iter().map(String::as_str).collect::<Vec<_>>());
+        let path = if lib.is_proc_macro {
+            self.deps.join(format!("{}{}-{hash}{}", std::env::consts::DLL_PREFIX, lib.crate_name, std::env::consts::DLL_SUFFIX))
+        } else {
+            self.deps.join(format!("lib{}-{hash}.rlib", lib.crate_name))
+        };
+        if !path.exists() || Self::is_path_package(id) {
+            let mut command = self.rustc();
+            command.args(["--crate-type", kind, "--crate-name", &lib.crate_name, "--edition", &lib.edition]);
+            command.arg("-C").arg(format!("metadata={hash}")).arg("-C").arg(format!("extra-filename=-{hash}"));
+            command.arg("--out-dir").arg(&self.deps);
+            if lib.is_proc_macro {
+                command.args(["--extern", "proc_macro"]);
+            }
+            for feature in &features {
+                command.arg("--cfg").arg(format!("feature=\"{feature}\""));
+            }
+            for cfg in &output.cfgs {
+                command.arg("--cfg").arg(cfg);
+            }
+            for (name, extern_path) in &externs {
+                command.arg("--extern").arg(format!("{name}={}", extern_path.display()));
+            }
+            command.envs(package_env(&package, &lib.crate_name, &package.dir));
+            if let Some(out_dir) = &output.out_dir {
+                command.env("OUT_DIR", out_dir);
+            }
+            command.envs(output.env.iter().cloned());
+            command.arg(&lib.root);
+            Self::run(command, &format!("{} as rustc's own {kind}", package.name))?;
+        }
+        self.native_built.insert(id.to_string(), path.clone());
+        Ok(path)
     }
 
     fn compile_shim(&mut self) -> Result<(), String> {
@@ -1562,6 +1635,7 @@ pub fn build(graph: &Graph, scripts: &HashMap<String, Output>, work: &Path, macr
         deps,
         sources,
         built: HashMap::new(),
+        native_built: HashMap::new(),
         definitions: HashMap::new(),
         shim: None,
         probe: None,
@@ -1591,6 +1665,55 @@ mod tests {
         MacroKind, HYGIENE_PATCH, PROBE, SHIM,
     };
     use std::process::Command;
+
+    #[test]
+    fn host_library_deriving_with_a_macro_crate_links_rustcs_own_macro() {
+        use super::super::metadata::{Graph, Selection, TargetPlatform};
+        use std::collections::{BTreeSet, HashMap, HashSet};
+        let dir = std::env::temp_dir().join(format!("danger-host-native-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let crates = [
+            ("mac", "[lib]\nproc-macro = true\n", "extern crate proc_macro;\nuse proc_macro::TokenStream;\n#[proc_macro_derive(Hello)]\npub fn hello(_: TokenStream) -> TokenStream { \"impl Named for Thing { const NAME: &'static str = \\\"thing\\\"; }\".parse().unwrap() }\n"),
+            ("model", "[dependencies]\nmac = { path = \"../mac\" }\n", "pub trait Named { const NAME: &'static str; }\n#[derive(mac::Hello)]\npub struct Thing;\n"),
+            ("outer", "[lib]\nproc-macro = true\n[dependencies]\nmodel = { path = \"../model\" }\n", "extern crate proc_macro;\n"),
+        ];
+        for (name, extra, source) in crates {
+            std::fs::create_dir_all(dir.join(name).join("src")).unwrap();
+            std::fs::write(dir.join(name).join("src/lib.rs"), source).unwrap();
+            std::fs::write(
+                dir.join(name).join("Cargo.toml"),
+                format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n{extra}\n[workspace]\n"),
+            )
+            .unwrap();
+        }
+        let graph = Graph::load(&dir.join("outer/Cargo.toml"), &dir, &Selection::default(), TargetPlatform::X86_64_LINUX).unwrap();
+        let id = |name: &str| graph.packages.values().find(|p| p.name == name).unwrap().id.clone();
+        let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".to_string());
+        let scripts = HashMap::new();
+        let mut host = super::HostBuild {
+            graph: &graph,
+            scripts: &scripts,
+            rustc_version: super::rustc_version(&rustc).unwrap(),
+            rustc,
+            deps: dir.join("host/deps"),
+            sources: dir.join("host/src"),
+            built: HashMap::new(),
+            native_built: HashMap::new(),
+            definitions: HashMap::new(),
+            shim: None,
+            probe: None,
+            proc_macro2: None,
+            native: BTreeSet::new(),
+        };
+        std::fs::create_dir_all(&host.deps).unwrap();
+        std::fs::create_dir_all(&host.sources).unwrap();
+        let macro_crates: HashSet<String> = [id("mac"), id("outer")].into_iter().collect();
+        let rlib = host.library(&id("model"), &macro_crates).unwrap();
+        assert!(rlib.is_file());
+        let dylib = &host.native_built[&id("mac")];
+        assert!(dylib.extension().is_some_and(|ext| ext == std::env::consts::DLL_EXTENSION), "{}", dylib.display());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn patches_proc_macro2_for_hygiene_or_refuses() {
