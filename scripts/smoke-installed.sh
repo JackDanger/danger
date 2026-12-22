@@ -41,6 +41,27 @@ PATH='' "$offline" demo --trace > offline-demo
 grep -F 'The atomic counter passed' offline-demo
 grep -F 'Counterexample' offline-demo >/dev/null
 test ! -e "$DANGER_TARGET_DIR"
+# Verify the bundled Go concurrency checker runs completely offline (no Go toolchain needed).
+if [[ -x "$(dirname "$offline")/danger-go-check" || -x "$(dirname "$offline")/danger-go-check.exe" ]]; then
+  cat > race.go <<'GO'
+package main
+import "sync"
+func main() {
+	var wg sync.WaitGroup
+	x := 0
+	wg.Add(2)
+	go func() { x++; wg.Done() }()
+	go func() { x++; wg.Done() }()
+	wg.Wait()
+}
+GO
+  if PATH='' "$offline" check race.go --json > go-race.json; then
+    echo "expected bundled danger-go-check to catch data race" >&2
+    exit 1
+  fi
+  grep -F '"verdict":"data_race"' go-race.json >/dev/null
+  test ! -e "$DANGER_TARGET_DIR"
+fi
 "$cli" demo --source > counter-source
 "$cli" example counter -o "my counter.dg"
 cmp counter-source "my counter.dg"

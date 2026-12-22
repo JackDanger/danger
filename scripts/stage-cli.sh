@@ -13,6 +13,32 @@ cli="$stage/bin/danger$ext"
 [[ ! -e $stage ]] || { echo "$stage already exists. Use a fresh staging directory." >&2; exit 1; }
 mkdir -p "$stage/bin" "$lib/crates" "$lib/examples" "$lib/demo"
 cp "target/release/danger$ext" "$cli"
+if command -v go >/dev/null && [[ -f tools/danger-go-check/go.mod ]]; then
+  goos=
+  case "$TARGET" in
+    *linux*) goos=linux ;;
+    *darwin*) goos=darwin ;;
+    *windows*) goos=windows ;;
+  esac
+  goarch=
+  case "$TARGET" in
+    x86_64-*) goarch=amd64 ;;
+    aarch64-*) goarch=arm64 ;;
+  esac
+  go_env=(CGO_ENABLED=0)
+  [[ -n $goos ]] && go_env+=("GOOS=$goos")
+  [[ -n $goarch ]] && go_env+=("GOARCH=$goarch")
+  go_checker="$PWD/$stage/bin/danger-go-check$ext"
+  (
+    cd tools/danger-go-check
+    env "${go_env[@]}" go build -trimpath -ldflags="-s -w" -o "$go_checker" .
+  )
+elif [[ ${REQUIRE_GO_CHECKER:-0} == 1 ]]; then
+  echo "REQUIRE_GO_CHECKER=1 but go or tools/danger-go-check/go.mod is missing" >&2
+  exit 1
+else
+  echo "warning: go not found; staging without prebuilt danger-go-check" >&2
+fi
 cp -R crates/danger-rt "$lib/crates/"
 sed 's/"crates\/danger-rt", "crates\/dangerc"/"crates\/danger-rt"/' Cargo.toml > "$lib/Cargo.toml"
 cp examples/*.dg bench/agent/counter/counter.dg "$lib/examples/"
@@ -37,5 +63,13 @@ PATH='' DANGER_TARGET_DIR="$work/unused" "$cli" demo --trace > "$work/demo"
 grep -F "nothing_lost" "$work/demo" >/dev/null
 grep -F "Counterexample" "$work/demo" >/dev/null
 [[ ! -e $work/unused ]]
+if [[ -x $stage/bin/danger-go-check$ext && -f examples/go_bugs/race_counter.go ]]; then
+  if PATH='' DANGER_TARGET_DIR="$work/unused" "$cli" check examples/go_bugs/race_counter.go --json > "$work/go-check.json"; then
+    echo "expected bundled danger-go-check to catch data race" >&2
+    exit 1
+  fi
+  grep -F '"verdict":"data_race"' "$work/go-check.json" >/dev/null
+  [[ ! -e $work/unused ]]
+fi
 "$cli" build "$lib/examples/counter.dg" --release --backend rustc -o "$lib/counter$ext"
 "$lib/counter$ext" | grep -F 'observed 4000000'
