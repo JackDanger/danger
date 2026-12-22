@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 #[derive(Default)]
 pub(crate) struct CargoGuide {
     pub(super) workspace: bool,
+    pub(crate) rattle_port: bool,
     virtual_root: bool,
     pub(crate) submodule_hint: Option<String>,
     package: Option<String>,
@@ -99,6 +100,11 @@ impl CargoGuide {
             if let Some(header) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
                 section = header.trim();
                 guide.workspace |= section == "workspace";
+                guide.rattle_port |= matches!(
+                    section,
+                    "package.metadata.danger.rattle"
+                        | "package.metadata.danger.rattle.dependencies"
+                );
                 package |= matches!(section, "package" | "project");
             } else if let Some((key, value)) = line.split_once('=') {
                 match (section, key.trim()) {
@@ -194,6 +200,19 @@ impl CargoGuide {
             println!(
                 "Before compiling Rust, fetch the missing path dependencies with\n  {command}\n"
             );
+        }
+        if self.rattle_port {
+            println!("This package declares a Rattle port in Cargo.toml.\n");
+            hint("danger build --release", "Compile with Cargo and rustc");
+            hint(
+                "danger build --release --backend rattle-o3",
+                "Compile the port with Rattle",
+            );
+            hint(
+                "danger build --release --backend llvm",
+                "Compile the port through LLVM on Linux",
+            );
+            println!();
         }
         match self.models.as_deref() {
             Some([]) if self.virtual_root => {

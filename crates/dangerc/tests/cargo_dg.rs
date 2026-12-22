@@ -1,6 +1,62 @@
 use std::{fs, process::Command};
 
 #[test]
+fn declared_port_explains_the_default_without_changing_cargo_output() {
+    let dir = std::env::temp_dir().join(format!("danger-cargo-port-{}", std::process::id()));
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let manifest = dir.join("Cargo.toml");
+    let package = "[package]\nname='shared'\nversion='0.1.0'\nedition='2021'\n\
+                   [features]\nport=[]\n[[bin]]\nname='shared'\npath='src/main.dg'\n";
+    fs::write(
+        &manifest,
+        format!("{package}[package.metadata.danger.rattle] # optional\ncfg-features=['port']\n"),
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/main.dg"),
+        "#[cfg(feature=\"port\")] compile_error!(\"port enabled\"); fn main() {}",
+    )
+    .unwrap();
+    let run = |args: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_danger"))
+            .current_dir(&dir)
+            .env("CARGO_TARGET_DIR", dir.join("out"))
+            .env("CARGO_NET_OFFLINE", "true")
+            .args(args)
+            .output()
+            .unwrap();
+        let err = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.success(), "{args:?}\n{err}");
+        (String::from_utf8(out.stdout).unwrap(), err)
+    };
+    let (welcome, _) = run(&[]);
+    assert!(welcome.contains("danger build --release --backend rattle-o3"));
+    assert!(welcome.contains("danger build --release --backend llvm"));
+    for args in [&["build", "--release"][..], &["build", ".", "--release"]] {
+        let (out, err) = run(args);
+        assert!(out.is_empty());
+        assert!(err.contains("Cargo and rustc"), "{err}");
+        assert!(err.contains("--backend rattle-o3") && err.contains("--backend llvm"));
+    }
+    for flags in [
+        &["build", "--quiet"][..],
+        &["build", "-rq"],
+        &["build", "--message-format=json"],
+        &["build", "--backend", "rustc"],
+        &["build", "--cargo"],
+    ] {
+        assert!(!run(flags).1.contains("port in Cargo.toml"));
+    }
+    fs::write(
+        &manifest,
+        format!("{package}# [package.metadata.danger.rattle]\n"),
+    )
+    .unwrap();
+    assert!(!run(&["build"]).1.contains("port in Cargo.toml"));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn explicit_dg_roots_can_use_cargo_without_ignoring_mixed_modules() {
     let dir = std::env::temp_dir().join(format!("danger-cargo-dg-{}", std::process::id()));
     fs::create_dir_all(dir.join("src")).unwrap();

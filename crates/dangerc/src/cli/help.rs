@@ -51,6 +51,10 @@ Backends  --backend NAME
   rattle-o3   Optimized Rattle code (default for .rt --release)
   llvm        Rattle MIR through LLVM for x86-64 or ARM64 Linux
 
+Cargo uses rustc even when a target starts in a .dg file. If Cargo.toml
+declares [package.metadata.danger.rattle], choose rattle, rattle-o3 or
+llvm to use the port's features and local dependencies.
+
 Common options
   -r, --release              Enable release settings
   -o, --output PATH          Set the output file for a Danger build

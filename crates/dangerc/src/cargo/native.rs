@@ -461,9 +461,11 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
     let explain = !checking
         && !force_cargo
         && !backend
-        && positional.is_none()
         && !forwarded.iter().take_while(|a| *a != "--").any(|v| {
-            v == "-q" || v == "--quiet" || v.as_encoded_bytes().starts_with(b"--message-format")
+            let bytes = v.as_encoded_bytes();
+            v == "--quiet"
+                || bytes.starts_with(b"--message-format")
+                || (bytes.starts_with(b"-") && !bytes.starts_with(b"--") && bytes.contains(&b'q'))
         });
     forwarded.insert(0, command);
     if check_json {
@@ -500,7 +502,17 @@ pub fn dispatch(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String> {
             return Ok(Some(ExitCode::from(status.code().unwrap_or(1) as u8)));
         }
     }
-    if explain {
+    // A .dg entry point can be valid Rust. Keep Cargo's arguments and
+    // dependency graph intact, and name the opt-in compiler for the port.
+    if explain
+        && forwarded[0] == "build"
+        && packages.is_empty()
+        && !forwarded.iter().any(|v| v == "--workspace" || v == "--all")
+        && selected.is_some_and(|p| p.is_file() && crate::cli::CargoGuide::manifest(p).rattle_port)
+    {
+        eprintln!("danger: building with Cargo and rustc. For the port in Cargo.toml, add `--backend rattle-o3` or `--backend llvm` (Linux).");
+    }
+    if explain && positional.is_none() {
         if let Some(model) = selected.and_then(|p| sibling_model(p)) {
             return mixed_cargo(&forwarded, &model).map(Some);
         }
