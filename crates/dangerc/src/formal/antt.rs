@@ -13,6 +13,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use crate::ast::Program;
 use crate::cargo::json::Json;
@@ -27,12 +28,14 @@ enum Source<'a> {
     Generated(&'a Path, &'a Generated),
 }
 
-/// Deduplicate shared project checks only within this invocation. Retain
-/// exact bytes for the publication check, including new or removed files.
+/// Deduplicate shared project and identical generated obligation checks only within this
+/// invocation. Retain exact bytes for the publication check, including new or removed files.
 #[derive(Default)]
 pub(super) struct Checks {
     selections: BTreeMap<PathBuf, Option<PathBuf>>,
-    projects: BTreeMap<PathBuf, Project>,
+    projects: BTreeMap<PathBuf, (Project, f64)>,
+    generated_ok: BTreeMap<Vec<u8>, f64>,
+    checker: Option<Checker>,
 }
 
 impl Checks {
@@ -47,33 +50,40 @@ impl Checks {
             }
         };
         self.selections.insert(path.to_owned(), project.clone());
-        let checker = match Checker::find() {
-            Ok(Some(c)) => c,
-            Ok(None) if project.is_none() => {
-                findings.push(Finding::info(
-                    module,
-                    "antt",
-                    None,
-                    "skipped AnTT check (no prebuilt checker and library found)",
-                ));
-                return findings;
-            }
-            result => {
-                let reason = result
-                    .err()
-                    .unwrap_or_else(|| "project proofs require AnTT. Set ANTT and ANTT_HOME".into());
-                findings.push(Finding::error(module, "antt", None, reason));
-                return findings;
+        let checker = if let Some(ref c) = self.checker {
+            c.clone()
+        } else {
+            match Checker::find() {
+                Ok(Some(c)) => {
+                    self.checker = Some(c.clone());
+                    c
+                }
+                Ok(None) if project.is_none() => {
+                    findings.push(Finding::info(
+                        module,
+                        "antt",
+                        None,
+                        "skipped AnTT check (no prebuilt checker and library found)",
+                    ));
+                    return findings;
+                }
+                result => {
+                    let reason = result
+                        .err()
+                        .unwrap_or_else(|| "project proofs require AnTT. Set ANTT and ANTT_HOME".into());
+                    findings.push(Finding::error(module, "antt", None, reason));
+                    return findings;
+                }
             }
         };
 
         if let Some(dir) = project {
             match self.check_project(&checker, &dir) {
-                Ok(n) => findings.push(Finding::pass(
+                Ok((n, secs)) => findings.push(Finding::pass(
                     module,
                     "antt",
                     None,
-                    format!("AnTT kernel checked {n} project file(s) under {}", dir.display()),
+                    format!("AnTT kernel checked {n} project file(s) under {} ({secs:.2}s)", dir.display()),
                 )),
                 Err(e) => findings.push(Finding::error(
                     module,
@@ -84,26 +94,44 @@ impl Checks {
             }
         }
         if !generated.lemmas.is_empty() {
-            let files = Files::from([(PathBuf::from("Lib.antt"), generated.source.as_bytes().to_vec())]);
-            match checker.run("danger_dg_proofs", &files, Source::Generated(path, &generated)) {
-                Ok(()) => findings.push(Finding::pass(
+            let bytes = generated.source.as_bytes().to_vec();
+            if let Some(&secs) = self.generated_ok.get(&bytes) {
+                findings.push(Finding::pass(
                     module,
                     "antt",
                     None,
                     format!(
-                        "AnTT verified {} initial predicate(s) and {} exhaustive byte update lemma(s)",
+                        "AnTT verified {} initial predicate(s) and {} exhaustive byte update lemma(s) (reused, {secs:.2}s)",
                         generated.initial, generated.steps
                     ),
-                )),
-                Err(e) => findings.push(Finding::error(module, "antt", None, format!("AnTT proof failed: {e}"))),
+                ));
+            } else {
+                let started = Instant::now();
+                let files = Files::from([(PathBuf::from("Lib.antt"), bytes.clone())]);
+                match checker.run("danger_dg_proofs", &files, Source::Generated(path, &generated)) {
+                    Ok(()) => {
+                        let secs = started.elapsed().as_secs_f64();
+                        self.generated_ok.insert(bytes, secs);
+                        findings.push(Finding::pass(
+                            module,
+                            "antt",
+                            None,
+                            format!(
+                                "AnTT verified {} initial predicate(s) and {} exhaustive byte update lemma(s) ({secs:.2}s)",
+                                generated.initial, generated.steps
+                            ),
+                        ));
+                    }
+                    Err(e) => findings.push(Finding::error(module, "antt", None, format!("AnTT proof failed: {e}"))),
+                }
             }
         }
         findings
     }
 
-    fn check_project(&mut self, checker: &Checker, dir: &Path) -> Result<usize, String> {
-        if let Some(checked) = self.projects.get(dir) {
-            return Ok(checked.files.len());
+    fn check_project(&mut self, checker: &Checker, dir: &Path) -> Result<(usize, f64), String> {
+        if let Some((checked, secs)) = self.projects.get(dir) {
+            return Ok((checked.files.len(), *secs));
         }
         let project = Project::read(dir)?;
         let mut files = project.files.clone();
@@ -126,10 +154,12 @@ impl Checks {
             }
             files.insert(PathBuf::from("Lib.antt"), root.into_bytes());
         }
+        let started = Instant::now();
         checker.run(&project.name, &files, Source::Project(dir))?;
+        let secs = started.elapsed().as_secs_f64();
         let count = project.files.len();
-        self.projects.insert(dir.to_owned(), project);
-        Ok(count)
+        self.projects.insert(dir.to_owned(), (project, secs));
+        Ok((count, secs))
     }
 
     pub fn ensure_current(&self) -> Result<(), String> {
@@ -141,7 +171,7 @@ impl Checks {
                 ));
             }
         }
-        for (dir, project) in &self.projects {
+        for (dir, (project, _)) in &self.projects {
             if &Project::read(dir)? != project {
                 return Err(format!(
                     "--prove: AnTT sources under {} changed during checking",
@@ -236,9 +266,19 @@ impl Project {
     }
 }
 
+#[derive(Clone)]
 struct Checker {
     bin: PathBuf,
     lib: PathBuf,
+}
+
+fn antt_jobs() -> usize {
+    if let Ok(raw) = env::var("ANTT_JOBS") {
+        if let Ok(n) = raw.parse::<usize>() {
+            return n.max(1);
+        }
+    }
+    std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 16))
 }
 
 impl Checker {
@@ -285,8 +325,9 @@ impl Checker {
             r#"{{"name":"{name}","mounts":{{"std":"{lib}","native":"{lib}/native"}},"native-extensions":["nat"]}}"#
         );
         fs::write(dir.0.join("antt-project.json"), manifest).map_err(|e| format!("cannot stage AnTT manifest: {e}"))?;
+        let jobs = antt_jobs().to_string();
         let output = Command::new(&self.bin)
-            .args(["report", "--declared", "--no-cache", "-j", "2"])
+            .args(["report", "--declared", "--no-cache", "-j", &jobs])
             .arg(&src)
             .output()
             .map_err(|e| format!("failed to run AnTT at {}: {e}", self.bin.display()))?;
