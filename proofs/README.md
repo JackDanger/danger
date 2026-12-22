@@ -74,6 +74,7 @@ allowed exactly when this candidate is consistent.
 ## Single-slot publication
 
 [SingleSlot.antt](src/SingleSlot.antt) checks the packed protocol described in [the native compiler design](../PROTOTYPE.md#a-single-reusable-slot). It requires one producer and one consumer, a hidden write before publication and a payload below a representable exclusive endpoint.
+With matching finite ranges, `one_publication` also checks the final reader state and cell after replacing repeated transfers with one publication.
 
 ## Array iteration
 

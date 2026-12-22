@@ -11,6 +11,7 @@ pub struct Channel<'a> {
     pub binding: &'a str,
     pub work: &'a [Stmt],
     pub disabled_by: Option<&'a str>,
+    pub matched_range: bool,
 }
 
 fn load(s: &Stmt) -> Option<(&str, &Place)> {
@@ -131,6 +132,61 @@ fn local(stmt: &Stmt) -> bool {
     }
 }
 
+// With the same *typed* endpoints, the value at the kth successful read
+// is already the reader's kth index. Only plain integer updates may run
+// before the last acknowledgement. In particular, an early exit could
+// strand the sender and a user call could observe its progress.
+fn matched_range(
+    program: &Program,
+    reader: &Proc,
+    iter: &[Token],
+    prim: &str,
+    channel: &Channel<'_>,
+) -> bool {
+    let StmtKind::For { iter: seen, var, .. } = &channel.receive.kind else {
+        return false;
+    };
+    // Two all-literal ranges can infer different integer types. At least
+    // one endpoint must come from a parameter of the payload type.
+    if render(seen) != render(iter)
+        || !iter.iter().any(|t| program.params.iter().any(|p| t.is(&p.name)))
+    {
+        return false;
+    }
+    let mut locals = Vec::new();
+    for s in &reader.body {
+        if std::ptr::eq(s, channel.receive) {
+            break;
+        }
+        match &s.kind {
+            StmtKind::Aux(_) | StmtKind::Label(_) => {}
+            StmtKind::Let {
+                name,
+                ty: Some(ty),
+                mutable: true,
+                aux: false,
+                rhs: Rhs::Expr(init),
+            } if render(ty) == prim
+                && matches!(&init[..], [v] if v.text.parse::<u64>().is_ok())
+                && !iter.iter().any(|t| t.is(name))
+                && channel.disabled_by != Some(name.as_str()) =>
+            {
+                locals.push(name.as_str());
+            }
+            _ => return false,
+        }
+    }
+    channel.work.iter().all(|s| match &s.kind {
+        StmtKind::Aux(_) | StmtKind::Label(_) => true,
+        StmtKind::Rust(ts) => matches!(&ts[..], [dst, op, value, end]
+            if locals.contains(&dst.text.as_str())
+                && matches!(op.text.as_str(), "+=" | "-=" | "*=" | "^=" | "&=" | "|=" | "=")
+                && (value.is(channel.binding) || value.is(var) || locals.contains(&value.text.as_str()))
+                && end.is(";")),
+        _ => false,
+    })
+}
+
 fn pair<'a>(program: &'a Program, sender: &'a Proc, reader: &'a Proc) -> Option<Channel<'a>> {
     let [send] = sender.body.as_slice() else {
         return None;
@@ -192,14 +248,17 @@ fn pair<'a>(program: &'a Program, sender: &'a Proc, reader: &'a Proc) -> Option<
     {
         return None;
     }
-    Some(Channel {
+    let mut channel = Channel {
         send,
         receive,
         payload,
         binding,
         work,
         disabled_by,
-    })
+        matched_range: false,
+    };
+    channel.matched_range = matched_range(program, reader, iter, prim, &channel);
+    Some(channel)
 }
 
 pub fn find(program: &Program) -> Option<Channel<'_>> {

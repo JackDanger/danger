@@ -1069,11 +1069,12 @@ fn interleaving_matches_scalar_execution_including_partial_groups() {
 fn pack_only_a_closed_single_writer_single_reader_slot() {
     let source = r#"
         param END: u32 = 7;
+        param READS: u32 = 7;
         shared available: bool = false;
         shared data: u32 = 0;
         proc sink {
             let mut total: u32 = 0;
-            for j in 0..END {
+            for j in 0..READS {
                 loop { let seen = load available; if seen { break; } }
                 let got = load data;
                 total += got;
@@ -1097,6 +1098,12 @@ fn pack_only_a_closed_single_writer_single_reader_slot() {
     assert_eq!(native.matches("if __dg_spins < 64").count(), 2);
     assert!(!checker.contains("__dg_word"));
     assert!(!checker.contains("__dg_spins"));
+    let matched = source.replace("0..READS", "0..END");
+    let (fast, checker) = compiles(&matched);
+    assert!(fast.contains("let j = __dg_index;"));
+    assert!(fast.contains("let got = __dg_index;"));
+    assert!(!fast.contains("__dg_word"));
+    assert!(!checker.contains("__dg_batch"));
     for fallback in [
         format!("{source} proc observer {{ let old = load data; }}"),
         source.replace("store data = n;", "store data = n + 1;"),
@@ -1119,9 +1126,40 @@ fn keep_the_broken_publication_order_in_its_own_variant() {
     let source = include_str!("../../../bench/agent/handoff/handoff.dg");
     let (rs, _) = compiles(source);
     assert_eq!(rs.matches("if !cfg!(debug_assertions) && !publish_early").count(), 2);
-    assert!(rs.contains("__dg_word"));
+    assert!(rs.contains("__g.slot.store(__dg_batch.start + 1,"));
+    assert!(rs.contains("while __g.slot.load("));
+    assert!(rs.contains("let value = __dg_index;"));
     assert!(rs.contains("if publish_early {"));
     assert!(rs.contains("if ! publish_early {"));
+}
+
+#[test]
+fn summarize_only_whole_ranges_with_local_reader_work() {
+    let source = include_str!("../../../bench/agent/handoff/handoff.dg");
+    for program in [
+        source.replace("1..ITEMS + 1", "ITEMS..ITEMS"),
+        source.replace("1..ITEMS + 1", "0..ITEMS"),
+        source.replace("sum += value;", "sum ^= value; sum |= i;"),
+    ] {
+        let (rs, checker) = compiles(&program);
+        assert_eq!(rs.matches("if __dg_batch.start < __dg_batch.end").count(), 2);
+        assert!(rs.contains("__g.slot.store(0,"));
+        assert!(!checker.contains("__dg_batch"));
+    }
+    for program in [
+        source.replacen("1..ITEMS + 1", "0..ITEMS", 1),
+        source.replacen("1..ITEMS + 1", "1..ITEMS", 1),
+        source.replace("1..ITEMS + 1", "1u64..3"),
+        source.replace("sum += value;", "log!(\"{value}\"); sum += value;"),
+        source.replace("sum += value;", "sum /= value;"),
+        source.replace("sum += value;", "sum += value; break;"),
+        source.replace("sum += value;", "sum += value; let other = load slot;"),
+        source.replace("let mut sum:", "log!(\"starting\"); let mut sum:"),
+        format!("{source} proc observer {{ let old = load slot; }}"),
+    ] {
+        let (rs, _) = compiles(&program);
+        assert!(!rs.contains("__dg_batch"), "{program}");
+    }
 }
 
 #[test]

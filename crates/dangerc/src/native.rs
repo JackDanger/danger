@@ -481,6 +481,40 @@ impl Emitter<'_> {
         let sc = "std::sync::atomic::Ordering::SeqCst";
         self.line(&format!("if !cfg!(debug_assertions){gate} {{"));
         self.depth += 1;
+        if c.matched_range {
+            // A nonempty transfer has one real publication. The initial
+            // empty cell and the final acknowledgement stay the same.
+            self.line(&format!("let __dg_batch = {};", render(iter)));
+            self.line("if __dg_batch.start < __dg_batch.end {");
+            self.depth += 1;
+            if sending {
+                self.line(&format!("{slot}.store(__dg_batch.start + 1, {sc});"));
+            } else {
+                self.line(&format!("while {slot}.load({sc}) == 0 {{ std::hint::spin_loop(); }}"));
+                self.line("for __dg_index in __dg_batch {");
+                self.depth += 1;
+                self.line(&format!("let {var} = __dg_index;"));
+                self.line(&format!("let {} = __dg_index;", c.binding));
+                self.stmts(c.work);
+                self.depth -= 1;
+                self.line("}");
+                self.line(&format!("{slot}.store(0, {sc});"));
+            }
+            self.depth -= 1;
+            self.line("}");
+        } else {
+            self.packed_slot(c, sending, &head, var, &slot, sc);
+        }
+        self.depth -= 1;
+        self.line("} else {");
+        self.depth += 1;
+        self.block(&head, body);
+        self.depth -= 1;
+        self.line("}");
+        true
+    }
+
+    fn packed_slot(&mut self, c: crate::single_slot::Channel<'_>, sending: bool, head: &str, var: &str, slot: &str, sc: &str) {
         self.line(&format!("{head} {{"));
         self.depth += 1;
         // Poll tightly for a nearby peer. Longer waits benefit from
@@ -508,13 +542,6 @@ impl Emitter<'_> {
         }
         self.depth -= 1;
         self.line("}");
-        self.depth -= 1;
-        self.line("} else {");
-        self.depth += 1;
-        self.block(&head, body);
-        self.depth -= 1;
-        self.line("}");
-        true
     }
 
     // Keep the guard across backedges only for a plain, single-owner

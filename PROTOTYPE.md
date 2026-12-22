@@ -219,6 +219,20 @@ payload write is unobservable while the flag is down. Only the reader can
 acknowledge, so a successful probe also supplies a stable payload. The
 source analysis that establishes these preconditions is tested separately.
 
+When both workers traverse the same typed range and the reader only updates
+local unsigned integers, the reader already knows the next value. A nonempty
+range needs just the first publication. The reader waits for it, runs the
+original updates with its own indices and clears the cell once. Empty ranges
+do nothing. The sender has no later work and no third process can observe the
+omitted acknowledgements. Different endpoints, calls or early exits prevent
+this optimization. The checker still explores the original protocol.
+
+In [SingleSlot.antt](proofs/src/SingleSlot.antt), `same_reader` proves that
+each successful exchange supplies the matching index to any total reader
+update. `one_publication` proves equality of the final reader state and
+empty packed cell, including a zero-length transfer. The proof concerns
+completed transfers. It makes no assumption about how long a thread waits.
+
 ### Unobserved increments
 
 For a single worker declaration with a finite leading loop of discarded
