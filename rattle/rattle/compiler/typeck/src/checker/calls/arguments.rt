@@ -304,6 +304,12 @@ impl<'src> Checker<'src> {
         }
     {
         if index == 0
+            && let Some((changed_callee, changed_param, changed_result)) =
+                self.pin_into_inner_dispatch(span, callee, self.cx.ty(value), result, expected)
+        {
+            return (changed_callee, changed_param, changed_result);
+        }
+        if index == 0
             && matches!(self.cx.head(ty), Head::Reference(_))
             && matches!(self.cx.head(self.cx.ty(value)), Head::Named(_))
         {
@@ -911,6 +917,96 @@ impl<'src> Checker<'src> {
             }
             let run = self.cx.add_types(&[]);
             return Some((Callee::Item(target, run), given));
+        }
+        None
+    }
+
+    fn pin_into_inner_dispatch(
+        &mut self,
+        span: Span,
+        callee: Callee,
+        given: Ty,
+        result: Ty,
+        expected: Option<Ty>,
+    ) -> Option<(Callee, Ty, Ty)>
+        requires { HasCallee self.old.cx callee × HasTy self.old.cx given × HasTy self.old.cx result }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × IfSome result (λ it. HasCallee self.new.cx it.0 × HasTy self.new.cx it.1 × HasTy self.new.cx it.2)
+        }
+    {
+        let Callee::Item(id, _) = callee else {
+            return None;
+        };
+        let pin_mod = ItemId::root("alloc").child("pin");
+        let pinnable = pin_mod.child("Pinnable");
+        let is_unchecked = if id == pinnable.child("into_inner_unchecked") {
+            true
+        } else if id == pinnable.child("into_inner") {
+            false
+        } else {
+            return None;
+        };
+        self.head(given);
+        if let Some((Access::Pinned, pointee)) = self.cx.as_reference(given) {
+            let target = pin_mod.child(if is_unchecked {
+                "__pin_get_unchecked_mut"
+            } else {
+                "__pin_get_mut"
+            });
+            self.cx.items().find_known(target)?;
+            let run = if is_unchecked {
+                self.cx.add_types(&[pointee])
+            } else {
+                let unpin = self.cx.lang(LangItem::Unpin)?;
+                let witness = self.require_trait(span, unpin, &[pointee]);
+                self.cx.add_types(&[pointee, witness])
+            };
+            let ret = self.cx.reference(Access::Unique, pointee);
+            self.cx.unify(ret, result);
+            if let Some(wanted) = expected {
+                self.cx.unify(ret, wanted);
+            }
+            return Some((Callee::Item(target, run), given, ret));
+        }
+        let pin_box = pin_mod.child("PinBox");
+        if self.cx.head(given) == Head::Named(pin_box)
+            && let Some(&elem) = self.cx.children(given).first()
+        {
+            let target = pin_mod.child(if is_unchecked {
+                "__pin_box_into_inner_unchecked"
+            } else {
+                "__pin_box_into_inner"
+            });
+            self.cx.items().find_known(target)?;
+            let run = if is_unchecked {
+                self.cx.add_types(&[elem])
+            } else {
+                let unpin = self.cx.lang(LangItem::Unpin)?;
+                let witness = self.require_trait(span, unpin, &[elem]);
+                self.cx.add_types(&[elem, witness])
+            };
+            let (_, ret) = self.called_type(span, target, run);
+            self.cx.unify(ret, result);
+            if let Some(wanted) = expected {
+                self.cx.unify(ret, wanted);
+            }
+            return Some((Callee::Item(target, run), given, ret));
+        }
+        let pin_box_dyn = pin_mod.child("object").child("PinBoxDyn");
+        if is_unchecked
+            && self.cx.head(given) == Head::Named(pin_box_dyn)
+            && let Some(&obj) = self.cx.children(given).first()
+        {
+            let target = pin_mod.child("__pin_box_dyn_into_inner_unchecked");
+            self.cx.items().find_known(target)?;
+            let run = self.cx.add_types(&[obj]);
+            let (_, ret) = self.called_type(span, target, run);
+            self.cx.unify(ret, result);
+            if let Some(wanted) = expected {
+                self.cx.unify(ret, wanted);
+            }
+            return Some((Callee::Item(target, run), given, ret));
         }
         None
     }
