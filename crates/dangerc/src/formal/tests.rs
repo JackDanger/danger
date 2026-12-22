@@ -197,21 +197,18 @@ fn checks_mpst_orphan_and_cycle_detection() {
 }
 
 #[test]
-fn z3_proves_monotonic_counter_inductive_for_all_n() {
-    let src = r#"
+fn induction_is_opt_in_and_must_prove_the_requested_predicate() {
+    let prog = parse_dg("
         shared seq: u64 = 0;
-        proc worker[i in 0..2] {
-            fetch seq += 1;
-        }
-        invariant seq_nonneg: seq >= 0;
-    "#;
-    let prog = parse_dg(src);
-    let report = super::analyze_program_with_options("mono", Path::new("mono.dg"), &prog, MemoryModel::Rc11, false, true);
-    let found = report.findings.iter().find(|f| f.analysis == "unbounded").expect("expected unbounded finding");
-    assert_eq!(found.severity, Severity::Pass);
-    assert!(
-        found.message.contains("proved inductive for all N (z3)") || found.message.contains("monotonic"),
-        "unexpected message: {}",
-        found.message
-    );
+        proc worker[i in 0..2] { fetch seq += 1; }
+        invariant stays_zero: seq == 0;
+    ");
+    for prove in [false, true] {
+        let report = super::analyze_program_with_options(
+            "counter", Path::new("counter.dg"), &prog, MemoryModel::Rc11, false, prove,
+        );
+        let found = report.findings.iter().find(|f| f.analysis == "unbounded").unwrap();
+        assert_eq!(found.severity, if prove { Severity::Error } else { Severity::Info });
+        assert!(found.message.contains("stays_zero"));
+    }
 }
