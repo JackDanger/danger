@@ -21,6 +21,12 @@ pub fn literal(ty: &str, tokens: &[Token]) -> Option<u64> {
             _ => None,
         };
     }
+    let n = magnitude(ty, token)?;
+    (n <= maximum(ty)?).then_some(n)
+}
+
+/// Parse a magnitude without a sign. Each caller checks the range of its type.
+pub(super) fn magnitude(ty: &str, token: &Token) -> Option<u64> {
     if token.kind != Kind::Literal {
         return None;
     }
@@ -34,6 +40,5 @@ pub fn literal(ty: &str, tokens: &[Token]) -> Option<u64> {
     } else {
         (digits, 10)
     };
-    let n = u64::from_str_radix(&digits.replace('_', ""), radix).ok()?;
-    (n <= maximum(ty)?).then_some(n)
+    u64::from_str_radix(&digits.replace('_', ""), radix).ok()
 }
