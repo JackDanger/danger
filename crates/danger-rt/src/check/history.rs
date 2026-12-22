@@ -23,7 +23,7 @@ pub(super) struct Record {
 impl Record {
     fn encode(self) -> [u8; RECORD_BYTES] {
         let mut bytes = [0u8; RECORD_BYTES];
-        for (slot, word) in bytes.chunks_exact_mut(8).zip([
+        for (slot, word) in bytes.as_chunks_mut::<8>().0.iter_mut().zip([
             self.hash, self.link as u64, self.parent as u64, self.choice as u64,
         ]) {
             slot.copy_from_slice(&word.to_le_bytes());
@@ -41,8 +41,32 @@ impl Record {
     }
 }
 
+// The three bits for every fingerprint in this bucket stay set until
+// rehashing. A missing bit rules out the entire chain without touching
+// a single cold page. A positive test is only a hint to follow the links.
+#[derive(Clone, Copy)]
+struct Bucket {
+    head: usize,
+    bits: u64,
+}
+
+impl Bucket {
+    const EMPTY: Self = Self { head: ROOT, bits: 0 };
+
+    #[inline]
+    fn mask(hash: u64) -> u64 {
+        (1 << (hash >> 58)) | (1 << ((hash >> 52) & 63)) | (1 << ((hash >> 46) & 63))
+    }
+
+    #[inline]
+    fn prepend(&mut self, hash: u64, id: usize) -> usize {
+        self.bits |= Self::mask(hash);
+        std::mem::replace(&mut self.head, id)
+    }
+}
+
 pub(super) struct History {
-    heads: Vec<usize>,
+    heads: Vec<Bucket>,
     // [0, spilled) on disk, then two adjacent blocks. Only the last
     // block is growing. Read paths into the previous block stay hot.
     spilled: usize,
@@ -69,7 +93,7 @@ impl History {
         let bytes = mib("DANGER_STATE_MEMORY_MB", 256 * MIB as u64)?;
         let bytes = usize::try_from(bytes).ok().filter(|n| *n >= MIB)
             .ok_or_else(|| io::Error::other("DANGER_STATE_MEMORY_MB must fit in memory and be at least 1"))?;
-        // Two 40-byte record blocks, up to 16 8-byte heads per record
+        // Two 40-byte record blocks, up to 8 16-byte buckets per record
         // in one block, and a share for recently expanded states.
         let block = 1usize << (bytes / 256).ilog2();
         let directory = std::env::var_os("DANGER_STATE_DIR").map(PathBuf::from)
@@ -80,7 +104,7 @@ impl History {
 
     pub(super) fn with_settings(block: usize, directory: PathBuf, limit: u64) -> Self {
         Self {
-            heads: vec![ROOT; block.min(1024)],
+            heads: vec![Bucket::EMPTY; block.min(1024)],
             previous: Vec::new(), current: Vec::new(), spilled: 0, block,
             disk: None, directory, limit, reserve: 4096 * MIB as u64,
         }
@@ -94,6 +118,7 @@ impl History {
         self.spilled + self.previous.len() + self.current.len()
     }
 
+    #[inline]
     pub fn record(&self, id: usize) -> io::Result<Record> {
         if id >= self.spilled {
             let offset = id - self.spilled;
@@ -102,6 +127,11 @@ impl History {
             }
             return Ok(self.current[offset - self.previous.len()]);
         }
+        self.read_cold(id)
+    }
+
+    #[inline(never)]
+    fn read_cold(&self, id: usize) -> io::Result<Record> {
         let file = self.disk.as_ref().expect("spilled states have a backing file");
         let mut bytes = [0u8; RECORD_BYTES];
         let offset = id as u64 * RECORD_BYTES as u64;
@@ -124,8 +154,14 @@ impl History {
         Ok(record)
     }
 
+    #[inline]
     pub fn find(&self, hash: u64, mut equal: impl FnMut(usize) -> io::Result<bool>) -> io::Result<Option<usize>> {
-        let mut id = self.heads[hash as usize & (self.heads.len() - 1)];
+        let bucket = self.heads[hash as usize & (self.heads.len() - 1)];
+        let required = Bucket::mask(hash);
+        if bucket.bits & required != required {
+            return Ok(None);
+        }
+        let mut id = bucket.head;
         while id != ROOT {
             let record = self.record(id)?;
             if record.hash == hash && equal(id)? {
@@ -139,12 +175,11 @@ impl History {
     fn rehash(&mut self, n: usize) -> io::Result<()> {
         debug_assert_eq!(self.spilled, 0);
         self.heads.try_reserve_exact(n - self.heads.len()).map_err(io::Error::other)?;
-        self.heads.resize(n, ROOT);
-        self.heads.fill(ROOT);
+        self.heads.fill(Bucket::EMPTY);
+        self.heads.resize(n, Bucket::EMPTY);
         for (id, record) in self.previous.iter_mut().chain(&mut self.current).enumerate() {
             let head = &mut self.heads[record.hash as usize & (n - 1)];
-            record.link = *head;
-            *head = id;
+            record.link = head.prepend(record.hash, id);
         }
         Ok(())
     }
@@ -165,9 +200,8 @@ impl History {
         }
         self.current.try_reserve(1).map_err(io::Error::other)?;
         let bucket = hash as usize & (self.heads.len() - 1);
-        let link = self.heads[bucket];
+        let link = self.heads[bucket].prepend(hash, id);
         self.current.push(Record { hash, link, parent, pid: pid as u8, choice });
-        self.heads[bucket] = id;
         Ok(id)
     }
 
@@ -181,7 +215,7 @@ impl History {
         check_space(&self.directory, bytes, self.reserve)?;
         if self.disk.is_none() {
             // One last rehash before the links in old records become immutable.
-            self.rehash(self.block * 16)?;
+            self.rehash(self.block * 8)?;
             self.disk = Some(scratch(&self.directory)?);
             eprintln!("danger: storing older states in a temporary file in {}", self.directory.display());
         }
@@ -287,6 +321,20 @@ mod tests {
             choice: usize::MAX - 4, pid: 63,
         };
         assert_eq!(Record::decode(&r.encode()), r);
+    }
+
+    #[test]
+    fn filter_cannot_hide_a_match_across_rehashes() -> io::Result<()> {
+        let mut log = History::with_settings(8192, PathBuf::new(), 0);
+        for i in 0usize..15_000 {
+            let hash = (i as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            log.push(hash, i.wrapping_sub(1), 0, 0)?;
+        }
+        for id in 0usize..15_000 {
+            let hash = (id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            assert_eq!(log.find(hash, |_| Ok(true))?, Some(id));
+        }
+        Ok(())
     }
 
     #[test]
