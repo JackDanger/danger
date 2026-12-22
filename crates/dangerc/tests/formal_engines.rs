@@ -279,3 +279,29 @@ fn e2e_mpst_and_security_and_abstract_interp() {
     assert!(out_abs.status.success(), "expected pass, got:\n{txt_abs}");
     assert!(txt_abs.contains("interval widening on `count`"), "got:\n{txt_abs}");
 }
+
+#[test]
+fn refinement_verdict_comes_from_the_declared_map_and_actions() {
+    // Both models have one process and one action. Only the second takes
+    // a concrete step that cannot be simulated by that action.
+    for (amount, passes) in [(1, true), (2, false)] {
+        let file = write_temp_dg("simulation", &format!(
+            "spec Counter {{
+                var count: u64 = 0;
+                action increment() {{ count += 1; }}
+            }}
+            shared actual: u64 = 0;
+            refines Counter {{ count: actual, }}
+            proc writer {{ store actual = {amount}; }}
+            expect [] => {};",
+            if passes { "pass" } else { "violates Counter" }
+        ));
+        let out = run_check(&file, &[]);
+        let text = combined_of(&out);
+        assert_eq!(out.status.success(), passes, "{text}");
+        assert!(!text.contains("forward simulation to"), "{text}");
+        if !passes {
+            assert!(text.contains("neither a stutter nor an abstract Next step"), "{text}");
+        }
+    }
+}

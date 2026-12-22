@@ -30,8 +30,6 @@ mod tests;
 
 use std::path::{Path, PathBuf};
 
-use danger_rt::engines::opt::{canonicalize_symmetric, minimize_trace, parallel_bfs, QueryCache, SleepSet};
-
 use crate::ast::Program;
 use crate::{lexer, parser};
 
@@ -346,25 +344,6 @@ pub fn analyze_program_with_options(
     findings.extend(translation_val::analyze(name, path, program, prove));
     findings.extend(prob_timing::analyze(name, program));
     findings.extend(pack::analyze(name, program));
-
-    // Exercise the `danger_rt::engines::opt` pipeline on findings metadata:
-    // symmetry canonicalization of proc names, SleepSet smoke check, and incremental cache key.
-    let proc_names: Vec<String> = program.procs.iter().map(|p| p.name.clone()).collect();
-    let _canon = canonicalize_symmetric(&proc_names);
-    let mut sleep = SleepSet::new();
-    sleep.put(0usize);
-    sleep.wake_conflicting(&0usize, |a, b| a == b);
-    let _ = QueryCache::<usize>::hash_key(name.as_bytes());
-    let _ = parallel_bfs(0u8, 1, 2, |_| vec![], |_| true);
-    let errors: Vec<usize> = findings
-        .iter()
-        .enumerate()
-        .filter(|(_, f)| f.severity == Severity::Error)
-        .map(|(i, _)| i)
-        .collect();
-    if errors.len() > 1 {
-        let _min = minimize_trace(&errors, |slice| !slice.is_empty());
-    }
 
     ModuleReport {
         name: name.to_owned(),
