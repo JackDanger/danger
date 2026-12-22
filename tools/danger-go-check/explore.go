@@ -2,8 +2,6 @@ package main
 
 import (
 	"fmt"
-	"hash/fnv"
-	"sort"
 	"strings"
 )
 
@@ -158,108 +156,6 @@ func (s *execState) clone() *execState {
 		ns.AtomicRelVC[k] = cloneVC(avc)
 	}
 	return ns
-}
-
-// canonicalHash computes a deterministic fingerprint of program control + memory + sync state
-// (excluding vector clock history so equivalent states deduplicate cleanly).
-func (s *execState) canonicalHash() uint64 {
-	h := fnv.New64a()
-	writeStr := func(str string) {
-		_, _ = h.Write([]byte(str))
-		_, _ = h.Write([]byte{0})
-	}
-	writeInt := func(v int64) {
-		var b [8]byte
-		for i := 0; i < 8; i++ {
-			b[i] = byte(v >> (8 * i))
-		}
-		_, _ = h.Write(b[:])
-	}
-
-	writeInt(int64(len(s.Goroutines)))
-	for _, g := range s.Goroutines {
-		writeStr(g.Func)
-		writeInt(int64(g.PC))
-		if g.Done {
-			writeInt(1)
-		} else {
-			writeInt(0)
-		}
-		var lkeys []string
-		for k := range g.Locals {
-			lkeys = append(lkeys, k)
-		}
-		sort.Strings(lkeys)
-		for _, k := range lkeys {
-			writeStr(k)
-			writeInt(g.Locals[k])
-		}
-		for _, lk := range g.HeldLocks {
-			writeStr(lk)
-		}
-	}
-
-	var skeys []string
-	for k := range s.Shared {
-		skeys = append(skeys, k)
-	}
-	sort.Strings(skeys)
-	for _, k := range skeys {
-		writeStr(k)
-		writeInt(s.Shared[k])
-	}
-
-	var ckeys []string
-	for k := range s.Chans {
-		ckeys = append(ckeys, k)
-	}
-	sort.Strings(ckeys)
-	for _, k := range ckeys {
-		ch := s.Chans[k]
-		writeStr(k)
-		writeInt(int64(ch.Cap))
-		if ch.Closed {
-			writeInt(1)
-		} else {
-			writeInt(0)
-		}
-		writeInt(int64(len(ch.Buf)))
-		for _, item := range ch.Buf {
-			writeInt(item.Val)
-		}
-	}
-
-	var mkeys []string
-	for k := range s.Mutexes {
-		mkeys = append(mkeys, k)
-	}
-	sort.Strings(mkeys)
-	for _, k := range mkeys {
-		mu := s.Mutexes[k]
-		writeStr(k)
-		writeInt(int64(mu.Owner))
-		var rids []int
-		for rid := range mu.Readers {
-			rids = append(rids, rid)
-		}
-		sort.Ints(rids)
-		for _, rid := range rids {
-			writeInt(int64(rid))
-			writeInt(int64(mu.Readers[rid]))
-		}
-	}
-
-	var wkeys []string
-	for k := range s.WGs {
-		wkeys = append(wkeys, k)
-	}
-	sort.Strings(wkeys)
-	for _, k := range wkeys {
-		writeStr(k)
-		writeInt(int64(s.WGs[k].Count))
-	}
-
-	return h.Sum64()
 }
 
 func evalExpr(e Expr, locals map[string]int64, shared map[string]int64) int64 {
@@ -484,7 +380,7 @@ func exploreEntry(prog *ProgramModel, entry string, maxStates int) EntryReport {
 	}
 
 	nodes := []bfsNode{{state: initState, parentIdx: -1}}
-	visited := map[uint64]bool{initState.canonicalHash(): true}
+	visited := map[string]struct{}{initState.canonicalKey(): {}}
 	var lockInvFinding *Finding
 
 	for curIdx := 0; curIdx < len(nodes); curIdx++ {
@@ -622,18 +518,19 @@ func exploreEntry(prog *ProgramModel, entry string, maxStates int) EntryReport {
 		}
 
 		for _, tr := range transitions {
-			h := tr.next.canonicalHash()
-			if !visited[h] {
-				if len(nodes) >= maxStates {
-					return incomplete(len(nodes))
-				}
-				visited[h] = true
-				nodes = append(nodes, bfsNode{
-					state:     tr.next,
-					parentIdx: curIdx,
-					step:      tr.step,
-				})
+			key := tr.next.canonicalKey()
+			if _, seen := visited[key]; seen {
+				continue
 			}
+			if len(nodes) >= maxStates {
+				return incomplete(len(nodes))
+			}
+			visited[key] = struct{}{}
+			nodes = append(nodes, bfsNode{
+				state:     tr.next,
+				parentIdx: curIdx,
+				step:      tr.step,
+			})
 		}
 	}
 
