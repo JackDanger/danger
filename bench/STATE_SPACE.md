@@ -1,0 +1,40 @@
+# Local state exploration benchmark
+
+From a checkout with a release CLI, Python 3 and Cargo, run
+
+```sh
+python3 bench/state_space.py --cli target/release/danger
+python3 bench/state_space.py --cli target/release/danger --fine --repeat 3 --json
+python3 bench/state_space.py --cli target/release/danger --large
+```
+
+The script generates models with `expect [] => pass` and runs
+`danger check --explorer local --json`. Each of W workers increments a shared
+counter N times. A worker has N + 2 positions including its initial and done
+states. The counter follows from those positions. The grid therefore has
+`(N + 2)^W` states and `W × (N + 1) × (N + 2)^(W − 1)` transitions.
+
+| Model | Workers | Increments each | States | Transitions |
+|---|---:|---:|---:|---:|
+| chain | 1 | 2,000,001 | 2,000,003 | 2,000,002 |
+| square | 2 | 1,024 | 1,052,676 | 2,103,300 |
+| long (`--large`) | 1 | 50,000,001 | 50,000,003 | 50,000,002 |
+
+The default run must pass with these counts. For chain and square, three
+more runs use a 32 MiB state memory budget. With disk spill, an exact
+`--max-states` limit must pass and one fewer must return `incomplete` at
+that limit. A zero disk budget must report `incomplete` due to storage
+with no verdict or state count. See the [state budget proof](../proofs/src/StateBudget.antt)
+and [local state storage](../docs/explorer.md#local-state-storage).
+
+An untimed one-state check builds each checker. Timed runs include CLI
+startup and reuse the build. `--repeat` reports median wall time and states
+per second. `--json` includes every timing sample, the state limit and the
+verified transition count for completed checks. Any unexpected result
+or file left in the scratch directory fails the benchmark.
+
+Use `--work-dir DIR` to choose an existing parent for temporary builds and
+scratch files. Allow space for the checker's 4 GiB free-space reserve,
+builds and up to 1.54 GiB of state records for `--large`. The script sets
+private target and scratch directories and clears inherited
+`DANGER_STATE_MEMORY_MB` and `DANGER_STATE_DISK_MB` before each case.
