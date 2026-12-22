@@ -1256,6 +1256,17 @@ fn rewrite_nonstatic_try_transmute(text: &str) -> String {
     {
         return "pub(super) unsafe fn try_transmute<Src, Target: 'static>(x: Src) -> Result<Target, Src> {\n    Err(x)\n}\n".to_string();
     }
+    if text.contains("fn reuse_pin_box<T: ?Sized, U, O, F>(boxed: Pin<Box<T>>, new_value: U, callback: F) -> Result<O, U>")
+        && text.contains("struct ReusableBoxFuture")
+    {
+        return text
+            .replace(
+                "fn reuse_pin_box<T: ?Sized, U, O, F>(boxed: Pin<Box<T>>, new_value: U, callback: F) -> Result<O, U>",
+                "fn reuse_pin_box<'a, T, U, O, F>(boxed: Pin<Box<dyn Future<Output = T> + Send + 'a>>, new_value: U, callback: F) -> Result<O, U>",
+            )
+            .replace("Layout::for_value::<T>(&*boxed)", "Layout::for_value(&*boxed)")
+            .replace("let raw: *mut T = ", "let raw = ");
+    }
     text.to_string()
 }
 
