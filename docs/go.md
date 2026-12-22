@@ -63,13 +63,48 @@ danger check examples/go_bugs/closed_channel.go
 #         send on closed channel `ch`
 ```
 
-Pass `--json` for structured machine-readable output, `--max-states N` to bound exploration,
-or `--entry FUNC` to check a specific function:
+### State counts and incomplete searches
+
+The Go checker has no preset state limit. Use `--max-states N` to bound each
+entry function separately, especially when a loop can keep spawning
+goroutines or changing data. The limit must be positive. Use `--entry FUNC`
+to select one function.
 
 ```sh
 danger check main.go --json --max-states 50000
 danger check --go --entry RunWorkerPool
 ```
+
+The initial state counts as one. At the limit, the search can still finish
+a cycle by revisiting a known state. The first unseen state beyond the
+limit stops that entry with exactly N states. If no entry failed, a cutoff
+returns exit code 2 with JSON `"outcome":"incomplete"` and `"verdict":null`.
+An invalid limit also exits with code 2 and gives `"outcome":"error"`.
+A failing entry takes precedence over incomplete entries in the summary.
+
+The visited set compares [complete encoded keys](../tools/danger-go-check/state_key.go).
+Two schedules can agree on program locations and values while only one
+orders a read after a write. The key includes each goroutine's clock,
+the read and write history, and the clocks saved by channels, locks,
+wait groups and atomics. Within each clock component, the checker sorts
+the distinct live epochs and stores their ranks, reserving zero for an
+unseen event. This lets a loop close when only the absolute times change.
+
+[GoClockRanks.antt](../proofs/src/GoClockRanks.antt) proves that an ordered
+list of distinct epochs preserves their order (`ranks_keep_order`), the
+race comparison (`same_race_test`), and the componentwise maximum
+(`same_join`). The owner increments its component from the largest live
+epoch. Under that assumption, `tick_keeps_order` proves that the increment
+preserves the correspondence. [StateBudget.antt](../proofs/src/StateBudget.antt)
+proves `exact_budget` and `no_implicit_cutoff` for finite admission sequences.
+These proofs assume that the implementation collects every live epoch and
+recognizes revisits correctly. They do not verify the Go source extractor.
+
+Only queued states keep execution snapshots. Expanded states keep their
+keys, trace steps and parent indices, so available memory and machine index
+width still bound exploration. The [limit tests](../tools/danger-go-check/limits_test.go)
+include a 41,000-iteration mutex loop that finishes at 205,004 states.
+Run `go test ./...` from `tools/danger-go-check` to check it.
 
 ---
 
@@ -132,14 +167,14 @@ Danger's Go support has been verified end-to-end on both the bundled Go examples
 repositories:
 
 - **`examples/go_app`** (mixed Go module + `handoff.dg` + `pool.go`):
-  - `danger check` verifies `handoff.dg` (`PASS`) and `main` / `RunWorkerPool` (`812 states`, `PASS`)
+  - `danger check` verifies `handoff.dg` (`PASS`) and `main` / `RunWorkerPool` (`1,552 states`, `PASS`)
   - `danger test` checks all 4 `.dg` expectations (`4 matched, 0 failed`) and runs `go test ./...` with `-overlay`
   - `danger build` & `GOOS=linux GOARCH=amd64 danger build` produce native & Linux x86-64 ELF binaries with zero untracked `*_dg.go` files
 - **`github.com/JackDanger/deepeval-go`** (42 Go files, concurrent LLM evaluation runner):
   - `danger doctor` detects `Go module · github.com/jackdanger/deepeval-go`
-  - `danger check` model-checks `evaluate.Run` (`evaluate/evaluate.go:24`: dynamic semaphore channel, `sync.WaitGroup`, `defer func() { <-sem }()`, closer goroutine, and `range out`) across `351 states` (`PASS`)
+  - `danger check` model-checks `evaluate.Run` (`evaluate/evaluate.go:24`: dynamic semaphore channel, `sync.WaitGroup`, `defer func() { <-sem }()`, closer goroutine, and `range out`) (`PASS`)
   - `danger build ./...` builds all packages cleanly; adding `evaluate/eval_handoff.dg` via `danger init --model --go eval_handoff evaluate` verifies both the `.dg` model and `evaluate.Run` and builds cleanly via `-overlay` with zero `*_dg.go` files in `git status`
 - **`github.com/JackDanger/river`** (153 Go files, background job queue):
-  - `danger check` verifies 6 concurrent entry points (`cmd/river/main.go`, `StopAllParallel`, `StressErr`, `nextSeq`, and helper CLIs) across `66 states` (`PASS`)
+  - `danger check` verifies 6 concurrent entry points (`cmd/river/main.go`, `StopAllParallel`, `StressErr`, `nextSeq`, and helper CLIs) (`PASS`)
 - **`github.com/JackDanger/objinsync`** & **`github.com/JackDanger/tcp-tee`**:
   - `danger check` and `danger build` pass cleanly on both full Go module and standalone `.go` entry points
