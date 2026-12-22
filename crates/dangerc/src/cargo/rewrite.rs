@@ -690,6 +690,7 @@ impl Rewriter<'_> {
         let tokens = Tokens::lex(text)?;
         let imports = Imports::of(&tokens);
         let rewritten = self.text(text, &imports, folder, 0)?;
+        let rewritten = super::forms::inline_local_path_mods(&rewritten, folder)?;
         super::forms::rewrite_unsized_ref_wrappers(&rewritten)
     }
 

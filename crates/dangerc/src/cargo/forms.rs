@@ -8,6 +8,7 @@
 //! wide-reference layouts.
 
 use std::collections::HashSet;
+use std::path::Path;
 
 use super::tokens::{Kind, Tokens};
 
@@ -46,6 +47,81 @@ struct Wrapper {
 
 /// Rewrites eligible `?Sized` reference-wrapper `struct`/`enum` items (and any `impl Deref` for
 /// them with `type Target = T`) in `text`.
+/// Inline `#[path = "..."] mod name;` declarations that appear inside function bodies
+/// (brace depth > 0), such as `getrandom`'s `fill_inner` loading `../utils/lazy_ptr.rs`.
+/// Rattle does not yet support out-of-line `#[path]` modules inside a function block.
+pub(super) fn inline_local_path_mods(text: &str, folder: &Path) -> Result<String, String> {
+    if !text.contains("path") || !text.contains("mod ") {
+        return Ok(text.to_string());
+    }
+    let tokens = Tokens::lex(text)?;
+    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut depth: usize = 0;
+    let mut i = 0;
+    while i < tokens.len() {
+        match tokens.kind(i) {
+            Some(Kind::Open(b'{')) => {
+                depth += 1;
+                i += 1;
+                continue;
+            }
+            Some(Kind::Close(b'}')) => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+            _ => {}
+        }
+        if depth > 0
+            && tokens.is_punct(i, b'#')
+            && i + 6 < tokens.len()
+            && tokens.kind(i + 1) == Some(Kind::Open(b'['))
+        {
+            let attr_close = tokens.partner[i + 1];
+            if attr_close == i + 5
+                && tokens.is_ident(i + 2, "path")
+                && tokens.is_punct(i + 3, b'=')
+                && tokens.kind(i + 4) == Some(Kind::Literal)
+                && attr_close + 3 < tokens.len()
+                && tokens.is_ident(attr_close + 1, "mod")
+                && tokens.kind(attr_close + 2) == Some(Kind::Ident)
+                && tokens.is_punct(attr_close + 3, b';')
+            {
+                let lit = tokens.spelling(i + 4);
+                if let Some(rel) = lit.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+                    let target = folder.join(rel);
+                    if let Ok(contents) = std::fs::read_to_string(&target) {
+                        let name = tokens.spelling(attr_close + 2);
+                        edits.push((
+                            tokens.list[i].start,
+                            tokens.list[attr_close + 3].end,
+                            format!("mod {name} {{\n{contents}\n}}"),
+                        ));
+                        i = attr_close + 4;
+                        continue;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    if edits.is_empty() {
+        return Ok(text.to_string());
+    }
+    let mut out = String::with_capacity(text.len() + 256);
+    let mut cursor = 0;
+    for (start, end, replacement) in edits {
+        if start < cursor {
+            continue;
+        }
+        out.push_str(&text[cursor..start]);
+        out.push_str(&replacement);
+        cursor = end;
+    }
+    out.push_str(&text[cursor..]);
+    Ok(out)
+}
+
 pub(super) fn rewrite_unsized_ref_wrappers(text: &str) -> Result<String, String> {
     let tokens = Tokens::lex(text)?;
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
