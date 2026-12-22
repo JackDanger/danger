@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"strings"
 )
@@ -15,7 +16,7 @@ func main() {
 func run(args []string) int {
 	fs := flag.NewFlagSet("danger-go-check", flag.ContinueOnError)
 	jsonOut := fs.Bool("json", false, "emit JSON report")
-	maxStates := fs.Int("max-states", 100000, "maximum states per entry function")
+	maxStates := fs.Int("max-states", math.MaxInt, "maximum distinct states per entry function")
 	entryFilter := fs.String("entry", "", "check only a specific function name")
 	verbose := fs.Bool("verbose", false, "verbose output")
 
@@ -26,6 +27,13 @@ func run(args []string) int {
 	target := "."
 	if fs.NArg() > 0 {
 		target = normalizeGoTarget(fs.Arg(0))
+	}
+
+	if fs.NArg() > 1 {
+		return emitError(*jsonOut, target, "expected flags followed by at most one Go target")
+	}
+	if *maxStates <= 0 {
+		return emitError(*jsonOut, target, "--max-states needs a positive integer")
 	}
 
 	models, err := extractTarget(target)
