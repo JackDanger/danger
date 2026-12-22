@@ -327,6 +327,13 @@ impl<'src> Checker<'src> {
                 return (changed_callee, changed_param, result);
             }
         }
+        if index == 0
+            && matches!(self.cx.head(ty), Head::Reference(_))
+            && let Some((changed_callee, changed_param)) =
+                self.loose_cmp_unsized_arg(span, callee, self.cx.ty(value), ty)
+        {
+            return (changed_callee, changed_param, result);
+        }
         if matches!(self.cx.head(ty), Head::Pointer { .. })
             && let Some((changed_callee, changed_param)) =
                 self.wide_ptr_call(span, callee, index, self.cx.ty(value), ty)
@@ -334,6 +341,90 @@ impl<'src> Checker<'src> {
             return (changed_callee, changed_param, result);
         }
         (callee, ty, result)
+    }
+
+    fn loose_cmp_unsized_arg(
+        &mut self,
+        span: Span,
+        callee: Callee,
+        given: Ty,
+        expected_param: Ty,
+    ) -> Option<(Callee, Ty)>
+        requires {
+            HasCallee self.old.cx callee × HasTy self.old.cx given × HasTy self.old.cx expected_param
+        }
+        ensures { Grows self.old.cx self.new.cx }
+    {
+        let Callee::Item(id, args) = callee else {
+            return None;
+        };
+        let item = self.cx.item(id);
+        let types::ItemKind::Function(sig) = item.kind() else {
+            return None;
+        };
+        let trait_id = match sig.owner() {
+            types::Owner::Trait(t, _) | types::Owner::Final(t) => t,
+            _ => return None,
+        };
+        let is_eq = self.cx.is_lang(trait_id, LangItem::LoosePartialEq);
+        let is_ord = self.cx.is_lang(trait_id, LangItem::LoosePartialOrd);
+        if !is_eq && !is_ord {
+            return None;
+        }
+        let &self_ty = self.cx.types(args).first()?;
+        if !matches!(self.cx.head(self_ty), Head::Named(sid) if !self.cx.item(sid).is_in_library()) {
+            return None;
+        }
+        // Only rewrite when the method's parameter is `&Other` and `given` is `&str`/`&&str`/`&[T]`/`&&[T]`.
+        let inner = match self.cx.as_reference(given) {
+            Some((Access::Shared, pointee)) => pointee,
+            _ => given,
+        };
+        let traits = ItemId::root("core").child("lang").child("rust").child("traits");
+        let (target_trait, type_args, param_ty): (ItemId, Vec<Ty>, Ty) =
+            if self.lang_of(inner) == Some(LangItem::RefStr) {
+                let tid = traits.child(if is_eq {
+                    "LoosePartialEqStr"
+                } else {
+                    "LoosePartialOrdStr"
+                });
+                let ref_str = self.cx.lang(LangItem::RefStr)?;
+                let p = self.cx.make(Head::Named(ref_str), &[types::Lifetime::Inferred], &[]);
+                (tid, vec![self_ty], p)
+            } else if let Some((Access::Shared, elem)) = self.cx.as_slice(inner) {
+                let tid = traits.child(if is_eq {
+                    "LoosePartialEqSlice"
+                } else {
+                    "LoosePartialOrdSlice"
+                });
+                let p = self.wide_type(LangItem::RefSlice, elem)?;
+                (tid, vec![self_ty, elem], p)
+            } else {
+                return None;
+            };
+        self.cx.items().find_known(target_trait)?;
+        if !self.cx.has_candidate(target_trait, self_ty) {
+            return None;
+        }
+        let target_method = target_trait.child(item.name());
+        self.cx.items().find_known(target_method)?;
+        let old_args = SmallVec::from_slice(self.cx.types(args));
+        if old_args.len() >= 3 {
+            self.wake_goals();
+            let _ = self.cx.withdraw(old_args.as_slice()[2]);
+            self.expect(span, old_args.as_slice()[1], param_ty);
+        }
+        let (target_item, _) = self.cx.signature(target_method);
+        let arguments = self.cx.fresh_arguments(target_item);
+        if type_args.len() > arguments.len() {
+            return None;
+        }
+        for index in 0..type_args.len() {
+            self.expect(span, type_args.as_slice()[index], arguments.as_slice()[index]);
+        }
+        self.require_bounds(span, target_item, arguments.as_slice());
+        let run = self.cx.add_types(arguments.as_slice());
+        Some((Callee::Item(target_method, run), param_ty))
     }
 
     fn cell_from_mut_slice(

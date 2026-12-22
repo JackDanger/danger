@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! `==`, `<` and the like, which are built in on scalars and call a trait on any other type.
 //!
@@ -116,6 +117,16 @@ impl<'src> Checker<'src> {
             && self.is_wide(right)
         {
             return self.reject(span, Error::WrongOperand(self.cx.ty(right)));
+        }
+
+        if !first.is_unsized
+            && self.cx.settings().loose_comparisons
+            && (second.is_unsized
+                || (!self.is_sequence(left)
+                    && matches!(self.cx.head(self.cx.ty(left)), Head::Named(id) if !self.cx.item(id).is_in_library())))
+            && let Some(expr) = self.compare_with_unsized_right(span, op, left, right, second.is_unsized)
+        {
+            return expr;
         }
 
         let (left_ty, right_ty) = (self.cx.ty(left), self.cx.ty(right));
@@ -402,6 +413,13 @@ impl<'src> Checker<'src> {
         }
         ensures { Builds self.old.cx self.new.cx result }
     {
+        if let Some((Access::Shared, pointee)) = self.cx.as_reference(self.cx.ty(value))
+            && (self.lang_of(wanted) == Some(LangItem::RefStr)
+                || self.cx.as_slice(wanted).is_some())
+            && self.cx.may_unify(pointee, wanted)
+        {
+            return self.pointee(value, pointee);
+        }
         if !matches!(self.cx.head(wanted), Head::Reference(Access::Shared))
             || !self.is_wide(value)
             || !self.compares_a_sequence(callee)
@@ -697,7 +715,81 @@ impl<'src> Checker<'src> {
         } else {
             self.call_trait(span, lang, &[left], &operands)
         };
+        self.finish_comparison(span, op, answer)
+    }
 
+    /// Compares a sized left operand against an unsized slice, `str`, or custom DST right operand
+    /// via `LoosePartialEq{Slice,Str,CustomDst}` / `LoosePartialOrd{Slice,Str,CustomDst}`.
+    fn compare_with_unsized_right(
+        &mut self,
+        span: Span,
+        op: BinaryOp,
+        first: Expr,
+        second: Expr,
+        second_is_unsized: bool,
+    ) -> Option<Expr>
+        requires { HasExpr self.old.cx first × HasExpr self.old.cx second }
+        ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
+    {
+        let (left, right) = (self.cx.ty(first), self.cx.ty(second));
+        let is_eq = matches!(op, BinaryOp::Eq | BinaryOp::Ne);
+        let traits = ItemId::root("core").child("lang").child("rust").child("traits");
+        let (trait_id, given, rhs): (ItemId, Vec<Ty>, Expr) =
+            if let Some((access, elem)) = self.cx.as_slice(right) {
+                let id = traits.child(if is_eq {
+                    "LoosePartialEqSlice"
+                } else {
+                    "LoosePartialOrdSlice"
+                });
+                let rhs = if access == Access::Unique {
+                    let shared = self.as_shared(right);
+                    self.coerce(second, shared)
+                } else {
+                    second
+                };
+                (id, vec![left, elem], rhs)
+            } else if self.lang_of(right) == Some(LangItem::RefStr) || self.cx.is_mut_str(right) {
+                let id = traits.child(if is_eq {
+                    "LoosePartialEqStr"
+                } else {
+                    "LoosePartialOrdStr"
+                });
+                let rhs = if self.cx.is_mut_str(right) {
+                    let shared = self.as_shared(right);
+                    self.coerce(second, shared)
+                } else {
+                    second
+                };
+                (id, vec![left], rhs)
+            } else if let Some((is_mut, dst, elem)) = self.cx.as_custom_dst_ref(right) {
+                let id = traits.child(if is_eq {
+                    "LoosePartialEqCustomDst"
+                } else {
+                    "LoosePartialOrdCustomDst"
+                });
+                let rhs = if is_mut {
+                    let shared = self.as_shared(right);
+                    self.coerce(second, shared)
+                } else {
+                    second
+                };
+                (id, vec![left, dst, elem], rhs)
+            } else {
+                return None;
+            };
+        self.cx.items().find_known(trait_id)?;
+        if !second_is_unsized && !self.cx.has_candidate(trait_id, left) {
+            return None;
+        }
+        let operands = [self.borrow(Access::Shared, first), rhs];
+        let answer = self.call_named_trait(span, trait_id, given.as_slice(), &operands);
+        Some(self.finish_comparison(span, op, answer))
+    }
+
+    fn finish_comparison(&mut self, span: Span, op: BinaryOp, answer: Expr) -> Expr
+        requires { HasExpr self.old.cx answer }
+        ensures { Builds self.old.cx self.new.cx result }
+    {
         let kind = match op {
             BinaryOp::Ne => ExprKind::Unary(UnaryOp::Not, answer),
             BinaryOp::Lt => self.is_any_of(answer, &[LESS]),

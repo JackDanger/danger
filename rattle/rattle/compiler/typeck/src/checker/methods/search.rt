@@ -1,5 +1,6 @@
 // Copyright 2026 Anthropic PBC
 // SPDX-License-Identifier: Apache-2.0
+// Modified by Jack Danger for Danger, 2026
 
 //! The ways of taking a receiver that one step of lookup tries, in order.
 
@@ -52,7 +53,21 @@ impl<'src> Checker<'src> {
         let is_pointer = self.referent(ty).is_some() || self.wide_access(ty).is_some();
         if is_pointer {
             if let Some((method, self_ty)) = self.probe_pointer(ty, name, in_scope)? {
-                let receiver = self.pass(place);
+                let receiver = if let Some((true, _, _)) = self.cx.as_custom_dst_ref(ty) {
+                    let table = method.item.table();
+                    let takes_mut = matches!(
+                        table.children_at(method.signature.ty()).get(1).map(|&p| table.head_at(p)),
+                        Some(Head::Named(pid))
+                            if pid == base::ItemId::root("core").child("slice").child("CustomDstMut")
+                    );
+                    if takes_mut {
+                        self.coerce(place, ty)
+                    } else {
+                        self.coerce(place, self_ty)
+                    }
+                } else {
+                    self.pass(place)
+                };
                 return Ok(Some(Pick {
                     method,
                     self_ty,
@@ -176,9 +191,57 @@ impl<'src> Checker<'src> {
             Some(pick) => Ok(Some(pick)),
             None => match self.search_lent(place, name, in_scope)? {
                 Some(pick) => Ok(Some(pick)),
-                None => self.search_const_pointer(place, name, in_scope),
+                None => match self.search_custom_dst(place, name, in_scope)? {
+                    Some(pick) => Ok(Some(pick)),
+                    None => self.search_const_pointer(place, name, in_scope),
+                },
             },
         }
+    }
+
+    /// A `CustomDstMut` receiver looks up `&mut self` and `&self` methods lowered onto `CustomDstRef`.
+    fn search_custom_dst(
+        &mut self,
+        place: Expr,
+        name: &str,
+        in_scope: &[Method<'src>],
+    ) -> Search<'src>
+        requires { HasExpr self.old.cx place × All (HasMethod self.old.cx) in_scope.now }
+        ensures {
+            Grows self.old.cx self.new.cx
+            × IfOk result (λ found. IfSome found (HasPick self.new.cx))
+        }
+    {
+        let ty = self.cx.ty(place);
+        let Some((true, _, _)) = self.cx.as_custom_dst_ref(ty) else {
+            return Ok(None);
+        };
+        let shared = self.as_shared(ty);
+        let inherent = self.cx.inherent_methods(name, shared);
+        if inherent.is_empty() && in_scope.is_empty() {
+            return Ok(None);
+        }
+        if let Some((method, self_ty)) =
+            self.probe(ty, Receiver::Value, inherent.as_slice(), &[])?
+        {
+            let receiver = self.coerce(place, ty);
+            return Ok(Some(Pick {
+                method,
+                self_ty,
+                receiver,
+            }));
+        }
+        if let Some((method, self_ty)) =
+            self.probe(shared, Receiver::Value, inherent.as_slice(), in_scope)?
+        {
+            let receiver = self.coerce(place, shared);
+            return Ok(Some(Pick {
+                method,
+                self_ty,
+                receiver,
+            }));
+        }
+        Ok(None)
     }
 
     /// In Rust, a `*mut T` receiver coerces to `*const T` for trait/inherent method lookup.
