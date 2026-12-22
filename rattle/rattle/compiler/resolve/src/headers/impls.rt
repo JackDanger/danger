@@ -26,7 +26,7 @@ use crate::headers::opaque::is_opaque;
 use crate::headers::sizes::{check_sized_clauses, check_unsized_impl, unsized_deref, wide_heads};
 use crate::headers::{finish, member_ids, scope_of};
 use crate::names::Namespace;
-use crate::scope::{Elision, Scope, Subject};
+use crate::scope::{Elision, Scope, Subject, access_of};
 use crate::steps::is_derivable;
 use crate::terms::{TraitBound, intern, intern_bound, trait_arguments};
 use crate::{Definitions, Error, Feature, ImplError, LevelError};
@@ -34,9 +34,11 @@ use associated::with_associated_types;
 use base::{ItemId, Name};
 use limits::TUPLE_WIDTH;
 use syntax::{Ident, ItemKind as Written, Polarity};
+use traits::may_match;
 use types::proved::Inference;
 use types::{
-    Generics, Head, Impl, Interner, Item, ItemKind, Items, LangItem, Origin, Parameter, Table, Ty,
+    Access, Generics, Head, Impl, Interner, Item, ItemKind, Items, LangItem, Origin, Parameter,
+    Part, Table, Ty,
 };
 use walk::Preorder;
 
@@ -541,11 +543,118 @@ fn whole_bound<'a>(
             plain.like(with_associated_types(scope, types, entry, written, plain)?),
         ));
     }
+    if scope.has_unsized_self
+        && let Some(&self_ty) = types.children(plain.ty).first()
+        && let Head::Named(self_id) = types.head(self_ty)
+    {
+        if scope.items().find(self_id).and_then(|it| it.lang()) == Some(LangItem::RefDyn)
+            && is_fmt_trait(scope.items(), plain.trait_id)
+            && written.polarity() == Polarity::Positive
+            && written.name().is_none()
+        {
+            return Ok(Some(
+                plain.like(with_associated_types(scope, types, entry, written, plain)?),
+            ));
+        }
+        if is_promotable_unsized_impl(scope.definitions(), written, plain.trait_id, self_id) {
+            if !scope.definitions().is_last_resort() {
+                return Err((written.self_type().span(), Error::Unavailable));
+            }
+            if !has_conflicting_ref_impl(
+                scope.definitions(),
+                types,
+                entry.path.id(),
+                plain.trait_id,
+                self_ty,
+            ) {
+                return Ok(Some(
+                    plain.like(with_associated_types(scope, types, entry, written, plain)?),
+                ));
+            }
+        }
+    }
     if scope.has_unsized_self {
         check_unsized_impl(scope.definitions(), written, plain.trait_id)?;
         return Ok(None);
     }
     Ok(Some(plain.like(with_associated_types(scope, types, entry, written, plain)?)))
+}
+
+fn is_promotable_unsized_impl(
+    definitions: &Definitions,
+    written: syntax::Impl<'_>,
+    trait_id: ItemId,
+    self_id: ItemId,
+) -> bool {
+    if written.polarity() != Polarity::Positive || written.name().is_some() {
+        return false;
+    }
+    let items = definitions.items();
+    let is_ref_type = matches!(
+        items.find(self_id).and_then(|it| it.lang()),
+        Some(LangItem::RefStr | LangItem::RefSlice | LangItem::RefCStr)
+    ) || definitions.forms.find(definitions.forms.origin_of(self_id), crate::resolver::Shape::Reference) == Some(self_id);
+    if !is_ref_type {
+        return false;
+    }
+    let Some(trait_item) = items.find(trait_id) else {
+        return false;
+    };
+    if trait_item.is_in_library() {
+        return false;
+    }
+    let ItemKind::Trait(tr) = trait_item.kind() else {
+        return false;
+    };
+    if !tr.constants().is_empty() || !tr.final_methods().is_empty() {
+        return false;
+    }
+    for index in 1..tr.parts().len() {
+        if !matches!(tr.parts().get(index), Some(Part::Witness(_))) {
+            return false;
+        }
+    }
+    let members = written.members();
+    if members.is_empty() || members.len() != tr.methods().len() {
+        return false;
+    }
+    for index in 0..members.len() {
+        let Written::Function(func) = members.element(index).kind() else {
+            return false;
+        };
+        let Some(syntax::Parameter::Receiver { access, .. }) = func.parameters().get(0) else {
+            return false;
+        };
+        if access_of(access) != Some(Access::Shared) {
+            return false;
+        }
+    }
+    true
+}
+
+fn has_conflicting_ref_impl(
+    definitions: &Definitions,
+    types: &Inference,
+    own_id: ItemId,
+    trait_id: ItemId,
+    self_ty: Ty,
+) -> bool
+    requires { Has types.now.table self_ty }
+{
+    let items = definitions.items();
+    for &id in definitions.impls(Some(trait_id), types.head(self_ty)).as_slice() {
+        if id != own_id
+            && may_match(
+                items.present(id).own_table(),
+                items.present_impl(id).self_ty(),
+                types,
+                self_ty,
+            )
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_fmt_trait(items: &Items, trait_id: ItemId) -> bool {

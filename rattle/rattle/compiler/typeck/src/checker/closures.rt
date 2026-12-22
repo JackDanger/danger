@@ -26,13 +26,13 @@ use super::calls::{Arguments, is_unsafe};
 use super::steps::{Rest, Step};
 use crate::context::Frame;
 use crate::tree::{Filling, count};
-use crate::{Closure, Error, Expr, ExprKind, Pattern, Run};
+use crate::{Closure, Error, Expr, ExprKind, Pattern, Run, Statement};
 use base::{ItemId, SmallVec, Span, checked};
 use destructors::Lender;
 pub(super) use futures::OpenFuture;
 use syntax::{Block, List, Parameter};
 use types::location::is_location;
-use types::{Head, Item, ItemKind, LangItem, Scalar, Ty, Variance};
+use types::{Access, Head, Item, ItemKind, LangItem, Owner, Scalar, Ty, Variance};
 
 /// What a pending `Fn` bound, or the type of a function pointer, says of a closure.
 #[derive(Clone, Copy)]
@@ -114,7 +114,8 @@ impl<'src> Checker<'src> {
         let (ty, parts) = self.own_signature(function.name().span(), id);
         let of_main = self.expect_result(item, function, parts.as_slice()[0], signature.is_async());
 
-        let (parameters, lender) = self.function_parameters(function, parts.as_slice());
+        let (parameters, lender, unwrap_self) =
+            self.function_parameters(item, function, parts.as_slice());
 
         self.offset = offset;
         self.is_constant = false;
@@ -122,6 +123,14 @@ impl<'src> Checker<'src> {
         self.is_unsafe = is_unsafe(self.cx.head(ty));
 
         let mut body = self.function_body(block, of_main, item.is_test_with_result());
+        if let Some(stmt) = unwrap_self {
+            let statements = self.cx.add_statements(&[stmt]);
+            body = self.cx.add(
+                ExprKind::Block(statements, body),
+                self.cx.ty(body),
+                self.cx.span(body),
+            );
+        }
         if let Some(lent) = lender {
             body = self.then_drop_fields(lent, body, function.body().is_none());
         }
@@ -178,15 +187,17 @@ impl<'src> Checker<'src> {
 
     fn function_parameters(
         &mut self,
+        item: &Item,
         function: syntax::Function<'src>,
         signature: &[Ty],
-    ) -> (Run, Option<Lender>)
+    ) -> (Run, Option<Lender>, Option<Statement>)
         requires { HasTys self.old.cx signature.now × (1 ≤ length signature.now) }
         ensures {
             Grows self.old.cx self.new.cx
             × HasRun self.new.cx Column.subpatterns result.0
             × IfSome result.1
                 (λ it. HasExpr self.new.cx it.value × HasStatement self.new.cx it.statement)
+            × IfSome result.2 (HasStatement self.new.cx)
         }
     {
         let types = self.parameters_in(signature);
@@ -195,11 +206,51 @@ impl<'src> Checker<'src> {
             && let Some(Parameter::Receiver { name, access, .. }) = function.parameters().get(0)
         {
             let (parameters, lender) = self.lend_self(name, dropped, access.is_pinned());
-            return (parameters, Some(lender));
+            return (parameters, Some(lender), None);
+        }
+        if self.is_promoted_unsized_method(item)
+            && let Some(&first_ty) = types.as_slice().first()
+            && let Some((Access::Shared, pointee)) = self.cx.as_reference(first_ty)
+            && let Some(Parameter::Receiver { name, .. }) = function.parameters().get(0)
+            && function.parameters().len() == self.written_count(types.as_slice())
+        {
+            let first_name = self.cx.names().len();
+            let (param0, ref_expr) = self.unnamed(name.span(), first_ty, false);
+            let deref = self.pointee(ref_expr, pointee);
+            let unwrap = Statement::Let {
+                pattern: self.bind_name(name, pointee),
+                written: None,
+                value: Some(deref),
+                otherwise: None,
+            };
+            let mut patterns = SmallVec::new();
+            patterns.push((0, param0));
+            for index in 1..types.len() {
+                let pattern = match function.parameters().get(index) {
+                    Some(source) => self.parameter(source, types.as_slice()[index], first_name),
+                    None => self.unnamed(Span::new(0, 0), types.as_slice()[index], false).0,
+                };
+                patterns.push((checked::to_u32(index), pattern));
+            }
+            return (self.cx.add_subpatterns(patterns.as_slice()), None, Some(unwrap));
         }
         (
             self.parameters(function.parameters(), types.as_slice()),
             None,
+            None,
+        )
+    }
+
+    fn is_promoted_unsized_method(&self, item: &Item) -> bool {
+        let ItemKind::Function(sig) = item.kind() else {
+            return false;
+        };
+        let Owner::Impl(owner) = sig.owner() else {
+            return false;
+        };
+        matches!(
+            self.cx.items().find(owner).map(|it| it.kind()),
+            Some(ItemKind::Impl(it)) if it.implements().is_some() && it.unsized_trait().is_some()
         )
     }
 

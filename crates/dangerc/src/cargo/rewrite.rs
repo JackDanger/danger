@@ -742,6 +742,9 @@ impl Rewriter<'_> {
         if is_attribute_start(tokens, index) {
             return self.attributed(tokens, index, imports, folder, depth);
         }
+        if let Some(last) = self.proc_macro_item_end(tokens, index) {
+            return Ok(Step::Replace { first: index, last, text: String::new() });
+        }
         if tokens.kind(index) == Some(Kind::Ident) || tokens.is_path_separator(index) {
             if let Some((segments, after)) = tokens.path(index) {
                 let is_keyword = segments.len() == 1 && KEYWORDS.contains(&segments[0]);
@@ -752,6 +755,38 @@ impl Rewriter<'_> {
             }
         }
         Ok(Step::Continue(index + 1))
+    }
+
+    /// If `index` starts an `extern crate <pm>;` or `[pub] use [::]<pm>(::...)?;` referencing a
+    /// direct proc-macro dependency, returns the index of its closing `;` so it can be stripped
+    /// after host-side macro expansion.
+    fn proc_macro_item_end(&self, tokens: &Tokens, index: usize) -> Option<usize> {
+        let mut at = index;
+        if tokens.is_ident(at, "pub") {
+            at += 1;
+            if tokens.kind(at) == Some(Kind::Open(b'(')) {
+                at = tokens.partner[at] + 1;
+            }
+        }
+        if tokens.is_ident(at, "extern") && tokens.is_ident(at + 1, "crate") && tokens.kind(at + 2) == Some(Kind::Ident) {
+            let name = tokens.spelling(at + 2).trim_start_matches("r#");
+            return self.is_direct_proc_macro(name).then(|| end_of(tokens, at, true)).flatten();
+        }
+        if tokens.is_ident(at, "use") {
+            let mut root = at + 1;
+            if tokens.is_path_separator(root) {
+                root += 2;
+            }
+            if tokens.kind(root) == Some(Kind::Ident) {
+                let name = tokens.spelling(root).trim_start_matches("r#");
+                return self.is_direct_proc_macro(name).then(|| end_of(tokens, at, true)).flatten();
+            }
+        }
+        None
+    }
+
+    fn is_direct_proc_macro(&self, name: &str) -> bool {
+        self.scope.reach.get(name).is_some_and(|entries| entries.iter().any(|(distance, _)| *distance == 0))
     }
 
     fn expand(&mut self, found: &Found, kind: MacroKind, attribute: &str, item: &str) -> Result<Result<String, String>, String> {
@@ -766,6 +801,9 @@ impl Rewriter<'_> {
 
     fn attributed(&mut self, tokens: &Tokens, index: usize, imports: &Imports, folder: &Path, depth: usize) -> Result<Step, String> {
         let after_run = run_end(tokens, index);
+        if let Some(last) = self.proc_macro_item_end(tokens, after_run) {
+            return Ok(Step::Replace { first: index, last, text: String::new() });
+        }
         let Some(last) = item_end(tokens, after_run) else { return Ok(Step::Continue(after_run)) };
         let scope: &Scope = self.scope;
         let cfg = &scope.cfg;
@@ -1167,5 +1205,29 @@ mod tests {
         assert!(rewritten.contains("include!(\"captures.rs\");"), "metavariable-capturing include should be skipped:\n{rewritten}");
 
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn strips_proc_macro_extern_crate_and_use_reexports() {
+        let mut scope = Scope::default();
+        scope.reach.insert("serde_derive".to_string(), vec![(0, "serde_derive-1".to_string())]);
+        scope.reach.insert("serde_core".to_string(), vec![(1, "serde_derive-1".to_string())]);
+        let macros = HashMap::new();
+        let mut expanders = HashMap::new();
+        let mut rewriter = Rewriter { scope: &scope, macros: &macros, expanders: &mut expanders, expansions: 0 };
+
+        let input = r#"#[cfg(feature = "serde_derive")]
+extern crate serde_derive;
+
+#[cfg(feature = "serde_derive")]
+#[cfg_attr(docsrs, doc(cfg(feature = "derive")))]
+pub use serde_derive::{Deserialize, Serialize};
+
+use ::serde_derive::Serialize as _;
+pub use serde_core::{Deserialize, Serialize};
+"#;
+        let rewritten = rewriter.file(input, Path::new(".")).unwrap();
+        assert!(!rewritten.contains("serde_derive"), "proc-macro reference remained:\n{rewritten}");
+        assert!(rewritten.contains("pub use serde_core::{Deserialize, Serialize};"), "normal crate use was stripped:\n{rewritten}");
     }
 }

@@ -31,11 +31,11 @@ use super::slices::{Operand, Unsized};
 use super::steps::{Rest, Step, done};
 use crate::context::Context;
 use crate::{Callee, Error, Expr, ExprKind, Feature};
-use base::{SmallVec, Span};
+use base::{ItemId, SmallVec, Span};
 pub(super) use pointers::dyn_form;
 use pointers::holder_of;
 use resolve::Method;
-use types::{Access, Head, Item, LangItem, Owner, Ty};
+use types::{Access, Head, Item, ItemKind, LangItem, Owner, Ty};
 
 /// A method, with the receiver as it takes it.
 #[derive(Clone, Copy)]
@@ -61,15 +61,34 @@ impl<'src> Checker<'src> {
         requires { HasSite self.old.cx site }
         ensures { Continues self.old.cx self.new.cx result }
     {
-        match self.leaf(source, None) {
+        let hint = self.receiver_hint(site.expected, method.name().as_str());
+        match self.leaf(source, hint) {
             Some(value) => self.method_call(site, source, method, Operand::sized(value)),
             None => self.maybe_unsized(
                 source,
-                None,
+                hint,
                 Unsized::Any,
                 Rest::Receiver(site, source, method),
             ),
         }
+    }
+
+    /// A top-down hint for a method's receiver when the method preserves a type argument (e.g. `Result::map_err`).
+    fn receiver_hint(&mut self, expected: Option<Ty>, name: &str) -> Option<Ty>
+        requires { HasAnyTy self.old.cx expected }
+        ensures { Grows self.old.cx self.new.cx × HasAnyTy self.new.cx result }
+    {
+        if name != "map_err" {
+            return None;
+        }
+        let wanted = expected?;
+        let result_id = self.cx.lang(LangItem::Result)?;
+        if self.cx.head(wanted) != Head::Named(result_id) {
+            return None;
+        }
+        let ok_ty = *self.cx.children(wanted).first()?;
+        let err_ty = self.fresh();
+        Some(self.cx.make(Head::Named(result_id), &[], &[ok_ty, err_ty]))
     }
 
     /// `source` is the receiver as it is written.
@@ -366,6 +385,27 @@ impl<'src> Checker<'src> {
             return done(self.called(site.span, lent));
         }
 
+        if site.arguments.is_empty()
+            && let Some(helper) = self.wide_as_ref_helper(pick.method.item, pick.self_ty)
+            && self.cx.as_reference(self.cx.ty(pick.receiver)).is_some()
+        {
+            let wide = self.pointee(pick.receiver, pick.self_ty);
+            let helper_item = self.cx.item(helper);
+            if let ItemKind::Function(sig) = helper_item.kind() {
+                let mut signature = SmallVec::new();
+                self.add_signature(
+                    site.span,
+                    helper_item,
+                    sig.ty(),
+                    &[],
+                    Some(wide),
+                    &mut signature,
+                );
+                let callee = Callee::Item(helper, self.cx.add_types(&[]));
+                return self.apply(site, callee, signature.as_slice(), Some(wide));
+            }
+        }
+
         let (span, method, owner) = (site.span, pick.method.item, pick.method.signature.owner());
         if let Owner::Trait(trait_id, _) | Owner::Final(trait_id) = owner
             && (self.cx.lang(LangItem::Drop) == Some(trait_id)
@@ -411,6 +451,34 @@ impl<'src> Checker<'src> {
         }
         let callee = Callee::Item(method.id(), self.add_instance(method, types.as_slice()));
         self.apply(site, callee, signature.as_slice(), Some(pick.receiver))
+    }
+
+    fn wide_as_ref_helper(&self, method: &Item, self_ty: Ty) -> Option<ItemId>
+        requires { HasTy self.now.cx self_ty }
+    {
+        if method.name() != "as_ref" {
+            return None;
+        }
+        let ItemKind::Function(sig) = method.kind() else {
+            return None;
+        };
+        let trait_id = sig.owner().enclosing_trait()?;
+        let as_path = ItemId::root("std").child("fs").child("arguments").child("AsPath");
+        let as_os_str = ItemId::root("std").child("ffi").child("os_string").child("AsOsStr");
+        let as_slice = ItemId::root("core").child("convert").child("references").child("AsSlice");
+        let ref_os_str = ItemId::root("std").child("ffi").child("os_string").child("RefOsStr");
+        let helper = if trait_id == as_path && self.lang_of(self_ty) == Some(LangItem::RefStr) {
+            ItemId::root("std").child("path").child("__str_as_path")
+        } else if trait_id == as_path && self.cx.head(self_ty) == Head::Named(ref_os_str) {
+            ItemId::root("std").child("path").child("__os_str_as_path")
+        } else if trait_id == as_os_str && self.lang_of(self_ty) == Some(LangItem::RefStr) {
+            ItemId::root("std").child("ffi").child("os_string").child("__str_as_os_str")
+        } else if trait_id == as_slice && self.lang_of(self_ty) == Some(LangItem::RefStr) {
+            ItemId::root("core").child("convert").child("references").child("__str_as_bytes")
+        } else {
+            return None;
+        };
+        self.cx.items().find_known(helper).map(|_| helper)
     }
 
     fn expect_own_impl(&mut self, span: Span, pick: Pick<'src>, types: &[Ty])

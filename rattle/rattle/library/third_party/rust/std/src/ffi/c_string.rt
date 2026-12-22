@@ -10,18 +10,24 @@ use core::option::ToTarget;
 use core::slice::{self, words::find_byte};
 use core::str::{Utf8Error, from_utf8};
 use crate::borrow::{Borrow, Cow, CowStr, IntoOwned, Like, Reference};
+use crate::boxed::{Box, BoxSlice};
 use crate::error::Error;
 use crate::fmt::{self, Debug, Display, Formatter};
 use crate::intrinsics;
+use crate::rc::Rc;
 use crate::string::String;
+use crate::sync::Arc;
 use crate::vec::Vec;
 use crate::write;
 
 /// Like `str`, this isn't a type.
 #[ref_form(RefCStr)]
+#[form_in(Arc, ArcCStr)]
 #[form_in(AsMut, AsMutCStr)]
 #[form_in(AsRef, AsCStr)]
+#[form_in(Box, BoxCStr)]
 #[form_in(Cow, CowCStr)]
+#[form_in(Rc, RcCStr)]
 pub enum CStr {}
 
 /// `&'a mut CStr`
@@ -689,3 +695,194 @@ impl Error for IntoStringError {
         Some(&self.error)
     }
 }
+
+// ---- `Box<CStr>`, `Arc<CStr>`, `Rc<CStr>`
+
+#[derive(Drop, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoxCStr {
+    bytes: BoxSlice<u8>,
+    ghost is_terminated: { specs.c_strings.IsTerminated bytes },
+}
+
+impl Model for BoxCStr {
+    ghost Value = { List ℕ };
+    ghost BoxCStr = { λ bytes. bytes };
+}
+
+impl CString {
+    pub fn into_boxed_c_str(self) -> BoxCStr
+        ensures { result ≡ self }
+    {
+        BoxCStr {
+            bytes: self.bytes.into_boxed_slice(),
+        }
+    }
+}
+
+impl BoxCStr {
+    pub fn into_c_string(self) -> CString
+        ensures { result ≡ self }
+    {
+        CString {
+            bytes: self.bytes.into_vec(),
+        }
+    }
+
+    #[inline]
+    pub fn as_c_str(&self) -> RefCStr<'_>
+        ensures { result.now ≡ self.now }
+    {
+        RefCStr { bytes: self.bytes.as_ref() }
+    }
+
+    #[inline]
+    fn bytes(&self) -> &[u8] {
+        self.bytes.as_ref()
+    }
+}
+
+impl Clone for BoxCStr {
+    fn clone(&self) -> BoxCStr {
+        BoxCStr::from(self.as_c_str())
+    }
+}
+
+impl Debug for BoxCStr {
+    fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+        Debug::fmt(&self.as_c_str(), f)
+    }
+}
+
+impl AsCStr for BoxCStr {
+    #[inline]
+    fn as_ref(&self) -> RefCStr<'_> {
+        self.as_c_str()
+    }
+}
+
+impl<'a> DerefUnsized<'a> for BoxCStr {
+    type Ref = RefCStr<'a>;
+
+    #[inline]
+    fn deref(&'a self) -> RefCStr<'a> {
+        self.as_c_str()
+    }
+}
+
+impl<'a> ToTarget for &'a BoxCStr {
+    type Target = RefCStr<'a>;
+
+    #[inline]
+    fn to_target(it: &'a BoxCStr) -> RefCStr<'a> {
+        it.as_c_str()
+    }
+}
+
+impl<'q> Borrow<RefCStr<'q>> for BoxCStr {
+    #[inline]
+    fn borrow<'a>(&'a self) -> RefCStr<'a>
+    where
+        RefCStr<'q>: 'a,
+    {
+        self.as_c_str()
+    }
+}
+
+impl From<RefCStr<'_>> for BoxCStr {
+    fn from(s: RefCStr<'_>) -> BoxCStr {
+        s.to_owned().into_boxed_c_str()
+    }
+}
+
+impl From<CString> for BoxCStr {
+    fn from(s: CString) -> BoxCStr {
+        s.into_boxed_c_str()
+    }
+}
+
+impl From<BoxCStr> for CString {
+    fn from(boxed: BoxCStr) -> CString {
+        boxed.into_c_string()
+    }
+}
+
+macro_rules! shared_c_str {
+    ($Shared:ident $Pointer:ident) => {
+        #[derive(Drop, PartialEq, Eq, PartialOrd, Ord, Hash)]
+        pub struct $Shared($Pointer<BoxCStr>);
+
+        impl $Shared {
+            #[inline]
+            pub fn as_c_str(&self) -> RefCStr<'_> {
+                self.0.as_ref().as_c_str()
+            }
+
+            pub fn strong_count(this: &Self) -> usize {
+                $Pointer::strong_count(&this.0)
+            }
+
+            pub fn ptr_eq(this: &Self, other: &Self) -> bool {
+                $Pointer::ptr_eq(&this.0, &other.0)
+            }
+        }
+
+        impl Clone for $Shared {
+            fn clone(&self) -> Self {
+                $Shared(self.0.clone())
+            }
+        }
+
+        impl Debug for $Shared {
+            fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
+                Debug::fmt(&self.as_c_str(), f)
+            }
+        }
+
+        impl AsCStr for $Shared {
+            #[inline]
+            fn as_ref(&self) -> RefCStr<'_> {
+                self.as_c_str()
+            }
+        }
+
+        impl<'a> DerefUnsized<'a> for $Shared {
+            type Ref = RefCStr<'a>;
+
+            #[inline]
+            fn deref(&'a self) -> RefCStr<'a> {
+                self.as_c_str()
+            }
+        }
+
+        impl<'q> Borrow<RefCStr<'q>> for $Shared {
+            #[inline]
+            fn borrow<'a>(&'a self) -> RefCStr<'a>
+            where
+                RefCStr<'q>: 'a,
+            {
+                self.as_c_str()
+            }
+        }
+
+        impl From<RefCStr<'_>> for $Shared {
+            fn from(s: RefCStr<'_>) -> Self {
+                $Shared($Pointer::new(BoxCStr::from(s)))
+            }
+        }
+
+        impl From<CString> for $Shared {
+            fn from(s: CString) -> Self {
+                $Shared($Pointer::new(s.into_boxed_c_str()))
+            }
+        }
+
+        impl From<BoxCStr> for $Shared {
+            fn from(boxed: BoxCStr) -> Self {
+                $Shared($Pointer::new(boxed))
+            }
+        }
+    };
+}
+
+shared_c_str!(ArcCStr Arc);
+shared_c_str!(RcCStr Rc);
