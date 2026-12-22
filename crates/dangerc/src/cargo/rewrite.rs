@@ -684,77 +684,11 @@ fn eval_match_arm_cfgs(text: &str, cfg: &Cfg) -> String {
         return text.to_string();
     };
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
-    let mut i = 0;
-    while i + 3 < tokens.len() {
-        if tokens.is_punct(i, b'#') && tokens.kind(i + 1) == Some(Kind::Open(b'[')) {
-            let close = tokens.partner[i + 1];
-            if tokens.is_ident(i + 2, "cfg")
-                && tokens.kind(i + 3) == Some(Kind::Open(b'('))
-                && tokens.partner[i + 3] + 1 == close
-            {
-                let open_cfg = i + 3;
-                let close_cfg = tokens.partner[open_cfg];
-                // Check if what follows `#[cfg(...)]` is a match arm (`... => ...`).
-                let mut j = close + 1;
-                let mut saw_arrow = false;
-                while j < tokens.len() {
-                    if tokens.is_punct(j, b'=') && tokens.is_punct(j + 1, b'>') {
-                        saw_arrow = true;
-                        break;
-                    }
-                    if matches!(tokens.kind(j), Some(Kind::Open(_))) {
-                        j = tokens.partner[j] + 1;
-                        continue;
-                    }
-                    if tokens.is_punct(j, b';') || tokens.is_punct(j, b',') || tokens.is_punct(j, b'}') {
-                        break;
-                    }
-                    j += 1;
-                }
-                if saw_arrow {
-                    if let Ok(holds) = cfg.holds(&tokens, open_cfg + 1, close_cfg) {
-                        if holds {
-                            // Strip just the `#[cfg(...)]` attribute.
-                            edits.push((tokens.list[i].start, tokens.list[close].end, String::new()));
-                        } else {
-                            // Drop the whole match arm through its trailing comma (or block).
-                            let mut end = j + 2;
-                            if end < tokens.len() && tokens.kind(end) == Some(Kind::Open(b'{')) {
-                                end = tokens.partner[end] + 1;
-                                if end < tokens.len() && tokens.is_punct(end, b',') {
-                                    end += 1;
-                                }
-                            } else {
-                                while end < tokens.len() {
-                                    if matches!(tokens.kind(end), Some(Kind::Open(_))) {
-                                        end = tokens.partner[end] + 1;
-                                        continue;
-                                    }
-                                    if tokens.is_punct(end, b',') {
-                                        end += 1;
-                                        break;
-                                    }
-                                    if tokens.is_punct(end, b'}') {
-                                        break;
-                                    }
-                                    end += 1;
-                                }
-                            }
-                            edits.push((tokens.list[i].start, tokens.list[end.saturating_sub(1)].end, String::new()));
-                        }
-                        i = close + 1;
-                        continue;
-                    }
-                }
-            }
-            i = close + 1;
-            continue;
-        }
-        i += 1;
-    }
+    scan_match_cfgs(&tokens, 0, tokens.len(), cfg, &mut edits);
     if edits.is_empty() {
         return text.to_string();
     }
+    edits.sort_by_key(|&(start, _, _)| start);
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
     for (start, end, replacement) in edits {
@@ -767,6 +701,140 @@ fn eval_match_arm_cfgs(text: &str, cfg: &Cfg) -> String {
     }
     out.push_str(&text[cursor..]);
     out
+}
+
+fn scan_match_cfgs(
+    tokens: &Tokens<'_>,
+    start: usize,
+    end: usize,
+    cfg: &Cfg,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let mut i = start;
+    while i < end {
+        if tokens.is_ident(i, "match") {
+            let mut k = i + 1;
+            let mut body_open = None;
+            while k < end {
+                match tokens.kind(k) {
+                    Some(Kind::Open(b'{')) => {
+                        body_open = Some(k);
+                        break;
+                    }
+                    Some(Kind::Open(_)) => {
+                        k = tokens.partner[k] + 1;
+                        continue;
+                    }
+                    _ if tokens.is_punct(k, b';') => break,
+                    _ => k += 1,
+                }
+            }
+            if let Some(open) = body_open {
+                let close = tokens.partner[open].min(end);
+                scan_match_cfgs(tokens, i + 1, open, cfg, edits);
+                scan_match_body(tokens, open + 1, close, cfg, edits);
+                i = close + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+}
+
+fn scan_match_body(
+    tokens: &Tokens<'_>,
+    start: usize,
+    end: usize,
+    cfg: &Cfg,
+    edits: &mut Vec<(usize, usize, String)>,
+) {
+    let mut i = start;
+    while i < end {
+        let arm_start = i;
+        let mut cfg_attrs: Vec<(usize, usize, usize, usize)> = Vec::new();
+        while i + 1 < end && tokens.is_punct(i, b'#') && tokens.kind(i + 1) == Some(Kind::Open(b'[')) {
+            let attr_close = tokens.partner[i + 1];
+            if i + 3 < attr_close
+                && tokens.is_ident(i + 2, "cfg")
+                && tokens.kind(i + 3) == Some(Kind::Open(b'('))
+                && tokens.partner[i + 3] + 1 == attr_close
+            {
+                cfg_attrs.push((i, attr_close, i + 3, tokens.partner[i + 3]));
+            }
+            i = attr_close + 1;
+        }
+        // Find `=>` at top level of this match body.
+        let mut j = i;
+        let mut arrow = None;
+        while j + 1 < end {
+            if tokens.is_punct(j, b'=') && tokens.is_punct(j + 1, b'>') {
+                arrow = Some(j);
+                break;
+            }
+            if matches!(tokens.kind(j), Some(Kind::Open(_))) {
+                j = tokens.partner[j] + 1;
+                continue;
+            }
+            if tokens.is_punct(j, b',') || tokens.is_punct(j, b';') {
+                break;
+            }
+            j += 1;
+        }
+        let Some(arrow_pos) = arrow else {
+            break;
+        };
+        let body_start = arrow_pos + 2;
+        let mut arm_end = body_start;
+        if arm_end < end && tokens.kind(arm_end) == Some(Kind::Open(b'{')) {
+            arm_end = tokens.partner[arm_end] + 1;
+            if arm_end < end && tokens.is_punct(arm_end, b',') {
+                arm_end += 1;
+            }
+        } else {
+            while arm_end < end {
+                if matches!(tokens.kind(arm_end), Some(Kind::Open(_))) {
+                    arm_end = tokens.partner[arm_end] + 1;
+                    continue;
+                }
+                if tokens.is_punct(arm_end, b',') {
+                    arm_end += 1;
+                    break;
+                }
+                arm_end += 1;
+            }
+        }
+        let mut drop_arm = false;
+        let mut eval_ok = true;
+        for &(_, _, open_cfg, close_cfg) in &cfg_attrs {
+            match cfg.holds(tokens, open_cfg + 1, close_cfg) {
+                Ok(true) => {}
+                Ok(false) => {
+                    drop_arm = true;
+                    break;
+                }
+                Err(_) => {
+                    eval_ok = false;
+                    break;
+                }
+            }
+        }
+        if eval_ok && !cfg_attrs.is_empty() {
+            if drop_arm {
+                edits.push((
+                    tokens.list[arm_start].start,
+                    tokens.list[arm_end.saturating_sub(1)].end,
+                    String::new(),
+                ));
+                i = arm_end;
+                continue;
+            }
+            for &(attr_start, attr_close, _, _) in &cfg_attrs {
+                edits.push((tokens.list[attr_start].start, tokens.list[attr_close].end, String::new()));
+            }
+        }
+        scan_match_cfgs(tokens, body_start, arm_end, cfg, edits);
+        i = arm_end;
+    }
 }
 
 pub struct Rewriter<'a> {
