@@ -837,6 +837,26 @@ impl<'src> Checker<'src> {
             return self.cast_from_dyn_ptr(span, operand, from_mut, object, to);
         }
 
+        if let Some((to_mut, _)) = self.cx.as_dyn_ptr(to) {
+            if let Some((access, pointee)) = self.cx.as_reference(from)
+                && (!to_mut || access == Access::Unique)
+            {
+                let place = self.pointee(operand, pointee);
+                let ptr_ty = self.cx.make(Head::Pointer { is_mutable: to_mut }, &[], &[pointee]);
+                let thin = self.cx.add(ExprKind::Address(place), ptr_ty, span);
+                return self.from_sized(thin, to);
+            }
+            if let Some((from_mut, pointee)) = self.cx.as_pointer(from) {
+                let thin = if from_mut != to_mut {
+                    let ptr_ty = self.cx.make(Head::Pointer { is_mutable: to_mut }, &[], &[pointee]);
+                    self.cx.add(ExprKind::Cast(operand), ptr_ty, span)
+                } else {
+                    operand
+                };
+                return self.from_sized(thin, to);
+            }
+        }
+
         None
     }
 
@@ -978,12 +998,27 @@ impl<'src> Checker<'src> {
         ensures { Grows self.old.cx self.new.cx × IfSome result (HasExpr self.new.cx) }
     {
         if let Some((to_mut, target)) = self.cx.as_dyn_ptr(to) {
-            self.expect(span, object, target);
-            return match (from_mut, to_mut) {
-                (false, false) | (true, true) => Some(operand),
-                (false, true) => self.call_core_ptr(span, "__dyn_ptr_cast_mut", &[target], operand, to),
-                (true, false) => self.call_core_ptr(span, "__dyn_ptr_from_mut_ptr", &[target], operand, to),
+            let converted = match (from_mut, to_mut) {
+                (false, false) | (true, true) => operand,
+                (false, true) => {
+                    let ptr_id = base::ItemId::root("core").child("ptr").child("MutDynPtr");
+                    self.cx.items().find_known(ptr_id)?;
+                    let ptr_ty = self.cx.make(Head::Named(ptr_id), &[], &[object]);
+                    self.call_core_ptr(span, "__dyn_ptr_cast_mut", &[object], operand, ptr_ty)?
+                }
+                (true, false) => {
+                    let ptr_id = base::ItemId::root("core").child("ptr").child("ConstDynPtr");
+                    self.cx.items().find_known(ptr_id)?;
+                    let ptr_ty = self.cx.make(Head::Named(ptr_id), &[], &[object]);
+                    self.call_core_ptr(span, "__dyn_ptr_from_mut_ptr", &[object], operand, ptr_ty)?
+                }
             };
+            if let Some(narrowed) = self.narrowed(object, target) {
+                self.expect(span, narrowed, target);
+                return Some(self.cx.add(ExprKind::Cast(converted), to, span));
+            }
+            self.expect(span, object, target);
+            return Some(converted);
         }
         if self.cx.as_custom_dst_ptr(to).is_some() {
             let from_ty = self.cx.ty(operand);
