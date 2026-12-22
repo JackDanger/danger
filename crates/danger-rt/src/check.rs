@@ -15,7 +15,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Mutex;
 use std::time::Instant;
 
-use crate::oracle::Oracle;
+use crate::oracle::{Oracle, StepLimit, STEP_FUEL};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Status {
@@ -303,6 +303,7 @@ enum Verdict {
     Pass,
     Fail,
     Incomplete,
+    StepLimit,
     Storage,
     NotRobust,
 }
@@ -337,6 +338,11 @@ pub fn check<M: Model>(name: &str, options: Options) {
             2,
             "Nothing failed in the states explored, but not every state was. Raise the bound with `--max-states N`, or shrink the values in the file's `model { .. }` block.",
         ),
+        Verdict::StepLimit => (
+            "INCOMPLETE, local step limit reached",
+            2,
+            "No verdict. Check for a long local loop or reduce the work between interleaving points.",
+        ),
         Verdict::Storage => (
             "INCOMPLETE, state storage unavailable",
             2,
@@ -361,10 +367,9 @@ fn replay_diverged() -> ! {
     std::process::exit(70)
 }
 
-/// A step that panicked: the message and the nondeterministic choices that led to it.
-struct StepPanic {
-    message: String,
-    choices: Vec<usize>,
+enum StepError {
+    Panic { message: String, choices: Vec<usize> },
+    StepLimit,
 }
 
 enum Step<S> {
@@ -376,15 +381,16 @@ enum Step<S> {
 /// may branch more ways than can be kept in memory at once.
 fn successors<M: Model>(
     state: &M::State, pid: usize,
-) -> impl Iterator<Item = Result<Step<M::State>, StepPanic>> + '_ {
+) -> impl Iterator<Item = Result<Step<M::State>, StepError>> + '_ {
     let mut prefix = Some(Vec::new());
     std::iter::from_fn(move || {
         let mut oracle = Oracle::new(prefix.take()?);
         let mut successor = state.clone();
         Some(match catch_unwind(AssertUnwindSafe(|| M::step(&mut successor, pid, &mut oracle))) {
+            Err(payload) if payload.is::<StepLimit>() => Err(StepError::StepLimit),
             Err(_) => {
                 let message = PANIC_MESSAGE.lock().unwrap().take().unwrap_or_default();
-                Err(StepPanic { message, choices: oracle.choices_made().to_vec() })
+                Err(StepError::Panic { message, choices: oracle.choices_made().to_vec() })
             }
             Ok(Status::Ran) => {
                 let sender = match oracle.received_from {
@@ -627,7 +633,12 @@ impl<M: Model> Explorer<M> {
                             if status == Status::BlockedOnLock { waiting_on_lock.push(pid); }
                             break;
                         }
-                        Err(StepPanic { message, choices }) => {
+                        Err(StepError::StepLimit) => {
+                            println!("stopped after {} states, {} at {} exceeded {STEP_FUEL} local transitions in one step",
+                                self.history.len(), M::process_name(pid), M::location(&state, pid));
+                            return Ok(Verdict::StepLimit);
+                        }
+                        Err(StepError::Panic { message, choices }) => {
                             let overflow = is_overflow(&message);
                             let kind = if overflow { "OVERFLOW" } else { "ASSERTION FAILED" };
                             println!("\n{kind} in {} at {}:\n  {message}", M::process_name(pid), M::location(&state, pid));

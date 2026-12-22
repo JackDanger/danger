@@ -110,6 +110,18 @@ identifies the parent, process and ordinal of the nondeterministic choice
 path. The checker reconstructs evicted states from those steps. As with
 trace replay, a step must depend only on its state and oracle choices.
 
+The local checker visits `choose(lo..hi)` in increasing order. When the
+range is wider than `usize::MAX`, it first chooses between adjacent halves
+and repeats until the remaining width fits a single choice. The search
+can still be large. Use `--max-states` to limit distinct states.
+
+Each local step also has a separate budget of 1,000,000 local transitions.
+Exceeding it reports `INCOMPLETE` with a null JSON verdict, even when a
+test expects an assertion. Check for a long loop between interleaving
+points. [LocalOracle.antt](../proofs/src/LocalOracle.antt) proves that
+splitting preserves the ordered choices and that exhausting the step
+budget yields no verdict.
+
 A hash selects a bucket. For every matching fingerprint, the checker
 compares the full state with `Eq`, reconstructing it if necessary. A
 collision costs another comparison. Models must obey Rust's `Hash` and
