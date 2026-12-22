@@ -482,7 +482,7 @@ fn base64(bytes: &[u8]) -> String {
     text
 }
 
-const UNIT_CACHE_VERSION: &str = "v7";
+const UNIT_CACHE_VERSION: &str = "v8";
 static CACHE_TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 struct UnitHasher(u128);
@@ -594,16 +594,18 @@ fn link_or_copy_dir(from: &Path, to: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn read_unit_cache_meta(cache_entry: &Path) -> Option<usize> {
+fn read_unit_cache_meta(cache_entry: &Path) -> Option<(usize, bool)> {
     if !cache_entry.join("unit").is_dir() {
         return None;
     }
     let text = std::fs::read_to_string(cache_entry.join(".meta")).ok()?;
-    text.lines()
-        .find_map(|line| line.strip_prefix("expansions=")?.trim().parse::<usize>().ok())
+    let mut lines = text.lines();
+    let expansions = lines.next()?.strip_prefix("expansions=")?.parse().ok()?;
+    let rewritten = lines.next()?.strip_prefix("rewritten=")?.parse().ok()?;
+    Some((expansions, rewritten))
 }
 
-fn save_unit_cache(cache_root: &Path, cache_entry: &Path, unit_dir: &Path, expansions: usize) -> Result<(), String> {
+fn save_unit_cache(cache_root: &Path, cache_entry: &Path, unit_dir: &Path, expansions: usize, rewritten: bool) -> Result<(), String> {
     std::fs::create_dir_all(cache_root).map_err(|e| format!("cannot create {}: {e}", cache_root.display()))?;
     let unique = CACHE_TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = cache_root.join(format!(".tmp-{}-{unique}", std::process::id()));
@@ -612,7 +614,7 @@ fn save_unit_cache(cache_root: &Path, cache_entry: &Path, unit_dir: &Path, expan
     }
     let result = (|| -> Result<(), String> {
         link_or_copy_dir(unit_dir, &tmp.join("unit"))?;
-        std::fs::write(tmp.join(".meta"), format!("expansions={expansions}\n"))
+        std::fs::write(tmp.join(".meta"), format!("expansions={expansions}\nrewritten={rewritten}\n"))
             .map_err(|e| format!("cannot write {}: {e}", tmp.join(".meta").display()))?;
         match std::fs::rename(&tmp, cache_entry) {
             Ok(()) => Ok(()),
@@ -1241,15 +1243,15 @@ fn prepare_units(
             None
         };
 
-        if let Some(cached_expansions) = cache_entry.as_deref().and_then(read_unit_cache_meta) {
+        if let Some((cached_expansions, rewritten)) = cache_entry.as_deref().and_then(read_unit_cache_meta) {
             if copy.exists() {
                 let _ = std::fs::remove_dir_all(&copy);
             }
             link_or_copy_dir(&cache_entry.as_ref().unwrap().join("unit"), &copy)?;
             expansions += cached_expansions;
-            if cached_expansions > 0 {
-                unit_rewrote_any = true;
-            }
+            // include! and type-form rewrites need staging even when
+            // no procedural macro ran.
+            unit_rewrote_any = rewritten;
             stats.cached += 1;
         } else {
             if immutable && cache_enabled {
@@ -1299,7 +1301,7 @@ fn prepare_units(
 
             if clean {
                 if let Some(entry) = &cache_entry {
-                    save_unit_cache(&cache_root, entry, &copy, unit_expansions)?;
+                    save_unit_cache(&cache_root, entry, &copy, unit_expansions, unit_rewrote_any)?;
                 }
             }
         }

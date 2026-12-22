@@ -9,24 +9,29 @@ fn danger_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_danger"))
 }
 
-fn temp_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!(
-        "danger-inc-test-{label}-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+fn temp_dir() -> PathBuf {
+    // Leave room for the daemon's socket name on both Linux and macOS.
+    loop {
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("di{}-{id}", std::process::id()));
+        match fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => panic!("cannot create {}: {e}", dir.display()),
+        }
+    }
 }
 
 fn has_local_rattle_toolchain() -> bool {
+    if std::env::var("DANGER_BUILD_HOST").is_ok_and(|host| !host.trim().is_empty()) {
+        return false;
+    }
     let out = Command::new(danger_bin())
         .args(["doctor", "--json"])
         .output();
     let Ok(out) = out else { return false };
     let text = String::from_utf8_lossy(&out.stdout);
-    text.contains("\"name\":\"Rattle\"") && text.contains("\"status\":\"ok\"")
+    text.contains(r#""name":"Rattle","status":"configured""#)
 }
 
 fn shared_mir_cache() -> PathBuf {
@@ -42,6 +47,7 @@ fn run_danger(args: &[&str], cwd: &Path, target_dir: &Path, extra_env: &[(&str, 
         .current_dir(cwd)
         .env("DANGER_TARGET_DIR", target_dir)
         .env("MIR_CACHE", shared_mir_cache())
+        .env_remove("DANGER_NO_DAEMON")
         .env("DANGER_DAEMON_IDLE_SECS", "30");
     for (k, v) in extra_env {
         cmd.env(k, v);
@@ -51,8 +57,8 @@ fn run_danger(args: &[&str], cwd: &Path, target_dir: &Path, extra_env: &[(&str, 
 
 #[test]
 fn daemon_help_and_status_succeed() {
-    let dir = temp_dir("cli");
-    let target = dir.join("target");
+    let dir = temp_dir();
+    let target = dir.join("t");
     let help = run_danger(&["daemon", "--help"], &dir, &target, &[]);
     assert!(help.status.success(), "stderr: {}", String::from_utf8_lossy(&help.stderr));
     let stdout = String::from_utf8_lossy(&help.stdout);
@@ -71,9 +77,9 @@ fn incremental_cargo_edit_error_recovery_and_features() {
     if !cfg!(unix) || !has_local_rattle_toolchain() {
         return;
     }
-    let dir = temp_dir("cargo");
+    let dir = temp_dir();
     let pkg = dir.join("app");
-    let target = dir.join("target");
+    let target = dir.join("t");
     fs::create_dir_all(pkg.join("src")).unwrap();
     fs::write(
         pkg.join("Cargo.toml"),
@@ -94,6 +100,20 @@ fn incremental_cargo_edit_error_recovery_and_features() {
     let bin1 = PathBuf::from(String::from_utf8_lossy(&out1.stdout).lines().last().unwrap().trim());
     let run1 = Command::new(&bin1).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&run1.stdout).trim(), "base:v1");
+
+    let status = run_danger(&["daemon", "status"], &pkg, &target, &[]);
+    let running = String::from_utf8_lossy(&status.stdout);
+    assert!(running.contains("pid=") && running.contains("cargo:app"), "{running}");
+    // These sessions share a public output path. Returning to the original
+    // configuration must restore its own image after an alternate build.
+    for (features, expected) in [(vec!["--features", "alt"], "alt:v1"), (vec![], "base:v1")] {
+        let mut args = vec!["build", "--backend", "rattle", "--unproved"];
+        args.extend(features);
+        let out = run_danger(&args, &pkg, &target, &[]);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        let run = Command::new(String::from_utf8_lossy(&out.stdout).trim()).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&run.stdout).trim(), expected);
+    }
 
     // 2. Edit main.rs -> incremental rebuild produces new output
     fs::write(
@@ -143,8 +163,8 @@ fn incremental_standalone_rs_edits() {
     if !cfg!(unix) || !has_local_rattle_toolchain() {
         return;
     }
-    let dir = temp_dir("standalone");
-    let target = dir.join("target");
+    let dir = temp_dir();
+    let target = dir.join("t");
     let rs = dir.join("prog.rs");
     fs::write(&rs, "fn main() { println!(\"standalone=1\"); }\n").unwrap();
 
@@ -167,9 +187,211 @@ fn incremental_standalone_rs_edits() {
         &[],
     );
     assert!(out2.status.success(), "standalone 2 failed:\n{}", String::from_utf8_lossy(&out2.stderr));
+    let status = run_danger(&["daemon", "status"], &dir, &target, &[]);
+    let running = String::from_utf8_lossy(&status.stdout);
+    assert!(running.contains("pid=") && running.contains("file:prog"), "{running}");
     let run2 = Command::new(&bin).output().unwrap();
     assert_eq!(String::from_utf8_lossy(&run2.stdout).trim(), "standalone=2");
 
     let _ = run_danger(&["daemon", "stop"], &dir, &target, &[]);
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Exercise the real Cargo planner without a checkout of the Rattle compiler.
+/// The stub records the source and arguments it actually receives. It never
+/// supplies a verdict or interprets the source.
+#[cfg(unix)]
+mod plan {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    const RATTLE: &str = r#"#!/bin/sh
+set -eu
+action=$1
+shift
+root=
+flags=
+incremental=
+while test $# -gt 0; do
+  case "$1" in
+    --output) shift; out=$1 ;;
+    --codegen-output|--export-output) shift; echo built > "$1" ;;
+    --incremental) incremental=1 ;;
+    --env|--feature|--cfg) shift; flags="$flags $1" ;;
+    std=*) std=${1#*=} ;;
+    sample=*) root=${1#*=}; root=${root%%,*} ;;
+  esac
+  shift
+done
+if test "$action" != build; then
+  echo built > "$out"
+  exit 0
+fi
+while :; do
+  if test -z "${SKIP_OUTPUT:-}"; then
+    { echo "$std"; echo "$flags"; cat "$root"; } > "$out"
+    chmod +x "$out"
+  fi
+  test -n "$incremental" || exit 0
+  echo ok
+  read -r line || exit 0
+done
+"#;
+
+    struct Project(PathBuf);
+    impl Project {
+        fn new() -> Self {
+            let p = Self(temp_dir());
+            p.write("tools/rattle", RATTLE);
+            fs::set_permissions(p.0.join("tools/rattle"), fs::Permissions::from_mode(0o755)).unwrap();
+            // An installed kit can have a manifest without covering edits to
+            // individual compiler or library files.
+            p.write("tools/manifest.txt", "installed");
+            for name in ["core", "os", "access", "heap", "global", "alloc", "std"] {
+                p.write(&format!("tools/sources/library/{name}/src/lib.rt"), "// stub");
+            }
+            p.write("app/Cargo.toml", "[workspace]\n[package]\nname='sample'\nversion='0.1.0'\nedition='2021'\n[features]\nalt=[]\n");
+            p.write("app/src/main.rs", "fn main() {}");
+            p
+        }
+
+        fn write(&self, file: &str, body: &str) {
+            let path = self.0.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, body).unwrap();
+        }
+
+        fn cmd(&self) -> Command {
+            let mut cmd = Command::new(danger_bin());
+            cmd.current_dir(self.0.join("app"))
+                .env_remove("DANGER_BUILD_HOST").env_remove("DANGER_TOOLCHAIN")
+                .env("DANGER_HOME", Path::new(env!("CARGO_MANIFEST_DIR")).join("../.."))
+                .env("DANGER_TARGET_DIR", self.0.join("t"))
+                .env("CARGO_NET_OFFLINE", "true")
+                .env("MIR_CACHE", self.0.join("mir"))
+                .env("RATTLE", self.0.join("tools/rattle"))
+                .env("RATTLE_SOURCES", self.0.join("tools/sources"))
+                .env("DANGER_NO_DAEMON", "1")
+                .args(["build", "--backend", "rattle", "--unproved", "--verbose"]);
+            cmd
+        }
+
+        fn build(&self, args: &[&str]) -> (String, String) {
+            let out = self.cmd().args(args).output().unwrap();
+            let stderr = String::from_utf8(out.stderr).unwrap();
+            assert!(out.status.success(), "{stderr}");
+            let file = String::from_utf8(out.stdout).unwrap();
+            (fs::read_to_string(file.trim()).unwrap(), stderr)
+        }
+    }
+
+    impl Drop for Project {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn direct_edits_features_and_new_auto_targets_use_the_selected_inputs() {
+        let p = Project::new();
+        p.build(&[]);
+        p.write("app/src/main.rs", "fn main() { let changed = 1; }");
+        let (source, log) = p.build(&[]);
+        assert!(source.contains("changed") && log.contains("fast plan hit"), "{source}\n{log}");
+        let (alt, _) = p.build(&["--features", "alt"]);
+        assert!(alt.contains("sample/alt"), "{alt}");
+        let (default, _) = p.build(&[]);
+        assert!(!default.contains("sample/alt"), "{default}");
+        p.write("app/src/bin/other.rs", "fn main() {}");
+        let out = p.cmd().output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("several binaries"));
+    }
+
+    #[test]
+    fn staged_resources_and_cached_non_macro_rewrites_stay_current() {
+        let p = Project::new();
+        p.build(&[]);
+        p.write("app/src/main.rs", "include!(\"title.inc\");\nfn main() {}");
+        p.write("app/src/title.inc", "const TITLE: &str = \"old\";");
+        assert!(p.build(&[]).0.contains("\"old\""));
+        let path = p.0.join("app/src/title.inc");
+        let time = path.metadata().unwrap().modified().unwrap();
+        p.write("app/src/title.inc", "const TITLE: &str = \"new\";");
+        fs::File::options().write(true).open(&path).unwrap().set_modified(time).unwrap();
+        let (changed, _) = p.build(&[]);
+        assert!(changed.contains("\"new\""), "{changed}");
+        // Force a new plan with a cached unit. include! does not count as a
+        // procedural macro expansion, but the staged file is still required.
+        let manifest = fs::read_to_string(p.0.join("app/Cargo.toml")).unwrap();
+        p.write("app/Cargo.toml", &(manifest + "\n"));
+        let (cached, _) = p.build(&[]);
+        assert!(cached.contains("\"new\"") && !cached.contains("include!"), "{cached}");
+    }
+
+    #[test]
+    fn cargo_rechecks_script_inputs_and_environment() {
+        let p = Project::new();
+        p.write("app/build.rs", r#"fn main() {
+            println!("cargo:rerun-if-changed=label.txt");
+            println!("cargo:rerun-if-env-changed=SAMPLE_FLAG");
+            let label = std::fs::read_to_string("label.txt").unwrap();
+            println!("cargo:rustc-env=LABEL={}-{}", label, std::env::var("SAMPLE_FLAG").unwrap());
+        }"#);
+        for (label, flag) in [("one", "a"), ("two", "a"), ("two", "b")] {
+            p.write("app/label.txt", label);
+            let out = p.cmd().env("SAMPLE_FLAG", flag).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            let file = String::from_utf8(out.stdout).unwrap();
+            let args = fs::read_to_string(file.trim()).unwrap();
+            assert!(args.contains(&format!("LABEL={label}-{flag}")), "{args}");
+        }
+    }
+
+    #[test]
+    fn nested_toolchain_edits_and_incomplete_stdlib_are_not_cache_hits() {
+        let p = Project::new();
+        let nested = "tools/sources/library/alloc/src/vec.rt";
+        p.write(nested, "// v1");
+        let first = p.build(&[]).0;
+        let dir = Path::new(first.lines().next().unwrap()).parent().unwrap();
+        fs::remove_file(dir.join("core.rtc")).unwrap();
+        p.build(&[]);
+        assert!(dir.join("core.rtc").is_file());
+        p.write(nested, "// v2");
+        let second = p.build(&[]).0;
+        assert_ne!(first.lines().next(), second.lines().next());
+        let path = p.0.join("tools/rattle");
+        let time = path.metadata().unwrap().modified().unwrap();
+        p.write("tools/rattle", &RATTLE.replace("echo built", "echo fresh"));
+        fs::File::options().write(true).open(path).unwrap().set_modified(time).unwrap();
+        let third = p.build(&[]).0;
+        assert_ne!(second.lines().next(), third.lines().next());
+    }
+
+    #[test]
+    fn a_zero_exit_without_output_cannot_publish_a_previous_build() {
+        let p = Project::new();
+        p.build(&[]);
+        p.write("app/src/main.rs", "fn main() { let changed = 1; }");
+        let out = p.cmd().env("SKIP_OUTPUT", "1").output().unwrap();
+        assert!(!out.status.success());
+        assert!(String::from_utf8_lossy(&out.stderr).contains("without producing"), "{out:?}");
+    }
+
+    #[test]
+    fn a_daemon_cannot_redirect_a_relative_output_to_its_old_working_directory() {
+        let p = Project::new();
+        p.write("sample.rs", "fn main() {}");
+        for name in ["one", "two"] {
+            let dir = p.0.join(name);
+            fs::create_dir(&dir).unwrap();
+            let out = p.cmd().current_dir(&dir).env_remove("DANGER_NO_DAEMON")
+                .env("DANGER_DAEMON_IDLE_SECS", "5")
+                .args(["--output", "relative"]).arg(p.0.join("sample.rs")).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            assert!(dir.join("relative").is_file());
+        }
+        let _ = run_danger(&["daemon", "stop"], &p.0, &p.0.join("t"), &[]);
+    }
 }

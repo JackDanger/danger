@@ -31,12 +31,14 @@ const STDLIB_CRATES: [(&str, &[&str]); 7] = [
 const STDLIB_LIST: &str = "core,os,access,heap,global,alloc,std";
 const DEFAULT_IDLE_SECS: u64 = 1800;
 
-/// Metadata fingerprint of a file on disk (`mtime_sec`, `mtime_nsec`, `size`).
+/// Include Unix change time and file identity. Replacing a compiler or
+/// restoring the original mtime on an edited manifest must invalidate the plan.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FileStamp {
     pub(crate) mtime_sec: i64,
     pub(crate) mtime_nsec: u32,
     pub(crate) size: u64,
+    identity: (u64, u64, i64, i64),
 }
 
 impl FileStamp {
@@ -49,11 +51,14 @@ impl FileStamp {
             Ok(d) => (d.as_secs() as i64, d.subsec_nanos()),
             Err(e) => (-(e.duration().as_secs() as i64), e.duration().subsec_nanos()),
         };
-        Some(Self {
-            mtime_sec,
-            mtime_nsec,
-            size: meta.len(),
-        })
+        #[cfg(unix)]
+        let identity = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec())
+        };
+        #[cfg(not(unix))]
+        let identity = (0, 0, 0, 0);
+        Some(Self { mtime_sec, mtime_nsec, size: meta.len(), identity })
     }
 
     pub(crate) fn of(path: &Path) -> Option<Self> {
@@ -62,7 +67,8 @@ impl FileStamp {
     }
 
     pub(crate) fn encode(self) -> String {
-        format!("{}:{}:{}", self.mtime_sec, self.mtime_nsec, self.size)
+        let (dev, ino, sec, ns) = self.identity;
+        format!("{}:{}:{}:{dev}:{ino}:{sec}:{ns}", self.mtime_sec, self.mtime_nsec, self.size)
     }
 
     pub(crate) fn decode(s: &str) -> Option<Self> {
@@ -70,6 +76,8 @@ impl FileStamp {
         let mtime_sec = parts.next()?.parse().ok()?;
         let mtime_nsec = parts.next()?.parse().ok()?;
         let size = parts.next()?.parse().ok()?;
+        let identity = (parts.next()?.parse().ok()?, parts.next()?.parse().ok()?,
+                        parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
         if parts.next().is_some() {
             return None;
         }
@@ -77,6 +85,7 @@ impl FileStamp {
             mtime_sec,
             mtime_nsec,
             size,
+            identity,
         })
     }
 }
@@ -115,45 +124,45 @@ pub(crate) fn stdlib_key(
     let rattle_stamp = FileStamp::of(&tc.rattle)
         .ok_or_else(|| format!("cannot stat Rattle compiler {}", tc.rattle.display()))?;
     let mut material = format!(
-        "stdlib-built-v1\nrattle:{}:{}\nsources:{}\ntarget:{}\nrelease:{}\n",
+        "stdlib-built-v2\nrattle:{}:{}\nsources:{}\ntarget:{}\nrelease:{}\n",
         tc.rattle.display(),
         rattle_stamp.encode(),
         tc.sources.display(),
         rattle_target_flag(target).unwrap_or("x86_64-linux"),
         release,
     );
-    // Installed prebuilt toolchains ship an immutable `manifest.txt` beside `rattle/`.
-    let installed_manifest = tc.sources.parent().and_then(|p| {
-        [p.join("manifest.txt"), p.join("manifest.json")]
-            .into_iter()
-            .find(|f| f.is_file())
-    });
-    if let Some(manifest) = installed_manifest {
-        if let Some(st) = FileStamp::of(&manifest) {
-            material.push_str(&format!("manifest:{}\n", st.encode()));
-        }
-        for core_file in ["library/core/src/lib.rt", "library/std/src/lib.rt"] {
-            if let Some(st) = FileStamp::of(&tc.sources.join(core_file)) {
-                material.push_str(&format!("{core_file}:{}\n", st.encode()));
+    // An installation manifest does not make the compiler's library trees
+    // immutable. A nested module can change without touching either root.
+    if let Some(root) = tc.sources.parent() {
+        for name in ["manifest.txt", "manifest.json"] {
+            if let Some(stamp) = FileStamp::of(&root.join(name)) {
+                material.push_str(&format!("{name}:{}\n", stamp.encode()));
             }
-        }
-    } else {
-        // Dev checkout: stat only the 7 compiled `library/<crate>/src` trees
-        // (skipping thousands of proofs/specs/lemmas `.antt` files).
-        let lib_dir = tc.sources.join("library");
-        let mut files = Vec::new();
-        for (crate_name, _) in STDLIB_CRATES {
-            let src_dir = lib_dir.join(crate_name).join("src");
-            if src_dir.is_dir() {
-                collect_source_stamps(&lib_dir, &src_dir, &mut files)?;
-            }
-        }
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-        for (rel, st) in files {
-            material.push_str(&format!("{rel}:{}\n", st.encode()));
         }
     }
-    Ok(sha256_bytes(material.as_bytes())[..16].to_string())
+    let lib_dir = tc.sources.join("library");
+    let mut files = Vec::new();
+    for (crate_name, _) in STDLIB_CRATES {
+        collect_source_stamps(&lib_dir, &lib_dir.join(crate_name).join("src"), &mut files)?;
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+    // Feed fixed-width stamps to the digest. Formatting every field for
+    // every library module dominates a warm build in a debug CLI.
+    let mut bytes = material.into_bytes();
+    bytes.reserve(files.len() * 96);
+    for (rel, st) in files {
+        bytes.extend_from_slice(rel.as_bytes());
+        bytes.push(0);
+        let (dev, ino, sec, ns) = st.identity;
+        bytes.extend_from_slice(&dev.to_le_bytes());
+        bytes.extend_from_slice(&ino.to_le_bytes());
+        bytes.extend_from_slice(&sec.to_le_bytes());
+        bytes.extend_from_slice(&ns.to_le_bytes());
+        bytes.extend_from_slice(&st.mtime_sec.to_le_bytes());
+        bytes.extend_from_slice(&st.mtime_nsec.to_le_bytes());
+        bytes.extend_from_slice(&st.size.to_le_bytes());
+    }
+    Ok(sha256_bytes(&bytes)[..16].to_string())
 }
 
 fn collect_source_stamps(
@@ -165,9 +174,7 @@ fn collect_source_stamps(
         .map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     for entry in entries {
         let entry = entry.map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
+        let ft = entry.file_type().map_err(|e| format!("cannot inspect {}: {e}", entry.path().display()))?;
         let path = entry.path();
         if ft.is_dir() {
             collect_source_stamps(base, &path, out)?;
@@ -175,16 +182,10 @@ fn collect_source_stamps(
             if !matches!(path.extension().and_then(|e| e.to_str()), Some("rt" | "rs")) {
                 continue;
             }
-            if let Ok(meta) = fs::metadata(&path) {
-                if let Some(st) = FileStamp::from_meta(&meta) {
-                    let rel = path
-                        .strip_prefix(base)
-                        .unwrap_or(&path)
-                        .to_string_lossy()
-                        .into_owned();
-                    out.push((rel, st));
-                }
-            }
+            let stamp = FileStamp::of(&path)
+                .ok_or_else(|| format!("cannot read library source {}", path.display()))?;
+            let rel = path.strip_prefix(base).unwrap_or(&path).to_string_lossy().into_owned();
+            out.push((rel, stamp));
         }
     }
     Ok(())
@@ -201,8 +202,7 @@ pub(crate) fn ensure_stdlib_built(
     let key = stdlib_key(tc, target, release)?;
     let dir = tc.mir_cache.join("stdlib-built").join(&key);
     let is_arm64 = target == Target::Aarch64;
-    let marker = dir.join(".complete");
-    if marker.is_file() && dir.join("std.rti").is_file() {
+    if stdlib_complete(&dir, is_arm64) {
         return Ok((key, stdlib_specs(&dir)));
     }
     let parent = dir.parent().ok_or("missing stdlib cache parent")?;
@@ -222,7 +222,7 @@ pub(crate) fn ensure_stdlib_built(
         .map_err(|e| format!("cannot lock {}: {e}", lock_path.display()))?;
 
     // Re-check after acquiring lock in case a sibling process just built it.
-    if marker.is_file() && dir.join("std.rti").is_file() {
+    if stdlib_complete(&dir, is_arm64) {
         return Ok((key, stdlib_specs(&dir)));
     }
 
@@ -236,17 +236,34 @@ pub(crate) fn ensure_stdlib_built(
         let _ = fs::remove_dir_all(&tmp);
         return Err(err);
     }
+    if !stdlib_outputs(&tmp, is_arm64) || stdlib_key(tc, target, release)? != key {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err("Rattle standard library outputs are incomplete or the toolchain changed during the build".into());
+    }
     fs::write(tmp.join(".complete"), b"ok\n")
         .map_err(|e| format!("cannot finalize stdlib cache: {e}"))?;
+    // With the key lock held, an existing directory here is incomplete.
+    // Publish the new set instead of discarding the repair.
     if dir.exists() {
-        let _ = fs::remove_dir_all(&tmp);
-    } else if let Err(e) = fs::rename(&tmp, &dir) {
-        let _ = fs::remove_dir_all(&tmp);
-        if !marker.is_file() {
-            return Err(format!("cannot publish stdlib cache {}: {e}", dir.display()));
-        }
+        fs::remove_dir_all(&dir).map_err(|e| format!("cannot replace {}: {e}", dir.display()))?;
     }
+    fs::rename(&tmp, &dir).map_err(|e| format!("cannot publish stdlib cache {}: {e}", dir.display()))?;
     Ok((key, stdlib_specs(&dir)))
+}
+
+fn stdlib_outputs(dir: &Path, is_arm64: bool) -> bool {
+    let extensions: &[&str] = if is_arm64 {
+        &["rti", "rtc", "rtb"]
+    } else {
+        &["rti", "rtc", "rtb", "rtg", "rts", "rto"]
+    };
+    STDLIB_CRATES.iter().all(|(name, _)| {
+        extensions.iter().all(|ext| dir.join(format!("{name}.{ext}")).is_file())
+    })
+}
+
+fn stdlib_complete(dir: &Path, is_arm64: bool) -> bool {
+    dir.join(".complete").is_file() && stdlib_outputs(dir, is_arm64)
 }
 
 fn stdlib_specs(dir: &Path) -> Vec<String> {
@@ -450,10 +467,12 @@ impl DirectRattleSpec {
             .map(FileStamp::encode)
             .unwrap_or_default();
         let mut material = format!(
-            "daemon-cfg-v1\nrattle:{}:{rattle_stamp}\nstdlib:{stdlib_key}\n",
+            "daemon-cfg-v2\nrattle:{}:{rattle_stamp}\nstdlib:{stdlib_key}\n",
             self.rattle.display()
         );
-        if let Some(wd) = &self.work_dir {
+        // A relative --output belongs to the requesting directory, not the
+        // directory from which a previous daemon happened to be started.
+        if let Some(wd) = self.work_dir.clone().or_else(|| std::env::current_dir().ok()) {
             material.push_str(&format!("cwd:{}\n", wd.display()));
         }
         for arg in self.rattle_args(true) {
@@ -490,6 +509,7 @@ pub(crate) fn run_direct_once(
         fs::create_dir_all(parent)
             .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
     }
+    let previous = FileStamp::of(&spec.output);
     let mut cmd = Command::new(&spec.rattle);
     cmd.args(spec.rattle_args(false)).stdin(Stdio::null());
     if let Some(wd) = &spec.work_dir {
@@ -513,6 +533,16 @@ pub(crate) fn run_direct_once(
             output.status
         ));
     }
+    require_output(&spec.output, previous)
+}
+
+// A direct compiler invocation and a new daemon must produce an artifact.
+// An already running incremental session may legitimately keep it unchanged.
+fn require_output(path: &Path, previous: Option<FileStamp>) -> Result<(), String> {
+    let current = FileStamp::of(path).filter(|st| st.size > 0);
+    if current.is_none() || current == previous {
+        return Err(format!("Rattle reported success without producing {}", path.display()));
+    }
     Ok(())
 }
 
@@ -520,7 +550,8 @@ pub(crate) fn run_direct_once(
 /// Never hard-links `src`: incrementing `src`'s link count invalidates Rattle's
 /// `Stamp` (`nlink` check) and disables in-place binary patching on x86-64.
 pub(crate) fn copy_or_link_executable(src: &Path, dst: &Path) -> Result<(), String> {
-    if src == dst || src.canonicalize().ok() == dst.canonicalize().ok() {
+    let source = src.canonicalize().map_err(|e| format!("cannot open built executable {}: {e}", src.display()))?;
+    if src == dst || dst.canonicalize().is_ok_and(|dest| dest == source) {
         return Ok(());
     }
     if let Some(parent) = dst.parent() {
@@ -571,6 +602,11 @@ pub(crate) fn run_via_daemon(
 
     let dir = daemons_dir()?;
     let sock = dir.join(format!("{daemon_key}.sock"));
+    if std::os::unix::net::SocketAddr::from_pathname(&sock).is_err() {
+        // A socket path over the platform limit cannot be bound. Avoid
+        // waiting for the daemon startup timeout on every invocation.
+        return run_direct_once(spec, rewrite_stderr);
+    }
     let meta = dir.join(format!("{daemon_key}.meta"));
     let err_path = dir.join(format!("{daemon_key}.err"));
     let config_hash = spec.config_hash(stdlib_key);
@@ -579,7 +615,7 @@ pub(crate) fn run_via_daemon(
         match UnixStream::connect(&sock) {
             Ok(stream) => {
                 match talk_to_daemon(stream, &config_hash, rewrite_stderr) {
-                    Ok(DaemonReply::Ok) => return Ok(()),
+                    Ok(DaemonReply::Ok) => return require_output(&spec.output, None),
                     Ok(DaemonReply::BuildFailed) => {
                         return Err(format!(
                             "{} build of {} failed. See the diagnostic above.",
@@ -606,6 +642,7 @@ pub(crate) fn run_via_daemon(
         }
 
         // Spawn a fresh persistent daemon and connect as soon as it binds the socket.
+        let previous = FileStamp::of(&spec.output);
         spawn_daemon(&sock, &meta, &err_path, &config_hash, label, spec)?;
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut connected = None;
@@ -620,7 +657,7 @@ pub(crate) fn run_via_daemon(
             return run_direct_once(spec, rewrite_stderr);
         };
         match talk_to_daemon(stream, &config_hash, rewrite_stderr)? {
-            DaemonReply::Ok => return Ok(()),
+            DaemonReply::Ok => return require_output(&spec.output, previous),
             DaemonReply::BuildFailed => {
                 return Err(format!(
                     "{} build of {} failed. See the diagnostic above.",
@@ -673,7 +710,7 @@ fn talk_to_daemon(
     let n = reader
         .read_line(&mut header)
         .map_err(|e| format!("cannot read incremental daemon reply: {e}"))?;
-    if n == 0 {
+    if n == 0 || !header.ends_with('\n') {
         return Ok(DaemonReply::MismatchOrDead);
     }
     let line = header.trim();
@@ -687,7 +724,9 @@ fn talk_to_daemon(
     } else {
         return Ok(DaemonReply::MismatchOrDead);
     };
-    let len: usize = len_str.parse().unwrap_or(0);
+    let Ok(len) = len_str.parse::<usize>() else {
+        return Ok(DaemonReply::MismatchOrDead);
+    };
     if len > 0 {
         let mut buf = vec![0u8; len];
         reader
@@ -1045,7 +1084,7 @@ fn serve_cli(args: &[OsString]) -> Result<(), String> {
             }
             let mut status_line = String::new();
             let got = child_out.read_line(&mut status_line);
-            if !matches!(got, Ok(n) if n > 0) {
+            if !matches!(got, Ok(n) if n > 0) || !status_line.ends_with('\n') {
                 let _ = stream.write_all(b"DEAD\n");
                 break;
             }
@@ -1098,6 +1137,7 @@ mod tests {
             mtime_sec: 1_760_000_000,
             mtime_nsec: 123_456_789,
             size: 4096,
+            identity: (1, 42, 1_760_000_123, 8),
         };
         assert_eq!(FileStamp::decode(&st.encode()), Some(st));
         assert_eq!(FileStamp::decode("bad"), None);
