@@ -118,6 +118,7 @@ model=$work/$name.rtm
 timeout 120 "$rattle" interpret --model-heap --crate-name "$name" --output "$work/$name.end" "${mirs[@]}" "$model" \
   > /dev/null 2> "$work/start.log" < /dev/null
 options=$(sed -n 's/^danger: explore //p' "$work/start.log" | head -1)
+[ -n "$options" ] || { echo "error: missing MIR model options, refusing to skip properties" >&2; exit 1; }
 read -ra explore_options <<< "$options"
 bound=()
 [ -n "$preemptions" ] && bound=(--preemptions "$preemptions")

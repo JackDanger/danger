@@ -3,6 +3,19 @@
 # usable without Bazel outputs, a proof kit, or the fork's LLVM tools.
 crates=(core os access heap global alloc std)
 crate_list=$(IFS=,; echo "${crates[*]}")
+# A model prints its property and fairness options before spawning workers.
+# Probe with a single scripted step, regardless of any exploration budget.
+# Never silently explore with missing properties after a failed probe.
+danger_model_options() {
+  local run=$1 err=$2 options
+  options=$(sed -n '/^danger: explore /{s/^danger: explore //;p;q;}' "$run" "$err") || return 1
+  if [[ -z $options ]]; then
+    echo "danger: the MIR startup probe did not report model options. Stopping before exploration to preserve the requested properties." >&2
+    head -c 2048 "$err" >&2
+    return 1
+  fi
+  printf '%s\n' "$options"
+}
 deps_of() {
   case "$1" in
     core) echo "" ;;

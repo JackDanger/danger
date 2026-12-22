@@ -100,9 +100,9 @@ for arg in ${extra[@]+"${extra[@]}"}; do
   forward+=("$arg")
 done
 if [ "${#model[@]}" -gt 0 ]; then
-  "$rattle" interpret --explore --depth-first --max-states 64 --model-heap --crate-name "$program" --output "$out/$program.start" \
+  "$rattle" interpret --explore --replay 0 --model-heap --crate-name "$program" --output "$out/$program.start" \
     "${library_mir[@]}" "${mirs[@]}" > "$out/$program.run" 2> "$out/$program.err" < /dev/null || true
-  explore_opts=$(sed -n 's/^danger: explore //p' "$out/$program.run" "$out/$program.err" | head -1)
+  explore_opts=$(danger_model_options "$out/$program.run" "$out/$program.err")
   if [[ $rattle_help != *--daemon* ]]; then
     explore_opts=$(printf '%s\n' "$explore_opts" | sed -E 's/--daemon [^ ]+//g')
   fi

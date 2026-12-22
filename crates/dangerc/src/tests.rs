@@ -946,6 +946,35 @@ fn check_accepts_rattle_files_and_crate_dirs_and_validates_options() {
     let _ = std::fs::remove_dir_all(&cargo_dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn mir_startup_requires_model_options_even_when_the_probe_exits_normally() {
+    let dir = tempfile_dir("model-options");
+    let run = dir.join("run");
+    let err = dir.join("err");
+    let script = crate::backend::LIBRARY_SCRIPT;
+    let start = script.find("danger_model_options() {").unwrap();
+    let body = &script[start..script[start..].find("\n}").unwrap() + start + 2];
+    let probe = || {
+        std::process::Command::new("bash")
+            .args(["-c", &format!("set -euo pipefail\n{body}\nopts=$(danger_model_options run err)\necho \"$opts\""), "probe"])
+            .current_dir(&dir).output().unwrap()
+    };
+    std::fs::write(&run, "RESULT: PASS\n").unwrap();
+    std::fs::write(&err, "").unwrap();
+    let empty = probe();
+    assert!(!empty.status.success());
+    assert!(String::from_utf8_lossy(&empty.stderr).contains("did not report model options"));
+    let flags = "--invariant a --leads-to p,q --fair A,B";
+    for (stream, other) in [(&run, &err), (&err, &run)] {
+        std::fs::write(other, "").unwrap();
+        std::fs::write(stream, format!("  its stderr:\ndanger: explore {flags}\n")).unwrap();
+        let found = probe();
+        assert!(found.status.success(), "{found:?}");
+        assert_eq!(String::from_utf8(found.stdout).unwrap().trim(), flags);
+    }
+}
+
 #[test]
 fn explore_script_wires_flags_for_dg_and_rattle() {
     let dir = tempfile_dir("explore-script");
@@ -1008,7 +1037,9 @@ fn explore_script_wires_flags_for_dg_and_rattle() {
     .unwrap();
     assert!(rt_script.contains("unwinds=\npanic_options=()"));
     assert!(!rt_script.contains("'--danger-model'"), "{rt_script}");
-    assert!(!rt_script.contains("danger: explore"), "{rt_script}");
+    assert!(!rt_script.contains("explore_opts=$(danger_model_options"), "{rt_script}");
+    assert!(dg_script.contains("--replay 0 --model-heap"), "{dg_script}");
+    assert!(dg_script.contains("explore_opts=$(danger_model_options"), "{dg_script}");
     assert!(rt_script.contains("$rattle_help == *--model-heap*"), "{rt_script}");
     assert!(rt_script.contains("'--model-heap'"), "{rt_script}");
     assert!(!rt_script.contains("--max-states"), "{rt_script}");

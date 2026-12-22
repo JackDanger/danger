@@ -620,8 +620,8 @@ impl Explore<'_> {
 
         if self.danger_model {
             script += &format!(
-                "\"$rattle\" interpret --explore{panic} --depth-first --max-states 64 --model-heap --crate-name {name} --output \"$out/{name}.start\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" > \"$out/{name}.run\" 2> \"$out/{name}.err\" < /dev/null || true\n\
-                 explore_opts=$(sed -n 's/^danger: explore //p' \"$out/{name}.run\" \"$out/{name}.err\" | head -1)\n\
+                "\"$rattle\" interpret --explore{panic} --replay 0 --model-heap --crate-name {name} --output \"$out/{name}.start\" \"${{library_mir[@]}}\" \"$out/{name}.rtm\" > \"$out/{name}.run\" 2> \"$out/{name}.err\" < /dev/null || true\n\
+                 explore_opts=$(danger_model_options \"$out/{name}.run\" \"$out/{name}.err\")\n\
                  if [[ $rattle_help != *--daemon* ]]; then\n\
                    explore_opts=$(printf '%s\\n' \"$explore_opts\" | sed -E 's/--daemon [^ ]+//g')\n\
                  fi\n"
