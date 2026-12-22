@@ -422,8 +422,10 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
             }
             _ => {
                 library |= flag == "--lib";
-                cargo_only |=
-                    !matches!(flag, "--lib" | "--verbose" | "-v" | "--no-default-features");
+                cargo_only |= !matches!(
+                    flag,
+                    "--lib" | "--release" | "-r" | "--verbose" | "-v" | "--no-default-features"
+                );
             }
         }
         forwarded.push(arg.clone());
@@ -521,15 +523,20 @@ pub fn dispatch(args: &mut Vec<OsString>, proving: bool) -> Result<Option<ExitCo
             return Ok(Some(ExitCode::from(status.code().unwrap_or(1) as u8)));
         }
     }
-    // A .dg entry point can be valid Rust. Keep Cargo's arguments and
-    // dependency graph intact, and name the opt-in compiler for the port.
-    if explain
+    // Default `danger build` on Cargo packages to Danger-native LLVM.
+    // Only if it errors do we print a command to fall back to rustc.
+    if !force_cargo
+        && !backend
+        && !cargo_only
         && forwarded[0] == "build"
         && packages.is_empty()
         && !forwarded.iter().any(|v| v == "--workspace" || v == "--all")
-        && selected.is_some_and(|p| p.is_file() && crate::cli::CargoGuide::manifest(p).rattle_port)
+        && selected.is_some()
     {
-        eprintln!("danger: building with Cargo and rustc. For the port in Cargo.toml, add `--backend rattle-o3` or `--backend llvm` (Linux).");
+        args.push("--backend".into());
+        args.push("llvm".into());
+        danger_options(args, project, member)?;
+        return Ok(None);
     }
     if explain && positional.is_none() {
         if let Some(model) = selected.and_then(|p| sibling_model(p)) {

@@ -13,7 +13,8 @@ Start here
   toolchain  Install or inspect the prebuilt Rattle + LLVM toolchain
 
 Work on a project
-  build, b   Compile a Cargo or Go project, or a .rs, .go, .rt or .dg file
+  build, b   Compile a project with the optimized Danger-native LLVM backend
+  fast       Compile incrementally with the fast Rattle dev backend
   run, r     Build and run a program, passing arguments after --
   check, c   Type-check Rust or model-check Go and .dg concurrency
   test, t    Run Rust/Go tests or compare model results with expect lines
@@ -47,11 +48,11 @@ directory uses src/main.rt first, then src/lib.rt. Use --lib to select
 the library. Rattle library builds check the crate without linking.
 
 Backends  --backend NAME
-  rustc       Local Rust compiler (default for Cargo, .rs and .dg)
-  go          Local Go compiler (default for go.mod and .go; compiles .dg via -overlay)
-  rattle      Rattle native code for Linux or Apple Silicon (default for .rt)
+  llvm        Rattle MIR through LLVM (default for Cargo builds)
+  rattle      Fast incremental Rattle dev compiler (default for `danger fast` and .rt)
   rattle-o3   Optimized Rattle code (default for .rt --release)
-  llvm        Rattle MIR through LLVM for x86-64 or ARM64 Linux
+  rustc       Local Rust compiler (fallback via `--backend rustc`)
+  go          Local Go compiler (default for go.mod and .go; compiles .dg via -overlay)
 
 Cargo uses rustc even when a target starts in a .dg file. If Cargo.toml
 declares [package.metadata.danger.rattle], choose rattle, rattle-o3 or
@@ -321,6 +322,7 @@ Common Cargo commands also work directly, including add, bench,
 clean, clippy, doc, fetch, fix, fmt, init, metadata, new, remove,
 rustc, tree and update. Use danger help build for compiler selection.",
         "build" => BUILD,
+        "fast" => "Compile incrementally using the fast Rattle development backend.\n\nUsage: danger fast [PATH] [OPTIONS]\n\nEquivalent to `danger build --backend rattle [PATH] [OPTIONS]`.\nSupports the same options as `danger build`, including --watch, --lib, and --bin.\nUse `danger build` for the aggressively optimized Danger-native LLVM backend.",
         "run" => RUN,
         "check" => CHECK,
         "test" => TEST,

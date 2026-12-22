@@ -79,6 +79,18 @@ pub(crate) fn route(args: &mut Vec<OsString>) -> Result<Option<ExitCode>, String
     let options = &args[1..];
     let flags = || options.iter().take_while(|v| *v != "--");
     let help = flags().any(|v| v == "-h" || v == "--help");
+    if cmd == "fast" && !help {
+        let has_backend = flags().any(|v| {
+            v.to_str()
+                .is_some_and(|s| s == "--backend" || s.starts_with("--backend="))
+        });
+        args[0] = "build".into();
+        if !has_backend {
+            args.insert(1, "--backend".into());
+            args.insert(2, "rattle".into());
+        }
+        return Ok(None);
+    }
     match cmd {
         "cargo" if !options.is_empty() && !(options.len() == 1 && help) => cargo(options).map(Some),
         "cargo" if options.is_empty() => {

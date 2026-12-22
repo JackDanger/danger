@@ -58,6 +58,7 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: &str) -> Result<String, String>
     }
     scan_nonnull_dyn_wrappers(&tokens, 0, tokens.len(), &mut edits);
     scan_borrow_queries(&tokens, 0, tokens.len(), &mut edits);
+    scan_ellipsis_ranges(&tokens, &mut edits);
     if edits.is_empty() {
         return Ok(text.to_string());
     }
@@ -74,6 +75,30 @@ pub(super) fn rewrite_unsized_ref_wrappers(text: &str) -> Result<String, String>
     }
     out.push_str(&text[cursor..]);
     Ok(out)
+}
+
+/// Normalize Rust 2015 inclusive range pattern syntax (`1...2`, `'a'...'z'`)
+/// to `..=` so crates like `interval-heap 0.0.5` parse under Rattle.
+fn scan_ellipsis_ranges(tokens: &Tokens, edits: &mut Vec<(usize, usize, String)>) {
+    if tokens.len() < 5 {
+        return;
+    }
+    let mut i = 1;
+    while i + 3 < tokens.len() {
+        if tokens.kind(i - 1) == Some(Kind::Literal)
+            && tokens.is_punct(i, b'.')
+            && tokens.is_punct(i + 1, b'.')
+            && tokens.is_punct(i + 2, b'.')
+            && tokens.kind(i + 3) == Some(Kind::Literal)
+            && tokens.list[i + 1].start == tokens.list[i].end
+            && tokens.list[i + 2].start == tokens.list[i + 1].end
+        {
+            edits.push((tokens.list[i].start, tokens.list[i + 2].end, "..=".to_string()));
+            i += 4;
+            continue;
+        }
+        i += 1;
+    }
 }
 
 fn scan_range(
@@ -1442,9 +1467,10 @@ fn try_rewrite_borrow_method(
     let body_close = tokens.partner[body_open];
     let key_ty = parse_borrow_ord_where(tokens, where_kw + 1, body_open, q_name)?;
 
-    // Ensure the body does not call `Borrow::borrow` directly (it forwards to a map method).
+    // Ensure the body does not call `Borrow::borrow` directly (it forwards to a map method),
+    // and skip wrappers delegating to `self.inner.*` whose callee takes extra args (e.g. `guard`).
     for idx in (body_open + 1)..body_close {
-        if tokens.is_ident(idx, "borrow") {
+        if tokens.is_ident(idx, "borrow") || tokens.is_ident(idx, "inner") {
             return None;
         }
     }

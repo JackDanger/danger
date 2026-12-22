@@ -8,13 +8,17 @@ I built this to help me push [my concurrent gzip implementation](https://github.
 
 Ask your agent `"rewrite the concurrent parts of this in github.com/JackDanger/danger"` and `danger check` will show you the exact state combinations and whether your code violates its invariants.
 
-In a Cargo project, `danger build` and `danger build --release` use Cargo and rustc by default. To try another [backend](docs/backends.md), choose `--backend rattle` for development or `--release --backend llvm` for an optimized Linux binary.
+In a Cargo project, `danger build` and `danger build --release` compile with the optimized Danger-native LLVM [backend](docs/backends.md) by default. If a crate hits a current compiler limit, Danger prints the exact `danger build --backend rustc` command to fall back to `rustc`.
 
-Note: huge thanks to [xymoxy](https://github.com/xymoxy/rattle) for building the native ARM64 and macOS Rattle backend we're using, [bthnmrgz](https://github.com/bthnmrgz) for its ARM64 optimization passes, and [roscopeco](https://github.com/roscopeco/rattle/tree/arm64-verified) for pushing verified ARM64 Rattle forward:
+For fast incremental development cycles (often under 100 ms), use `danger fast`:
 
+```sh
+danger fast              # fast incremental dev build (Rattle backend)
+danger fast --watch      # rebuild automatically on save
+danger build --release   # aggressively optimized Danger-native LLVM build
 ```
-danger build --backend rattle
-```
+
+Note: huge thanks to [xymoxy](https://github.com/xymoxy/rattle) for building the native ARM64 and macOS Rattle backend we're using, [bthnmrgz](https://github.com/bthnmrgz) for its ARM64 optimization passes, and [roscopeco](https://github.com/roscopeco/rattle/tree/arm64-verified) for pushing verified ARM64 Rattle forward.
 
 ## Getting started
 `brew install jackdanger/tap/danger` or:
@@ -101,7 +105,9 @@ in memory. Both explorers need a finite model and enough time and storage.
 For a Cargo workspace you can use the commands you already know.
 
 ```sh
-danger build --release
+danger fast              # fast incremental dev build
+danger build --release   # optimized Danger-native LLVM build
+danger build --backend rustc --release   # explicit rustc fallback
 danger check --workspace --all-targets --json
 danger test --workspace
 danger run --bin server -- --help
