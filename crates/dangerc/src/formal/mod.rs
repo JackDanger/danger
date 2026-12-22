@@ -12,6 +12,7 @@
 //! 6. Lock-to-atomic single-word state-packing analysis (`pack`).
 
 pub mod abstract_interp;
+pub mod antt;
 pub mod bind;
 pub mod contracts;
 pub mod csl;
@@ -364,6 +365,7 @@ pub fn analyze_program_with_options(
         std::borrow::Cow::Borrowed(program)
     };
     findings.extend(unbounded::analyze_with_smt(name, &induction, prove));
+    findings.extend(antt::analyze(name, path, program, prove));
     findings.extend(bind::analyze(name, path, program));
     findings.extend(translation_val::analyze(name, path, program));
     findings.extend(prob_timing::analyze(name, program));
