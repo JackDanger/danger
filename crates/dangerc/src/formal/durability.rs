@@ -187,7 +187,7 @@ pub fn analyze(module: &str, program: &Program) -> Vec<Finding> {
         Finding::info(
             module,
             "durability",
-            None,
+            program.recoveries.first().map(|block| block.line),
             format!("no crash-safety verdict: {reason}"),
         )
     };
