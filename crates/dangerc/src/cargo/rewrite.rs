@@ -961,7 +961,16 @@ impl Rewriter<'_> {
             }
             if tokens.kind(root) == Some(Kind::Ident) {
                 let name = tokens.spelling(root).trim_start_matches("r#");
-                return self.is_direct_proc_macro(name).then(|| end_of(tokens, at, true)).flatten();
+                if self.is_direct_proc_macro(name) {
+                    return end_of(tokens, at, true);
+                }
+                if name == "thiserror"
+                    && tokens.is_path_separator(root + 1)
+                    && tokens.is_ident(root + 3, "Error")
+                    && tokens.is_punct(root + 4, b';')
+                {
+                    return Some(root + 4);
+                }
             }
         }
         None
