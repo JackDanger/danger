@@ -130,6 +130,9 @@ impl Exploration {
 #[derive(Clone, Copy, PartialEq)]
 pub enum Verdict {
     Pass,
+    /// One supplied schedule was replayed without a violation.
+    /// No claim about other schedules or liveness.
+    Replayed,
     Fail,
     Incomplete,
 }
@@ -1299,23 +1302,38 @@ impl<'p> Explorer<'p> {
     fn replay_only(&mut self, script: Vec<u32>) -> (Verdict, String) {
         let length = script.len();
         let mut violation = None;
-        for steps in 0..=length {
-            let mut reached = self.replay(script.clone(), 0, steps, None);
-            if reached.has_diverged {
-                break;
-            }
-            if reached.ending.map_or(true, ends_well) {
-                if let Some((_, why)) = self.violated(&mut reached.machine) {
-                    violation = Some(why);
-                    break;
-                }
-            }
-            if reached.ending.is_some() || reached.is_stuck || reached.picks.len() >= length {
-                break;
-            }
-        }
         let mut text = String::from("Replay:\n");
-        let reached = self.replay(script, length, 0, Some(&mut text));
+        let steps = self.options.limits.max_interpreted_steps;
+        let exploration = self.exploration;
+        let mut machine = Machine::new(self.program, self.options, steps);
+        if exploration.is_profiled {
+            machine.start_profile();
+        }
+        machine.follow(script, exploration.is_sequential);
+        let mut ending = machine.begin(self.entry).err();
+        let mut stuck = false;
+        // Visit each prefix exactly once. Check the initial state and
+        // the state after every step, including the step that ends the
+        // script. Keep the first violation, even if a later step repairs it.
+        loop {
+            if machine.script().is_some_and(|s| s.has_diverged) {
+                break;
+            }
+            if violation.is_none() && ending.map_or(true, ends_well)
+                && (exploration.model.is_some() || !exploration.invariants.is_empty())
+            {
+                let saved = machine.pause_for_predicate();
+                violation = self.violated(&mut machine).map(|(_, why)| why);
+                machine.resume_after_predicate(saved);
+            }
+            if ending.is_some() || stuck || machine.picks_made() >= length {
+                break;
+            }
+            let step = run(&mut machine, exploration, &self.splitting, self.reduction, 0, 1, Some(&mut text));
+            ending = step.0;
+            stuck = step.1;
+        }
+        let reached = self.finish(machine, ending, stuck, steps, false);
         if reached.has_diverged {
             text.push_str("  REPLAY DIVERGED: a pick in the script is out of range for this program\n");
             return (Verdict::Incomplete, text);
@@ -1343,8 +1361,14 @@ impl<'p> Explorer<'p> {
         if is_bad {
             (Verdict::Fail, text)
         } else {
+            if reached.picks.len() < length {
+                let used = reached.picks.len();
+                text.push_str(&format!("  REPLAY DIVERGED: execution ended after {used} of {length} picks\n"));
+                return (Verdict::Incomplete, text);
+            }
+            text.push_str("  One schedule replayed. Other schedules, liveness and refinements were not checked.\n");
             text.push_str(&self.bounds());
-            (Verdict::Pass, text)
+            (Verdict::Replayed, text)
         }
     }
 
@@ -1373,6 +1397,9 @@ impl<'p> Explorer<'p> {
             }
         }
         push_output(&mut text, &reached.machine);
+        if joined.len() > 8192 {
+            text.push_str("\n  For a long schedule, save the comma-separated picks to a file and use --replay @FILE.\n");
+        }
         text.push_str(&format!("\n{length} picks; rerun them with --replay {joined}\n"));
         let problem = if reached.has_diverged {
             Some("a pick in the script was out of range")
@@ -1533,11 +1560,13 @@ fn note_step(
     failed: Option<Outcome>,
 ) {
     let picks: Vec<String> = match machine.script() {
+        // 'first' already follows the thread choice. Slice directly:
+        // rescanning a long prefix for every line is quadratic.
         Some(script) => script
             .picks
+            .get(first..script.counts.len())
+            .unwrap_or(&[])
             .iter()
-            .take(script.counts.len())
-            .skip(first.saturating_add(1))
             .map(|pick| format!("{pick}"))
             .collect(),
         None => Vec::new(),

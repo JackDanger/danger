@@ -25,8 +25,17 @@ first that fails. The code is in the fork's `compiler/interpreter/src/explore.rt
 - **Counterexamples:** each step's thread and where it went, and the choice vector that reaches
   the failure. The explorer replays the vector on a fresh machine and says
   `REPLAY NOT FAITHFUL` unless the replay ends in the same failure with no pick out of range.
-  `--replay a,b,c` reruns a vector, judging the invariants after every step, and says
-  `REPLAY DIVERGED` if a pick is out of range.
+  `--replay a,b,c` runs one script, judging the initial state and every step.
+  Store a long comma-separated list on the interpreter host and use
+  `--replay @FILE`. A successful script reports `REPLAYED` without a search
+  verdict. A reproduced failure reports `FAIL`. An invalid choice or unused
+  suffix reports `REPLAY DIVERGED` and `INCOMPLETE`. Replay checks safety
+  along one run. It does not check liveness or refinement.
+  [ReplayVisit.antt](../proofs/src/ReplayVisit.antt) shows that a single
+  traversal observes the invariant at every prefix and retains the first
+  violation. This assumes deterministic replay and isolated predicate
+  evaluation. The interpreter moves the script out before copying the
+  world for the predicate and restores that world after evaluation.
 - **Invariants, for now:** an assertion in the program, or `--invariant PATH`, a function that
   returns `bool` and takes nothing or a reference to the static that `--state PATH` names. It runs
   on a thread of its own after every step, reads the latest write of each atomic and records no

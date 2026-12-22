@@ -5,6 +5,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd)
 python3 - "$repo/bench/agent/counter/counter.dg" "$@" <<'PY'
 import json
 import os
+import re
 from pathlib import Path
 import shutil
 import subprocess
@@ -27,7 +28,7 @@ def check(outcome, *flags):
         report = json.loads(run.stdout)
     except ValueError:
         sys.exit(run.stderr + run.stdout)
-    if ((run.returncode == 0) != (outcome == "pass") or report["explorer"] != "mir"
+    if ((run.returncode == 0) != (outcome in ("pass", "replayed")) or report["explorer"] != "mir"
             or report["outcome"] != outcome):
         sys.exit(f"{flags} expected {outcome}, got {report}")
     print(" ".join(flags) or "default", outcome, report["states"], flush=True)
@@ -54,6 +55,18 @@ with tempfile.TemporaryDirectory(prefix="danger-mir-keys-") as directory:
     failed = check("fail", "--variant", "racy")
     if failed["verdict"] != "violates nothing_lost":
         sys.exit(f"unexpected counterexample {failed}")
+    single = check("replayed", "--", "--replay", "0")
+    if single["verdict"] is not None or single["states"] != 0:
+        sys.exit(f"a single script cannot establish a search pass: {single}")
+    diverged = check("incomplete", "--", "--replay", "999999")
+    if diverged["verdict"] is not None or "REPLAY DIVERGED" not in diverged["stdout"]:
+        sys.exit(f"missing divergence diagnostic: {diverged}")
+    found = re.search(r"picks; rerun them with --replay ([0-9,]+)", failed["stdout"])
+    if not found:
+        sys.exit("missing counterexample script")
+    scripted = check("fail", "--variant", "racy", "--", "--replay", found.group(1))
+    if scripted["verdict"] != failed["verdict"]:
+        sys.exit(f"wrong replayed failure: {scripted}")
     if full_replay:
         replay = check("fail", "--variant", "racy", "--", "--by-replay")
         if (replay["verdict"], replay["states"]) != (failed["verdict"], failed["states"]):

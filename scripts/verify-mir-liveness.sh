@@ -36,6 +36,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 static STEP: AtomicUsize = AtomicUsize::new(0);
 const MAX: usize = 210_003;
 pub fn always() -> bool { true }
+pub fn bounded() -> bool { STEP.load(Ordering::SeqCst) <= MAX }
+pub fn no_first_store() -> bool { STEP.load(Ordering::SeqCst) != 1 }
 pub fn done() -> bool { STEP.load(Ordering::SeqCst) == MAX }
 fn main() {
     for k in 0..MAX {
@@ -55,7 +57,17 @@ explore_chain() {
         > "$work/$mode.log" 2>&1 || code=$?
     summary=$(sed -n '/^RESULT: /p' "$work/$mode.log")
     echo "$mode  $summary"
-    if [[ "$mode" == short ]]; then
+    if [[ "$mode" == replay ]]; then
+        if [[ $code == 0 && "$summary" == "RESULT: REPLAYED, 0 states,"* ]] &&
+            grep -q '^Replay:' "$work/$mode.log" && [[ $(cat "$work/$mode.end") == REPLAYED ]]; then
+            return
+        fi
+    elif [[ "$mode" == transient ]]; then
+        if [[ $code != 0 && "$summary" == "RESULT: FAIL,"* ]] &&
+            grep -q 'INVARIANT VIOLATED: .*no_first_store' "$work/$mode.log"; then
+            return
+        fi
+    elif [[ "$mode" == short ]]; then
         if [[ $code != 0 && "$summary" == "RESULT: INCOMPLETE, $limit states,"* ]] &&
             grep -q '^Schedule at the state limit:' "$work/$mode.log" &&
             ! grep -qE '^(RESULT: (PASS|FAIL)|Counterexample:|LIVENESS VIOLATED:)' "$work/$mode.log"; then
@@ -78,3 +90,10 @@ explore_chain unlimited
 explore_chain exact --max-states "$states"
 limit=$((states - 1))
 explore_chain short --max-states "$limit"
+
+# A cutoff's script can exceed the host's single-argument size limit.
+awk '/ picks; rerun them with --replay / { print $NF; exit }' "$work/short.log" > "$work/picks"
+test -s "$work/picks"
+explore_chain replay --invariant bounded --replay "@$work/picks"
+# The first write violates this condition, but it holds again by the end.
+explore_chain transient --invariant no_first_store --replay "@$work/picks"
