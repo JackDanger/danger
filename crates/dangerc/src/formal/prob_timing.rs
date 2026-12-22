@@ -1,146 +1,146 @@
-//! Probabilistic (DTMC reachability), timing (WCET), non-interference, and Spectre-v1
-//! speculative-window checks wired directly to `danger_rt::engines::{prob_timed, security_engine}`.
+//! Structural path lengths and potential secret-dependent branches. The AST
+//! does not assign probabilities, hardware latencies or speculative windows.
 
-use std::collections::HashSet;
+use std::collections::BTreeMap;
 
-use danger_rt::engines::prob_timed::{dtmc_reachability, wcet_dag};
-use danger_rt::engines::security_engine::{check_non_interference, check_spectre_v1_window};
+use danger_rt::engines::prob_timed::wcet_dag;
+use danger_rt::engines::security_engine::check_non_interference;
 
-use crate::ast::{Program, Rhs, Stmt, StmtKind};
-use crate::formal::Finding;
-use crate::lexer::render;
+use super::{scalar, Finding};
+use crate::ast::{Op, Program, Rhs, SharedKind, Stmt, StmtKind};
+use crate::lexer::Token;
 
 pub fn analyze(module: &str, program: &Program) -> Vec<Finding> {
     let mut findings = Vec::new();
-    let secrets: HashSet<String> = program
+    let secrets: BTreeMap<_, _> = program
         .shared
         .iter()
-        .map(|s| s.name.clone())
-        .filter(|n| is_secret_name(n))
+        .filter_map(|s| {
+            let SharedKind::Atomic { prim } = &s.kind else {
+                return None;
+            };
+            let name = s.name.to_ascii_lowercase();
+            let candidate = name
+                .split('_')
+                .any(|word| matches!(word, "secret" | "nonce" | "password"))
+                || name.contains("priv_key");
+            candidate.then_some((s.name.clone(), prim.clone()))
+        })
         .collect();
 
-    let mut has_retry_loop = false;
-    let mut max_steps = 0usize;
-
     for proc in &program.procs {
-        let mut steps = 0usize;
-        let mut tainted = secrets.clone();
-        scan_proc(
-            module,
-            &proc.name,
-            &proc.body,
-            &mut tainted,
-            &mut has_retry_loop,
-            &mut steps,
-            &mut findings,
-        );
-        max_steps = max_steps.max(steps);
-    }
-
-    if has_retry_loop {
-        // Real DTMC reachability check for a symmetric retry loop (p=0.5 per round).
-        let trans = vec![vec![(0, 0.5), (1, 0.5)], vec![(1, 1.0)]];
-        let p = dtmc_reachability(2, 0, &trans, |s| s == 1, 100, 1e-9);
-        findings.push(Finding::info(
-            module,
-            "prob",
-            None,
-            format!("DTMC retry convergence probability: {p:.4} (p=0.5/step)"),
-        ));
-    }
-
-    if max_steps > 0 {
-        let edges: Vec<(usize, usize, u64)> = (0..max_steps).map(|i| (i, i + 1, 1)).collect();
-        if let Some(wcet) = wcet_dag(max_steps + 1, 0, max_steps, &edges) {
-            findings.push(Finding::pass(
+        if !secrets.is_empty() {
+            scan(
                 module,
-                "wcet",
-                None,
-                format!("critical-path step bound (WCET DAG): {wcet} step(s)"),
-            ));
+                &proc.name,
+                &proc.body,
+                secrets.clone(),
+                &mut findings,
+            );
+        }
+        let mut edges = Vec::new();
+        let mut nodes = 1;
+        let Some(end) = path(&proc.body, 0, &mut nodes, &mut edges) else {
+            continue;
+        };
+        if edges.len() >= nodes {
+            if let Some(steps) = wcet_dag(nodes, 0, end, &edges) {
+                findings.push(Finding::info(module, "timing", Some(proc.line),
+                    format!("longest syntactic path in `{}`: {steps} unit-cost statements (no execution-time bound)", proc.name)));
+            }
         }
     }
-
     findings
 }
 
-fn is_secret_name(name: &str) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.contains("secret") || lower.contains("nonce") || lower.contains("password") || lower.contains("priv_key")
+// Build a DAG only for acyclic control flow. Each condition counts once;
+// the paths through its two arms merge at a zero-cost join.
+fn path(
+    stmts: &[Stmt],
+    mut at: usize,
+    nodes: &mut usize,
+    edges: &mut Vec<(usize, usize, u64)>,
+) -> Option<usize> {
+    for stmt in stmts {
+        let next = *nodes;
+        *nodes += 1;
+        edges.push((at, next, 1));
+        at = match &stmt.kind {
+            StmtKind::If {
+                then, otherwise, ..
+            } => {
+                let yes = path(then, next, nodes, edges)?;
+                let no = path(otherwise.as_deref().unwrap_or_default(), next, nodes, edges)?;
+                let join = *nodes;
+                *nodes += 1;
+                edges.extend([(yes, join, 0), (no, join, 0)]);
+                join
+            }
+            StmtKind::Let { .. } | StmtKind::Assign { .. } | StmtKind::OpStmt(_) => next,
+            _ => return None,
+        };
+    }
+    Some(at)
 }
 
-fn scan_proc(
+fn scan(
     module: &str,
-    proc_name: &str,
+    proc: &str,
     stmts: &[Stmt],
-    tainted: &mut HashSet<String>,
-    has_retry_loop: &mut bool,
-    steps: &mut usize,
+    mut sources: BTreeMap<String, String>,
     findings: &mut Vec<Finding>,
 ) {
     for stmt in stmts {
-        *steps += 1;
         match &stmt.kind {
-            StmtKind::Let { name, rhs: Rhs::Op(op), .. } => {
-                if let Some(place) = op.place() {
-                    if tainted.contains(&place.name) {
-                        tainted.insert(name.clone());
-                    }
+            StmtKind::Let { name, rhs, .. } => {
+                let source = match rhs {
+                    Rhs::Op(Op::Load {
+                        place, until: None, ..
+                    }) if place.index.is_none() => sources.get(&place.name).cloned(),
+                    Rhs::Expr(expr) if expr.len() == 1 => sources.get(&expr[0].text).cloned(),
+                    _ => None,
+                };
+                sources.remove(name);
+                if let Some(ty) = source {
+                    sources.insert(name.clone(), ty);
                 }
             }
-            StmtKind::Let { name, rhs: Rhs::Expr(expr), .. } => {
-                let text = render(expr);
-                if tainted.iter().any(|s| text.contains(s.as_str())) {
-                    tainted.insert(name.clone());
-                }
+            StmtKind::Assign { name, .. } => {
+                sources.remove(name);
             }
-            StmtKind::Loop { body } => {
-                *has_retry_loop = true;
-                let has_backoff = body.iter().any(|s| {
-                    s.source.contains("backoff")
-                        || s.source.contains("yield")
-                        || s.source.contains("spin_loop")
-                });
-                if body.len() == 1 && body[0].source.contains("cas ") && !has_backoff {
-                    findings.push(Finding::info(
-                        module,
-                        "timing",
-                        Some(stmt.line),
-                        format!("unbounded CAS spin loop in `{proc_name}` without backoff/yield"),
-                    ));
-                }
-            }
-            StmtKind::If { cond, .. } if !tainted.is_empty() => {
-                let text = render(cond);
-                if let Some(secret) = tainted.iter().find(|s| text.contains(s.as_str())) {
-                    // Verify via the real non-interference engine: branching on a secret leaks it.
-                    let ni = check_non_interference(&[0u64], &[0u64, 1u64], |_low, high| *high != 0);
-                    if let Err(detail) = ni {
-                        findings.push(Finding::error(
-                            module,
-                            "const-time",
-                            Some(stmt.line),
-                            format!(
-                                "secret `{secret}` leaked in branch in `{proc_name}`: {detail}"
-                            ),
-                        ));
-                    }
-                    // Check Spectre-v1 speculative window if no barrier is present.
-                    let has_barrier = text.contains("fence") || text.contains("lfence");
-                    if check_spectre_v1_window(16, 16, has_barrier) {
-                        findings.push(Finding::warn(
-                            module,
-                            "spectre-v1",
-                            Some(stmt.line),
-                            format!("secret-dependent branch on `{secret}` in `{proc_name}` lacks speculation barrier"),
-                        ));
+            StmtKind::If { cond, .. } => {
+                if let [var, op, rhs] = cond.as_slice() {
+                    if let Some(ty) = sources.get(&var.text) {
+                        if let Some(witness) = distinguish(ty, op, rhs) {
+                            findings.push(Finding::warn(module, "const-time", Some(stmt.line), format!(
+                                "if `{}` is a secret input to this branch in `{proc}`, {witness}. Input sensitivity only; reachability is unknown",
+                                var.text
+                            )));
+                        }
                     }
                 }
             }
             _ => {}
         }
         for child in stmt.children() {
-            scan_proc(module, proc_name, child, tainted, has_retry_loop, steps, findings);
+            scan(module, proc, child, sources.clone(), findings);
         }
     }
+}
+
+// A witness concerns only the actual comparison with the actual literal.
+// Name-based secret selection is a heuristic, so it cannot fail a normal check.
+fn distinguish(ty: &str, op: &Token, rhs: &Token) -> Option<String> {
+    let limit = scalar::maximum(ty)?;
+    let k = scalar::literal(ty, std::slice::from_ref(rhs))?;
+    let compare: fn(u64, u64) -> bool = match op.text.as_str() {
+        "==" => |x, y| x == y,
+        "!=" => |x, y| x != y,
+        ">" => |x, y| x > y,
+        "<" => |x, y| x < y,
+        ">=" => |x, y| x >= y,
+        "<=" => |x, y| x <= y,
+        _ => return None,
+    };
+    check_non_interference(&[()], &[0, k, limit], |_, &x| compare(x, k)).err()
 }
