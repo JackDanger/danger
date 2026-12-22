@@ -521,3 +521,84 @@ fn go_overlay_keeps_the_callers_toolexec_command() {
         fs::remove_file(&log).unwrap();
     }
 }
+
+#[test]
+fn go_module_limits_reach_both_checkers_and_cannot_turn_into_passes() {
+    let tmp = TempDir::new("go-budget");
+    tmp.write("app/go.mod", "module example.org/budget\n\ngo 1.21\n");
+    tmp.write("app/main.go", "package main\nfunc main() { go func() {}() }\n");
+    tmp.write(
+        "app/tick.dg",
+        r#"shared count: u64 = 0;
+proc worker {
+    let mut n: u64 = 0;
+    while n < 205_001 {
+        fetch count += 1;
+        n += 1;
+    }
+}
+invariant bounded: count <= 205_001;
+expect [] => pass;
+"#,
+    );
+    let run = |args: &[&str], code| {
+        let out = danger()
+            .current_dir(tmp.0.join("app"))
+            .env("DANGER_TARGET_DIR", tmp.0.join("cache"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(code), "{args:?}: {}", out_str(&out));
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let cutoff = r#""outcome":"incomplete","verdict":null"#;
+    for args in [
+        &["check", "--go", "--json", "--", "--max-states", "1"][..],
+        &["check", "--module", "tick", "--json", "--", "--max-states=1"],
+        &["check", "--json", "--", "--max-states", "1"],
+    ] {
+        let text = run(args, 2);
+        assert!(text.contains(cutoff) && text.contains(r#""states":1,"exit_code":2"#), "{text}");
+    }
+    for args in [
+        &["check", "--json", "--", "--max-states=0"][..],
+        &["check", "--json", "--max-states", "1", "--", "--max-states", "2"],
+        &["test", "--go", "--json", "--max-states", "1"],
+    ] {
+        let text = run(args, 2);
+        assert!(text.contains(r#""outcome":"error","verdict":null"#), "{text}");
+    }
+    let tests = run(&["test", "--json", "--", "--max-states", "1"], 1);
+    assert!(tests.contains(r#""complete":false"#) && tests.matches(cutoff).count() == 2, "{tests}");
+
+    // Go can finish at exactly five states. The .dg chain still has work.
+    let text = run(&["check", "--json", "--max-states=5"], 2);
+    assert!(text.contains(r#""dg_failed":0,"dg_incomplete":1"#), "{text}");
+    assert!(text.contains(r#""outcome":"pass","verdict":"pass","states":5"#), "{text}");
+    assert!(text.contains(&format!(r#"{cutoff},"exit_code":2"#)), "{text}");
+    let human = run(&["check", "--max-states", "5"], 2);
+    assert!(human.lines().last().unwrap().starts_with("RESULT: INCOMPLETE"), "{human}");
+
+    // A real failure in Go takes precedence over the .dg cutoff.
+    tmp.write("app/main.go", "package main\nfunc main() { go func() { panic(\"boom\") }() }\n");
+    let failed = run(&["check", "--json", "--max-states", "5"], 1);
+    assert!(failed.contains(r#""outcome":"fail","verdict":null,"exit_code":1"#), "{failed}");
+    assert!(failed.contains(cutoff), "{failed}");
+
+    // Above the old default, the .dg search completes one state before Go.
+    tmp.write(
+        "app/main.go",
+        "package main\nimport \"sync\"\nfunc main() { var m sync.Mutex; for i:=0; i<41000; i++ { m.Lock(); m.Unlock() } }\n",
+    );
+    let short = run(&["check", "--json", "--", "--max-states=205003"], 2);
+    assert!(short.contains(r#""dg_passed":1,"dg_failed":0"#), "{short}");
+    assert!(short.contains(&format!(r#"{cutoff},"states":205003"#)), "{short}");
+    for args in [
+        &["check", "--json"][..],
+        &["check", "--json", "--max-states", "205004"],
+    ] {
+        let text = run(args, 0);
+        assert!(text.contains(r#""states":205003,"exit_code":0"#), "{text}");
+        assert!(text.contains(r#""states":205004,"exit_code":0"#), "{text}");
+    }
+}

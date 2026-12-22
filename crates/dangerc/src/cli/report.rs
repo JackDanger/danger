@@ -139,15 +139,15 @@ impl Case {
     }
 }
 
-struct Outcome {
-    status: &'static str,
+pub(crate) struct Outcome {
+    pub(crate) status: &'static str,
     verdict: Option<Verdict>,
     states: Option<usize>,
     retry_limit: Option<usize>,
 }
 
 impl Outcome {
-    fn read(output: &ExploreOutput) -> Self {
+    pub(crate) fn read(output: &ExploreOutput) -> Self {
         // Never count a compiler panic, a truncated pipe, or an incomplete
         // exploration as an expected failure. Require the final status too.
         let summary = output
@@ -207,7 +207,7 @@ impl Outcome {
             retry_limit,
         }
     }
-    fn json(&self, output: &ExploreOutput, trace: bool) -> String {
+    pub(crate) fn json(&self, output: &ExploreOutput, trace: bool) -> String {
         let state = self.states.map_or_else(|| "null".into(), |n| n.to_string());
         let verdict = self.verdict.as_ref().map(ToString::to_string);
         let mut json = format!(
