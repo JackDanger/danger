@@ -23,6 +23,16 @@ or outputs. Use the LLVM back end for general inline assembly.
 word preserves the address and opcode fields and encodes all three hint
 choices. This says nothing about whether a processor will act on the hint.
 
+### File handles on Apple silicon
+
+Rattle's `File::try_clone` requests a new descriptor numbered at least three
+with close-on-exec set. The ARM64 runtime calls Darwin's `F_DUPFD_CLOEXEC`
+in one operation. The SDK header defines the command and the platform C
+compiler places its third argument at the stack pointer. The descriptor
+test checks flags, minimum values, errors and the lifetime of a clone.
+[DarwinFd.antt](../proofs/src/DarwinFd.antt) proves the argument width and
+stack bounds in `variadic_slot` and the success bound in `descriptor_result`.
+
 ## Install the prebuilt Rattle + LLVM toolchain
 
 On Apple Silicon macOS (`aarch64-apple-darwin`) and Linux x86-64 (`x86_64-unknown-linux-gnu`), you do not need to bootstrap Rattle from source:
